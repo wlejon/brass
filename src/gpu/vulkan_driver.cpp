@@ -361,9 +361,26 @@ Runtime& the_runtime() {
     return r;
 }
 
+// Whether the process is past ExitProcess, with the loader detaching DLLs.
+// brass linked into a DLL (bro's libbro) has its atexit table run then, on
+// DLL_PROCESS_DETACH: every other thread, the driver's included, is already
+// gone and the driver is half torn down, so a vkDeviceWaitIdle or destroy
+// calls into freed code. The OS reclaims the device with the process.
+bool process_detaching() {
+#if defined(_WIN32)
+    using Fn = BOOLEAN(NTAPI*)();
+    static const Fn fn = reinterpret_cast<Fn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress")));
+    return fn && fn();
+#else
+    return false;
+#endif
+}
+
 // At exit (or vulkan_close): the device and instance go while the driver is
 // still whole. Idempotent; the runtime does not reopen afterwards.
 void close_runtime() {
+    if (process_detaching()) return;
     Runtime& r = the_runtime();
     std::lock_guard<std::mutex> lock(r.submit_mutex);
     if (!r.ok) return;
