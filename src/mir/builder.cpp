@@ -187,9 +187,21 @@ static Value* build_typed_un_op(Builder* b, Arena& arena, Opcode op, Type res_ty
     return res;
 }
 
-Value* Builder::build_sext_i64(Value* val) { return build_typed_un_op(this, get_arena(), Opcode::sext_i64, Type::i64(), val); }
-Value* Builder::build_zext_i64(Value* val) { return build_typed_un_op(this, get_arena(), Opcode::zext_i64, Type::i64(), val); }
-Value* Builder::build_trunc_i32(Value* val) { return build_typed_un_op(this, get_arena(), Opcode::trunc_i32, Type::i32(), val); }
+// A width change to the operand's own width is the operand: the backends
+// lower these opcodes as conversions between register classes, and an
+// i64 -> i64 zext is ill-formed there.
+Value* Builder::build_sext_i64(Value* val) {
+    if (val && val->type() == Type::i64()) return val;
+    return build_typed_un_op(this, get_arena(), Opcode::sext_i64, Type::i64(), val);
+}
+Value* Builder::build_zext_i64(Value* val) {
+    if (val && val->type() == Type::i64()) return val;
+    return build_typed_un_op(this, get_arena(), Opcode::zext_i64, Type::i64(), val);
+}
+Value* Builder::build_trunc_i32(Value* val) {
+    if (val && val->type() == Type::i32()) return val;
+    return build_typed_un_op(this, get_arena(), Opcode::trunc_i32, Type::i32(), val);
+}
 Value* Builder::build_trunc_i8(Value* val) { return build_typed_un_op(this, get_arena(), Opcode::trunc_i8, Type::i8(), val); }
 Value* Builder::build_fptosi_i32(Value* val) { return build_typed_un_op(this, get_arena(), Opcode::fptosi_i32, Type::i32(), val); }
 Value* Builder::build_fptosi_i64(Value* val) { return build_typed_un_op(this, get_arena(), Opcode::fptosi_i64, Type::i64(), val); }
