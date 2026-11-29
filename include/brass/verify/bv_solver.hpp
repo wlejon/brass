@@ -137,6 +137,12 @@ struct BVCone {
     std::vector<uint8_t> var_seen;
     std::vector<uint64_t> node_vals;
     std::vector<uint64_t> model;
+    // The last few models solve_nonzero answered Sat with, newest first.
+    // Queries on one context usually share a path condition (a superoptimizer
+    // asks "is x equal to y" for many y under one block's guards), so a model
+    // that satisfied the last one is the first candidate the concrete search
+    // tries: a refuted candidate costs an evaluation, not a bit-blast.
+    std::vector<std::vector<uint64_t>> recent_models;
 };
 
 inline constexpr uint64_t width_mask(uint32_t w) noexcept {
@@ -213,6 +219,12 @@ struct SolveOutcome {
 };
 
 /// Solve whether there exists an assignment to `ctx.vars()` making `bad_cond != 0`.
+/// Tiers, cheapest first: constant/structural contradictions, ring identities
+/// (a top-level `x != y` with x, y equal polynomials mod 2^w), a concrete search
+/// (models of this context's recent Sat answers first, then vars drawn inside
+/// the `var op const` bounds the condition's conjuncts set), then a bit-blasted CDCL
+/// run of at most `max_sat_conflicts` conflicts. 0 skips the bit-blast: Unknown
+/// unless a cheap tier decides.
 SolveOutcome solve_nonzero(
     const BVContext& ctx,
     BVNodeId bad_cond,

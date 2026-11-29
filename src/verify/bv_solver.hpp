@@ -19,6 +19,10 @@ bool try_concrete_search(
     std::vector<uint64_t>& out_model
 );
 
+// True when a and b normalize to the same polynomial over Z / 2^w (bv_ring.cpp):
+// equal for every input. False says nothing.
+bool ring_proves_equal(const BVContext& ctx, BVNodeId a, BVNodeId b);
+
 void debug_verify_unsat_samples(
     const BVContext& ctx,
     BVNodeId bad_cond

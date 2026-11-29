@@ -577,3 +577,35 @@ TEST_CASE("BVSolver #153 - Bitvector Identity & Edge-Case Regression Corpus (wit
         (void)acc;
     }
 }
+
+TEST_CASE("BVSolver - ring identities over multiplies are Unsat, not Unknown") {
+    // A superoptimizer's window query from a conv kernel's index math:
+    // a*b + 2a + (b+2)*(c*d) == (b+2)*(a + c*d) under a path condition.
+    // Distributivity mod 2^32: true for all inputs, out of reach of a
+    // bit-blasted multiplier inside a small conflict budget.
+    BVContext ctx;
+    BVNodeId a = ctx.make_var("a", 32), b = ctx.make_var("b", 32), c = ctx.make_var("c", 32),
+             d = ctx.make_var("d", 32), e = ctx.make_var("e", 32);
+    BVNodeId cd = ctx.make_binary(BVOp::Mul, c, d, 32);
+    BVNodeId b2 = ctx.make_binary(BVOp::Add, b, ctx.make_const(2, 32), 32);
+    BVNodeId lhs = ctx.make_binary(BVOp::Add,
+        ctx.make_binary(BVOp::Add, ctx.make_binary(BVOp::Mul, a, b, 32),
+                        ctx.make_binary(BVOp::Shl, a, ctx.make_const(1, 32), 32), 32),
+        ctx.make_binary(BVOp::Mul, b2, cd, 32), 32);
+    BVNodeId rhs = ctx.make_binary(BVOp::Mul, b2, ctx.make_binary(BVOp::Add, a, cd, 32), 32);
+    BVNodeId pc = ctx.make_binary(BVOp::And, ctx.make_binary(BVOp::Slt, a, e, 1),
+                                  ctx.make_binary(BVOp::Slt, c, d, 1), 1);
+    BVNodeId bad = ctx.make_binary(BVOp::And, pc, ctx.make_binary(BVOp::Ne, lhs, rhs, 1), 1);
+    CHECK_EQ(solve_nonzero(ctx, bad, 1000).status, SolveOutcome::Unsat);
+
+    // Off by one term: no longer an identity, and not claimed as one.
+    BVNodeId rhs2 = ctx.make_binary(BVOp::Add, rhs, a, 32);
+    BVNodeId bad2 = ctx.make_binary(BVOp::And, pc, ctx.make_binary(BVOp::Ne, lhs, rhs2, 1), 1);
+    CHECK(solve_nonzero(ctx, bad2, 1000).status != SolveOutcome::Unsat);
+
+    // Bitwise not and negation are ring terms: ~x + x == -1, -(x - y) == y - x.
+    BVNodeId notx = ctx.make_unary(BVOp::Not, a, 32);
+    CHECK_EQ(solve_nonzero(ctx, ctx.make_binary(BVOp::Ne, ctx.make_binary(BVOp::Add, notx, a, 32),
+                                                 ctx.make_const(0xFFFFFFFFu, 32), 1), 1000).status,
+             SolveOutcome::Unsat);
+}

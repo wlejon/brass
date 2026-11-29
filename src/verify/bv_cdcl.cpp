@@ -548,9 +548,42 @@ SolveOutcome solve_nonzero_impl(
         }
     }
 
+    // A top-level conjunct x != y with x and y equal as ring polynomials is
+    // never true, so neither is the conjunction (bv_ring.cpp).
+    if (root.width == 1) {
+        std::vector<BVNodeId> stack = {bad_cond};
+        while (!stack.empty()) {
+            const BVNode& n = nodes[stack.back()];
+            stack.pop_back();
+            if (n.op == BVOp::And && n.width == 1) {
+                stack.push_back(n.a);
+                stack.push_back(n.b);
+                continue;
+            }
+            BVNodeId x = UINT32_MAX, y = UINT32_MAX;
+            if (n.op == BVOp::Ne) {
+                x = n.a;
+                y = n.b;
+            } else if (n.op == BVOp::Not && nodes[n.a].op == BVOp::Eq) {
+                x = nodes[n.a].a;
+                y = nodes[n.a].b;
+            }
+            if (x != UINT32_MAX && ring_proves_equal(ctx, x, y)) {
+                out.status = SolveOutcome::Unsat;
+                return out;
+            }
+        }
+    }
+
     // Stage 1: Fast concrete boundary & algebraic constant search
     if (try_concrete_search(ctx, bad_cond, out.model)) {
         out.status = SolveOutcome::Sat;
+        return out;
+    }
+
+    // A zero conflict budget asks for the cheap tiers only.
+    if (max_sat_conflicts == 0) {
+        out.status = SolveOutcome::Unknown;
         return out;
     }
 
@@ -669,6 +702,13 @@ SolveOutcome solve_nonzero(
     SolveOutcome out = solve_nonzero_impl(ctx, bad_cond, max_sat_conflicts);
     if (out.status == SolveOutcome::Unsat) {
         debug_verify_unsat_samples(ctx, bad_cond);
+    } else if (out.status == SolveOutcome::Sat && !out.model.empty()) {
+        auto& recent = ctx.scratch_cone().recent_models;
+        constexpr size_t kRecentModels = 4;
+        auto same = std::find(recent.begin(), recent.end(), out.model);
+        if (same != recent.end()) recent.erase(same);
+        recent.insert(recent.begin(), out.model);
+        if (recent.size() > kRecentModels) recent.pop_back();
     }
     return out;
 }

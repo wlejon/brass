@@ -73,6 +73,80 @@ bool mul_s64_overflow(int64_t a, int64_t b) noexcept {
     return b > 0 ? (a < INT64_MIN / b) : (a < INT64_MAX / b);
 }
 
+// Signed bounds on a var, read off the condition's top-level conjuncts.
+struct VarBounds {
+    int64_t lo = INT64_MIN;
+    int64_t hi = INT64_MAX;
+    bool bounded() const noexcept { return lo != INT64_MIN || hi != INT64_MAX; }
+};
+
+int64_t as_signed(uint64_t v, uint32_t w) noexcept {
+    if (w >= 64) return static_cast<int64_t>(v);
+    const uint64_t sign = 1ULL << (w - 1);
+    v &= width_mask(w);
+    return static_cast<int64_t>((v ^ sign) - sign);
+}
+
+// Conjuncts `var op const` (and the negations) narrow `bounds[var index]`.
+// Path conditions are mostly these: range facts (`!(v < lo)`, `!(hi < v)`)
+// and guards (`v < n`), often pinning a var to one value (a shift amount, a
+// lane count). Drawing such vars inside their range is what lets a random
+// model meet the condition at all; anything not recognised is just left to
+// evaluation.
+void collect_var_bounds(const BVContext& ctx, BVNodeId root, std::vector<VarBounds>& bounds) {
+    const auto& nodes = ctx.nodes();
+    std::vector<BVNodeId> stack = {root};
+    while (!stack.empty()) {
+        const BVNode& n = nodes[stack.back()];
+        stack.pop_back();
+        if (n.op == BVOp::And && n.width == 1) {
+            stack.push_back(n.a);
+            stack.push_back(n.b);
+            continue;
+        }
+        bool neg = false;
+        const BVNode* p = &n;
+        if (n.op == BVOp::Not && n.width == 1) {
+            neg = true;
+            p = &nodes[n.a];
+        }
+        if (p->op != BVOp::Slt && p->op != BVOp::Ult && p->op != BVOp::Eq) continue;
+        const BVNode& a = nodes[p->a];
+        const BVNode& b = nodes[p->b];
+        const bool var_left = a.op == BVOp::Var && b.op == BVOp::Const;
+        const bool var_right = b.op == BVOp::Var && a.op == BVOp::Const;
+        if (!var_left && !var_right) continue;
+        const BVNode& var = var_left ? a : b;
+        const uint32_t w = var.width;
+        if (w == 0 || w > 64 || var.imm >= bounds.size()) continue;
+        VarBounds& vb = bounds[var.imm];
+        const uint64_t cu = (var_left ? b : a).imm & width_mask(w);
+        const int64_t smin = w >= 64 ? INT64_MIN : -(int64_t{1} << (w - 1));
+        const int64_t smax = w >= 64 ? INT64_MAX : (int64_t{1} << (w - 1)) - 1;
+        auto narrow = [&](int64_t lo, int64_t hi) {
+            vb.lo = std::max(vb.lo, lo);
+            vb.hi = std::min(vb.hi, hi);
+        };
+        if (p->op == BVOp::Eq) {
+            if (!neg) narrow(as_signed(cu, w), as_signed(cu, w));
+            continue;
+        }
+        if (p->op == BVOp::Slt) {
+            const int64_t c = as_signed(cu, w);
+            // var < c | c < var | !(var < c) = var >= c | !(c < var) = var <= c
+            if (var_left && !neg && c > smin) narrow(smin, c - 1);
+            else if (var_right && !neg && c < smax) narrow(c + 1, smax);
+            else if (var_left && neg) narrow(c, smax);
+            else if (var_right && neg) narrow(smin, c);
+            continue;
+        }
+        // Unsigned bounds that stay inside the non-negative signed range.
+        const uint64_t half = w >= 64 ? static_cast<uint64_t>(INT64_MAX) : (1ULL << (w - 1)) - 1;
+        if (var_left && !neg && cu > 0 && cu - 1 <= half) narrow(0, static_cast<int64_t>(cu - 1));
+        else if (var_right && neg && cu <= half) narrow(0, static_cast<int64_t>(cu));
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -105,6 +179,68 @@ bool try_concrete_search(const BVContext& ctx, BVNodeId bad_cond, std::vector<ui
 
     if (check(model)) return true;
     if (nvars == 0) return false;
+
+    // Models of earlier Sat answers on this context (see BVCone::recent_models):
+    // vars made since read 0.
+    for (const auto& prev : sc.recent_models) {
+        for (uint32_t vi : cone_vars) model[vi] = vi < prev.size() ? prev[vi] & width_mask(vars[vi].width) : 0;
+        if (check(model)) return true;
+    }
+    std::fill(model.begin(), model.end(), 0);
+
+    // Vars the condition bounds, drawn inside their bounds (collect_var_bounds);
+    // the rest small or anything.
+    {
+        std::vector<VarBounds> bounds(total_vars);
+        collect_var_bounds(ctx, bad_cond, bounds);
+        bool any = false;
+        for (uint32_t vi : cone_vars) any |= bounds[vi].bounded();
+        if (any) {
+            uint64_t s = 0xD1B54A32D192ED03ULL ^ (static_cast<uint64_t>(bad_cond) * 0x9E3779B97F4A7C15ULL);
+            auto rnd = [&]() {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                return s * 0x2545F4914F6CDD1DULL;
+            };
+            auto draw_bounded = [&](const VarBounds& b, uint64_t r) -> int64_t {
+                // Endpoints a quarter of the time each way, else uniform.
+                const int64_t lo = b.lo == INT64_MIN ? (b.hi < 0 ? b.hi - 0xFFFF : 0) : b.lo;
+                const int64_t hi = b.hi == INT64_MAX ? lo + 0xFFFFF : b.hi;
+                if (hi <= lo) return lo;
+                switch (r & 7) {
+                case 0: return lo;
+                case 1: return hi;
+                default: {
+                    const uint64_t span = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+                    return lo + static_cast<int64_t>(span == ~0ULL ? (r >> 3) : (r >> 3) % (span + 1));
+                }
+                }
+            };
+            for (uint32_t iter = 0; iter < 64; ++iter) {
+                for (uint32_t vi : cone_vars) {
+                    const uint64_t r = rnd();
+                    const uint32_t w = vars[vi].width;
+                    uint64_t v;
+                    if (bounds[vi].bounded() && bounds[vi].lo <= bounds[vi].hi) {
+                        v = static_cast<uint64_t>(draw_bounded(bounds[vi], r));
+                    } else if (iter == 0) {
+                        v = 0;
+                    } else {
+                        switch (r & 3) {
+                        case 0: v = (r >> 8) & 0xFFF; break;
+                        case 1: v = (r >> 8) & 0xFFFFF; break;
+                        case 2: v = static_cast<uint64_t>(-static_cast<int64_t>((r >> 8) & 0xFF)); break;
+                        default: v = rnd(); break;
+                        }
+                    }
+                    model[vi] = v & width_mask(w);
+                }
+                if (check(model)) return true;
+            }
+            std::fill(model.begin(), model.end(), 0);
+        }
+    }
 
     std::vector<uint64_t> cands = {
         0ULL, 1ULL, 2ULL, 3ULL, 4ULL, 7ULL, 8ULL, 15ULL, 16ULL, 31ULL, 32ULL, 63ULL, 64ULL,
@@ -218,15 +354,25 @@ bool try_concrete_search(const BVContext& ctx, BVNodeId bad_cond, std::vector<ui
         rng ^= rng >> 27;
         return rng * 0x2545F4914F6CDD1DULL;
     };
-    const uint32_t prng_iters = (cone_nodes.size() <= 32) ? 32u : 12u;
+    // Each var drawn independently: an interesting constant, a small value
+    // (GPU indices and counts live there, so guards like tid < n hold), or
+    // any value. A path condition that needs several vars to differ at once
+    // is out of reach of the one-var sweeps above. An evaluation costs about
+    // a microsecond against milliseconds for the bit-blast this saves.
+    const uint32_t prng_iters = (cone_nodes.size() <= 32) ? 64u : (cone_nodes.size() <= 256 ? 48u : 16u);
     for (uint32_t iter = 0; iter < prng_iters; ++iter) {
         for (uint32_t vi : cone_vars) {
             uint64_t r = next_rng();
-            if ((r & 3ULL) != 0 && !cands.empty()) {
-                model[vi] = cands[static_cast<size_t>((r >> 8) % cands.size())] & width_mask(vars[vi].width);
-            } else {
-                model[vi] = next_rng() & width_mask(vars[vi].width);
+            uint64_t v;
+            switch (r & 3ULL) {
+            case 0:
+            case 1:
+                v = cands.empty() ? 0 : cands[static_cast<size_t>((r >> 8) % cands.size())];
+                break;
+            case 2: v = (r >> 8) & ((iter & 1) ? 0xFFFULL : 0xFFFFFULL); break;
+            default: v = next_rng(); break;
             }
+            model[vi] = v & width_mask(vars[vi].width);
         }
         if (check(model)) return true;
     }

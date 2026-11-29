@@ -1,4 +1,5 @@
 #include <brass/mir/superopt.hpp>
+#include <brass/core/env.hpp>
 #include "const_div_opt.hpp"
 #include <brass/mir/egraph.hpp>
 #include <brass/mir/inst_opt_model.hpp>
@@ -11,6 +12,9 @@
 #include <brass/verify/smt_equiv.hpp>
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -225,6 +229,30 @@ struct SuperoptEncoder {
     }
 };
 
+// One function's solver spend. A query that runs out of conflicts (Unknown)
+// costs the whole budget and rewrites nothing; after kMaxUnknowns of them in
+// a function the rest are asked of the cheap tiers only (conflicts = 0:
+// structural, ring identities, concrete search), so a kernel whose index math
+// the bit-blaster cannot decide stops paying ~100 ms a query for it. Counted,
+// not timed, so the code compiled is the same on every run.
+struct FunctionSolveBudget {
+    static constexpr uint32_t kMaxUnknowns = 8;
+    uint32_t unknowns = 0;
+    uint32_t n[3] = {0, 0, 0};
+    double ms[3] = {0, 0, 0};
+};
+thread_local FunctionSolveBudget g_budget;
+
+SolveOutcome budgeted_solve(const BVContext& ctx, BVNodeId bad, uint32_t max_conflicts) {
+    if (g_budget.unknowns >= FunctionSolveBudget::kMaxUnknowns) max_conflicts = 0;
+    const auto t = std::chrono::steady_clock::now();
+    SolveOutcome r = verify::solve_nonzero(ctx, bad, max_conflicts);
+    if (r.status == SolveOutcome::Unknown && max_conflicts > 0) ++g_budget.unknowns;
+    g_budget.n[r.status]++;
+    g_budget.ms[r.status] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    return r;
+}
+
 bool is_proven_equal(
     BVContext& ctx,
     BVNodeId path_cond,
@@ -238,7 +266,7 @@ bool is_proven_equal(
     BVNodeId diff = ctx.make_binary(BVOp::Ne, a, b, 1);
     BVNodeId violated = ctx.make_binary(BVOp::And, path_cond, diff, 1);
     if (stats) stats->solver_queries++;
-    SolveOutcome res = verify::solve_nonzero(ctx, violated, max_conflicts);
+    SolveOutcome res = budgeted_solve(ctx, violated, max_conflicts);
     if (res.status == SolveOutcome::Unsat) {
         verify::debug_verify_unsat_samples(ctx, violated);
         return true;
@@ -293,6 +321,19 @@ bool run_mir_superopt(
 
     if (fn.blocks().empty() || !fn.entry_block()) return false;
 
+    // BRASS_GPU_OPT_TIMING=1 (gpu_opt.cpp's switch): the phase split below.
+    static const bool timing = [] {
+        const std::string v = env_value("BRASS_GPU_OPT_TIMING");
+        return !v.empty() && v != "0";
+    }();
+    using clock = std::chrono::steady_clock;
+    auto ms_since = [](clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(clock::now() - t).count();
+    };
+    auto t_phase = clock::now();
+    double ms_egraph = 0.0, ms_blocks = 0.0;
+    g_budget = {};
+
     bool changed = false;
     if (opts.enable_egraph) {
         EGraphLimits eg_limits;
@@ -301,6 +342,8 @@ bool run_mir_superopt(
         eg_limits.max_sat_conflicts = opts.max_sat_conflicts;
         changed |= run_mir_egraph_superopt(fn, mod, opts, eg_limits);
     }
+    ms_egraph = ms_since(t_phase);
+    t_phase = clock::now();
 
     fn.rebuild_cfg_predecessors();
     DominatorTree dom(fn);
@@ -531,7 +574,7 @@ bool run_mir_superopt(
                 if (block_queries >= kMaxBlockQueries) return false;
                 ++block_queries;
                 if (opts.stats) opts.stats->solver_queries++;
-                return verify::solve_nonzero(ctx, violated, opts.max_sat_conflicts).status == SolveOutcome::Unsat;
+                return budgeted_solve(ctx, violated, opts.max_sat_conflicts).status == SolveOutcome::Unsat;
             };
             if (has_inst_op) {
                 std::vector<Value*> window_vals;
@@ -616,7 +659,7 @@ bool run_mir_superopt(
                             if (opts.stats) opts.stats->solver_queries++;
                             BVNodeId neg = ctx.make_binary(BVOp::Slt, lhs_bv, ctx.make_const(0, 32), 1);
                             BVNodeId bad = ctx.make_binary(BVOp::And, path_cond, neg, 1);
-                            return verify::solve_nonzero(ctx, bad, opts.max_sat_conflicts).status == SolveOutcome::Unsat;
+                            return budgeted_solve(ctx, bad, opts.max_sat_conflicts).status == SolveOutcome::Unsat;
                         };
                         if (Value* repl = detail::try_lower_const_div_i32_mir(
                                 mod, fn, cur, lhs, op, div_imm, prove_non_neg)) {
@@ -767,8 +810,17 @@ bool run_mir_superopt(
     if (changed) {
         remove_dead_pure_instructions(fn);
     }
+    ms_blocks = ms_since(t_phase);
+    t_phase = clock::now();
     if (opts.enable_gpu_superopt) {
         changed |= run_gpu_mir_superopt(fn, mod, opts);
+    }
+    if (timing) {
+        std::fprintf(stderr,
+                     "brass superopt: %s egraph %.1f blocks %.1f gpu %.1f | solves unsat %u/%.0f ms sat %u/%.0f ms "
+                     "unknown %u/%.0f ms\n",
+                     std::string(fn.name()).c_str(), ms_egraph, ms_blocks, ms_since(t_phase), g_budget.n[0],
+                     g_budget.ms[0], g_budget.n[1], g_budget.ms[1], g_budget.n[2], g_budget.ms[2]);
     }
     if (changed) {
         fn.reconcile_guard_elim_certs();
