@@ -101,29 +101,8 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           PKG="brass-$VERSION-${{ matrix.name }}"
           echo "PKG=$PKG" >> "$GITHUB_ENV"
-          mkdir -p "dist/$PKG/bin" "dist/$PKG/lib" "dist/$PKG/include"
 
-          if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; else EXE=""; fi
-
-          # CLI tools
-          cp "build/tools/brass-opt$EXE" "dist/$PKG/bin/"
-          cp "build/tools/brass-fuzz$EXE" "dist/$PKG/bin/"
-
-          # Static and shared libraries
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            cp build/brass.lib "dist/$PKG/lib/"
-            cp build/brass.dll "dist/$PKG/bin/"
-            cp build/brass_shared.lib "dist/$PKG/lib/"
-          elif [ "$RUNNER_OS" = "macOS" ]; then
-            cp build/libbrass.a "dist/$PKG/lib/"
-            cp build/libbrass*.dylib "dist/$PKG/lib/"
-          else
-            cp build/libbrass.a "dist/$PKG/lib/"
-            cp -d build/libbrass.so* "dist/$PKG/lib/"
-          fi
-
-          # Headers
-          cp -r include/* "dist/$PKG/include/"
+          cmake --install build --config Release --prefix "dist/$PKG"
 
           # Documentation & License
           cp LICENSE README.md "dist/$PKG/"

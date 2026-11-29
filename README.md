@@ -41,6 +41,41 @@ build_vs/tests/Release/brass_benchmarks.exe --update-ratchet   # record this mac
 
 `--update-ratchet` runs the suite `--runs` times (default 5), each run in its own process (a bimodal key picks its mode per process), and writes each key's median to this machine's file, leaving other machines' files alone; it refuses when the load guard saw a busy machine (`--force` overrides). Where a key's runs on this machine spread past half its margin, it also writes `"margin.<key>"`, the worst run's excursion plus the key's margin: `fib` on halo (Strix Halo) and `interp_prime_sieve_100k` on the Windows box and the Mac take one of two speeds 20-35% apart, chosen per process, so those keys are held looser on those machines than where runs agree. (halo's scalar f64 matmul baselines are bimodal too while the machine has other work, but their other mode only lowers the ratio.) Re-baseline only on a quiet machine; use more runs (`--runs=8`, or 12 on halo) so a minority mode is seen.
 
+## Using Brass in Your Project
+
+### Installed via CMake (`find_package`)
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --install build --prefix /usr/local
+```
+```cmake
+find_package(brass CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE brass::shared) # or brass::brass (static, for C++20 API)
+```
+
+### Embedded via `FetchContent` / `add_subdirectory`
+```cmake
+include(FetchContent)
+FetchContent_Declare(brass
+    GIT_REPOSITORY https://github.com/wlejon/brass.git
+    GIT_TAG        main
+)
+# Optional: skip domain builders and fuzzer for a smaller JIT/AOT build
+set(BRASS_BUILD_DOMAIN_BUILDERS OFF CACHE BOOL "" FORCE)
+set(BRASS_BUILD_FUZZ OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(brass)
+
+target_link_libraries(my_app PRIVATE brass::brass)
+```
+
+### Non-CMake builds (`pkg-config`)
+```bash
+cc main.c $(PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --cflags --libs brass) -o app
+```
+
+Complete runnable projects live in [`examples/`](examples) (`c_jit`, `c_mir_patch`, `cpp_jit`).
+
 ## Building & Testing
 
 Requires CMake (>= 3.20), Ninja, and a C++20 compiler (GCC 12+, Clang 15+, or MSVC 2022).

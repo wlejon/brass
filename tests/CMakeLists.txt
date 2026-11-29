@@ -254,6 +254,7 @@ add_executable(brass_unit_tests
     unit/test_fuzz_sandbox.cpp
     unit/test_delta_reducer.cpp
     unit/test_c_api.cpp
+    unit/test_c_api_extended.cpp
     unit/test_c_api_lifetime.cpp
     unit/test_range_analysis.cpp
     unit/test_bounds_check_elim.cpp
@@ -577,6 +578,18 @@ else()
         -Wall -Wextra -Wpedantic -Wconversion -Werror)
 endif()
 add_dependencies(brass_unit_tests brass_public_headers_check)
+
+add_library(brass_c_headers_check OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/unit/c_api_pure_c_check.c")
+set_target_properties(brass_c_headers_check PROPERTIES COMPILE_OPTIONS "")
+target_include_directories(brass_c_headers_check PRIVATE ${BRASS_INCLUDE_DIR})
+target_compile_features(brass_c_headers_check PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(brass_c_headers_check PRIVATE /W4 /WX)
+else()
+    target_compile_options(brass_c_headers_check PRIVATE
+        -Wall -Wextra -Wpedantic -Wstrict-prototypes -Werror)
+endif()
+add_dependencies(brass_unit_tests brass_c_headers_check)
 
 # Retrieve Git Commit SHA
 execute_process(

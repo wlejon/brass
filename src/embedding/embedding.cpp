@@ -4,6 +4,7 @@
 #include <brass/object/object_writer.hpp>
 #include <brass/object/coff_writer.hpp>
 #include <brass/object/elf_writer.hpp>
+#include <brass/object/macho_writer.hpp>
 #include <stdexcept>
 
 namespace brass {
@@ -144,6 +145,9 @@ bool HostEngine::compile_to_object(const Module& mod, const std::string& output_
 
     if (options_.target.is_windows()) {
         object::CoffWriter writer(obj);
+        return writer.write_to_file(output_path);
+    } else if (options_.target.is_macos()) {
+        object::MachOWriter writer(obj);
         return writer.write_to_file(output_path);
     } else {
         object::ElfWriter writer(obj);

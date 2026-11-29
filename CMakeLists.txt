@@ -89,11 +89,21 @@ if(NOT BRASS_HOST_BACKEND)
         "JIT-executing paths are compiled but cannot run on this target")
 endif()
 
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+find_package(Threads REQUIRED)
+
 # brass library include directory
 set(BRASS_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 option(BRASS_BUILD_DOMAIN_BUILDERS
     "Build front-end domain MIR builders (audio/grammar/image/sdf/trace/ml_fusion)" ON)
+option(BRASS_BUILD_FUZZ
+    "Build differential fuzzer library (src/fuzz)" ${BRASS_IS_TOP_LEVEL})
+option(BRASS_BUILD_SHARED "Build brass shared library" ${BRASS_IS_TOP_LEVEL})
+option(BRASS_BUILD_TOOLS "Build brass CLI tools" ${BRASS_IS_TOP_LEVEL})
+option(BRASS_BUILD_TESTS "Build brass tests" ${BRASS_IS_TOP_LEVEL})
+option(BRASS_INSTALL "Generate CMake install rules for brass" ${BRASS_IS_TOP_LEVEL})
 
 set(_brass_domain_builder_regex
     "/(src|include/brass)/codegen/(audio_builder|grammar_builder|image_builder|sdf_builder|trace_builder|ml_fusion)")
@@ -109,6 +119,9 @@ list(APPEND BRASS_SOURCES
 list(REMOVE_DUPLICATES BRASS_SOURCES)
 if(NOT BRASS_BUILD_DOMAIN_BUILDERS)
     list(FILTER BRASS_SOURCES EXCLUDE REGEX "${_brass_domain_builder_regex}")
+endif()
+if(NOT BRASS_BUILD_FUZZ AND NOT BRASS_BUILD_TESTS AND NOT BRASS_BUILD_TOOLS)
+    list(FILTER BRASS_SOURCES EXCLUDE REGEX "/src/fuzz/")
 endif()
 
 # SPIR-V compute target (src/target/spirv*, docs/spirv_backend_design.md):
@@ -189,7 +202,7 @@ endfunction()
 target_include_directories(brass
     PUBLIC
         $<BUILD_INTERFACE:${BRASS_INCLUDE_DIR}>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
@@ -197,8 +210,14 @@ target_include_directories(brass
 target_compile_features(brass PUBLIC cxx_std_20)
 target_compile_definitions(brass PUBLIC BRASS_HOST_BACKEND=$<BOOL:${BRASS_HOST_BACKEND}>)
 target_compile_definitions(brass PUBLIC BRASS_WITH_SPIRV=$<BOOL:${BRASS_WITH_SPIRV}>)
+target_link_libraries(brass PUBLIC Threads::Threads)
+if(UNIX)
+    target_link_libraries(brass PUBLIC ${CMAKE_DL_LIBS} m)
+endif()
 if(BRASS_WITH_SPIRV)
-    target_include_directories(brass PUBLIC $<BUILD_INTERFACE:${BRASS_SPIRV_HEADERS_DIR}>)
+    target_include_directories(brass PUBLIC
+        $<BUILD_INTERFACE:${BRASS_SPIRV_HEADERS_DIR}>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/brass_third_party>)
 endif()
 
 # The Vulkan runtime (src/gpu/vulkan_driver*.cpp) loads libvulkan at run time
@@ -240,10 +259,6 @@ else()
     )
 endif()
 
-option(BRASS_BUILD_SHARED "Build brass shared library" ${BRASS_IS_TOP_LEVEL})
-option(BRASS_BUILD_TOOLS "Build brass CLI tools" ${BRASS_IS_TOP_LEVEL})
-option(BRASS_BUILD_TESTS "Build brass tests" ${BRASS_IS_TOP_LEVEL})
-
 if(BRASS_BUILD_SHARED)
     # brass shared library (libbrass)
     add_library(brass_shared SHARED ${BRASS_SOURCES})
@@ -252,7 +267,7 @@ if(BRASS_BUILD_SHARED)
     target_include_directories(brass_shared
         PUBLIC
             $<BUILD_INTERFACE:${BRASS_INCLUDE_DIR}>
-            $<INSTALL_INTERFACE:include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
@@ -260,8 +275,15 @@ if(BRASS_BUILD_SHARED)
     target_compile_features(brass_shared PUBLIC cxx_std_20)
     target_compile_definitions(brass_shared PUBLIC BRASS_HOST_BACKEND=$<BOOL:${BRASS_HOST_BACKEND}>)
     target_compile_definitions(brass_shared PUBLIC BRASS_WITH_SPIRV=$<BOOL:${BRASS_WITH_SPIRV}>)
+    target_compile_definitions(brass_shared INTERFACE BRASS_SHARED)
+    target_link_libraries(brass_shared PRIVATE Threads::Threads)
+    if(UNIX)
+        target_link_libraries(brass_shared PRIVATE ${CMAKE_DL_LIBS} m)
+    endif()
     if(BRASS_WITH_SPIRV)
-        target_include_directories(brass_shared PUBLIC $<BUILD_INTERFACE:${BRASS_SPIRV_HEADERS_DIR}>)
+        target_include_directories(brass_shared PUBLIC
+            $<BUILD_INTERFACE:${BRASS_SPIRV_HEADERS_DIR}>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/brass_third_party>)
     endif()
     if(BRASS_VULKAN_INCLUDE_DIR)
         target_include_directories(brass_shared PRIVATE ${BRASS_VULKAN_INCLUDE_DIR})
@@ -276,36 +298,94 @@ if(BRASS_BUILD_SHARED)
     set_target_properties(brass_shared PROPERTIES
         OUTPUT_NAME "brass"
         ARCHIVE_OUTPUT_NAME "brass_shared"
+        EXPORT_NAME shared
+        MACOSX_RPATH ON
         SOVERSION ${PROJECT_VERSION_MAJOR}
         VERSION ${PROJECT_VERSION}
     )
 endif()
 
-# Installation
-if(BRASS_IS_TOP_LEVEL)
-    install(TARGETS brass
-        ARCHIVE DESTINATION lib
-        LIBRARY DESTINATION lib
-        RUNTIME DESTINATION bin
-    )
-    if(BRASS_BUILD_SHARED)
-        install(TARGETS brass_shared
-            ARCHIVE DESTINATION lib
-            LIBRARY DESTINATION lib
-            RUNTIME DESTINATION bin
-        )
-    endif()
-    install(FILES
-        ${BRASS_INCLUDE_DIR}/brass/brass_c_api.h
-        ${BRASS_INCLUDE_DIR}/brass/brass_export.h
-        ${BRASS_INCLUDE_DIR}/brass/brass_version.h
-        DESTINATION include/brass)
-    install(FILES ${BRASS_INCLUDE_DIR}/brass/embedding/brass_c_api.h DESTINATION include/brass/embedding)
-endif()
-
 # Tools
 if(BRASS_BUILD_TOOLS)
     add_subdirectory(tools)
+endif()
+
+# Installation
+if(BRASS_INSTALL)
+    install(TARGETS brass
+        EXPORT brassTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    if(BRASS_BUILD_SHARED)
+        install(TARGETS brass_shared
+            EXPORT brassTargets
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        )
+    endif()
+    install(DIRECTORY "${BRASS_INCLUDE_DIR}/brass"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+    if(BRASS_WITH_SPIRV)
+        install(DIRECTORY "${BRASS_SPIRV_HEADERS_DIR}/spirv"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/brass_third_party")
+    endif()
+
+    install(EXPORT brassTargets
+        FILE brassTargets.cmake
+        NAMESPACE brass::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/brass")
+
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/brassConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/brassConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/brass")
+
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/brassConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion)
+
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/brassConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/brassConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/brass")
+
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        set(BRASS_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+        set(BRASS_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        file(RELATIVE_PATH _brass_pc_rel "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
+        string(REGEX REPLACE "/$" "" _brass_pc_rel "${_brass_pc_rel}")
+        set(BRASS_PC_PREFIX "\${pcfiledir}/${_brass_pc_rel}")
+        set(BRASS_PC_LIBDIR "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        set(BRASS_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+    else()
+        set(BRASS_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+    endif()
+    set(BRASS_PC_CFLAGS "")
+    if(BRASS_WITH_SPIRV)
+        set(BRASS_PC_CFLAGS " -I\${includedir}/brass_third_party")
+    endif()
+    if(BRASS_BUILD_SHARED AND WIN32)
+        string(APPEND BRASS_PC_CFLAGS " -DBRASS_SHARED")
+    endif()
+    set(BRASS_PC_LIBS_PRIVATE "")
+    if(APPLE)
+        set(BRASS_PC_LIBS_PRIVATE "-lpthread -lc++")
+    elseif(UNIX)
+        set(BRASS_PC_LIBS_PRIVATE "-lpthread -ldl -lm -lstdc++")
+    endif()
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/brass.pc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/brass.pc"
+        @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/brass.pc"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
 endif()
 
 # Testing

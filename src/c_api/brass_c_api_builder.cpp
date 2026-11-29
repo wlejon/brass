@@ -200,6 +200,26 @@ BrassValue brass_build_bconst(BrassBuilder b, int val) {
     return brass_build_iconst_i32(b, val ? 1 : 0);
 }
 
+BrassValue brass_build_patchable_const_i32(BrassBuilder b, const char* symbol, int32_t initial_val) {
+    const char* api = "brass_build_patchable_const_i32";
+    if (!builder_ready(b, api)) return nullptr;
+    if (!symbol) {
+        set_ctx_error(b->ctx, "brass_build_patchable_const_i32: symbol is null");
+        return nullptr;
+    }
+    return guarded_value(b, api, [&] { return b->builder.build_patchable_const_i32(symbol, initial_val); });
+}
+
+BrassValue brass_build_patchable_const_i64(BrassBuilder b, const char* symbol, int64_t initial_val) {
+    const char* api = "brass_build_patchable_const_i64";
+    if (!builder_ready(b, api)) return nullptr;
+    if (!symbol) {
+        set_ctx_error(b->ctx, "brass_build_patchable_const_i64: symbol is null");
+        return nullptr;
+    }
+    return guarded_value(b, api, [&] { return b->builder.build_patchable_const_i64(symbol, initial_val); });
+}
+
 /* Arithmetic & Bitwise */
 BrassValue brass_build_add(BrassBuilder b, BrassValue lhs, BrassValue rhs) {
     return binary(b, lhs, rhs, "brass_build_add", [&](Value* l, Value* r) { return b->builder.build_add(l, r); });
@@ -219,6 +239,14 @@ BrassValue brass_build_sdiv(BrassBuilder b, BrassValue lhs, BrassValue rhs) {
 
 BrassValue brass_build_udiv(BrassBuilder b, BrassValue lhs, BrassValue rhs) {
     return binary(b, lhs, rhs, "brass_build_udiv", [&](Value* l, Value* r) { return b->builder.build_udiv(l, r); });
+}
+
+BrassValue brass_build_srem(BrassBuilder b, BrassValue lhs, BrassValue rhs) {
+    return binary(b, lhs, rhs, "brass_build_srem", [&](Value* l, Value* r) { return b->builder.build_smod(l, r); });
+}
+
+BrassValue brass_build_urem(BrassBuilder b, BrassValue lhs, BrassValue rhs) {
+    return binary(b, lhs, rhs, "brass_build_urem", [&](Value* l, Value* r) { return b->builder.build_umod(l, r); });
 }
 
 BrassValue brass_build_fdiv(BrassBuilder b, BrassValue lhs, BrassValue rhs) {
@@ -257,6 +285,172 @@ BrassValue brass_build_shr(BrassBuilder b, BrassValue lhs, BrassValue rhs) {
 
 BrassValue brass_build_sar(BrassBuilder b, BrassValue lhs, BrassValue rhs) {
     return binary(b, lhs, rhs, "brass_build_sar", [&](Value* l, Value* r) { return b->builder.build_ashr(l, r); });
+}
+
+BrassValue brass_build_neg(BrassBuilder b, BrassValue val) {
+    const char* api = "brass_build_neg";
+    if (!builder_ready(b, api) || !operand_ok(b, val, api)) return nullptr;
+    return guarded_value(b, api, [&] { return b->builder.build_neg(val->val); });
+}
+
+BrassValue brass_build_not(BrassBuilder b, BrassValue val) {
+    const char* api = "brass_build_not";
+    if (!builder_ready(b, api) || !operand_ok(b, val, api)) return nullptr;
+    return guarded_value(b, api, [&] { return b->builder.build_not(val->val); });
+}
+
+BrassValue brass_build_select(BrassBuilder b, BrassValue cond, BrassValue true_val, BrassValue false_val) {
+    const char* api = "brass_build_select";
+    if (!builder_ready(b, api) || !operand_ok(b, cond, api) ||
+        !operand_ok(b, true_val, api) || !operand_ok(b, false_val, api)) {
+        return nullptr;
+    }
+    return guarded_value(b, api, [&] { return b->builder.build_select(cond->val, true_val->val, false_val->val); });
+}
+
+BrassValue brass_build_sext(BrassBuilder b, BrassType dest_type, BrassValue val) {
+    const char* api = "brass_build_sext";
+    if (!builder_ready(b, api) || !type_ok(b, dest_type, api) || !operand_ok(b, val, api)) return nullptr;
+    if (dest_type->type.kind() == val->val->type().kind()) return wrap(b, val->val, api);
+    if (dest_type->type.kind() != TypeKind::I64) {
+        set_ctx_error(b->ctx, "brass_build_sext: destination type must be i64");
+        return nullptr;
+    }
+    return guarded_value(b, api, [&] { return b->builder.build_sext_i64(val->val); });
+}
+
+BrassValue brass_build_zext(BrassBuilder b, BrassType dest_type, BrassValue val) {
+    const char* api = "brass_build_zext";
+    if (!builder_ready(b, api) || !type_ok(b, dest_type, api) || !operand_ok(b, val, api)) return nullptr;
+    if (dest_type->type.kind() == val->val->type().kind()) return wrap(b, val->val, api);
+    if (dest_type->type.kind() != TypeKind::I64) {
+        set_ctx_error(b->ctx, "brass_build_zext: destination type must be i64");
+        return nullptr;
+    }
+    return guarded_value(b, api, [&] { return b->builder.build_zext_i64(val->val); });
+}
+
+BrassValue brass_build_trunc(BrassBuilder b, BrassType dest_type, BrassValue val) {
+    const char* api = "brass_build_trunc";
+    if (!builder_ready(b, api) || !type_ok(b, dest_type, api) || !operand_ok(b, val, api)) return nullptr;
+    TypeKind dst = dest_type->type.kind();
+    if (dst == val->val->type().kind()) return wrap(b, val->val, api);
+    if (dst == TypeKind::I32) {
+        return guarded_value(b, api, [&] { return b->builder.build_trunc_i32(val->val); });
+    }
+    if (dst == TypeKind::I8) {
+        return guarded_value(b, api, [&] { return b->builder.build_trunc_i8(val->val); });
+    }
+    set_ctx_error(b->ctx, "brass_build_trunc: destination type must be i32 or i8");
+    return nullptr;
+}
+
+BrassValue brass_build_sitofp(BrassBuilder b, BrassType dest_type, BrassValue val) {
+    const char* api = "brass_build_sitofp";
+    if (!builder_ready(b, api) || !type_ok(b, dest_type, api) || !operand_ok(b, val, api)) return nullptr;
+    TypeKind src = val->val->type().kind();
+    TypeKind dst = dest_type->type.kind();
+    if (dst == TypeKind::F64 && src == TypeKind::I32) {
+        return guarded_value(b, api, [&] { return b->builder.build_sitofp_f64_i32(val->val); });
+    }
+    if (dst == TypeKind::F64 && src == TypeKind::I64) {
+        return guarded_value(b, api, [&] { return b->builder.build_sitofp_f64_i64(val->val); });
+    }
+    if (dst == TypeKind::F32 && src == TypeKind::I32) {
+        return guarded_value(b, api, [&] { return b->builder.build_sitofp_f32_i32(val->val); });
+    }
+    if (dst == TypeKind::F32 && src == TypeKind::I64) {
+        return guarded_value(b, api, [&] { return b->builder.build_sitofp_f32_i64(val->val); });
+    }
+    set_ctx_error(b->ctx, "brass_build_sitofp: unsupported source/destination type pair");
+    return nullptr;
+}
+
+BrassValue brass_build_fptosi(BrassBuilder b, BrassType dest_type, BrassValue val) {
+    const char* api = "brass_build_fptosi";
+    if (!builder_ready(b, api) || !type_ok(b, dest_type, api) || !operand_ok(b, val, api)) return nullptr;
+    TypeKind src = val->val->type().kind();
+    TypeKind dst = dest_type->type.kind();
+    if (dst == TypeKind::I32 && src == TypeKind::F64) {
+        return guarded_value(b, api, [&] { return b->builder.build_fptosi_i32(val->val); });
+    }
+    if (dst == TypeKind::I64 && src == TypeKind::F64) {
+        return guarded_value(b, api, [&] { return b->builder.build_fptosi_i64(val->val); });
+    }
+    if (dst == TypeKind::I32 && src == TypeKind::F32) {
+        return guarded_value(b, api, [&] { return b->builder.build_fptosi_i32_f32(val->val); });
+    }
+    if (dst == TypeKind::I64 && src == TypeKind::F32) {
+        return guarded_value(b, api, [&] { return b->builder.build_fptosi_i64_f32(val->val); });
+    }
+    set_ctx_error(b->ctx, "brass_build_fptosi: unsupported source/destination type pair");
+    return nullptr;
+}
+
+BrassValue brass_build_fpext(BrassBuilder b, BrassType dest_type, BrassValue val) {
+    const char* api = "brass_build_fpext";
+    if (!builder_ready(b, api) || !type_ok(b, dest_type, api) || !operand_ok(b, val, api)) return nullptr;
+    TypeKind src = val->val->type().kind();
+    TypeKind dst = dest_type->type.kind();
+    if (dst == src) return wrap(b, val->val, api);
+    if (dst == TypeKind::F64 && src == TypeKind::F32) {
+        return guarded_value(b, api, [&] { return b->builder.build_fpext_f64_f32(val->val); });
+    }
+    if (dst == TypeKind::F32 && src == TypeKind::F16) {
+        return guarded_value(b, api, [&] { return b->builder.build_fpext_f32_f16(val->val); });
+    }
+    if (dst == TypeKind::F32 && src == TypeKind::BF16) {
+        return guarded_value(b, api, [&] { return b->builder.build_fpext_f32_bf16(val->val); });
+    }
+    set_ctx_error(b->ctx, "brass_build_fpext: unsupported source/destination type pair");
+    return nullptr;
+}
+
+BrassValue brass_build_fptrunc(BrassBuilder b, BrassType dest_type, BrassValue val) {
+    const char* api = "brass_build_fptrunc";
+    if (!builder_ready(b, api) || !type_ok(b, dest_type, api) || !operand_ok(b, val, api)) return nullptr;
+    TypeKind src = val->val->type().kind();
+    TypeKind dst = dest_type->type.kind();
+    if (dst == src) return wrap(b, val->val, api);
+    if (dst == TypeKind::F32 && src == TypeKind::F64) {
+        return guarded_value(b, api, [&] { return b->builder.build_fptrunc_f32_f64(val->val); });
+    }
+    if (dst == TypeKind::F16 && src == TypeKind::F32) {
+        return guarded_value(b, api, [&] { return b->builder.build_fptrunc_f16_f32(val->val); });
+    }
+    if (dst == TypeKind::BF16 && src == TypeKind::F32) {
+        return guarded_value(b, api, [&] { return b->builder.build_fptrunc_bf16_f32(val->val); });
+    }
+    set_ctx_error(b->ctx, "brass_build_fptrunc: unsupported source/destination type pair");
+    return nullptr;
+}
+
+BrassValue brass_build_bitcast(BrassBuilder b, BrassType dest_type, BrassValue val) {
+    const char* api = "brass_build_bitcast";
+    if (!builder_ready(b, api) || !type_ok(b, dest_type, api) || !operand_ok(b, val, api)) return nullptr;
+    TypeKind src = val->val->type().kind();
+    TypeKind dst = dest_type->type.kind();
+    if (dst == src) return wrap(b, val->val, api);
+    if (dst == TypeKind::I64 && src == TypeKind::F64) {
+        return guarded_value(b, api, [&] { return b->builder.build_bitcast_i64_f64(val->val); });
+    }
+    if (dst == TypeKind::F64 && src == TypeKind::I64) {
+        return guarded_value(b, api, [&] { return b->builder.build_bitcast_f64_i64(val->val); });
+    }
+    if (dst == TypeKind::I32 && src == TypeKind::F32) {
+        return guarded_value(b, api, [&] { return b->builder.build_bitcast_i32_f32(val->val); });
+    }
+    if (dst == TypeKind::F32 && src == TypeKind::I32) {
+        return guarded_value(b, api, [&] { return b->builder.build_bitcast_f32_i32(val->val); });
+    }
+    if (dst == TypeKind::Tagged && src == TypeKind::I64) {
+        return guarded_value(b, api, [&] { return b->builder.build_bitcast_i64_tagged(val->val); });
+    }
+    if (dst == TypeKind::I64 && src == TypeKind::Tagged) {
+        return guarded_value(b, api, [&] { return b->builder.build_bitcast_tagged_i64(val->val); });
+    }
+    set_ctx_error(b->ctx, "brass_build_bitcast: unsupported source/destination type pair");
+    return nullptr;
 }
 
 /* Comparisons */
@@ -382,7 +576,66 @@ BrassValue brass_build_func_addr(BrassBuilder b, const char* name) {
     return guarded_value(b, api, [&] { return b->builder.build_func_addr(name); });
 }
 
+BrassValue brass_build_call_indirect(BrassBuilder b, BrassValue callee_ptr, BrassType return_type, const BrassValue* args, size_t arg_count) {
+    const char* api = "brass_build_call_indirect";
+    std::vector<Value*> vargs;
+    if (!builder_ready(b, api) || !operand_ok(b, callee_ptr, api) ||
+        !type_ok(b, return_type, api) || !operands_ok(b, args, arg_count, api, vargs)) {
+        return nullptr;
+    }
+    try {
+        Value* res = b->builder.build_call_indirect(callee_ptr->val, return_type->type, Span<Value* const>(vargs.data(), vargs.size()));
+        if (return_type->type.is_void()) return nullptr;
+        return wrap(b, res, api);
+    } catch (const std::exception& e) {
+        set_ctx_exception(b->ctx, api, e);
+        return nullptr;
+    }
+}
+
+BrassValue brass_build_patchable_call(BrassBuilder b, const char* patch_symbol, const char* callee, BrassType return_type, const BrassValue* args, size_t arg_count) {
+    const char* api = "brass_build_patchable_call";
+    std::vector<Value*> vargs;
+    if (!builder_ready(b, api) || !type_ok(b, return_type, api) ||
+        !operands_ok(b, args, arg_count, api, vargs)) {
+        return nullptr;
+    }
+    if (!patch_symbol || !callee) {
+        set_ctx_error(b->ctx, "brass_build_patchable_call: patch_symbol or callee is null");
+        return nullptr;
+    }
+    try {
+        Value* res = b->builder.build_patchable_call(patch_symbol, callee, return_type->type, Span<Value* const>(vargs.data(), vargs.size()));
+        if (return_type->type.is_void()) return nullptr;
+        return wrap(b, res, api);
+    } catch (const std::exception& e) {
+        set_ctx_exception(b->ctx, api, e);
+        return nullptr;
+    }
+}
+
+BrassStatus brass_build_write_barrier(BrassBuilder b, BrassValue obj, BrassValue val) {
+    const char* api = "brass_build_write_barrier";
+    if (!builder_ready(b, api) || !operand_ok(b, obj, api) || !operand_ok(b, val, api)) {
+        return BRASS_ERR_INVALID_ARGUMENT;
+    }
+    return guarded_status(b, api, [&] { b->builder.build_write_barrier(obj->val, val->val); });
+}
+
+BrassStatus brass_build_safepoint(BrassBuilder b) {
+    const char* api = "brass_build_safepoint";
+    if (!builder_ready(b, api)) return BRASS_ERR_INVALID_ARGUMENT;
+    return guarded_status(b, api, [&] { b->builder.build_safepoint(); });
+}
+
 /* Memory */
+BrassValue brass_build_alloca(BrassBuilder b, uint32_t size, uint32_t align) {
+    const char* api = "brass_build_alloca";
+    if (!builder_ready(b, api)) return nullptr;
+    return guarded_value(b, api, [&] {
+        return (align == 0) ? b->builder.build_alloca(size) : b->builder.build_alloca(size, align);
+    });
+}
 BrassValue brass_build_load(BrassBuilder b, BrassType type, BrassValue base, int32_t offset) {
     const char* api = "brass_build_load";
     if (!builder_ready(b, api) || !type_ok(b, type, api) || !operand_ok(b, base, api)) return nullptr;

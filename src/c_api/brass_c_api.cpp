@@ -1,4 +1,6 @@
 #include "brass_c_api_internal.hpp"
+#include <brass/mir/parser.hpp>
+#include <brass/mir/pass_pipeline.hpp>
 #include <brass/mir/printer.hpp>
 #include <brass/mir/verifier.hpp>
 #include <cstdlib>
@@ -19,6 +21,7 @@ static BrassType_T s_type_f32{ Type::f32() };
 static BrassType_T s_type_f64{ Type::f64() };
 static BrassType_T s_type_ptr{ Type::ptr() };
 static BrassType_T s_type_dynamic{ Type::gcref() };
+static BrassType_T s_type_tagged{ Type::tagged() };
 
 static BrassType_T s_type_v128_i8{ Type::i8x16() };
 static BrassType_T s_type_v128_i16{ Type::i16x8() };
@@ -45,7 +48,7 @@ BrassType get_type_handle(Type t) {
         case TypeKind::F64: return &s_type_f64;
         case TypeKind::Ptr: return &s_type_ptr;
         case TypeKind::GCRef: return &s_type_dynamic;
-        case TypeKind::Tagged: return &s_type_dynamic;
+        case TypeKind::Tagged: return &s_type_tagged;
         case TypeKind::I8x16: return &s_type_v128_i8;
         case TypeKind::I16x8: return &s_type_v128_i16;
         case TypeKind::F32x4: return &s_type_v128_f32;
@@ -61,6 +64,26 @@ BrassType get_type_handle(Type t) {
 }
 
 extern "C" {
+
+/* Version & Capabilities */
+const char* brass_version_string(void) { return BRASS_VERSION_STRING; }
+int brass_version_major(void) { return BRASS_VERSION_MAJOR; }
+int brass_version_minor(void) { return BRASS_VERSION_MINOR; }
+int brass_version_patch(void) { return BRASS_VERSION_PATCH; }
+int brass_has_host_backend(void) {
+#if BRASS_HOST_BACKEND
+    return 1;
+#else
+    return 0;
+#endif
+}
+int brass_has_spirv_backend(void) {
+#if BRASS_WITH_SPIRV
+    return 1;
+#else
+    return 0;
+#endif
+}
 
 /* Options API */
 BrassOptions* brass_options_create(void) {
@@ -94,12 +117,16 @@ void brass_options_set_target_format(BrassOptions* opts, int format) {
 
 /* Types API */
 BrassType brass_type_void(void) { return &s_type_void; }
+BrassType brass_type_i8(void) { return &s_type_i8; }
+BrassType brass_type_i16(void) { return &s_type_i16; }
 BrassType brass_type_i32(void) { return &s_type_i32; }
 BrassType brass_type_i64(void) { return &s_type_i64; }
 BrassType brass_type_f32(void) { return &s_type_f32; }
 BrassType brass_type_f64(void) { return &s_type_f64; }
 BrassType brass_type_bool(void) { return &s_type_i32; }
 BrassType brass_type_ptr(void) { return &s_type_ptr; }
+BrassType brass_type_gcref(void) { return &s_type_dynamic; }
+BrassType brass_type_tagged(void) { return &s_type_tagged; }
 BrassType brass_type_dynamic(void) { return &s_type_dynamic; }
 
 BrassType brass_type_v128(uint8_t lane_kind) {
@@ -167,6 +194,36 @@ BrassModule brass_module_create(BrassContext ctx, const char* name) {
     }
 }
 
+BrassModule brass_module_parse_mir(BrassContext ctx, const char* mir_text, size_t len) {
+    if (!ctx) return nullptr;
+    if (!mir_text) {
+        set_ctx_error(ctx, "brass_module_parse_mir: null MIR text");
+        return nullptr;
+    }
+    try {
+        std::string_view view = (len == 0) ? std::string_view(mir_text) : std::string_view(mir_text, len);
+        DiagnosticReporter diag;
+        std::unique_ptr<Module> parsed = parse_module(view, &diag, "<c_api>");
+        if (!parsed || diag.has_errors()) {
+            std::string err = diag.format_all();
+            if (err.empty()) err = "Failed to parse MIR module";
+            set_ctx_error(ctx, err);
+            return nullptr;
+        }
+        auto* mod = new BrassModule_T();
+        mod->ctx = ctx;
+        mod->mod = std::move(parsed);
+        ctx_retain(ctx);
+        return mod;
+    } catch (const std::exception& e) {
+        set_ctx_exception(ctx, "brass_module_parse_mir", e);
+        return nullptr;
+    } catch (...) {
+        set_ctx_error(ctx, "Unknown exception in brass_module_parse_mir");
+        return nullptr;
+    }
+}
+
 void brass_module_destroy(BrassModule mod) {
     if (!mod) return;
     BrassContext ctx = mod->ctx;
@@ -180,6 +237,21 @@ void brass_module_destroy(BrassModule mod) {
     ctx_release(ctx);
 }
 
+BrassFunction brass_module_get_function(BrassModule mod, const char* name) {
+    if (!mod || !mod->mod || !mod->ctx || !name) return nullptr;
+    try {
+        Function* fn = mod->mod->get_function(name);
+        if (!fn) {
+            set_ctx_error(mod->ctx, std::string("brass_module_get_function: function '") + name + "' not found");
+            return nullptr;
+        }
+        return mod->ctx->wrap_function(fn, mod->mod.get());
+    } catch (const std::exception& e) {
+        set_ctx_exception(mod->ctx, "brass_module_get_function", e);
+        return nullptr;
+    }
+}
+
 void brass_module_add_external_symbol(BrassModule mod, const char* name) {
     if (!mod || !mod->mod || !name) return;
     try {
@@ -188,6 +260,46 @@ void brass_module_add_external_symbol(BrassModule mod, const char* name) {
         set_ctx_exception(mod->ctx, "brass_module_add_external_symbol", e);
     } catch (...) {
         set_ctx_error(mod->ctx, "Unknown exception in brass_module_add_external_symbol");
+    }
+}
+
+BrassStatus brass_module_define_string_symbol(BrassModule mod, const char* sym, const char* text) {
+    if (!mod || !mod->mod || !sym || !text) return BRASS_ERR_INVALID_ARGUMENT;
+    try {
+        mod->mod->define_string_symbol(sym, text);
+        return BRASS_OK;
+    } catch (const std::exception& e) {
+        set_ctx_exception(mod->ctx, "brass_module_define_string_symbol", e);
+        return BRASS_ERR_INVALID_ARGUMENT;
+    } catch (...) {
+        set_ctx_error(mod->ctx, "Unknown exception in brass_module_define_string_symbol");
+        return BRASS_ERR_GENERIC;
+    }
+}
+
+BrassStatus brass_module_optimize(BrassModule mod, const BrassOptions* opts) {
+    if (!mod || !mod->mod) return BRASS_ERR_INVALID_ARGUMENT;
+    try {
+        for (auto* fn : mod->mod->functions()) {
+            if (fn) fn->rebuild_cfg_predecessors();
+        }
+        PassPipelineOptions pipe_opts = production_pass_pipeline_options();
+        if (opts) {
+            if (opts->allow_fp_reassociation) {
+                pipe_opts.loop.enable_fp_reassociation = true;
+            }
+            if (opts->vector_width > 0) {
+                pipe_opts.loop.vector_width = static_cast<uint32_t>(opts->vector_width);
+            }
+        }
+        run_pass_pipeline(*mod->mod, pipe_opts);
+        return BRASS_OK;
+    } catch (const std::exception& e) {
+        set_ctx_exception(mod->ctx, "brass_module_optimize", e);
+        return BRASS_ERR_COMPILE_FAILED;
+    } catch (...) {
+        set_ctx_error(mod->ctx, "Unknown exception in brass_module_optimize");
+        return BRASS_ERR_COMPILE_FAILED;
     }
 }
 
@@ -356,132 +468,6 @@ BrassStatus brass_function_set_param_noalias(BrassFunction fn, size_t index, int
     return BRASS_OK;
 }
 
-/* JIT Execution Engine */
-BrassJitEngine brass_jit_create(BrassContext ctx) {
-    try {
-        auto* jit = new BrassJitEngine_T();
-        jit->ctx = ctx;
-        ctx_retain(ctx);
-        return jit;
-    } catch (const std::exception& e) {
-        set_ctx_exception(ctx, "brass_jit_create", e);
-        return nullptr;
-    }
-}
-
-void brass_jit_destroy(BrassJitEngine jit) {
-    if (!jit) return;
-    BrassContext ctx = jit->ctx;
-    delete jit;
-    ctx_release(ctx);
-}
-
-BrassStatus brass_jit_register_symbol(BrassJitEngine jit, const char* name, void* address) {
-    if (!jit || !name) return BRASS_ERR_INVALID_ARGUMENT;
-    try {
-        jit->external_symbols.emplace_back(name, address);
-        return BRASS_OK;
-    } catch (const std::exception& e) {
-        set_ctx_exception(jit->ctx, "brass_jit_register_symbol", e);
-        return BRASS_ERR_GENERIC;
-    }
-}
-
-BrassCompiledModule brass_jit_compile_module(BrassJitEngine jit, BrassModule mod) {
-    if (!jit || !mod || !mod->mod) {
-        if (jit) set_ctx_error(jit->ctx, "brass_jit_compile_module: null or destroyed module");
-        return nullptr;
-    }
-    try {
-        // Function symbols are unique across the live modules of one engine:
-        // a second definition (including compiling the same module again
-        // while its first compilation is alive) is an error, not a shadow.
-        std::vector<std::string> names;
-        for (auto* fn : mod->mod->functions()) {
-            if (!fn || fn->block_count() == 0) continue;
-            std::string name(fn->name());
-            for (const auto& live : jit->compiled_modules) {
-                if (!live->engine) continue;
-                for (const auto& other : live->function_names) {
-                    if (other == name) {
-                        set_ctx_error(jit->ctx, "brass_jit_compile_module: function '" + name +
-                            "' of module '" + std::string(mod->mod->name()) +
-                            "' is already defined by compiled module '" + live->module_name +
-                            "' in this JIT engine");
-                        return nullptr;
-                    }
-                }
-            }
-            names.push_back(std::move(name));
-        }
-
-        for (auto* fn : mod->mod->functions()) {
-            if (fn) fn->rebuild_cfg_predecessors();
-        }
-
-        auto engine = std::make_unique<codegen::JitExecutionEngine>(Target::host());
-        runtime::install_host_symbols(*engine);
-        for (const auto& [sym, addr] : jit->external_symbols) {
-            engine->register_external_symbol(sym, addr);
-        }
-        bool ok = engine->compile_and_load(*mod->mod);
-        if (!ok) {
-            set_ctx_error(jit->ctx, "JIT compilation and loading failed");
-            return nullptr;
-        }
-
-        auto cmod = std::make_unique<BrassCompiledModule_T>();
-        cmod->ctx = jit->ctx;
-        cmod->module_name = std::string(mod->mod->name());
-        cmod->jit = jit;
-        cmod->engine = std::move(engine);
-        cmod->function_names = std::move(names);
-        BrassCompiledModule ptr = cmod.get();
-        jit->compiled_modules.push_back(std::move(cmod));
-        return ptr;
-    } catch (const std::exception& e) {
-        set_ctx_exception(jit->ctx, "brass_jit_compile_module", e);
-        return nullptr;
-    }
-}
-
-void* brass_jit_get_function_address(BrassJitEngine jit, const char* name) {
-    if (!jit || !name) return nullptr;
-    try {
-        for (const auto& cmod : jit->compiled_modules) {
-            if (!cmod->engine) continue;
-            for (const auto& fn_name : cmod->function_names) {
-                if (fn_name == name) return cmod->engine->get_symbol_address(name);
-            }
-        }
-        return nullptr;
-    } catch (...) {
-        return nullptr;
-    }
-}
-
-void brass_compiled_module_destroy(BrassCompiledModule mod) {
-    // The handle itself stays owned by its JIT engine (freed with it), so a
-    // later lookup through it is a reported error rather than a dangling read.
-    if (!mod) return;
-    mod->engine.reset();
-    mod->function_names.clear();
-}
-
-void* brass_compiled_module_get_symbol(BrassCompiledModule mod, const char* name) {
-    if (!mod || !name) return nullptr;
-    if (!mod->engine) {
-        set_ctx_error(mod->ctx, "brass_compiled_module_get_symbol: compiled module '" +
-            mod->module_name + "' has been destroyed");
-        return nullptr;
-    }
-    try {
-        return mod->engine->get_symbol_address(name);
-    } catch (...) {
-        return nullptr;
-    }
-}
-
 /* AOT Binary Compilation */
 BrassStatus brass_compile_to_object(BrassModule mod, int target_format, void** out_bytes, size_t* out_size) {
     if (!mod || !mod->mod || !out_bytes || !out_size) return BRASS_ERR_INVALID_ARGUMENT;
@@ -555,6 +541,13 @@ BrassStatus brass_compile_to_shared_lib(BrassModule mod, const char* output_path
     if (!mod || !mod->mod || !output_path) return BRASS_ERR_INVALID_ARGUMENT;
 
     try {
+        if (opts && opts->enable_optimizations) {
+            BrassStatus opt_status = brass_module_optimize(mod, opts);
+            if (opt_status != BRASS_OK) {
+                return opt_status;
+            }
+        }
+
         for (auto* fn : mod->mod->functions()) {
             if (fn) fn->rebuild_cfg_predecessors();
         }

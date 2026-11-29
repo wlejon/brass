@@ -115,6 +115,16 @@ typedef struct BrassOptions {
 } BrassOptions;
 
 /* ========================================================================= */
+/* Version & Capabilities                                                    */
+/* ========================================================================= */
+BRASS_API const char* BRASS_CALL brass_version_string(void);
+BRASS_API int BRASS_CALL brass_version_major(void);
+BRASS_API int BRASS_CALL brass_version_minor(void);
+BRASS_API int BRASS_CALL brass_version_patch(void);
+BRASS_API int BRASS_CALL brass_has_host_backend(void);
+BRASS_API int BRASS_CALL brass_has_spirv_backend(void);
+
+/* ========================================================================= */
 /* Options API                                                               */
 /* ========================================================================= */
 BRASS_API BrassOptions* BRASS_CALL brass_options_create(void);
@@ -126,12 +136,16 @@ BRASS_API void BRASS_CALL brass_options_set_target_format(BrassOptions* opts, in
 /* Types API                                                                 */
 /* ========================================================================= */
 BRASS_API BrassType BRASS_CALL brass_type_void(void);
+BRASS_API BrassType BRASS_CALL brass_type_i8(void);
+BRASS_API BrassType BRASS_CALL brass_type_i16(void);
 BRASS_API BrassType BRASS_CALL brass_type_i32(void);
 BRASS_API BrassType BRASS_CALL brass_type_i64(void);
 BRASS_API BrassType BRASS_CALL brass_type_f32(void);
 BRASS_API BrassType BRASS_CALL brass_type_f64(void);
 BRASS_API BrassType BRASS_CALL brass_type_bool(void);
 BRASS_API BrassType BRASS_CALL brass_type_ptr(void);
+BRASS_API BrassType BRASS_CALL brass_type_gcref(void);
+BRASS_API BrassType BRASS_CALL brass_type_tagged(void);
 BRASS_API BrassType BRASS_CALL brass_type_dynamic(void);
 BRASS_API BrassType BRASS_CALL brass_type_v128(uint8_t lane_kind);
 BRASS_API BrassType BRASS_CALL brass_type_v256(uint8_t lane_kind);
@@ -148,9 +162,14 @@ BRASS_API void BRASS_CALL brass_context_set_error(BrassContext ctx, const char* 
 /* Module Management                                                         */
 /* ========================================================================= */
 BRASS_API BrassModule BRASS_CALL brass_module_create(BrassContext ctx, const char* name);
+/* Parse textual MIR into a new module (if len == 0, uses strlen(mir_text)). */
+BRASS_API BrassModule BRASS_CALL brass_module_parse_mir(BrassContext ctx, const char* mir_text, size_t len);
 BRASS_API void BRASS_CALL brass_module_destroy(BrassModule mod);
+BRASS_API BrassFunction BRASS_CALL brass_module_get_function(BrassModule mod, const char* name);
 BRASS_API void BRASS_CALL brass_module_add_external_symbol(BrassModule mod, const char* name);
+BRASS_API BrassStatus BRASS_CALL brass_module_define_string_symbol(BrassModule mod, const char* sym, const char* text);
 BRASS_API BrassStatus BRASS_CALL brass_module_verify(BrassModule mod, char* err_buf, size_t err_buf_len);
+BRASS_API BrassStatus BRASS_CALL brass_module_optimize(BrassModule mod, const BrassOptions* opts);
 BRASS_API BrassStatus BRASS_CALL brass_module_print_mir(BrassModule mod, char** out_str);
 
 /* ========================================================================= */
@@ -179,20 +198,35 @@ BRASS_API BrassValue BRASS_CALL brass_build_iconst_i64(BrassBuilder b, int64_t v
 BRASS_API BrassValue BRASS_CALL brass_build_fconst_f32(BrassBuilder b, float val);
 BRASS_API BrassValue BRASS_CALL brass_build_fconst_f64(BrassBuilder b, double val);
 BRASS_API BrassValue BRASS_CALL brass_build_bconst(BrassBuilder b, int val);
+BRASS_API BrassValue BRASS_CALL brass_build_patchable_const_i32(BrassBuilder b, const char* symbol, int32_t initial_val);
+BRASS_API BrassValue BRASS_CALL brass_build_patchable_const_i64(BrassBuilder b, const char* symbol, int64_t initial_val);
 
-/* Arithmetic & Bitwise */
+/* Arithmetic, Bitwise & Conversions */
 BRASS_API BrassValue BRASS_CALL brass_build_add(BrassBuilder b, BrassValue lhs, BrassValue rhs);
 BRASS_API BrassValue BRASS_CALL brass_build_sub(BrassBuilder b, BrassValue lhs, BrassValue rhs);
 BRASS_API BrassValue BRASS_CALL brass_build_mul(BrassBuilder b, BrassValue lhs, BrassValue rhs);
 BRASS_API BrassValue BRASS_CALL brass_build_sdiv(BrassBuilder b, BrassValue lhs, BrassValue rhs);
 BRASS_API BrassValue BRASS_CALL brass_build_udiv(BrassBuilder b, BrassValue lhs, BrassValue rhs);
+BRASS_API BrassValue BRASS_CALL brass_build_srem(BrassBuilder b, BrassValue lhs, BrassValue rhs);
+BRASS_API BrassValue BRASS_CALL brass_build_urem(BrassBuilder b, BrassValue lhs, BrassValue rhs);
 BRASS_API BrassValue BRASS_CALL brass_build_fdiv(BrassBuilder b, BrassValue lhs, BrassValue rhs);
+BRASS_API BrassValue BRASS_CALL brass_build_neg(BrassBuilder b, BrassValue val);
 BRASS_API BrassValue BRASS_CALL brass_build_and(BrassBuilder b, BrassValue lhs, BrassValue rhs);
 BRASS_API BrassValue BRASS_CALL brass_build_or(BrassBuilder b, BrassValue lhs, BrassValue rhs);
 BRASS_API BrassValue BRASS_CALL brass_build_xor(BrassBuilder b, BrassValue lhs, BrassValue rhs);
+BRASS_API BrassValue BRASS_CALL brass_build_not(BrassBuilder b, BrassValue val);
 BRASS_API BrassValue BRASS_CALL brass_build_shl(BrassBuilder b, BrassValue lhs, BrassValue rhs);
 BRASS_API BrassValue BRASS_CALL brass_build_shr(BrassBuilder b, BrassValue lhs, BrassValue rhs);
 BRASS_API BrassValue BRASS_CALL brass_build_sar(BrassBuilder b, BrassValue lhs, BrassValue rhs);
+BRASS_API BrassValue BRASS_CALL brass_build_select(BrassBuilder b, BrassValue cond, BrassValue true_val, BrassValue false_val);
+BRASS_API BrassValue BRASS_CALL brass_build_sext(BrassBuilder b, BrassType dest_type, BrassValue val);
+BRASS_API BrassValue BRASS_CALL brass_build_zext(BrassBuilder b, BrassType dest_type, BrassValue val);
+BRASS_API BrassValue BRASS_CALL brass_build_trunc(BrassBuilder b, BrassType dest_type, BrassValue val);
+BRASS_API BrassValue BRASS_CALL brass_build_sitofp(BrassBuilder b, BrassType dest_type, BrassValue val);
+BRASS_API BrassValue BRASS_CALL brass_build_fptosi(BrassBuilder b, BrassType dest_type, BrassValue val);
+BRASS_API BrassValue BRASS_CALL brass_build_fpext(BrassBuilder b, BrassType dest_type, BrassValue val);
+BRASS_API BrassValue BRASS_CALL brass_build_fptrunc(BrassBuilder b, BrassType dest_type, BrassValue val);
+BRASS_API BrassValue BRASS_CALL brass_build_bitcast(BrassBuilder b, BrassType dest_type, BrassValue val);
 
 /* Comparisons */
 BRASS_API BrassValue BRASS_CALL brass_build_cmp(BrassBuilder b, BrassCmpOp op, BrassValue lhs, BrassValue rhs);
@@ -205,12 +239,17 @@ BRASS_API BrassStatus BRASS_CALL brass_build_br_if(BrassBuilder b, BrassValue co
 BRASS_API BrassStatus BRASS_CALL brass_build_ret(BrassBuilder b, BrassValue val);
 BRASS_API BrassStatus BRASS_CALL brass_build_unreachable(BrassBuilder b);
 
-/* Calls & Function Pointers */
+/* Calls, Function Pointers & GC */
 /* A call with a void return type is emitted and returns NULL. */
 BRASS_API BrassValue BRASS_CALL brass_build_call(BrassBuilder b, const char* callee, BrassType return_type, const BrassValue* args, size_t arg_count);
+BRASS_API BrassValue BRASS_CALL brass_build_call_indirect(BrassBuilder b, BrassValue callee_ptr, BrassType return_type, const BrassValue* args, size_t arg_count);
+BRASS_API BrassValue BRASS_CALL brass_build_patchable_call(BrassBuilder b, const char* patch_symbol, const char* callee, BrassType return_type, const BrassValue* args, size_t arg_count);
 BRASS_API BrassValue BRASS_CALL brass_build_func_addr(BrassBuilder b, const char* name);
+BRASS_API BrassStatus BRASS_CALL brass_build_write_barrier(BrassBuilder b, BrassValue obj, BrassValue val);
+BRASS_API BrassStatus BRASS_CALL brass_build_safepoint(BrassBuilder b);
 
 /* Memory */
+BRASS_API BrassValue BRASS_CALL brass_build_alloca(BrassBuilder b, uint32_t size, uint32_t align);
 BRASS_API BrassValue BRASS_CALL brass_build_load(BrassBuilder b, BrassType type, BrassValue base, int32_t offset);
 BRASS_API BrassStatus BRASS_CALL brass_build_store(BrassBuilder b, BrassType type, BrassValue base, int32_t offset, BrassValue val);
 BRASS_API BrassValue BRASS_CALL brass_build_load_indexed(BrassBuilder b, BrassType type, BrassValue base, BrassValue index, uint8_t scale, int32_t offset);
@@ -243,13 +282,21 @@ BRASS_API BrassValue BRASS_CALL brass_build_vzero(BrassBuilder b, BrassType vec_
  * module; brass_jit_get_function_address searches all live modules.
  * Symbols registered with brass_jit_register_symbol apply to modules
  * compiled afterwards. */
+typedef void (*BrassRootVisitorFn)(void** root_slot, void* user_data);
+
 BRASS_API BrassJitEngine BRASS_CALL brass_jit_create(BrassContext ctx);
 BRASS_API void BRASS_CALL brass_jit_destroy(BrassJitEngine jit);
 BRASS_API BrassStatus BRASS_CALL brass_jit_register_symbol(BrassJitEngine jit, const char* name, void* address);
 BRASS_API BrassCompiledModule BRASS_CALL brass_jit_compile_module(BrassJitEngine jit, BrassModule mod);
+BRASS_API BrassCompiledModule BRASS_CALL brass_jit_compile_module_with_options(BrassJitEngine jit, BrassModule mod, const BrassOptions* opts);
 BRASS_API void* BRASS_CALL brass_jit_get_function_address(BrassJitEngine jit, const char* name);
 BRASS_API void BRASS_CALL brass_compiled_module_destroy(BrassCompiledModule mod);
 BRASS_API void* BRASS_CALL brass_compiled_module_get_symbol(BrassCompiledModule mod, const char* name);
+BRASS_API BrassStatus BRASS_CALL brass_jit_patch_const32(BrassCompiledModule mod, const char* site_name, int32_t new_val);
+BRASS_API BrassStatus BRASS_CALL brass_jit_patch_const64(BrassCompiledModule mod, const char* site_name, int64_t new_val);
+BRASS_API BrassStatus BRASS_CALL brass_jit_patch_call(BrassCompiledModule mod, const char* site_name, const void* new_target);
+BRASS_API BrassStatus BRASS_CALL brass_jit_patch_call_target(BrassCompiledModule mod, const char* site_name, const char* new_target_fn);
+BRASS_API size_t BRASS_CALL brass_jit_walk_stack(BrassCompiledModule mod, uintptr_t rbp, uintptr_t return_ip, BrassRootVisitorFn visitor, void* user_data);
 
 /* ========================================================================= */
 /* Kernel JIT & Polyhedral Loop Parallelization                              */
@@ -309,12 +356,24 @@ BRASS_API BrassStatus BRASS_CALL brass_kernel_jit_auto_parallelize(
 );
 
 /* ========================================================================= */
-/* PTX CUDA Target Emitter                                                   */
+/* GPU Kernel Target Emitters (PTX, SPIR-V, MSL)                             */
 /* ========================================================================= */
 BRASS_API BrassStatus BRASS_CALL brass_kernel_emit_ptx(
     BrassFunction fn,
     const char* sm_arch,
     char** out_ptx,
+    size_t* out_len
+);
+/* Emit SPIR-V words for `fn`. Free `*out_words` with `brass_free_buffer`. */
+BRASS_API BrassStatus BRASS_CALL brass_kernel_emit_spirv(
+    BrassFunction fn,
+    uint32_t** out_words,
+    size_t* out_word_count
+);
+/* Emit Metal Shading Language source for `fn`. Free `*out_msl` with `brass_free_string`. */
+BRASS_API BrassStatus BRASS_CALL brass_kernel_emit_msl(
+    BrassFunction fn,
+    char** out_msl,
     size_t* out_len
 );
 BRASS_API void BRASS_CALL brass_free_string(char* str);

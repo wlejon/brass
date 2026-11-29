@@ -1,5 +1,9 @@
 #include "brass_c_api_internal.hpp"
 #include <brass/target/ptx_target.hpp>
+#include <brass/target/msl_target.hpp>
+#if BRASS_WITH_SPIRV
+#include <brass/target/spirv_target.hpp>
+#endif
 #include <cstring>
 #include <cstdlib>
 
@@ -259,14 +263,91 @@ BrassStatus brass_kernel_emit_ptx(
         }
         std::string ptx = target::PtxTarget::emit_function(*fn->func, opts);
         char* buf = static_cast<char*>(std::malloc(ptx.size() + 1));
-        if (!buf) return BRASS_ERR_GENERIC;
+        if (!buf) return BRASS_ERR_OUT_OF_MEMORY;
         std::memcpy(buf, ptx.c_str(), ptx.size() + 1);
         *out_ptx = buf;
         if (out_len) {
             *out_len = ptx.size();
         }
         return BRASS_OK;
+    } catch (const std::exception& e) {
+        set_ctx_exception(fn->ctx, "brass_kernel_emit_ptx", e);
+        return BRASS_ERR_COMPILE_FAILED;
     } catch (...) {
+        return BRASS_ERR_GENERIC;
+    }
+}
+
+BrassStatus brass_kernel_emit_spirv(
+    BrassFunction fn,
+    uint32_t** out_words,
+    size_t* out_word_count
+) {
+    if (!fn || !fn->func || !out_words || !out_word_count) {
+        if (fn) set_ctx_error(fn->ctx, "brass_kernel_emit_spirv: invalid argument");
+        return BRASS_ERR_INVALID_ARGUMENT;
+    }
+    *out_words = nullptr;
+    *out_word_count = 0;
+#if BRASS_WITH_SPIRV
+    try {
+        std::vector<uint32_t> words = target::SpirvTarget::emit_function(*fn->func);
+        if (words.empty()) {
+            set_ctx_error(fn->ctx, "brass_kernel_emit_spirv: emitted 0 words");
+            return BRASS_ERR_COMPILE_FAILED;
+        }
+        size_t byte_size = words.size() * sizeof(uint32_t);
+        auto* buf = static_cast<uint32_t*>(std::malloc(byte_size));
+        if (!buf) {
+            set_ctx_error(fn->ctx, "brass_kernel_emit_spirv: out of memory");
+            return BRASS_ERR_OUT_OF_MEMORY;
+        }
+        std::memcpy(buf, words.data(), byte_size);
+        *out_words = buf;
+        *out_word_count = words.size();
+        return BRASS_OK;
+    } catch (const std::exception& e) {
+        set_ctx_exception(fn->ctx, "brass_kernel_emit_spirv", e);
+        return BRASS_ERR_COMPILE_FAILED;
+    } catch (...) {
+        set_ctx_error(fn->ctx, "Unknown exception in brass_kernel_emit_spirv");
+        return BRASS_ERR_GENERIC;
+    }
+#else
+    set_ctx_error(fn->ctx, "SPIR-V backend not enabled in this build");
+    return BRASS_ERR_NOT_FOUND;
+#endif
+}
+
+BrassStatus brass_kernel_emit_msl(
+    BrassFunction fn,
+    char** out_msl,
+    size_t* out_len
+) {
+    if (!fn || !fn->func || !out_msl) {
+        if (fn) set_ctx_error(fn->ctx, "brass_kernel_emit_msl: invalid argument");
+        return BRASS_ERR_INVALID_ARGUMENT;
+    }
+    *out_msl = nullptr;
+    if (out_len) *out_len = 0;
+    try {
+        target::MslKernel kernel = target::MslTarget::compile(*fn->func);
+        char* buf = static_cast<char*>(std::malloc(kernel.source.size() + 1));
+        if (!buf) {
+            set_ctx_error(fn->ctx, "brass_kernel_emit_msl: out of memory");
+            return BRASS_ERR_OUT_OF_MEMORY;
+        }
+        std::memcpy(buf, kernel.source.c_str(), kernel.source.size() + 1);
+        *out_msl = buf;
+        if (out_len) {
+            *out_len = kernel.source.size();
+        }
+        return BRASS_OK;
+    } catch (const std::exception& e) {
+        set_ctx_exception(fn->ctx, "brass_kernel_emit_msl", e);
+        return BRASS_ERR_COMPILE_FAILED;
+    } catch (...) {
+        set_ctx_error(fn->ctx, "Unknown exception in brass_kernel_emit_msl");
         return BRASS_ERR_GENERIC;
     }
 }

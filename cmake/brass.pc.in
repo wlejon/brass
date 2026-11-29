@@ -1,0 +1,11 @@
+prefix=@BRASS_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@BRASS_PC_LIBDIR@
+includedir=@BRASS_PC_INCLUDEDIR@
+
+Name: brass
+Description: Optimizing JIT/AOT compiler backend, GPU kernel compiler, and GC runtime library
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir}@BRASS_PC_CFLAGS@
+Libs: -L${libdir} -lbrass
+Libs.private: @BRASS_PC_LIBS_PRIVATE@

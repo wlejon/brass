@@ -259,7 +259,21 @@ void compile_to_dll(BrassModule mod, const char* out_path) {
 
 ---
 
-## 6. Error Handling Model
+## 6. MIR Parsing, Optimization, Runtime Patching, GC, and GPU Emitters
+
+Beyond constructing MIR instruction-by-instruction, `<brass/brass_c_api.h>` exposes:
+
+- **Version & Capabilities**: `brass_version_string()`, `brass_version_major()` / `minor` / `patch`, `brass_has_host_backend()`, `brass_has_spirv_backend()`.
+- **Textual MIR & Optimization**: `brass_module_parse_mir(ctx, text, len)`, `brass_module_get_function(mod, name)`, `brass_module_define_string_symbol(mod, sym, text)`, and `brass_module_optimize(mod, opts)` (or pass `opts` directly to `brass_jit_compile_module_with_options(jit, mod, opts)`).
+- **Runtime Code Patching & Stack Walking**: Build patchable constants (`brass_build_patchable_const_i32/i64`) and calls (`brass_build_patchable_call`), then update them in place via `brass_jit_patch_const32`, `brass_jit_patch_const64`, `brass_jit_patch_call`, and `brass_jit_patch_call_target`. Walk live GC frames via `brass_jit_walk_stack`.
+- **GC Integration**: `brass_type_gcref()`, `brass_type_tagged()`, `brass_build_write_barrier`, and `brass_build_safepoint` pair directly with `<brass/embedding/brass_c_api.h>` (`brass_heap_create`, `brass_heap_bind`, `brass_heap_collect`); `brass_jit_compile_module` registers `brass_gc_alloc`, `brass_gc_safepoint`, and `brass_gc_collect` automatically.
+- **Cross-Platform GPU Emitters**: `brass_kernel_emit_ptx`, `brass_kernel_emit_spirv`, and `brass_kernel_emit_msl` target CUDA PTX, Vulkan SPIR-V, and Apple Metal Shading Language from the same MIR kernel.
+
+See [`examples/`](../examples) for standalone C11 and C++20 projects (`c_jit`, `c_mir_patch`, `cpp_jit`).
+
+---
+
+## 7. Error Handling Model
 
 Every C-ABI boundary function is guarded against null pointers, invalid arguments, and C++ exceptions:
 1. Functions returning `BrassStatus` return `BRASS_OK` (0) on success, or negative `BRASS_ERR_*` codes on failure.
@@ -269,24 +283,38 @@ Every C-ABI boundary function is guarded against null pointers, invalid argument
 
 ---
 
-## 7. CMake Integration
+## 8. CMake, FetchContent, and `pkg-config` Integration
 
-To integrate `libbrass` into a CMake project:
-
+### Installed CMake package (`find_package`)
 ```cmake
-# Using installed Brass package
-find_package(brass REQUIRED)
-target_link_libraries(my_host PRIVATE brass_shared)
+find_package(brass CONFIG REQUIRED)
+target_link_libraries(my_host PRIVATE brass::shared) # or brass::brass (static)
+```
 
-# Or when Brass is a submodule/subdirectory:
-add_subdirectory(brass)
-target_link_libraries(my_host PRIVATE brass_shared)
-target_include_directories(my_host PRIVATE ${BRASS_INCLUDE_DIR})
+### `FetchContent` or `add_subdirectory`
+```cmake
+include(FetchContent)
+FetchContent_Declare(brass
+    GIT_REPOSITORY https://github.com/wlejon/brass.git
+    GIT_TAG        main
+)
+set(BRASS_BUILD_DOMAIN_BUILDERS OFF CACHE BOOL "" FORCE)
+set(BRASS_BUILD_FUZZ OFF CACHE BOOL "" FORCE)
+set(BRASS_BUILD_SHARED ON CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(brass)
+
+target_link_libraries(my_host PRIVATE brass::shared) # or brass::brass
+```
+All include directories, `cxx_std_20`, `BRASS_SHARED` (on Windows DLL builds), and transitive platform libraries (`Threads::Threads`, `dl`, `m`) are attached to `brass::brass` and `brass::shared` automatically.
+
+### `pkg-config` (Makefile, Meson, Zig, Rust `build.rs`, plain `cc`)
+```bash
+cc main.c $(pkg-config --cflags --libs brass) -o app
 ```
 
 ---
 
-## 8. JIT Code in Native Tools
+## 9. JIT Code in Native Tools
 
 Every function a JIT tier installs (baseline, tier 2, OSR, lazy-link stubs)
 is registered by name and tier in the JIT code registry

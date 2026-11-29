@@ -43,3 +43,9 @@ if(APPLE)
         COMMENT "Ad-hoc code signing brass-fuzz"
     )
 endif()
+
+if(BRASS_INSTALL)
+    install(TARGETS brass-opt brass-fuzz
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+endif()

@@ -295,6 +295,21 @@ TEST_CASE("C-API lifetime - embedding and public C API are exported from the sha
         "brass_value_as_pointer", "brass_value_raw", "brass_value_update_gcref",
         // a sample of include/brass/brass_c_api.h
         "brass_context_create", "brass_builder_create", "brass_build_ret", "brass_jit_compile_module",
+        // extended C API additions
+        "brass_version_string", "brass_version_major", "brass_version_minor", "brass_version_patch",
+        "brass_has_host_backend", "brass_has_spirv_backend",
+        "brass_type_i8", "brass_type_i16", "brass_type_gcref", "brass_type_tagged",
+        "brass_module_parse_mir", "brass_module_get_function", "brass_module_define_string_symbol",
+        "brass_module_optimize",
+        "brass_build_patchable_const_i32", "brass_build_patchable_const_i64",
+        "brass_build_srem", "brass_build_urem", "brass_build_neg", "brass_build_not",
+        "brass_build_select", "brass_build_sext", "brass_build_zext", "brass_build_trunc",
+        "brass_build_sitofp", "brass_build_fptosi", "brass_build_fpext", "brass_build_fptrunc",
+        "brass_build_bitcast", "brass_build_alloca", "brass_build_call_indirect",
+        "brass_build_patchable_call", "brass_build_write_barrier", "brass_build_safepoint",
+        "brass_jit_compile_module_with_options", "brass_jit_patch_const32", "brass_jit_patch_const64",
+        "brass_jit_patch_call", "brass_jit_patch_call_target", "brass_jit_walk_stack",
+        "brass_kernel_emit_spirv", "brass_kernel_emit_msl",
     };
     for (const char* name : kNames) {
         if (!lib->get_symbol(name)) std::cerr << "not exported: " << name << "\n";
