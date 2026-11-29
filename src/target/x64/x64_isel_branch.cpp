@@ -77,26 +77,62 @@ Opcode overflow_arith(Opcode check) {
     }
 }
 
-// The instruction of `bb` (whose only predecessor is `from`) computing the
-// arithmetic `check` tests on the same operands (either order where it
-// commutes), or null.
-const Instruction* matching_sum(const Instruction& check, const BasicBlock* bb, const BasicBlock* from) {
-    if (bb == nullptr || bb == from || bb->predecessors().size() != 1 || bb->predecessors()[0] != from) return nullptr;
+}  // namespace
+
+// The instruction along the single-predecessor guard-pass chain starting at
+// `passes` (from `from`) computing `check`'s arithmetic on equivalent operands
+// (including distinct constant nodes holding the same immediate), or null.
+const Instruction* X64ISel::matching_sum(const Instruction& check, const BasicBlock* passes,
+                                         const BasicBlock* from) const {
     const Opcode op = overflow_arith(check.opcode());
     const bool commutes = op != Opcode::sub;
     const Value* a = check.operand(0);
     const Value* b = check.operand(1);
-    for (const Instruction* inst : *bb) {
-        if (inst->opcode() != op || inst->operand_count() != 2 || inst->result() == nullptr) continue;
-        if (inst->result()->type() != a->type()) continue;
-        const Value* x = inst->operand(0);
-        const Value* y = inst->operand(1);
-        if ((x == a && y == b) || (commutes && x == b && y == a)) return inst;
+    const ImmIntInfo ia = get_imm_int_info(a);
+    const ImmIntInfo ib = get_imm_int_info(b);
+    auto matches_val = [&](const Value* v, const Value* target, const ImmIntInfo& it) {
+        if (v == target) return true;
+        if (!it.is_imm || !it.fits_i32) return false;
+        const ImmIntInfo iv = get_imm_int_info(v);
+        return iv.is_imm && iv.fits_i32 && iv.val == it.val;
+    };
+    const BasicBlock* cur = passes;
+    const BasicBlock* prev = from;
+    for (int depth = 0; depth < 4; ++depth) {
+        if (cur == nullptr || cur == prev || cur->predecessors().size() != 1 || cur->predecessors()[0] != prev) {
+            return nullptr;
+        }
+        bool has_call = false;
+        for (const Instruction* inst : *cur) {
+            if (!has_call && !skipped_insts_.count(inst) && inst->opcode() == op && inst->operand_count() == 2 &&
+                inst->result() != nullptr && inst->result()->type() == a->type()) {
+                const Value* x = inst->operand(0);
+                const Value* y = inst->operand(1);
+                if ((matches_val(x, a, ia) && matches_val(y, b, ib)) ||
+                    (commutes && matches_val(x, b, ib) && matches_val(y, a, ia))) {
+                    return inst;
+                }
+            }
+            if (inst->is_call()) has_call = true;
+        }
+        if (has_call) return nullptr;
+        const Instruction* term = cur->terminator();
+        if (!term) return nullptr;
+        const BasicBlock* next = nullptr;
+        if (term->opcode() == Opcode::br && term->branch_target().args.empty()) {
+            next = term->branch_target().block;
+        } else if (term->opcode() == Opcode::br_if) {
+            const auto& t = term->true_target();
+            const auto& f = term->false_target();
+            if (f.block && f.block->is_cold() && t.args.empty()) next = t.block;
+            else if (t.block && t.block->is_cold() && f.args.empty()) next = f.block;
+        }
+        if (!next) return nullptr;
+        prev = cur;
+        cur = next;
     }
     return nullptr;
 }
-
-}  // namespace
 
 bool X64ISel::find_peeled_branch(const Instruction& br) {
     const BasicBlock* bb = br.parent();

@@ -237,6 +237,7 @@ private:
     // A peeled branch on an overflow check: the arithmetic into `sum`'s
     // register (or a fresh one), and the flag condition overflow sets.
     Condition append_overflow_arith(const Instruction& check, const Instruction* sum, codegen::LirBlock& lir_bb);
+    const Instruction* matching_sum(const Instruction& check, const BasicBlock* passes, const BasicBlock* from) const;
     struct OverflowImm {
         const Value* imm = nullptr;  // the constant operand taken as an immediate
         const Value* reg = nullptr;  // the other operand
