@@ -236,14 +236,17 @@ private:
             }
         }
 
-        for (BasicBlock* bb : to_remove) {
-            for (BasicBlock* succ : bb->successors()) {
-                if (succ) {
-                    succ->remove_predecessor(bb);
+        if (!to_remove.empty()) {
+            std::unordered_set<BasicBlock*> dead_set(to_remove.begin(), to_remove.end());
+            for (BasicBlock* bb : to_remove) {
+                for (BasicBlock* succ : bb->successors()) {
+                    if (succ) {
+                        succ->remove_predecessor(bb);
+                    }
                 }
             }
-            fn_.remove_block(bb);
-            if (options_.stats) options_.stats->blocks_removed++;
+            fn_.remove_blocks(dead_set);
+            if (options_.stats) options_.stats->blocks_removed += to_remove.size();
             changed = true;
         }
 
@@ -391,15 +394,17 @@ private:
             CfgSimplifier& self;
             ~Sweep() { self.apply_forwarding(); }
         } sweep{*this};
+        std::unordered_set<BasicBlock*> merged_dead;
 
         for (size_t i = 0; i < fn_.block_count(); ++i) {
             BasicBlock* P = fn_.blocks()[i];
-            if (!P) continue;
+            if (!P || merged_dead.count(P)) continue;
             Instruction* p_term = P->terminator();
             if (!p_term || p_term->opcode() != Opcode::br) continue;
 
             BasicBlock* S = p_term->branch_target().block;
-            if (!S || S == P || S == fn_.entry_block() || resume_targets_.find(S) != resume_targets_.end()) {
+            if (!S || S == P || S == fn_.entry_block() || resume_targets_.find(S) != resume_targets_.end() ||
+                merged_dead.count(S)) {
                 continue;
             }
 
@@ -442,11 +447,16 @@ private:
                     }
                 }
 
-                fn_.remove_block(S);
+                S->predecessors().clear();
+                merged_dead.insert(S);
                 if (options_.stats) options_.stats->blocks_merged++;
                 changed = true;
                 --i; // Re-check P with its new instructions/terminator
             }
+        }
+
+        if (!merged_dead.empty()) {
+            fn_.remove_blocks(merged_dead);
         }
 
         return changed;

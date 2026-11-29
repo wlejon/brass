@@ -189,4 +189,57 @@ bool X64ISel::lower_narrow_width_op(const Instruction& inst, LirBlock& lir_bb) {
     return true;
 }
 
+namespace {
+
+bool writes_zero_extended_i32(Opcode op) noexcept {
+    switch (op) {
+        case Opcode::load: case Opcode::load_indexed: case Opcode::iconst_i32:
+        case Opcode::add: case Opcode::sub: case Opcode::mul:
+        case Opcode::and_: case Opcode::or_: case Opcode::xor_:
+        case Opcode::shl: case Opcode::lshr: case Opcode::ashr: case Opcode::fptosi_i32:
+        case Opcode::eq: case Opcode::ne: case Opcode::slt: case Opcode::sle:
+        case Opcode::sgt: case Opcode::sge: case Opcode::ult: case Opcode::ule:
+        case Opcode::ugt: case Opcode::uge:
+            return true;
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
+void X64ISel::lower_zext_i64(const Instruction& inst, LirBlock& lir_bb) {
+    VReg dst = get_vreg(inst.result());
+    VReg src = get_vreg(inst.operand(0));
+    if (inst.operand(0)->type() == Type::i8()) {
+        auto lir_inst = std::make_unique<LirInst>(LirOpcode::Movzx8);
+        lir_inst->add_def(LirOperand::vreg(dst, 4));
+        lir_inst->add_use(LirOperand::vreg(src, 1));
+        lir_inst->mir_origin = &inst;
+        lir_bb.append_inst(std::move(lir_inst));
+    } else if (inst.operand(0)->type() == Type::i16()) {
+        auto lir_inst = std::make_unique<LirInst>(LirOpcode::Movzx16);
+        lir_inst->add_def(LirOperand::vreg(dst, 4));
+        lir_inst->add_use(LirOperand::vreg(src, 2));
+        lir_inst->mir_origin = &inst;
+        lir_bb.append_inst(std::move(lir_inst));
+    } else if (const Instruction* def = inst.operand(0)->defining_instruction();
+               def && writes_zero_extended_i32(def->opcode()) &&
+               inst.operand(0)->type() == Type::i32() && !skipped_insts_.count(def)) {
+        // Any 32-bit GPR-writing op cleared bits 32..63 (and a spilled
+        // def stores all 8 bytes), so zext coalesces to a copy.
+        auto lir_inst = std::make_unique<LirInst>(LirOpcode::Mov);
+        lir_inst->add_def(LirOperand::vreg(dst, 8));
+        lir_inst->add_use(LirOperand::vreg(src, 8));
+        lir_inst->mir_origin = &inst;
+        lir_bb.append_inst(std::move(lir_inst));
+    } else {
+        auto lir_inst = std::make_unique<LirInst>(LirOpcode::Mov32);
+        lir_inst->add_def(LirOperand::vreg(dst, 4));
+        lir_inst->add_use(LirOperand::vreg(src, 4));
+        lir_inst->mir_origin = &inst;
+        lir_bb.append_inst(std::move(lir_inst));
+    }
+}
+
 } // namespace brass::x64

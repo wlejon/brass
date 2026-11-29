@@ -260,6 +260,7 @@ private:
     void lower_vector_lanes(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_fp_instruction(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_coro(const Instruction& inst, codegen::LirBlock& lir_bb);
+    void lower_zext_i64(const Instruction& inst, codegen::LirBlock& lir_bb);
 
     // NaN-CANONICALIZING STORES (x64_isel_nan_canon.cpp): a store of
     // `select(ne f, f, K, bitcast_i64_f64 f)` (a NaN-boxing front end's boxed

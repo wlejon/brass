@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <cstdint>
 #include <utility>
@@ -121,6 +122,7 @@ public:
     void append_block(BasicBlock* bb);
     void prepend_block(BasicBlock* bb);
     void remove_block(BasicBlock* bb);
+    void remove_blocks(const std::unordered_set<BasicBlock*>& dead);
     void sort_blocks_rpo();
     BasicBlock* get_block_by_name(std::string_view name) const noexcept;
     BasicBlock* get_block_by_id(uint32_t id) const noexcept;

@@ -30,6 +30,19 @@ void Function::remove_block(BasicBlock* bb) {
     std::erase_if(guard_elim_certs_, [&](const GuardElimCert& c) { return c.block_id == bb->id(); });
 }
 
+void Function::remove_blocks(const std::unordered_set<BasicBlock*>& dead) {
+    if (dead.empty()) return;
+    std::erase_if(blocks_, [&](BasicBlock* bb) { return dead.count(bb) != 0; });
+    if (!guard_elim_certs_.empty()) {
+        std::unordered_set<uint32_t> dead_ids;
+        dead_ids.reserve(dead.size());
+        for (const BasicBlock* bb : dead) {
+            if (bb) dead_ids.insert(bb->id());
+        }
+        std::erase_if(guard_elim_certs_, [&](const GuardElimCert& c) { return dead_ids.count(c.block_id) != 0; });
+    }
+}
+
 void Function::retarget_guard_elim_witness(const Value* from, const Value* to) {
     if (!from || guard_elim_certs_.empty()) return;
     const Instruction* def = to && to->is_instruction() ? to->defining_instruction() : nullptr;
