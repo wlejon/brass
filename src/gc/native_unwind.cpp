@@ -498,7 +498,8 @@ struct CachedRow {
     CfiStep kind = CfiStep::Failed;
     Row row;
 };
-constexpr size_t kRowCacheSize = 64;  // direct-mapped, a power of two
+constexpr size_t kRowCacheBits = 10;
+constexpr size_t kRowCacheSize = size_t{1} << kRowCacheBits;  // 1024 direct-mapped entries
 
 thread_local unsigned t_row_cache_depth = 0;
 thread_local uint32_t t_row_cache_epoch = 0;
@@ -506,7 +507,9 @@ thread_local CachedRow* t_row_cache = nullptr;
 
 CfiStep find_row_cached(uintptr_t lookup, Row& row, uintptr_t& fn_start) noexcept {
     if (t_row_cache_depth == 0 || t_row_cache == nullptr) return find_row(lookup, row, fn_start);
-    CachedRow& slot = t_row_cache[(lookup ^ (lookup >> 6)) & (kRowCacheSize - 1)];
+    const size_t idx =
+        static_cast<size_t>((static_cast<uint64_t>(lookup) * 0x9e3779b97f4a7c15ULL) >> (64 - kRowCacheBits));
+    CachedRow& slot = t_row_cache[idx];
     if (slot.epoch == t_row_cache_epoch && slot.pc == lookup) {
         if (slot.kind == CfiStep::Stepped) row = slot.row;
         fn_start = slot.fn_start;
