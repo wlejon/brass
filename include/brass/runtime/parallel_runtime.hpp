@@ -175,8 +175,21 @@ private:
     mutable std::mutex dispatch_mutex_;
 };
 
+// The entry points generated code calls, by symbol name: brass registers
+// these addresses with its JITs and calls them from its interpreters.
+void parallel_for_entry(uint64_t trip_count, uint64_t grain_size, ParallelKernelFn kernel, void* context,
+                        ReductionKind reduction, void* red_target);
+void parallel_reduce_i64(int64_t val);
+void parallel_reduce_f64(double val);
+void* parallel_alloc_context(uint64_t bytes);
+void parallel_free_context(void* ptr);
+
 } // namespace brass::runtime
 
+// The same entry points under their C names, for native code linked against
+// a host: bronze's shared runtime exports these. Nothing inside brass names
+// them, so an executable linking both that runtime and brass.lib resolves
+// them once, from whichever comes first, never from both (MSVC LNK2005).
 extern "C" {
 
 void brass_parallel_for(

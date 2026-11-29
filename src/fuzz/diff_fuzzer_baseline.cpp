@@ -50,7 +50,7 @@ TierResult DiffFuzzer::run_baseline(const Module& mod, std::string_view fn_name,
         ModuleStackMap stack_maps;
     };
     auto state = std::make_shared<Compiled>();
-    state->compiler.register_external_symbol("brass_parallel_for", reinterpret_cast<void*>(&brass_parallel_for));
+    state->compiler.register_external_symbol("brass_parallel_for", reinterpret_cast<void*>(&brass::runtime::parallel_for_entry));
 
     // Callees first, so every direct call resolves to compiled code; a call
     // cycle between functions leaves the tier out for this program.

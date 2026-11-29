@@ -17,13 +17,13 @@ thread_local runtime::ReductionKind s_fast_interp_red_kind = runtime::ReductionK
 void FastInterpreter::register_builtin_host_functions() {
     register_external_function("brass_parallel_alloc_context", [](FastInterpreter&, const std::vector<RuntimeValue>& args) -> RuntimeValue {
         uint64_t bytes = args.empty() ? 64ULL : args[0].as_u64();
-        void* ptr = brass_parallel_alloc_context(bytes);
+        void* ptr = runtime::parallel_alloc_context(bytes);
         return RuntimeValue::from_ptr(reinterpret_cast<uintptr_t>(ptr));
     });
 
     register_external_function("brass_parallel_free_context", [](FastInterpreter&, const std::vector<RuntimeValue>& args) -> RuntimeValue {
         if (!args.empty()) {
-            brass_parallel_free_context(reinterpret_cast<void*>(args[0].as_ptr()));
+            runtime::parallel_free_context(reinterpret_cast<void*>(args[0].as_ptr()));
         }
         return RuntimeValue::from_void();
     });
@@ -35,7 +35,7 @@ void FastInterpreter::register_builtin_host_functions() {
                 int64_t* ptr = reinterpret_cast<int64_t*>(s_fast_interp_red_target);
                 *ptr = runtime::combine_reduction_i64(s_fast_interp_red_kind, *ptr, val);
             } else {
-                brass_parallel_reduce_i64(val);
+                runtime::parallel_reduce_i64(val);
             }
         }
         return RuntimeValue::from_void();
@@ -48,7 +48,7 @@ void FastInterpreter::register_builtin_host_functions() {
                 double* ptr = reinterpret_cast<double*>(s_fast_interp_red_target);
                 *ptr = runtime::combine_reduction_f64(s_fast_interp_red_kind, *ptr, val);
             } else {
-                brass_parallel_reduce_f64(val);
+                runtime::parallel_reduce_f64(val);
             }
         }
         return RuntimeValue::from_void();
@@ -81,7 +81,7 @@ void FastInterpreter::register_builtin_host_functions() {
             s_fast_interp_red_kind = prev_kind;
         } else {
             auto kernel_fn = reinterpret_cast<runtime::ParallelKernelFn>(kernel_ptr);
-            brass_parallel_for(trip_count, grain_size, kernel_fn, reinterpret_cast<void*>(ctx_ptr), red_kind, red_target);
+            runtime::parallel_for_entry(trip_count, grain_size, kernel_fn, reinterpret_cast<void*>(ctx_ptr), red_kind, red_target);
         }
         return RuntimeValue::from_void();
     });

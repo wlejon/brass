@@ -380,22 +380,31 @@ void ParallelRuntime::free_context(void* ptr) {
     std::free(ptr);
 }
 
+void parallel_for_entry(uint64_t trip_count, uint64_t grain_size, ParallelKernelFn kernel, void* context,
+                        ReductionKind reduction, void* red_target) {
+    ParallelRuntime::instance().parallel_for(trip_count, grain_size, kernel, context, reduction, red_target);
+}
+
+void parallel_reduce_i64(int64_t val) {
+    ParallelRuntime::instance().record_reduction_i64(t_current_worker_id, val);
+}
+
+void parallel_reduce_f64(double val) {
+    ParallelRuntime::instance().record_reduction_f64(t_current_worker_id, val);
+}
+
+void* parallel_alloc_context(uint64_t bytes) {
+    return ParallelRuntime::alloc_context(static_cast<size_t>(bytes));
+}
+
+void parallel_free_context(void* ptr) {
+    ParallelRuntime::free_context(ptr);
+}
+
 } // namespace brass::runtime
 
+// The C names of the entry points above are in parallel_runtime_abi.cpp.
 extern "C" {
-
-void brass_parallel_for(
-    uint64_t trip_count,
-    uint64_t grain_size,
-    brass::runtime::ParallelKernelFn kernel,
-    void* context,
-    brass::runtime::ReductionKind reduction,
-    void* red_target
-) {
-    brass::runtime::ParallelRuntime::instance().parallel_for(
-        trip_count, grain_size, kernel, context, reduction, red_target
-    );
-}
 
 void brass_set_parallel_workers(uint32_t workers) {
     brass::runtime::ParallelRuntime::instance().set_num_workers(workers);
@@ -403,26 +412,6 @@ void brass_set_parallel_workers(uint32_t workers) {
 
 uint32_t brass_get_parallel_workers() {
     return brass::runtime::ParallelRuntime::instance().get_num_workers();
-}
-
-void brass_parallel_reduce_i64(int64_t val) {
-    brass::runtime::ParallelRuntime::instance().record_reduction_i64(
-        brass::runtime::t_current_worker_id, val
-    );
-}
-
-void brass_parallel_reduce_f64(double val) {
-    brass::runtime::ParallelRuntime::instance().record_reduction_f64(
-        brass::runtime::t_current_worker_id, val
-    );
-}
-
-void* brass_parallel_alloc_context(uint64_t bytes) {
-    return brass::runtime::ParallelRuntime::alloc_context(static_cast<size_t>(bytes));
-}
-
-void brass_parallel_free_context(void* ptr) {
-    brass::runtime::ParallelRuntime::free_context(ptr);
 }
 
 }

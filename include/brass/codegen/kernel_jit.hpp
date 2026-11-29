@@ -80,7 +80,7 @@ inline void parallel_for(int64_t start, int64_t end, BodyFn&& fn, uint64_t grain
         FnType* body;
     } ctx{start, &fn};
     uint64_t trip_count = static_cast<uint64_t>(end - start);
-    ::brass_parallel_for(
+    ::brass::runtime::parallel_for_entry(
         trip_count,
         grain_size,
         +[](uint64_t chunk_start, uint64_t chunk_end, void* raw_ctx) {
@@ -102,7 +102,7 @@ inline void brass_parallel_for(int64_t start, int64_t end, void (*fn)(int64_t, v
         void* user_ctx;
     } ctx{start, fn, user_ctx};
     uint64_t trip_count = static_cast<uint64_t>(end - start);
-    ::brass_parallel_for(
+    ::brass::runtime::parallel_for_entry(
         trip_count,
         0,
         +[](uint64_t chunk_start, uint64_t chunk_end, void* raw_ctx) {
@@ -125,7 +125,7 @@ inline void brass_parallel_for_range(int64_t start, int64_t end, void (*fn)(int6
         void* user_ctx;
     } ctx{start, fn, user_ctx};
     uint64_t trip_count = static_cast<uint64_t>(end - start);
-    ::brass_parallel_for(
+    ::brass::runtime::parallel_for_entry(
         trip_count,
         grain_size,
         +[](uint64_t chunk_start, uint64_t chunk_end, void* raw_ctx) {

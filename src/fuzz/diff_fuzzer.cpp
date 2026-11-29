@@ -185,7 +185,7 @@ TierResult DiffFuzzer::run_jit(const Module& mod, std::string_view fn_name,
 
     auto jit = std::make_shared<codegen::JitExecutionEngine>(Target::host());
     jit->register_external_symbol("brass_pgo_inc", reinterpret_cast<void*>(&brass_pgo_inc));
-    jit->register_external_symbol("brass_parallel_for", reinterpret_cast<void*>(&brass_parallel_for));
+    jit->register_external_symbol("brass_parallel_for", reinterpret_cast<void*>(&brass::runtime::parallel_for_entry));
     jit->register_external_symbol("fuzz_deopt_exit", reinterpret_cast<void*>(&fuzz_deopt_exit));
 
     bool compiled = false;
