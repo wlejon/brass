@@ -233,7 +233,8 @@ private:
     bool piece_covers(const AllocPiece& p, uint32_t id) const;
     uint32_t next_use(const AllocPiece& p, uint32_t pos, bool reg_only) const;
     uint32_t last_use_at_or_before(const AllocPiece& p, uint32_t pos) const;
-    uint32_t first_intersection(const AllocPiece& a, const AllocPiece& b) const;
+    uint32_t first_intersection(const AllocPiece& a, const AllocPiece& b,
+                                uint32_t limit = UINT32_MAX) const;
     // The last position a piece may reach while holding `reg`: one before
     // the first instruction in it that clobbers or pins the register
     // (UINT32_MAX when none does).

@@ -630,22 +630,44 @@ LirBlock* LirFunction::create_block_with_id(uint32_t id, std::string block_name)
     if (id >= next_block_id_) {
         next_block_id_ = id + 1;
     }
+    if (next_id_scanned_ > blocks.size()) next_id_scanned_ = 0;
+    const size_t pos = blocks.size();
     auto blk = std::make_unique<LirBlock>(id, std::move(block_name));
     LirBlock* ptr = blk.get();
     blocks.push_back(std::move(blk));
+    if (next_id_scanned_ == pos) next_id_scanned_ = blocks.size();
+    if (block_index_valid_) {
+        if (block_index_size_ == pos) {
+            block_index_[id] = pos;
+            block_index_size_ = blocks.size();
+        } else {
+            block_index_valid_ = false;
+        }
+    }
     return ptr;
 }
 
 LirBlock* LirFunction::create_block(std::string block_name) {
-    for (const auto& b : blocks) {
-        if (b && b->id >= next_block_id_) {
-            next_block_id_ = b->id + 1;
+    if (next_id_scanned_ > blocks.size()) next_id_scanned_ = 0;
+    for (size_t i = next_id_scanned_; i < blocks.size(); ++i) {
+        if (blocks[i] && blocks[i]->id >= next_block_id_) {
+            next_block_id_ = blocks[i]->id + 1;
         }
     }
     uint32_t id = next_block_id_++;
+    const size_t pos = blocks.size();
     auto blk = std::make_unique<LirBlock>(id, std::move(block_name));
     LirBlock* ptr = blk.get();
     blocks.push_back(std::move(blk));
+    next_id_scanned_ = blocks.size();
+    if (block_index_valid_) {
+        if (block_index_size_ == pos) {
+            block_index_[id] = pos;
+            block_index_size_ = blocks.size();
+        } else {
+            block_index_valid_ = false;
+        }
+    }
     return ptr;
 }
 
@@ -664,11 +686,22 @@ LirBlock* LirFunction::get_block_by_id(uint32_t id) const {
         return nullptr;
     };
     if (LirBlock* b = indexed()) return b;
+    auto boundary_ok = [&](size_t pos) {
+        if (!blocks[pos]) return true;
+        const auto it = block_index_.find(blocks[pos]->id);
+        return it != block_index_.end() && it->second == pos;
+    };
+    if (block_index_valid_ && block_index_size_ == blocks.size() &&
+        (blocks.empty() || (boundary_ok(0) && boundary_ok(blocks.size() - 1)))) {
+        return nullptr;
+    }
     block_index_.clear();
     block_index_.reserve(blocks.size());
     for (size_t i = 0; i < blocks.size(); ++i) {
         if (blocks[i]) block_index_.emplace(blocks[i]->id, i);
     }
+    block_index_size_ = blocks.size();
+    block_index_valid_ = true;
     return indexed();
 }
 
@@ -910,6 +943,10 @@ void LirFunction::sort_blocks_rpo() {
         }
     }
     blocks = std::move(new_blocks);
+    block_index_.clear();
+    block_index_size_ = 0;
+    block_index_valid_ = false;
+    next_id_scanned_ = 0;
 }
 
 std::string to_string(const LirFunction& fn) {

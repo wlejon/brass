@@ -321,7 +321,8 @@ PassStep loop_cleanup(const LoopOptOptions& options) {
     o.licm = options.enable_licm;
     o.fold_and_dce = options.enable_dce;
     o.max_iterations = options.max_iterations;
-    return loop_step("loop_cleanup", [o](Function& fn) { return brass::loop_cleanup(fn, o); });
+    return function_step("loop_cleanup", FunctionFilter::NonWrapper,
+                         [o](Function& fn) { return brass::loop_cleanup(fn, o); });
 }
 
 PassStep loop_tile(const LoopOptOptions& options) {

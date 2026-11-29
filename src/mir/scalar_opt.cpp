@@ -679,8 +679,12 @@ bool eliminate_dead_code(Function& fn) {
         }
 
         if (progress) use_counts = compute_use_counts(fn);
+        std::unordered_set<const BasicBlock*> resume_blocks;
+        for (const auto& rp : fn.resume_points()) {
+            if (rp.second) resume_blocks.insert(rp.second);
+        }
         for (BasicBlock* bb : fn.blocks()) {
-            if (!bb || bb == fn.entry_block()) continue;
+            if (!bb || bb == fn.entry_block() || resume_blocks.count(bb)) continue;
             size_t p_i = 0;
             while (p_i < bb->param_count()) {
                 Value* p = bb->param(p_i);
@@ -805,12 +809,16 @@ bool eliminate_dead_induction_cycles(Function& fn) {
                 });
             }
         }
+        std::unordered_set<const BasicBlock*> resume_blocks;
+        for (const auto& rp : fn.resume_points()) {
+            if (rp.second) resume_blocks.insert(rp.second);
+        }
         // Per parameter, reused: the cycles are a handful of values.
         std::vector<Instruction*> cycle_insts;
         std::vector<Value*> worklist;
         std::vector<Value*> visited;
         for (BasicBlock* bb : fn.blocks()) {
-            if (!bb || bb == fn.entry_block()) continue;
+            if (!bb || bb == fn.entry_block() || resume_blocks.count(bb)) continue;
             size_t p_i = 0;
             while (p_i < bb->param_count()) {
                 Value* p = bb->param(p_i);

@@ -28,7 +28,7 @@ uint32_t limit_before(uint32_t blocked_at) {
     return blocked_at == 0 ? 0 : blocked_at - 1;
 }
 
-// A piece's segments, clamped to its window.
+// A piece's segments, clamped to its window (or [max(piece.from, min_pos), piece.to) for strict overlap).
 struct SegCursor {
     const AllocPiece& p;
     ScratchVector<LiveRangeSegment>::const_iterator it;
@@ -39,10 +39,25 @@ struct SegCursor {
         it = std::lower_bound(segs.begin(), segs.end(), piece.from,
             [](const LiveRangeSegment& s, uint32_t v) { return s.end < v; });
     }
+    SegCursor(const AllocPiece& piece, uint32_t min_pos) : p(piece), end(piece.base->segments.end()) {
+        const auto& segs = piece.base->segments;
+        const uint32_t floor_pos = std::max(piece.from, min_pos);
+        it = std::lower_bound(segs.begin(), segs.end(), floor_pos,
+            [](const LiveRangeSegment& s, uint32_t v) { return s.end <= v; });
+    }
     bool valid() const { return it != end && it->start <= p.to; }
     uint32_t lo() const { return std::max(it->start, p.from); }
     uint32_t hi() const { return std::min(it->end, p.to); }
     void next() { ++it; }
+    void advance_to(uint32_t pos) {
+        if (!valid() || it->end > pos) return;
+        if (end - it > 8) {
+            it = std::lower_bound(it, end, pos,
+                [](const LiveRangeSegment& s, uint32_t v) { return s.end <= v; });
+        } else {
+            while (it != end && it->end <= pos) ++it;
+        }
+    }
 };
 
 } // namespace
@@ -113,20 +128,37 @@ uint32_t LinearScanAllocator::last_use_at_or_before(const AllocPiece& p, uint32_
 // overlap: one that ends where the other starts does not meet it (an
 // instruction may read one value and write another to the same register,
 // and a move may empty a register another move fills).
-uint32_t LinearScanAllocator::first_intersection(const AllocPiece& a, const AllocPiece& b) const {
-    if (a.end <= b.start || b.end <= a.start) return kNever;
+uint32_t LinearScanAllocator::first_intersection(const AllocPiece& a, const AllocPiece& b, uint32_t limit) const {
+    const uint32_t lo_bound = std::max(a.start, b.start);
+    const uint32_t hi_bound = std::min(std::min(a.end, b.end), limit);
+    if (lo_bound >= hi_bound) return kNever;
     if (a.base->segments.size() == 1 && b.base->segments.size() == 1) {
         const auto& sa = a.base->segments[0];
         const auto& sb = b.base->segments[0];
         const uint32_t a1 = std::max(sa.start, a.from), a2 = std::min(sa.end, a.to);
         const uint32_t b1 = std::max(sb.start, b.from), b2 = std::min(sb.end, b.to);
-        return (a1 < a2 && b1 < b2 && a1 < b2 && b1 < a2) ? std::max(a1, b1) : kNever;
+        if (a1 < a2 && b1 < b2 && a1 < b2 && b1 < a2) {
+            const uint32_t hit = std::max(a1, b1);
+            return hit < limit ? hit : kNever;
+        }
+        return kNever;
     }
-    SegCursor x(a), y(b);
+    SegCursor x(a, lo_bound), y(b, lo_bound);
     while (x.valid() && y.valid()) {
-        const uint32_t x1 = x.lo(), x2 = x.hi(), y1 = y.lo(), y2 = y.hi();
-        if (x1 < y2 && y1 < x2) return std::max(x1, y1);
-        if (x2 < y2) x.next(); else y.next();
+        const uint32_t x1 = x.lo(), y1 = y.lo();
+        if (x1 >= hi_bound || y1 >= hi_bound) return kNever;
+        const uint32_t x2 = x.hi(), y2 = y.hi();
+        if (x1 < y2 && y1 < x2) {
+            const uint32_t hit = std::max(x1, y1);
+            return hit < limit ? hit : kNever;
+        }
+        if (x2 <= y1) {
+            if (x.it->end > y1) return kNever;
+            x.advance_to(y1);
+        } else {
+            if (y.it->end > x1) return kNever;
+            y.advance_to(x1);
+        }
     }
     return kNever;
 }
@@ -451,9 +483,10 @@ bool LinearScanAllocator::try_allocate_free(uint32_t idx, std::vector<uint32_t>&
     for (uint32_t a : active_) {
         const AllocPiece& other = pieces_[a];
         if (other.vreg().reg_class != v.reg_class || other.reg.code >= 32) continue;
-        if (other.start >= max_q[other.reg.code]) continue;
-        const uint32_t c = first_intersection(other, p);
-        if (c != kNever) max_q[other.reg.code] = std::min(max_q[other.reg.code], c);
+        const uint32_t cap = max_q[other.reg.code];
+        if (p.start >= cap || other.start >= cap) continue;
+        const uint32_t c = first_intersection(other, p, cap);
+        if (c != kNever) max_q[other.reg.code] = std::min(cap, c);
     }
 
     const HintRegs hints = hint_regs(p);

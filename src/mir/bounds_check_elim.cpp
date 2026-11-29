@@ -155,7 +155,20 @@ public:
                        const RangeAnalysis& ra, const AliasAnalysis& aa, const RangeAnalysisOptions& opts,
                        std::unordered_map<const Value*, GuardElimCert>& pending_certs)
         : fn_(fn), mod_(mod), dom_(dom), loops_(loops), ra_(ra), aa_(aa), opts_(opts),
-          pending_certs_(pending_certs) {}
+          pending_certs_(pending_certs) {
+        for (const BasicBlock* bb : fn_.blocks()) {
+            if (!bb) continue;
+            for (const Instruction* inst : *bb) {
+                if (!inst) continue;
+                const Opcode op = inst->opcode();
+                if (is_call(op)) {
+                    calls_in_block_[bb].push_back(inst);
+                } else if (op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore || is_coro_op(op)) {
+                    non_call_writers_.push_back(inst);
+                }
+            }
+        }
+    }
 
     bool run() {
         struct Marks {
@@ -222,26 +235,41 @@ private:
         const BasicBlock* dom_bb = dom_load->parent();
         const BasicBlock* cur_bb = cur_load->parent();
         if (!dom_bb || !cur_bb) return false;
+        if (non_call_writers_.size() > 1024) return false;
 
-        // Check non-call memory writers across the function
-        for (const BasicBlock* bb : fn_.blocks()) {
-            if (!bb) continue;
-            for (const Instruction* inst : *bb) {
-                if (!inst) continue;
-                if (!is_call(inst->opcode()) && aa_.can_clobber(inst, cur_load)) {
-                    return false;
-                }
+        // Check precomputed non-call memory writers across the function.
+        for (const Instruction* inst : non_call_writers_) {
+            if (aa_.can_clobber(inst, cur_load)) {
+                return false;
             }
         }
         // Check calls in blocks that dominate cur_bb (after dom_load)
-        for (const BasicBlock* bb : fn_.blocks()) {
-            if (!bb || !dom_.dominates(dom_bb, bb) || !dom_.dominates(bb, cur_bb)) continue;
+        for (const auto& [bb, calls] : calls_in_block_) {
+            if (!dom_.dominates(dom_bb, bb) || !dom_.dominates(bb, cur_bb)) continue;
             bool after_dom = (bb != dom_bb);
-            for (const Instruction* inst : *bb) {
-                if (!inst) continue;
-                if (inst == dom_load) { after_dom = true; continue; }
-                if (inst == cur_load) break;
-                if (after_dom && is_call(inst->opcode()) && aa_.can_clobber(inst, cur_load)) {
+            for (const Instruction* inst : calls) {
+                if (bb == dom_bb && !after_dom) {
+                    // Check whether inst appears after dom_load in dom_bb.
+                    for (const Instruction* walk = dom_load->next(); walk; walk = walk->next()) {
+                        if (walk == cur_load) break;
+                        if (walk == inst) {
+                            after_dom = true;
+                            break;
+                        }
+                    }
+                    if (!after_dom) continue;
+                }
+                if (bb == cur_bb) {
+                    bool before_cur = false;
+                    for (const Instruction* walk = cur_load->prev(); walk; walk = walk->prev()) {
+                        if (walk == inst) {
+                            before_cur = true;
+                            break;
+                        }
+                    }
+                    if (!before_cur) continue;
+                }
+                if (aa_.can_clobber(inst, cur_load)) {
                     return false;
                 }
             }
@@ -251,6 +279,8 @@ private:
             if (!loop || !loop->contains(cur_bb)) continue;
             for (BasicBlock* lbb : loop->blocks()) {
                 if (!lbb) continue;
+                auto it = calls_in_block_.find(lbb);
+                if (it == calls_in_block_.end()) continue;
                 bool dominates_any_latch = false;
                 for (BasicBlock* latch : loop->latches()) {
                     if (latch && dom_.dominates(lbb, latch)) {
@@ -259,8 +289,8 @@ private:
                     }
                 }
                 if (!dominates_any_latch) continue;
-                for (const Instruction* inst : *lbb) {
-                    if (inst && is_call(inst->opcode()) && aa_.can_clobber(inst, cur_load)) {
+                for (const Instruction* inst : it->second) {
+                    if (aa_.can_clobber(inst, cur_load)) {
                         return false;
                     }
                 }
@@ -271,14 +301,18 @@ private:
 
     // A value's canonical form, as the dominating loads and expressions in
     // scope now give it. One call's recursion asks the same (value, block,
-    // depth) many times over (each dominating load's base is canonicalized
-    // again under every candidate, down six levels), so a call remembers its
-    // answers; the scope only changes between calls.
+    // depth) many times over, so a call remembers its answers and enforces
+    // strict depth and step budgets to prevent super-linear blowup on huge
+    // functions.
     const Value* canonicalize(const Value* v, const BasicBlock* bb, int depth = 0) const {
-        if (depth == 0) canon_memo_.clear();
-        if (!v || depth > 6) return v;
+        if (depth == 0) {
+            canon_memo_.clear();
+            canon_budget_ = 64;
+        }
+        if (!v || depth > 4 || canon_budget_ <= 0) return v;
         const CanonKey key{v, bb, depth};
         if (auto it = canon_memo_.find(key); it != canon_memo_.end()) return it->second;
+        --canon_budget_;
         const Value* c = canonicalize_uncached(v, bb, depth);
         canon_memo_.emplace(key, c);
         return c;
@@ -295,18 +329,17 @@ private:
                 break;
             }
         }
-        if (!v || !v->is_instruction()) return v;
+        if (!v || !v->is_instruction() || canon_budget_ <= 0) return v;
         const Instruction* d = v->defining_instruction();
         if (!d) return v;
         if (d->opcode() == Opcode::load && d->offset() >= 0 && d->offset() <= 64) {
             const Value* c_base = canonicalize(d->operand(0), bb, depth + 1);
-            // The dominating loads of d's offset and types, in scope order
-            // (the scan stops at d itself, which is one of them once seen).
             const auto bucket = load_index_.find(load_key(d));
             if (bucket == load_index_.end()) return v;
-            for (const size_t i : bucket->second) {
-                const Instruction* dl = dom_loads_[i];
-                if (dl == d) return v;
+            int scanned = 0;
+            for (auto it = bucket->second.rbegin(); it != bucket->second.rend() && scanned < 32 && canon_budget_ > 0; ++it, ++scanned) {
+                const Instruction* dl = dom_loads_[*it];
+                if (dl == d) continue;
                 if (canonicalize(dl->operand(0), dl->parent(), depth + 1) == c_base && is_load_preserved(dl, d)) {
                     return dl->result();
                 }
@@ -321,8 +354,9 @@ private:
             bool has_c1 = get_const_int(c1, c1_const);
             const auto bucket = expr_index_.find(ExprKey{d->opcode(), d->type(), c0});
             if (bucket == expr_index_.end()) return v;
-            for (const size_t i : bucket->second) {
-                const DomExpr& de = dom_exprs_[i];
+            int scanned = 0;
+            for (auto it = bucket->second.rbegin(); it != bucket->second.rend() && scanned < 32; ++it, ++scanned) {
+                const DomExpr& de = dom_exprs_[*it];
                 int64_t de_const = 0;
                 if (de.op1 == c1 || (has_c1 && get_const_int(de.op1, de_const) && de_const == c1_const)) {
                     return de.result;
@@ -769,9 +803,12 @@ private:
     }
     std::unordered_map<uint64_t, std::vector<size_t>> load_index_;
     std::unordered_map<ExprKey, std::vector<size_t>, ExprKeyHash> expr_index_;
+    std::vector<const Instruction*> non_call_writers_;
+    std::unordered_map<const BasicBlock*, std::vector<const Instruction*>> calls_in_block_;
 
     mutable std::unordered_map<CanonKey, const Value*, CanonKeyHash> canon_memo_;
     mutable std::unordered_map<std::pair<const Instruction*, const Instruction*>, bool, PairHash> preserved_memo_;
+    mutable int canon_budget_ = 0;
 };
 
 // ---------------------------------------------------------------------------

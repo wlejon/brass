@@ -761,11 +761,14 @@ public:
 
 private:
     uint32_t next_block_id_ = 0;
+    size_t next_id_scanned_ = 0;
     // Block id -> position in `blocks`, for ids that are not their own
     // position. `blocks` is public and reordered freely, so an entry is
     // trusted only after checking the block at that position, and the whole
     // index is rebuilt when one is stale.
     mutable std::unordered_map<uint32_t, size_t> block_index_;
+    mutable size_t block_index_size_ = 0;
+    mutable bool block_index_valid_ = false;
 };
 
 std::string to_string(const LirFunction& fn);
