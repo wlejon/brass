@@ -70,6 +70,13 @@ public:
 
             fn_.rebuild_cfg_predecessors();
 
+            if (options_.enable_branch_simplify) {
+                if (fold_switch_chains()) {
+                    fn_.rebuild_cfg_predecessors();
+                    iter_changed = true;
+                }
+            }
+
             if (!iter_changed) {
                 break;
             }
@@ -519,6 +526,134 @@ private:
             }
         }
 
+        return changed;
+    }
+
+    bool fold_switch_chains() {
+        auto extract_const = [](Instruction* def, Type ct, int64_t& out_c) -> bool {
+            if (!def) return false;
+            int64_t raw = 0;
+            if (def->opcode() == Opcode::iconst_i32) {
+                raw = def->imm_i32();
+            } else if (def->opcode() == Opcode::iconst_i64) {
+                raw = def->imm_i64();
+            } else {
+                return false;
+            }
+            if (ct == Type::i8()) out_c = static_cast<int8_t>(raw);
+            else if (ct == Type::i16()) out_c = static_cast<int16_t>(raw);
+            else if (ct == Type::i32()) out_c = static_cast<int32_t>(raw);
+            else if (ct == Type::i64()) out_c = raw;
+            else return false;
+            return true;
+        };
+
+        auto match_eq_const = [&](BasicBlock* bb, Value*& out_val, int64_t& out_c, BranchTarget& out_match,
+                                  BranchTarget& out_next) -> bool {
+            Instruction* term = bb ? bb->terminator() : nullptr;
+            if (!term || term->opcode() != Opcode::br_if) return false;
+            Instruction* cond = term->operand(0) ? term->operand(0)->defining_instruction() : nullptr;
+            if (!cond || (cond->opcode() != Opcode::eq && cond->opcode() != Opcode::ne)) return false;
+            if (cond->operand_count() != 2) return false;
+            Value* lhs = cond->operand(0);
+            Value* rhs = cond->operand(1);
+            if (!lhs || !rhs) return false;
+
+            Value* x = nullptr;
+            int64_t c = 0;
+            if (lhs->type().is_integer() &&
+                extract_const(rhs->defining_instruction(), lhs->type(), c)) {
+                x = lhs;
+            } else if (rhs->type().is_integer() &&
+                       extract_const(lhs->defining_instruction(), rhs->type(), c)) {
+                x = rhs;
+            } else {
+                return false;
+            }
+            out_match = (cond->opcode() == Opcode::eq) ? term->true_target() : term->false_target();
+            out_next = (cond->opcode() == Opcode::eq) ? term->false_target() : term->true_target();
+            if (!out_match.block || !out_next.block || out_match.block == out_next.block) return false;
+            out_val = x;
+            out_c = c;
+            return true;
+        };
+
+        const UseCounts uses = compute_use_counts(fn_);
+        auto is_chain_block_local = [&](BasicBlock* bb) -> bool {
+            std::unordered_map<const Value*, uint32_t> local_uses;
+            for (Instruction* inst = bb->head(); inst != nullptr; inst = inst->next()) {
+                for (Value* op : inst->operands()) {
+                    if (op) ++local_uses[op];
+                }
+                if (inst == bb->terminator()) {
+                    for_each_edge(*inst, [&](const BranchTarget& bt) {
+                        for (Value* arg : bt.args) {
+                            if (arg) ++local_uses[arg];
+                        }
+                    });
+                }
+            }
+            for (Instruction* inst = bb->head(); inst != nullptr && inst != bb->terminator(); inst = inst->next()) {
+                const Opcode op = inst->opcode();
+                if (op != Opcode::iconst_i32 && op != Opcode::iconst_i64 && op != Opcode::eq && op != Opcode::ne) {
+                    return false;
+                }
+                if (Value* res = inst->result()) {
+                    if (uses.value_or(res, 0) != local_uses[res]) return false;
+                }
+            }
+            return true;
+        };
+
+        bool changed = false;
+        std::unordered_set<BasicBlock*> consumed;
+        for (BasicBlock* head : fn_.blocks()) {
+            if (!head || consumed.count(head)) continue;
+            Value* x = nullptr;
+            int64_t c0 = 0;
+            BranchTarget match0;
+            BranchTarget next;
+            if (!match_eq_const(head, x, c0, match0, next)) continue;
+
+            std::vector<SwitchCase> cases;
+            cases.emplace_back(c0, match0);
+            std::unordered_set<int64_t> seen_values{c0};
+            std::unordered_set<BasicBlock*> chain_blocks{head};
+            std::vector<BasicBlock*> tail_blocks;
+
+            while (next.args.empty() && next.block && !chain_blocks.count(next.block) &&
+                   !consumed.count(next.block) && next.block != fn_.entry_block() &&
+                   next.block->param_count() == 0 && next.block->predecessors().size() == 1 &&
+                   resume_targets_.find(next.block) == resume_targets_.end() &&
+                   cold_hint(next.block) == cold_hint(head) && is_chain_block_local(next.block)) {
+                Value* xk = nullptr;
+                int64_t ck = 0;
+                BranchTarget matchk;
+                BranchTarget nextk;
+                if (!match_eq_const(next.block, xk, ck, matchk, nextk) || xk != x) break;
+                if (!seen_values.insert(ck).second) break;
+                cases.emplace_back(ck, std::move(matchk));
+                chain_blocks.insert(next.block);
+                tail_blocks.push_back(next.block);
+                next = std::move(nextk);
+            }
+
+            if (cases.size() < 4) continue;
+            Instruction* term = head->terminator();
+            term->set_opcode(Opcode::switch_);
+            term->operands().clear();
+            term->add_operand(x);
+            term->set_true_target(BranchTarget{});
+            term->set_false_target(BranchTarget{});
+            term->set_default_target(std::move(next));
+            term->switch_cases().clear();
+            for (SwitchCase& sc : cases) {
+                term->add_switch_case(sc.value, std::move(sc.target));
+            }
+            for (BasicBlock* b : tail_blocks) consumed.insert(b);
+            if (options_.stats) options_.stats->branches_simplified++;
+            changed = true;
+        }
         return changed;
     }
 };
