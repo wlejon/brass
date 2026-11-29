@@ -203,6 +203,10 @@ std::string to_string(const Inst& inst) {
         ss << "createpolicy.fractional.L2::evict_first.b64 " << to_string(inst.dsts[0]) << ", 1.0;";
         return ss.str();
     }
+    if (inst.op == Opcode::membar_gl) {
+        ss << "membar.gl;";
+        return ss.str();
+    }
     ss << mnemonic(inst);
 
     if (inst.op == Opcode::call) {

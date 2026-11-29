@@ -79,7 +79,7 @@ bool takes_type(Opcode op) {
         case Opcode::trap: case Opcode::exit: case Opcode::bar:
         case Opcode::cp_async: case Opcode::cp_async_commit:
         case Opcode::cp_async_wait_group: case Opcode::cp_async_wait_all:
-        case Opcode::ldmatrix:
+        case Opcode::ldmatrix: case Opcode::membar_gl:
             return false;
         default:
             return true;
@@ -410,7 +410,8 @@ private:
             case Opcode::cvta:                verify_cvta(); break;
             case Opcode::cp_async:            verify_cp_async(); break;
             case Opcode::cp_async_commit:
-            case Opcode::cp_async_wait_all:   check_arity(0, 0, 0); break;
+            case Opcode::cp_async_wait_all:
+            case Opcode::membar_gl:           check_arity(0, 0, 0); break;
             case Opcode::cp_async_wait_group: verify_cp_async_wait_group(); break;
             case Opcode::ldmatrix:            verify_ldmatrix(); break;
             case Opcode::mma_sync:            verify_mma_sync(); break;

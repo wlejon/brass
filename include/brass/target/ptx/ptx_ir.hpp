@@ -111,7 +111,8 @@ enum class Opcode : uint8_t {
     cvta,
     cp_async, cp_async_commit, cp_async_wait_group, cp_async_wait_all,
     ldmatrix, mma_sync,
-    createpolicy_evict_first
+    createpolicy_evict_first,
+    membar_gl
 };
 
 std::string_view to_string(Opcode op) noexcept; // mnemonic ("and", "or", ...)

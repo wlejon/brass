@@ -58,6 +58,7 @@ bool inst_is_hard_fence(const Inst& inst) noexcept {
         case Opcode::wmma_mma:
         case Opcode::wmma_store:
         case Opcode::createpolicy_evict_first:
+        case Opcode::membar_gl:
             return true;
         default:
             break;

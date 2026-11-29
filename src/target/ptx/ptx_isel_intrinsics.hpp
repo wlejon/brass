@@ -76,6 +76,7 @@ struct PtxISel::Intrinsics {
     static void bar_sync(PtxISel& isel, const brass::Instruction& inst);
     static void bar_sync_id(PtxISel& isel, const brass::Instruction& inst);
     static void bar_sync_count(PtxISel& isel, const brass::Instruction& inst);
+    static void membar_gl(PtxISel& isel, const brass::Instruction& inst);
     static void subgroup_barrier(PtxISel& isel, const brass::Instruction& inst);
     static void shfl_down_sync_f32(PtxISel& isel, const brass::Instruction& inst);
     template <ShflMode M>

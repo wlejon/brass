@@ -210,6 +210,7 @@ std::string_view to_string(Opcode op) noexcept {
         case Opcode::ldmatrix:            return "ldmatrix";
         case Opcode::mma_sync:            return "mma.sync";
         case Opcode::createpolicy_evict_first: return "createpolicy.fractional.L2::evict_first";
+        case Opcode::membar_gl:           return "membar.gl";
     }
     return "?";
 }
@@ -427,6 +428,7 @@ bool allows_immediate(Opcode op, size_t src_index) noexcept {
         case Opcode::ldmatrix:
         case Opcode::mma_sync:
         case Opcode::createpolicy_evict_first:
+        case Opcode::membar_gl:
         case Opcode::bra: case Opcode::ret: case Opcode::trap: case Opcode::exit:
             return false;
     }

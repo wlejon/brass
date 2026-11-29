@@ -297,6 +297,7 @@ const PtxISel::Intrinsics::Table& PtxISel::Intrinsics::table() {
         { "ptx_bar_sync",         &bar_sync_id },     // (i32 id)    bar.sync id
         { "ptx_bar_sync_count",   &bar_sync_count },  // (i32 id, i32 nthreads)
         { "ptx_subgroup_barrier", &subgroup_barrier }, // ()          bar.warp.sync 0xffffffff
+        { "ptx_membar_gl",        &membar_gl },       // ()          membar.gl
 
         // Warp shuffles (value, lane delta / source lane) -> same type as value
         { "ptx_shfl_down_sync_f32", &shfl_down_sync_f32 }, // (i32 mask, f32, i32)

@@ -32,6 +32,12 @@ void PtxISel::Intrinsics::bar_sync_count(PtxISel& isel, const brass::Instruction
                   .src(isel.lane_operand(inst.operand(1), "barrier thread count")));
 }
 
+// membar.gl: orders this thread's memory accesses at GPU scope (a grid
+// barrier's release before its arrival atomic, acquire after its spin).
+void PtxISel::Intrinsics::membar_gl(PtxISel& isel, const brass::Instruction&) {
+    isel.emit(Inst::make(Opcode::membar_gl));
+}
+
 // bar.warp.sync 0xffffffff
 void PtxISel::Intrinsics::subgroup_barrier(PtxISel& isel, const brass::Instruction&) {
     isel.emit(Inst::make(Opcode::bar).warp().sync().src(Operand::imm(0xffffffffLL)));
