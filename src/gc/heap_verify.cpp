@@ -4,6 +4,8 @@
 // each old-to-young reference has a dirty card.
 
 #include "heap_collection.hpp"
+#include <brass/gc/heap_snapshot.hpp>
+#include <brass/runtime/coroutine.hpp>
 
 #include <algorithm>
 #include <cstdio>
@@ -405,5 +407,81 @@ void verify_heap(Heap& heap, const char* when) {
 }
 
 } // namespace detail
+
+namespace {
+
+struct GraphWalkState {
+    const std::function<void(uintptr_t, uintptr_t)>* on_edge = nullptr;
+    const std::function<void(uintptr_t, HeapRootKind)>* on_root = nullptr;
+    HeapRootKind root_kind = HeapRootKind::Permanent;
+};
+
+void graph_walk_visit(Tracer& t, uint64_t* /*slot*/, uint64_t word) {
+    auto* st = static_cast<GraphWalkState*>(t.state());
+    Heap& heap = t.heap();
+    if (!heap.is_reference_tag(word)) return;
+    const uintptr_t a = static_cast<uintptr_t>(word & kAddressMask);
+    if (!heap.contains(a) || !heap.is_valid_object(a)) return;
+    if (t.owner() == 0) {
+        if (st->on_root) (*st->on_root)(a, st->root_kind);
+    } else {
+        if (st->on_edge) (*st->on_edge)(t.owner(), a);
+    }
+}
+
+void graph_walk_weak(Tracer&, uint64_t*, uint64_t) {}
+void graph_walk_ephemeron(Tracer&, uint64_t*, uint64_t*, uint64_t, uint64_t) {}
+
+} // namespace
+
+void walk_heap_graph(
+    Heap& heap,
+    const std::function<void(uintptr_t object, size_t bytes, bool isYoung)>& on_object,
+    const std::function<void(uintptr_t src, uintptr_t dst)>& on_edge,
+    const std::function<void(uintptr_t target, HeapRootKind kind)>& on_root) {
+    detail::HeapState& s = detail::Collector::state(heap);
+    GraphWalkState st{&on_edge, &on_root, HeapRootKind::Permanent};
+    Tracer t(heap, Tracer::Purpose::Full, s.base, s.base + s.reserve_bytes,
+             &graph_walk_visit, &graph_walk_weak, &graph_walk_ephemeron, &st);
+
+    // 1. Enumerate every live object and trace its strong outgoing references.
+    heap.for_each_object([&](uintptr_t object) {
+        const bool young = heap.is_young(object);
+        if (on_object) on_object(object, header_of(object)->size, young);
+        detail::scan_object(t, object, !young);
+    });
+
+    // 2. Enumerate roots by category (Permanent, RootSources, Stack/CoroFrames).
+    std::vector<uintptr_t*> frame_roots;
+    detail::append_frame_roots(s, frame_roots);
+    std::vector<uintptr_t*> coro_slots;
+    if (s.coro_frames) runtime::append_active_coro_roots(*s.coro_frames, coro_slots);
+
+    t.set_owner(0, false);
+    st.root_kind = HeapRootKind::Permanent;
+    for (size_t i = 0; i < s.roots.size(); ++i) t.visit(s.roots[i]);
+
+    st.root_kind = HeapRootKind::RootSource;
+    for (size_t i = 0; i < s.sources.size(); ++i) {
+        detail::RootSourceEntry& source = s.sources[i];
+        if (source.fn) source.fn(t, source.context);
+        else source.callable(t);
+        t.set_owner(0, false);
+    }
+
+    st.root_kind = HeapRootKind::Stack;
+    for (uintptr_t* slot : frame_roots) t.visit_ref(slot);
+    for (uintptr_t* slot : coro_slots) t.visit_address(slot);
+
+    std::vector<uintptr_t> saved_stack;
+    saved_stack.swap(s.stack_objects);
+    detail::gather_stack_objects(s, detail::StackObjects::WithOld);
+    t.set_owner(0, false);
+    for (const uintptr_t object : s.stack_objects) {
+        uint64_t word = static_cast<uint64_t>(object) | s.heap.raw_address_tag();
+        t.visit(&word);
+    }
+    s.stack_objects.swap(saved_stack);
+}
 
 } // namespace brass::gc
