@@ -182,6 +182,8 @@ RuntimeValue Interpreter::execute_function_from_block(const Function& fn, BasicB
                     RuntimeValue v = frame.get_value(inst->operand(0));
                     if (inst->operand(0)->type() == Type::i8()) {
                         frame.set_value(inst->result(), RuntimeValue::from_u64(static_cast<uint64_t>(v.as_u32() & 0xff)));
+                    } else if (inst->operand(0)->type() == Type::i16()) {
+                        frame.set_value(inst->result(), RuntimeValue::from_u64(static_cast<uint64_t>(v.as_u32() & 0xffff)));
                     } else {
                         frame.set_value(inst->result(), val_zext_i64(v));
                     }

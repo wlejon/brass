@@ -626,6 +626,7 @@ void LinearScanAllocator::allocate() {
 
     const size_t num_vregs = fn_.vreg_table.size();
     pieces_.clear();
+    piece_track_.clear();
     vreg_pieces_.assign(num_vregs, {});
     vreg_slot_.assign(num_vregs, -1);
     unsplittable_.assign(num_vregs, 0);
@@ -676,7 +677,13 @@ void LinearScanAllocator::allocate() {
         }
         only_copied_[interval.vreg.id] = only_copied;
     }
-    active_.clear();
+    for (int c = 0; c < 2; ++c) {
+        for (int r = 0; r < 32; ++r) {
+            covering_reg_[c][r] = UINT32_MAX;
+            inactive_reg_[c][r].clear();
+        }
+    }
+    reg_events_.clear();
     next_seq_ = 0;
     used_callee_gprs_ = 0;
     used_callee_xmms_ = 0;

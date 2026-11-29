@@ -115,6 +115,8 @@ std::optional<int64_t> convert(Opcode op, Type src, int64_t a) noexcept {
             return std::nullopt;
         case Opcode::zext_i64:
             if (src == Type::i32()) return static_cast<int64_t>(static_cast<uint64_t>(a) & 0xFFFFFFFFULL);
+            if (src == Type::i16()) return static_cast<int64_t>(static_cast<uint64_t>(a) & 0xFFFFULL);
+            if (src == Type::i8()) return static_cast<int64_t>(static_cast<uint64_t>(a) & 0xFFULL);
             return std::nullopt;
         case Opcode::trunc_i32:
             if (src == Type::i64() || src == Type::i32()) return canonical(a, 32);

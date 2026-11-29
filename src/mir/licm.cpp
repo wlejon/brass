@@ -187,8 +187,10 @@ bool Licm::roots_of(const Value* v, std::vector<const Value*>& roots, bool past_
         if (cur->is_block_param()) {
             const BasicBlock* bb = cur->defining_block();
             if (!bb) continue;
+            const bool at_header = (bb == loop_.header());
             const uint32_t idx = cur->param_index();
             for (BasicBlock* p : bb->predecessors()) {
+                if (at_header && loop_.contains(p)) continue;
                 Instruction* term = p ? p->terminator() : nullptr;
                 if (!term) continue;
                 for_each_edge(*term, [&](BranchTarget& t) {

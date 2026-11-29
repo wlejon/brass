@@ -318,8 +318,9 @@ bool Verifier::verify_function(const Function& fn) {
                 }
                 case Opcode::zext_i64:
                     if (inst->operand_count() != 1 || !inst->operand(0) ||
-                        (inst->operand(0)->type() != Type::i32() && inst->operand(0)->type() != Type::i8()))
-                        report_error(inst_prefix + "Requires 1 i32 or i8 operand.");
+                        (inst->operand(0)->type() != Type::i32() && inst->operand(0)->type() != Type::i16() &&
+                         inst->operand(0)->type() != Type::i8()))
+                        report_error(inst_prefix + "Requires 1 i32, i16, or i8 operand.");
                     if (inst->type() != Type::i64()) report_error(inst_prefix + "Result type must be i64.");
                     break;
                 case Opcode::trunc_i8:

@@ -165,7 +165,23 @@ private:
     // Per vreg, what keeping it in its slot for its whole life costs: each
     // definition and each read that needs a register, at 8^loop depth.
     std::vector<double> whole_life_cost_;
-    std::vector<uint32_t> active_;   // piece indices holding a register
+    struct PieceTrack {
+        uint32_t seg_idx = 0;
+        uint32_t next_pos = UINT32_MAX;
+        uint32_t inactive_pos = UINT32_MAX;
+        uint32_t gen = 0;
+        uint8_t where = 0;  // 0 = none, 1 = covering, 2 = inactive
+    };
+    struct RegEvent {
+        uint32_t pos = 0;
+        uint32_t idx = 0;
+        uint32_t gen = 0;
+        bool operator>(const RegEvent& o) const { return pos > o.pos; }
+    };
+    std::vector<PieceTrack> piece_track_;
+    uint32_t covering_reg_[2][32]{};
+    std::vector<uint32_t> inactive_reg_[2][32];
+    std::vector<RegEvent> reg_events_;
     uint32_t next_seq_ = 0;
     uint32_t scan_pos_ = 0;
 
@@ -248,6 +264,9 @@ private:
     uint32_t register_reentry(const AllocPiece& p, uint32_t limit) const;
     void spill_and_requeue(uint32_t idx, uint32_t after, std::vector<uint32_t>& unhandled);
     void push_unhandled(std::vector<uint32_t>& unhandled, uint32_t idx) const;
+    void track_piece_at(uint32_t idx, uint32_t pos);
+    void untrack_piece(uint32_t idx);
+    void advance_active_to(uint32_t pos);
     void assign(uint32_t idx, PReg reg);
     bool try_allocate_free(uint32_t idx, std::vector<uint32_t>& unhandled);
     void allocate_blocked(uint32_t idx, std::vector<uint32_t>& unhandled);

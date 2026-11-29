@@ -179,8 +179,10 @@ void FunctionCompilerContext::lower_conversion(const Instruction& inst) {
     switch (inst.opcode()) {
         case Opcode::sext_i64: op = BytecodeOp::sext64; break;
         case Opcode::zext_i64:
-            // An i8 source is zero-extended from its low byte.
-            op = inst.operand(0)->type() == Type::i8() ? BytecodeOp::trunc8 : BytecodeOp::zext64;
+            // Narrow sources are zero-extended from their width.
+            if (inst.operand(0)->type() == Type::i8()) op = BytecodeOp::trunc8;
+            else if (inst.operand(0)->type() == Type::i16()) op = BytecodeOp::trunc16;
+            else op = BytecodeOp::zext64;
             break;
         case Opcode::trunc_i32: op = BytecodeOp::trunc32; break;
         case Opcode::trunc_i8: op = BytecodeOp::trunc8; break;

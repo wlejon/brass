@@ -433,7 +433,9 @@ SymExecOutput symbolically_execute_mir_region(
                     case Opcode::zext_i64: {
                         BVNodeId a = get_op(0);
                         if (!inst->operand(0) ||
-                            (inst->operand(0)->type() != Type::i32() && inst->operand(0)->type() != Type::i8()) ||
+                            (inst->operand(0)->type() != Type::i32() &&
+                             inst->operand(0)->type() != Type::i16() &&
+                             inst->operand(0)->type() != Type::i8()) ||
                             inst->type() != Type::i64())
                             out.has_type_error = true;
                         uint32_t w = ctx.width(a);

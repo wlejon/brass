@@ -194,6 +194,7 @@ bool emit_baseline_x64_op(X64BaselineEmitter& emitter, const Instruction& inst) 
             return true;
         case Opcode::zext_i64:
             if (inst.operand(0)->type() == Type::i8()) enc.movzx8(GPR::RAX, slot_addr(inst.operand(0)));
+            else if (inst.operand(0)->type() == Type::i16()) enc.movzx16(GPR::RAX, slot_addr(inst.operand(0)));
             else enc.mov32(GPR::RAX, slot_addr(inst.operand(0)));
             enc.mov(slot_addr(inst.result()), GPR::RAX);
             return true;
