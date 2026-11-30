@@ -308,6 +308,37 @@ BVNodeId build_loop_iv_invariant(
     return ord;
 }
 
+uint64_t infer_bv_pow2_align(const BVContext& ctx, BVNodeId step_node, int depth) noexcept {
+    if (!step_node || step_node >= ctx.nodes().size() || depth > 12) return 1;
+    const BVNode& n = bv_node(ctx, step_node);
+    if (n.op == BVOp::Const) {
+        if (n.imm == 0) return 1024;
+        return 1ULL << std::min<uint32_t>(static_cast<uint32_t>(std::countr_zero(n.imm)), 10u);
+    }
+    uint32_t w = ctx.width(step_node);
+    uint64_t wm = (w >= 64) ? ~0ULL : ((1ULL << w) - 1ULL);
+    uint64_t nzero = (~ctx.interval(step_node).known_zeros) & wm;
+    uint64_t al = (nzero == 0)
+        ? 1024ULL
+        : (1ULL << std::min<uint32_t>(static_cast<uint32_t>(std::countr_zero(nzero)), 10u));
+    if (n.op == BVOp::ZExt || n.op == BVOp::SExt) {
+        al = std::max(al, infer_bv_pow2_align(ctx, n.a, depth + 1));
+    } else if (n.op == BVOp::Shl && bv_node(ctx, n.b).op == BVOp::Const) {
+        uint64_t sh = std::min<uint64_t>(bv_node(ctx, n.b).imm, 10ULL);
+        uint64_t sub_al = infer_bv_pow2_align(ctx, n.a, depth + 1);
+        al = std::max(al, std::min<uint64_t>(1024ULL, sub_al << sh));
+    } else if (n.op == BVOp::Mul) {
+        uint64_t aa = infer_bv_pow2_align(ctx, n.a, depth + 1);
+        uint64_t ab = infer_bv_pow2_align(ctx, n.b, depth + 1);
+        al = std::max(al, std::min<uint64_t>(1024ULL, aa * ab));
+    } else if (n.op == BVOp::Add || n.op == BVOp::Sub) {
+        uint64_t aa = infer_bv_pow2_align(ctx, n.a, depth + 1);
+        uint64_t ab = infer_bv_pow2_align(ctx, n.b, depth + 1);
+        al = std::max(al, std::min(aa, ab));
+    }
+    return std::min<uint64_t>(al, 1024ULL);
+}
+
 bool verify_loop_obligations(
     BVContext& ctx,
     BVNodeId domain,
@@ -354,8 +385,8 @@ bool record_backedge_loop_cutset(
     const GpuActiveLoopCutset& cut = it->second;
     next_iv = gpu_coerce_width(ctx, next_iv, cut.iv_width,
         cut.dir == GpuLoopDir::SignedAsc || cut.dir == GpuLoopDir::SignedDesc);
-    BVNodeId base_check = build_loop_iv_invariant(ctx, cut.dir, cut.init_val, cut.init_val);
-    BVNodeId step_check = build_loop_iv_invariant(ctx, cut.dir, cut.init_val, next_iv);
+    BVNodeId base_check = build_loop_iv_invariant(ctx, cut.dir, cut.init_val, cut.init_val, cut.stride_align);
+    BVNodeId step_check = build_loop_iv_invariant(ctx, cut.dir, cut.init_val, next_iv, cut.stride_align);
     trace.loop_obligations.push_back({cut.entry_cond, base_check, back_cond, step_check, cut.label});
     return true;
 }
@@ -651,6 +682,52 @@ bool try_prepare_ptx_loop_cutset(
     }
 
     const uint32_t seq = cutset_seq++;
+    uint64_t stride_align = 0;
+    std::unordered_map<uint64_t, const ptx::Inst*> loop_defs;
+    std::vector<const ptx::Inst*> iv_updates;
+    for (size_t bi : loop.blocks) {
+        for (const auto& inst : fn.blocks[bi]->insts) {
+            if (!inst.dsts.empty() && inst.dsts[0].is_reg()) {
+                uint64_t dk = ptx_rkey(inst.dsts[0].reg_val);
+                loop_defs[dk] = &inst;
+                if (dk == iv_key) iv_updates.push_back(&inst);
+            }
+        }
+    }
+    auto resolve_ptx_step = [&](const ptx::Operand& op, auto& self) -> BVNodeId {
+        if (op.kind == ptx::OperandKind::ImmInt) return bv_const(ctx, iv_w, static_cast<uint64_t>(op.imm_int));
+        if (op.kind == ptx::OperandKind::Reg) {
+            uint64_t sk = ptx_rkey(op.reg_val);
+            if (cur_regs.count(sk)) return cur_regs.at(sk);
+            auto dit = loop_defs.find(sk);
+            if (dit != loop_defs.end() && dit->second->srcs.size() >= 2 &&
+                (dit->second->op == ptx::Opcode::mul || dit->second->op == ptx::Opcode::shl)) {
+                BVNodeId a = self(dit->second->srcs[0], self);
+                BVNodeId b = self(dit->second->srcs[1], self);
+                if (a && b) return dit->second->op == ptx::Opcode::shl ? bv_bin(ctx, BVOp::Shl, iv_w, a, b) : gpu_mul_or_shl(ctx, iv_w, a, b);
+            }
+        }
+        return 0;
+    };
+    uint64_t min_al = UINT64_MAX;
+    for (const ptx::Inst* ui : iv_updates) {
+        if (ui->op == ptx::Opcode::mov && ui->srcs.size() == 1 && ui->srcs[0].is_reg()) {
+            auto dit = loop_defs.find(ptx_rkey(ui->srcs[0].reg_val));
+            if (dit != loop_defs.end()) ui = dit->second;
+        }
+        if ((ui->op == ptx::Opcode::add || ui->op == ptx::Opcode::sub) && ui->srcs.size() >= 2) {
+            BVNodeId step_node = 0;
+            if (ui->srcs[0].is_reg() && ptx_rkey(ui->srcs[0].reg_val) == iv_key) step_node = resolve_ptx_step(ui->srcs[1], resolve_ptx_step);
+            else if (ui->op == ptx::Opcode::add && ui->srcs[1].is_reg() && ptx_rkey(ui->srcs[1].reg_val) == iv_key) {
+                step_node = resolve_ptx_step(ui->srcs[0], resolve_ptx_step);
+            }
+            if (step_node) { min_al = std::min(min_al, infer_bv_pow2_align(ctx, step_node)); continue; }
+        }
+        min_al = 1;
+        break;
+    }
+    if (min_al > 1 && min_al != UINT64_MAX) stride_align = min_al;
+
     BVNodeId init_val = gpu_coerce_width(ctx, cur_regs.at(iv_key), iv_w,
         m1.dir == GpuLoopDir::SignedAsc || m1.dir == GpuLoopDir::SignedDesc);
     BVNodeId iv_body = ctx.make_var("gpu_ptx_loop_iv_" + std::to_string(seq), iv_w);
@@ -673,8 +750,8 @@ bool try_prepare_ptx_loop_cutset(
     }
     BVNodeId guard_body = body_is_taken ? tg_b : bv_un(ctx, BVOp::Not, 1, tg_b);
     BVNodeId guard_exit = body_is_taken ? bv_un(ctx, BVOp::Not, 1, tg_e) : tg_e;
-    BVNodeId inv_body = build_loop_iv_invariant(ctx, m1.dir, init_val, iv_body);
-    BVNodeId inv_exit = build_loop_iv_invariant(ctx, m1.dir, init_val, iv_exit);
+    BVNodeId inv_body = build_loop_iv_invariant(ctx, m1.dir, init_val, iv_body, stride_align);
+    BVNodeId inv_exit = build_loop_iv_invariant(ctx, m1.dir, init_val, iv_exit, stride_align);
 
     out_fork.body_cond = bv_bin(ctx, BVOp::And, 1, cur_cond, bv_bin(ctx, BVOp::And, 1, inv_body, guard_body));
     out_fork.exit_cond = bv_bin(ctx, BVOp::And, 1, cur_cond, bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
@@ -684,6 +761,7 @@ bool try_prepare_ptx_loop_cutset(
     out_cutset.dir = m1.dir;
     out_cutset.init_val = init_val;
     out_cutset.entry_cond = cur_cond;
+    out_cutset.stride_align = stride_align;
     out_cutset.label = fn.name + "@" + bb.label;
     return true;
 }

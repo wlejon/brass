@@ -46,8 +46,12 @@ struct GpuActiveLoopCutset {
     GpuLoopDir dir = GpuLoopDir::SignedAsc;
     BVNodeId init_val = 0;
     BVNodeId entry_cond = 0;
+    uint64_t stride_align = 0;
     std::string label;
 };
+
+/// Infers the largest guaranteed power-of-two factor (up to 1024) of `step_node`.
+uint64_t infer_bv_pow2_align(const BVContext& ctx, BVNodeId step_node, int depth = 0) noexcept;
 
 /// Computes CFG reverse-postorder (prioritizing loop body blocks before loop exits)
 /// and extracts single/multi-latch natural loops keyed by loop header block index.

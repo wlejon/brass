@@ -294,6 +294,54 @@ bool try_prepare_mir_loop_cutset(
     }
 
     const Value* iv_param = bb->param(static_cast<size_t>(iv_idx));
+    uint64_t stride_align = 0;
+    uint64_t min_al = UINT64_MAX;
+    auto resolve_mir_step = [&](const Value* sv, int depth, auto& self) -> BVNodeId {
+        if (!sv || depth > 8) return 0;
+        if (cur_vals.count(sv->id())) return cur_vals.at(sv->id());
+        if (sv->is_instruction() && sv->defining_instruction()) {
+            const Instruction* d = sv->defining_instruction();
+            if (d->opcode() == Opcode::iconst_i32) return bv_const(ctx, 32, static_cast<uint32_t>(d->imm_i32()));
+            if (d->opcode() == Opcode::iconst_i64) return bv_const(ctx, 64, static_cast<uint64_t>(d->imm_i64()));
+            if ((d->opcode() == Opcode::mul || d->opcode() == Opcode::shl) && d->operand_count() >= 2) {
+                BVNodeId a = self(d->operand(0), depth + 1, self);
+                BVNodeId b = self(d->operand(1), depth + 1, self);
+                if (a && b) {
+                    return (d->opcode() == Opcode::shl)
+                        ? bv_bin(ctx, BVOp::Shl, iv_w, gpu_coerce_width(ctx, a, iv_w), gpu_coerce_width(ctx, b, iv_w, false))
+                        : gpu_mul_or_shl(ctx, iv_w, gpu_coerce_width(ctx, a, iv_w), gpu_coerce_width(ctx, b, iv_w));
+                }
+            }
+        }
+        return 0;
+    };
+    for (size_t bi : loop.blocks) {
+        const BasicBlock* lbb = fn.blocks()[bi];
+        for (const Instruction* inst : *lbb) {
+            if (inst->opcode() != Opcode::br && inst->opcode() != Opcode::br_if) continue;
+            auto chk_back = [&](const BranchTarget& tgt) {
+                if (tgt.block != bb) return;
+                if (static_cast<size_t>(iv_idx) >= tgt.args.size() || !tgt.args[static_cast<size_t>(iv_idx)]) { min_al = 1; return; }
+                const Value* nv = tgt.args[static_cast<size_t>(iv_idx)];
+                if (nv->is_instruction() && nv->defining_instruction()) {
+                    const Instruction* ui = nv->defining_instruction();
+                    if ((ui->opcode() == Opcode::add || ui->opcode() == Opcode::sub) && ui->operand_count() >= 2) {
+                        const Value* s0 = ui->operand(0);
+                        const Value* s1 = ui->operand(1);
+                        BVNodeId snode = 0;
+                        if (s0 == iv_param) snode = resolve_mir_step(s1, 0, resolve_mir_step);
+                        else if (ui->opcode() == Opcode::add && s1 == iv_param) snode = resolve_mir_step(s0, 0, resolve_mir_step);
+                        if (snode) { min_al = std::min(min_al, infer_bv_pow2_align(ctx, snode)); return; }
+                    }
+                }
+                min_al = 1;
+            };
+            if (inst->opcode() == Opcode::br) chk_back(inst->branch_target());
+            else { chk_back(inst->true_target()); chk_back(inst->false_target()); }
+        }
+    }
+    if (min_al > 1 && min_al != UINT64_MAX) stride_align = min_al;
+
     const uint32_t seq = cutset_seq++;
     BVNodeId iv_body = ctx.make_var("gpu_mir_loop_iv_" + std::to_string(seq), iv_w);
     BVNodeId iv_exit = ctx.make_var("gpu_mir_loop_exit_" + std::to_string(seq), iv_w);
@@ -317,8 +365,8 @@ bool try_prepare_mir_loop_cutset(
     }
     BVNodeId guard_body = body_is_true ? bc_raw : bv_un(ctx, BVOp::Not, 1, bc_raw);
     BVNodeId guard_exit = body_is_true ? bv_un(ctx, BVOp::Not, 1, ec_raw) : ec_raw;
-    BVNodeId inv_body = build_loop_iv_invariant(ctx, matched.dir, init_val, iv_body);
-    BVNodeId inv_exit = build_loop_iv_invariant(ctx, matched.dir, init_val, iv_exit);
+    BVNodeId inv_body = build_loop_iv_invariant(ctx, matched.dir, init_val, iv_body, stride_align);
+    BVNodeId inv_exit = build_loop_iv_invariant(ctx, matched.dir, init_val, iv_exit, stride_align);
 
     out_fork.body_cond = bv_bin(ctx, BVOp::And, 1, cur_cond, bv_bin(ctx, BVOp::And, 1, inv_body, guard_body));
     out_fork.exit_cond = bv_bin(ctx, BVOp::And, 1, cur_cond, bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
@@ -328,6 +376,7 @@ bool try_prepare_mir_loop_cutset(
     out_cutset.dir = matched.dir;
     out_cutset.init_val = init_val;
     out_cutset.entry_cond = cur_cond;
+    out_cutset.stride_align = stride_align;
     out_cutset.label = std::string(fn.name()) + "@" + std::string(bb->name());
     return true;
 }

@@ -825,6 +825,50 @@ TEST_CASE("GPU MemSafety - Inductive Cutset Handles Grid-Stride, Nested Loops, a
         CHECK(!verify_spirv_memory_safety(lower_spirv(*fn), opts).is_safe());
         CHECK(!verify_ptx_memory_safety(lower_ptx(*fn), opts).is_safe());
     }
+
+    // 7. Aligned strided vec4 loop: i = tid * 4; i < n_vecs * 4; i += 256 * 4 -> 16B aligned & safe
+    {
+        Module mod("ind_vec4_stride");
+        Function* fn = mod.create_function(
+            "vec4_stride_safe", Type::void_type(), {Type::ptr(), Type::ptr(), Type::i32()});
+        KernelBuilder kb(mod, fn);
+        Builder& b = kb.builder();
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* hdr = b.append_block("hdr");
+        BasicBlock* body = b.append_block("body");
+        BasicBlock* done = b.append_block("done");
+        b.position_at_end(entry);
+        Value* src = b.add_block_param(entry, Type::ptr());
+        Value* dst = b.add_block_param(entry, Type::ptr());
+        Value* n_vecs = b.add_block_param(entry, Type::i32());
+        Value* n4 = b.build_mul(n_vecs, kb.const_i32(4));
+        Value* init_i = b.build_shl(kb.tid_x(), kb.const_i32(2));
+        Value* stride = kb.const_i32(256 * 4);
+        b.build_br(hdr, {init_i});
+        b.position_at_end(hdr);
+        Value* iv = b.add_block_param(hdr, Type::i32());
+        b.build_br_if(b.build_ult(iv, n4), body, {}, done, {});
+        b.position_at_end(body);
+        Value* off = b.build_shl(b.build_zext_i64(iv), b.build_iconst_i64(2));
+        Value* v = b.build_load(Type::f32x4(), b.build_add(src, off));
+        b.build_store(Type::f32x4(), b.build_add(dst, off), v);
+        b.build_br(hdr, {b.build_add(iv, stride)});
+        b.position_at_end(done);
+        b.build_ret_void();
+        fn->rebuild_cfg_predecessors();
+
+        GpuProverOptions opts;
+        opts.local_size_x = 256;
+        opts.grid_size_x = 1;
+        opts.loop_unroll_bound = 1;
+        opts.buffers = {
+            GpuBufferSpec{0, 0, 2, 4, 16, -1, -1, 4},
+            GpuBufferSpec{1, 0, 2, 4, 16, -1, -1, 4},
+        };
+        CHECK(verify_gpu_memory_safety(*fn, opts).is_safe());
+        CHECK(verify_spirv_memory_safety(lower_spirv(*fn), opts).is_safe());
+        CHECK(verify_ptx_memory_safety(lower_ptx(*fn), opts).is_safe());
+    }
 }
 
 #ifdef BRASS_STANDALONE_TEST
