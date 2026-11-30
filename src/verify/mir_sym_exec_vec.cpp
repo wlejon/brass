@@ -161,8 +161,7 @@ bool symbolically_execute_vec_inst(
             }
             const Value* ptr_val = inst->operand(0);
             BVNodeId raw_base = vals.at(ptr_val);
-            bool is_local = (ctx.nodes()[raw_base].op == BVOp::Const &&
-                             alloca_bases.count(ctx.nodes()[raw_base].imm) > 0);
+            bool is_local = is_alloca_address(ctx, raw_base, alloca_bases);
             for (uint32_t i = 0; i < lanes; ++i) {
                 BVNodeId la = (i == 0) ? base
                     : ctx.make_binary(BVOp::Add, base, ctx.make_const(static_cast<uint64_t>(i) * eb, 64), 64);

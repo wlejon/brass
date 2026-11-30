@@ -19,6 +19,33 @@ struct SymStore {
     bool is_local_alloca = false;
 };
 
+// The symbolic executor places a frame's allocas one after another from here,
+// in a 4 GiB region no other address of the model reaches.
+constexpr uint64_t kSymAllocaRegionBase = 0x7FFF000000000000ULL;
+constexpr uint64_t kSymAllocaRegionBytes = 1ULL << 32;
+
+// Whether a store's base address is an alloca of this frame: the alloca's own
+// address, or one reached from it by pointer arithmetic (`add.ptr %slot, %off`
+// executes as Add(base, off), and the context folds a constant offset into
+// the address, so a constant inside the alloca region counts too). Such a
+// store is frame-private and never observable past the return; counting it
+// would report a pass that only reorders stores into a local array (loop
+// fusion) as a miscompile.
+inline bool is_alloca_address(const BVContext& ctx, BVNodeId n,
+                              const std::unordered_set<uint64_t>& alloca_bases, int depth = 8) {
+    const BVNode& node = ctx.nodes()[n];
+    if (node.op == BVOp::Const)
+        return !alloca_bases.empty() && node.imm - kSymAllocaRegionBase < kSymAllocaRegionBytes;
+    if (depth == 0) return false;
+    // Or: the context writes an Add whose operands share no set bit (an
+    // aligned slot plus a small shifted index) as an Or.
+    if (node.op == BVOp::Add || node.op == BVOp::Or)
+        return is_alloca_address(ctx, node.a, alloca_bases, depth - 1) ||
+               is_alloca_address(ctx, node.b, alloca_bases, depth - 1);
+    if (node.op == BVOp::Sub) return is_alloca_address(ctx, node.a, alloca_bases, depth - 1);
+    return false;
+}
+
 struct SymGuardExit {
     BVNodeId fail_cond = 0;
     uint32_t resume_id = 0;

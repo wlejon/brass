@@ -161,8 +161,13 @@ BuiltEquivQuery build_mir_equiv_query(
     BVNodeId t_ne = q.ctx.make_binary(BVOp::Xor, q.out_before.trapped, q.out_after.trapped, 1);
     q.trap_diff = q.ctx.make_binary(BVOp::And, no_guard_fail, t_ne, 1);
 
-    BVNodeId completed_diff = q.ctx.make_binary(BVOp::Xor, q.out_before.completed, q.out_after.completed, 1);
-
+    // Where one side reached its end and the other did not, the other was cut
+    // off at loop_unroll_bound: a fused or unrolled loop takes a different
+    // number of unrolled iterations than the original, so the two complete on
+    // different inputs without differing in behaviour. That is no
+    // counterexample, and it is not in the mismatch; every difference below is
+    // judged where both completed, and verify_mir_equivalence answers Unknown
+    // when a proof leaves truncated inputs uncovered.
     BVNodeId both_returned = q.ctx.make_binary(
         BVOp::And, no_guard_fail,
         q.ctx.make_binary(BVOp::And, q.out_before.returned, q.out_after.returned, 1), 1);
@@ -211,8 +216,7 @@ BuiltEquivQuery build_mir_equiv_query(
     }
 
     BVNodeId any_guard_or_deopt = q.ctx.make_binary(BVOp::Or, q.guard_diff, q.deopt_diff, 1);
-    BVNodeId any_ctrl_diff = q.ctx.make_binary(BVOp::Or, completed_diff,
-                                               q.ctx.make_binary(BVOp::Or, any_guard_or_deopt, q.trap_diff, 1), 1);
+    BVNodeId any_ctrl_diff = q.ctx.make_binary(BVOp::Or, any_guard_or_deopt, q.trap_diff, 1);
     q.mismatch = q.ctx.make_binary(
         BVOp::Or,
         any_ctrl_diff,

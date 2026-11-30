@@ -361,7 +361,7 @@ SymExecOutput symbolically_execute_mir_region(
         incoming[sit->second].push_back(std::move(seed));
     }
 
-    uint64_t next_alloca_addr = 0x7FFF000000000000ULL;
+    uint64_t next_alloca_addr = kSymAllocaRegionBase;
     std::unordered_set<uint64_t> alloca_bases;
     BVNodeId tls_reg_val = ctx.make_const(0x7FFE000000000000ULL, 64);
     BVNodeId sp_reg_val = ctx.make_const(0x7FFD000000000000ULL, 64);
@@ -864,8 +864,7 @@ SymExecOutput symbolically_execute_mir_region(
                             out.error_msg = "Unsupported store width";
                             return out;
                         }
-                        bool is_local = (ctx.nodes()[base].op == BVOp::Const &&
-                                         alloca_bases.count(ctx.nodes()[base].imm) > 0);
+                        bool is_local = is_alloca_address(ctx, base, alloca_bases);
                         out.stores.push_back({cur_cond, addr, num_bytes, coerce_width(ctx, val, num_bytes * 8, false), is_local});
                         break;
                     }
