@@ -88,6 +88,10 @@ struct HeapConfig {
     // until the next full collection. So this is sized for the young data a
     // program keeps live across one collection, not for the average.
     size_t survivor_bytes = size_t{8} << 20;
+    // Adaptive-eden tuning: the copying work a minor collection bounds itself
+    // to when shrinking eden, and the least eden size the adaptive limit leaves.
+    size_t minor_copy_budget_bytes = size_t{1} << 20;
+    size_t min_eden_limit_bytes = size_t{1} << 20;
     // Minor collections an object survives in a survivor space before it is
     // promoted (1: promoted by its first minor collection; at most 7, since
     // an object's age saturates there).

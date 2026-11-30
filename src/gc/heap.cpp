@@ -429,10 +429,12 @@ void HeapState::adapt_eden_limit(const MinorSample& m) noexcept {
             survival_estimate = std::max(seen, survival_estimate * kSurvivalDecay);
         }
     }
-    const size_t floor = std::min(kMinEdenLimitBytes, eden);
+    const size_t min_limit = config.min_eden_limit_bytes > 0 ? config.min_eden_limit_bytes : kMinEdenLimitBytes;
+    const size_t copy_budget = config.minor_copy_budget_bytes > 0 ? config.minor_copy_budget_bytes : kMinorCopyBudgetBytes;
+    const size_t floor = std::min(min_limit, eden);
     double want = static_cast<double>(eden);
     if (survival_estimate > 0.0) {
-        want = std::min(want, static_cast<double>(kMinorCopyBudgetBytes) / survival_estimate);
+        want = std::min(want, static_cast<double>(copy_budget) / survival_estimate);
     }
     // Whole pages, so the limit does not wander by a few bytes per collection.
     const size_t bytes = std::clamp(static_cast<size_t>(want) / kPageBytes * kPageBytes, floor, eden);
