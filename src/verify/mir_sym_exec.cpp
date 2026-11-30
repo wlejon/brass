@@ -398,6 +398,7 @@ SymExecOutput symbolically_execute_mir_region(
                 auto set_res = [&](BVNodeId id) {
                     if (inst->result()) vals[inst->result()] = id;
                 };
+                const BVNodeId inst_cond = cur_cond;
 
                 switch (op) {
                     case Opcode::iconst_i32:
@@ -790,6 +791,18 @@ SymExecOutput symbolically_execute_mir_region(
                         std::string_view sym = inst->symbol();
                         std::vector<BVNodeId> call_args;
                         for (size_t i = 0; i < inst->operand_count(); ++i) call_args.push_back(get_op(i));
+                        if (region_cfg.model_call) {
+                            BVNodeId scalar = UINT32_MAX;
+                            std::vector<BVNodeId> lanes;
+                            if (region_cfg.model_call(inst, call_args, cur_cond, scalar, lanes)) {
+                                if (inst->result() && inst->type().is_vector()) {
+                                    vec_vals[inst->result()] = std::move(lanes);
+                                } else if (inst->result() && scalar != UINT32_MAX) {
+                                    set_res(scalar);
+                                }
+                                break;
+                            }
+                        }
                         BVNodeId gpu_v = try_eval_gpu_call_bv(ctx, sym, call_args);
                         const bool is_ro_coord =
                             (sym == "ptx_tid_x" || sym == "ptx_tid_y" || sym == "ptx_tid_z" ||
@@ -933,6 +946,10 @@ SymExecOutput symbolically_execute_mir_region(
                         out.error_msg = "Unsupported opcode in MIR equivalence checker: " +
                                         std::string(opcode_name(op));
                         return out;
+                }
+                if (region_cfg.on_instruction) {
+                    SymInstEvent ev{inst, inst_cond, &vals, &vec_vals};
+                    region_cfg.on_instruction(ev);
                 }
             }
         }

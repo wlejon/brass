@@ -6,8 +6,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <queue>
+#include <unordered_map>
 #include <vector>
 
 namespace brass::verify {
@@ -86,6 +88,17 @@ FInterval iv_join(const FInterval& a, const FInterval& b) noexcept {
     return {std::min(a.lo, b.lo), std::max(a.hi, b.hi), a.may_be_nan || b.may_be_nan};
 }
 
+// An f32 sum or product of f32 values is exact in double: when the double is
+// also an f32, the f32 operation returns it unrounded.
+double round_down_exact(double x, uint32_t w) noexcept {
+    if (w == 32 && std::isfinite(x) && static_cast<double>(static_cast<float>(x)) == x) return x;
+    return round_down(x, w);
+}
+double round_up_exact(double x, uint32_t w) noexcept {
+    if (w == 32 && std::isfinite(x) && static_cast<double>(static_cast<float>(x)) == x) return x;
+    return round_up(x, w);
+}
+
 FInterval iv_add(const FInterval& a, const FInterval& b, uint32_t w) noexcept {
     if (a.empty() || b.empty()) return iv_empty();
     bool nan = a.may_be_nan || b.may_be_nan;
@@ -93,8 +106,8 @@ FInterval iv_add(const FInterval& a, const FInterval& b, uint32_t w) noexcept {
     if ((a.lo == -INFINITY && b.hi == +INFINITY) || (a.hi == +INFINITY && b.lo == -INFINITY)) {
         return iv_all();
     }
-    double lo = (a.lo == -INFINITY || b.lo == -INFINITY) ? -INFINITY : round_down(a.lo + b.lo, w);
-    double hi = (a.hi == +INFINITY || b.hi == +INFINITY) ? +INFINITY : round_up(a.hi + b.hi, w);
+    double lo = (a.lo == -INFINITY || b.lo == -INFINITY) ? -INFINITY : round_down_exact(a.lo + b.lo, w);
+    double hi = (a.hi == +INFINITY || b.hi == +INFINITY) ? +INFINITY : round_up_exact(a.hi + b.hi, w);
     if (std::isnan(lo) || std::isnan(hi)) return iv_all();
     return {lo, hi, nan};
 }
@@ -116,7 +129,17 @@ FInterval iv_mul(const FInterval& a, const FInterval& b, uint32_t w) noexcept {
     }
     double mn = std::min({p[0], p[1], p[2], p[3]});
     double mx = std::max({p[0], p[1], p[2], p[3]});
-    return {round_down(mn, w), round_up(mx, w), nan};
+    return {round_down_exact(mn, w), round_up_exact(mx, w), nan};
+}
+
+// x * x: never negative.
+FInterval iv_square(const FInterval& a, uint32_t w) noexcept {
+    if (a.empty()) return iv_empty();
+    if (a.real_empty()) return {1.0, -1.0, a.may_be_nan};
+    const double lo2 = a.lo * a.lo, hi2 = a.hi * a.hi;
+    const double mx = std::max(lo2, hi2);
+    const double mn = (a.lo <= 0.0 && a.hi >= 0.0) ? 0.0 : std::min(lo2, hi2);
+    return {mn == 0.0 ? 0.0 : round_down_exact(mn, w), round_up_exact(mx, w), a.may_be_nan};
 }
 
 FInterval iv_div(const FInterval& a, const FInterval& b, uint32_t w) noexcept {
@@ -155,10 +178,212 @@ FInterval iv_abs(const FInterval& a) noexcept {
     return {0.0, std::max(-a.lo, a.hi), a.may_be_nan};
 }
 
+// A signed range of an integer node, in its own width.
+struct IRange {
+    int64_t lo = INT64_MIN;
+    int64_t hi = INT64_MAX;
+};
+
+int64_t smin_of(uint32_t w) noexcept { return w >= 64 ? INT64_MIN : -(int64_t{1} << (w - 1)); }
+int64_t smax_of(uint32_t w) noexcept { return w >= 64 ? INT64_MAX : (int64_t{1} << (w - 1)) - 1; }
+
+bool is_float_op(BVOp op) noexcept {
+    switch (op) {
+        case BVOp::FAdd: case BVOp::FSub: case BVOp::FMul: case BVOp::FDiv: case BVOp::FSqrt:
+        case BVOp::FAbs: case BVOp::FNeg: case BVOp::FFloor: case BVOp::FCeil: case BVOp::FRound:
+        case BVOp::FMin: case BVOp::FMax: case BVOp::SiToFp: case BVOp::FpExt: case BVOp::FpTrunc:
+        case BVOp::FFma: case BVOp::FTrunc: case BVOp::FNearbyInt:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// What the integer nodes of a cone are known to be, for every box.
+struct IntFacts {
+    // Signed ranges: the bounds given for integer variables, carried through
+    // the arithmetic whose result fits the width, and the context's own
+    // interval for everything else. Integer variables are never split by the
+    // branch-and-bound, so these hold for every box.
+    std::vector<IRange> ranges;
+    // Integers that are 0 or 1 by construction: a zero-extended comparison
+    // (how MIR spells a bool), and / or / xor / ite of those, 0 and 1. Their
+    // BoolDom says which they can be, so a branch on `zext(x < y) != 0`
+    // constrains x and y.
+    std::vector<uint8_t> boolish;
+};
+
+IntFacts integer_ranges(
+    const BVContext& ctx,
+    const std::vector<BVNodeId>& order,
+    const std::unordered_map<uint32_t, std::pair<int64_t, int64_t>>& var_bounds
+) {
+    const auto& nodes = ctx.nodes();
+    IntFacts facts;
+    facts.boolish.assign(nodes.size(), 0);
+    for (BVNodeId id : order) {
+        const BVNode& n = nodes[id];
+        if (n.width < 2 || n.width > 64) continue;
+        switch (n.op) {
+            case BVOp::Const: facts.boolish[id] = n.imm <= 1; break;
+            case BVOp::ZExt: facts.boolish[id] = nodes[n.a].width == 1; break;
+            case BVOp::And: case BVOp::Or: case BVOp::Xor:
+                facts.boolish[id] = facts.boolish[n.a] && facts.boolish[n.b];
+                break;
+            case BVOp::Ite: facts.boolish[id] = facts.boolish[n.b] && facts.boolish[n.c]; break;
+            default: break;
+        }
+    }
+    std::vector<IRange>& r = facts.ranges;
+    r.resize(nodes.size());
+    for (BVNodeId id : order) {
+        const BVNode& n = nodes[id];
+        const uint32_t w = n.width;
+        if (w < 2 || w > 64) continue;
+        const BVInterval& civ = ctx.interval(id);
+        const int64_t wmin = smin_of(w), wmax = smax_of(w);
+        IRange out{std::max(wmin, civ.smin), std::min(wmax, civ.smax)};
+        if (out.lo > out.hi) out = {wmin, wmax};
+        auto fits = [&](int64_t lo, int64_t hi) { return lo >= wmin && hi <= wmax; };
+        auto set = [&](int64_t lo, int64_t hi) {
+            if (lo <= hi && fits(lo, hi)) {
+                out.lo = std::max(out.lo, lo);
+                out.hi = std::min(out.hi, hi);
+            }
+        };
+        // Exact int64 arithmetic, false on overflow.
+        auto add = [](int64_t x, int64_t y, int64_t& z) {
+            if ((y > 0 && x > INT64_MAX - y) || (y < 0 && x < INT64_MIN - y)) return false;
+            z = x + y;
+            return true;
+        };
+        auto mul = [](int64_t x, int64_t y, int64_t& z) {
+            if (x == 0 || y == 0) { z = 0; return true; }
+            if (std::fabs(static_cast<double>(x)) * std::fabs(static_cast<double>(y)) >= 9.0e18) return false;
+            z = x * y;
+            return true;
+        };
+        const IRange a = n.a < nodes.size() ? r[n.a] : IRange{};
+        const IRange b = n.b < nodes.size() ? r[n.b] : IRange{};
+        switch (n.op) {
+            case BVOp::Const: {
+                int64_t v = sign_extend_bits(n.imm, w);
+                out = {v, v};
+                break;
+            }
+            case BVOp::Var: {
+                if (!ctx.vars()[n.imm].is_float) {
+                    auto it = var_bounds.find(static_cast<uint32_t>(n.imm));
+                    if (it != var_bounds.end()) set(it->second.first, it->second.second);
+                }
+                break;
+            }
+            case BVOp::SExt:
+                set(a.lo, a.hi);
+                break;
+            case BVOp::ZExt:
+                if (a.lo >= 0) set(a.lo, a.hi);
+                break;
+            case BVOp::Extract:
+                if (n.extra == 0 && fits(a.lo, a.hi)) set(a.lo, a.hi);
+                break;
+            case BVOp::Add: {
+                int64_t lo = 0, hi = 0;
+                if (add(a.lo, b.lo, lo) && add(a.hi, b.hi, hi)) set(lo, hi);
+                break;
+            }
+            case BVOp::Sub: {
+                int64_t lo = 0, hi = 0;
+                if (b.hi != INT64_MIN && b.lo != INT64_MIN && add(a.lo, -b.hi, lo) && add(a.hi, -b.lo, hi)) set(lo, hi);
+                break;
+            }
+            case BVOp::Mul: {
+                int64_t p[4];
+                if (mul(a.lo, b.lo, p[0]) && mul(a.lo, b.hi, p[1]) && mul(a.hi, b.lo, p[2]) && mul(a.hi, b.hi, p[3])) {
+                    set(std::min({p[0], p[1], p[2], p[3]}), std::max({p[0], p[1], p[2], p[3]}));
+                }
+                break;
+            }
+            case BVOp::And:
+                if (a.lo >= 0 && b.lo >= 0) set(0, std::min(a.hi, b.hi));
+                else if (a.lo >= 0) set(0, a.hi);
+                else if (b.lo >= 0) set(0, b.hi);
+                break;
+            case BVOp::Shl:
+                // A non-negative value shifted by a known span of amounts,
+                // while what it shifts to still fits.
+                if (a.lo >= 0 && b.lo >= 0 && b.hi < static_cast<int64_t>(w) - 1 && b.hi < 62 &&
+                    a.hi <= (smax_of(w) >> b.hi)) {
+                    set(a.lo << b.lo, a.hi << b.hi);
+                }
+                break;
+            case BVOp::LShr:
+                if (nodes[n.b].op == BVOp::Const && nodes[n.b].imm < w && a.lo >= 0) {
+                    set(a.lo >> nodes[n.b].imm, a.hi >> nodes[n.b].imm);
+                }
+                break;
+            case BVOp::AShr:
+                if (nodes[n.b].op == BVOp::Const && nodes[n.b].imm < w) {
+                    set(a.lo >> nodes[n.b].imm, a.hi >> nodes[n.b].imm);
+                }
+                break;
+            case BVOp::SDiv:
+                if (nodes[n.b].op == BVOp::Const) {
+                    int64_t d = sign_extend_bits(nodes[n.b].imm, w);
+                    if (d > 0) set(a.lo / d, a.hi / d);
+                }
+                break;
+            case BVOp::Ite:
+                if (nodes[n.b].width == w && nodes[n.c].width == w) {
+                    set(std::min(b.lo, r[n.c].lo), std::max(b.hi, r[n.c].hi));
+                }
+                break;
+            default:
+                break;
+        }
+        r[id] = out;
+    }
+    return facts;
+}
+
+bool is_const_zero(const BVNode& n) noexcept { return n.op == BVOp::Const && n.imm == 0; }
+
+// A 0/1 integer the comparison `node == 0` / `node != 0` reads, or UINT32_MAX.
+BVNodeId zero_test_operand(const BVContext& ctx, const IntFacts& ints, const BVNode& n) {
+    if (n.op != BVOp::Eq && n.op != BVOp::Ne) return UINT32_MAX;
+    const auto& nodes = ctx.nodes();
+    if (is_const_zero(nodes[n.b]) && ints.boolish[n.a]) return n.a;
+    if (is_const_zero(nodes[n.a]) && ints.boolish[n.b]) return n.b;
+    return UINT32_MAX;
+}
+
+// The floats a node's bits can spell, for a node made by integer operations
+// (a hash's mantissa or'd under an exponent, a bitcast load): its unsigned
+// range, when the sign is known and the range stays below the infinities,
+// read as a float range. Positive floats order like their bits.
+FInterval bit_pattern_interval(const BVContext& ctx, BVNodeId id, const IRange& ir, uint32_t w) {
+    const BVInterval& civ = ctx.interval(id);
+    uint64_t umin = civ.umin | civ.known_ones;
+    uint64_t umax = civ.umax & ~civ.known_zeros & width_mask(w);
+    if (ir.lo >= 0) {
+        umin = std::max<uint64_t>(umin, static_cast<uint64_t>(ir.lo));
+        umax = std::min<uint64_t>(umax, static_cast<uint64_t>(ir.hi));
+    }
+    const uint64_t sign = w == 32 ? 0x80000000ULL : 0x8000000000000000ULL;
+    const uint64_t inf = w == 32 ? 0x7F800000ULL : 0x7FF0000000000000ULL;
+    if (umin > umax) return iv_all();
+    if (umax < inf) return {bits_to_double(umin, w), bits_to_double(umax, w), false};
+    if (umin >= sign && (umax & ~sign) < inf && (umin & ~sign) <= (umax & ~sign)) {
+        return {-bits_to_double(umax & ~sign, w), -bits_to_double(umin & ~sign, w), false};
+    }
+    return iv_all();
+}
+
 // Forward-evaluate the cone into `fiv` and `bdom`.
 void forward_eval(
     const BVContext& ctx,
     const std::vector<BVNodeId>& order,
+    const IntFacts& ints,
     std::vector<FInterval>& fiv,
     std::vector<BoolDom>& bdom
 ) {
@@ -166,6 +391,43 @@ void forward_eval(
     for (BVNodeId id : order) {
         const BVNode& n = nodes[id];
         const uint32_t w = n.width;
+        const FInterval prev = fiv[id];
+        const BoolDom prevb = bdom[id];
+        // A 0/1 integer: which it can be, from what it is made of.
+        if (w > 1 && ints.boolish[id]) {
+            BoolDom d = bdom[id];
+            switch (n.op) {
+                case BVOp::Const: d = {n.imm == 1, n.imm == 0}; break;
+                case BVOp::ZExt: d = bdom[n.a]; break;
+                case BVOp::And:
+                    d = {bdom[n.a].can_true && bdom[n.b].can_true, bdom[n.a].can_false || bdom[n.b].can_false};
+                    break;
+                case BVOp::Or:
+                    d = {bdom[n.a].can_true || bdom[n.b].can_true, bdom[n.a].can_false && bdom[n.b].can_false};
+                    break;
+                case BVOp::Xor:
+                    d = {(bdom[n.a].can_true && bdom[n.b].can_false) || (bdom[n.a].can_false && bdom[n.b].can_true),
+                         (bdom[n.a].can_true && bdom[n.b].can_true) || (bdom[n.a].can_false && bdom[n.b].can_false)};
+                    break;
+                case BVOp::Ite: {
+                    const BoolDom& c = bdom[n.a];
+                    d = {(c.can_true && bdom[n.b].can_true) || (c.can_false && bdom[n.c].can_true),
+                         (c.can_true && bdom[n.b].can_false) || (c.can_false && bdom[n.c].can_false)};
+                    break;
+                }
+                default: break;
+            }
+            bdom[id] = {bdom[id].can_true && d.can_true, bdom[id].can_false && d.can_false};
+        }
+        if (w == 1) {
+            const BVNodeId x = zero_test_operand(ctx, ints, n);
+            if (x != UINT32_MAX) {
+                const BoolDom& d = bdom[x];
+                BoolDom t = n.op == BVOp::Ne ? d : BoolDom{d.can_false, d.can_true};
+                bdom[id] = {bdom[id].can_true && t.can_true, bdom[id].can_false && t.can_false};
+                continue;
+            }
+        }
         switch (n.op) {
             case BVOp::Const: {
                 if (w == 1) {
@@ -189,7 +451,9 @@ void forward_eval(
                 fiv[id] = eval_fp_uf_interval(ctx, id, fiv);
                 break;
             case BVOp::FSub: fiv[id] = iv_sub(fiv[n.a], fiv[n.b], w); break;
-            case BVOp::FMul: fiv[id] = iv_mul(fiv[n.a], fiv[n.b], w); break;
+            case BVOp::FMul:
+                fiv[id] = n.a == n.b ? iv_square(fiv[n.a], w) : iv_mul(fiv[n.a], fiv[n.b], w);
+                break;
             case BVOp::FDiv: fiv[id] = iv_div(fiv[n.a], fiv[n.b], w); break;
             case BVOp::FSqrt: fiv[id] = iv_sqrt(fiv[n.a], w); break;
             case BVOp::FAbs: fiv[id] = iv_abs(fiv[n.a]); break;
@@ -242,9 +506,9 @@ void forward_eval(
                 }
                 break;
             case BVOp::SiToFp: {
-                const auto& iv = ctx.interval(n.a);
-                fiv[id] = {round_down(static_cast<double>(iv.smin), w),
-                           round_up(static_cast<double>(iv.smax), w), false};
+                const IRange& ir = ints.ranges[n.a];
+                fiv[id] = {round_down(static_cast<double>(ir.lo), w),
+                           round_up(static_cast<double>(ir.hi), w), false};
                 break;
             }
             case BVOp::FLt: {
@@ -320,8 +584,20 @@ void forward_eval(
                 break;
             }
             default:
+                if ((w == 32 || w == 64) && !is_float_op(n.op)) {
+                    fiv[id] = iv_intersect(fiv[id], bit_pattern_interval(ctx, id, ints.ranges[id], w));
+                }
                 break;
         }
+        // What a backward pass has already narrowed the value to still holds:
+        // a guard `l > 0.001` keeps the divisor `l` away from zero even though
+        // `sqrt(x*x + y*y)` alone reaches it.
+        if ((w == 32 || w == 64) && (is_float_op(n.op) || n.op == BVOp::Ite)) {
+            fiv[id] = iv_intersect(fiv[id], prev);
+        }
+        // Likewise a condition decided by contraction or assumed by a case
+        // split stays decided.
+        if (w == 1) bdom[id] = {bdom[id].can_true && prevb.can_true, bdom[id].can_false && prevb.can_false};
     }
 }
 
@@ -329,6 +605,7 @@ void forward_eval(
 bool backward_contract(
     const BVContext& ctx,
     const std::vector<BVNodeId>& order,
+    const IntFacts& ints,
     BVNodeId root,
     std::vector<FInterval>& fiv,
     std::vector<BoolDom>& bdom
@@ -338,14 +615,79 @@ bool backward_contract(
         bdom[root].can_false = false;
         if (bdom[root].empty()) return false;
     }
+    auto restrict = [&](BVNodeId x, bool can_true, bool can_false) {
+        bdom[x].can_true = bdom[x].can_true && can_true;
+        bdom[x].can_false = bdom[x].can_false && can_false;
+        return !bdom[x].empty();
+    };
 
     for (size_t ri = order.size(); ri > 0; --ri) {
         BVNodeId id = order[ri - 1];
         const BVNode& n = nodes[id];
         const uint32_t w = n.width;
         if (w == 1 && bdom[id].empty()) return false;
-        if ((w == 32 || w == 64) && n.op != BVOp::Eq && n.op != BVOp::Ne && fiv[id].empty()) {
-            // Note: integer nodes may have empty fiv if not float, skip those unless float op.
+        // A float value that can be nothing (no real, not NaN): the
+        // constraints above it contradict each other.
+        if (is_float_op(n.op) && fiv[id].empty()) return false;
+        if (w == 1) {
+            switch (n.op) {
+                case BVOp::FEq: case BVOp::FNe: case BVOp::FLt:
+                case BVOp::FLe: case BVOp::FGt: case BVOp::FGe:
+                    if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
+                    break;
+                default: break;
+            }
+        }
+
+        // A decided zero test or 0/1 integer passes its value to its parts.
+        const BoolDom bd0 = bdom[id];
+        const bool forced = bd0.can_true != bd0.can_false;
+        if (forced && w == 1) {
+            const BVNodeId x = zero_test_operand(ctx, ints, n);
+            if (x != UINT32_MAX) {
+                const bool nonzero = (n.op == BVOp::Ne) == bd0.can_true;
+                if (!restrict(x, nonzero, !nonzero)) return false;
+                continue;
+            }
+        }
+        if (forced && w > 1 && ints.boolish[id]) {
+            const bool v = bd0.can_true;
+            switch (n.op) {
+                case BVOp::ZExt:
+                    if (!restrict(n.a, v, !v)) return false;
+                    break;
+                case BVOp::And:
+                    if (v) {
+                        if (!restrict(n.a, true, false) || !restrict(n.b, true, false)) return false;
+                    } else if (!bdom[n.a].can_false && !restrict(n.b, false, true)) {
+                        return false;
+                    } else if (!bdom[n.b].can_false && !restrict(n.a, false, true)) {
+                        return false;
+                    }
+                    break;
+                case BVOp::Or:
+                    if (!v) {
+                        if (!restrict(n.a, false, true) || !restrict(n.b, false, true)) return false;
+                    } else if (!bdom[n.a].can_true && !restrict(n.b, true, false)) {
+                        return false;
+                    } else if (!bdom[n.b].can_true && !restrict(n.a, true, false)) {
+                        return false;
+                    }
+                    break;
+                case BVOp::Ite: {
+                    // The arm that cannot be v is not taken.
+                    const bool then_can = v ? bdom[n.b].can_true : bdom[n.b].can_false;
+                    const bool else_can = v ? bdom[n.c].can_true : bdom[n.c].can_false;
+                    if (!then_can && !restrict(n.a, false, true)) return false;
+                    if (!else_can && !restrict(n.a, true, false)) return false;
+                    if (then_can && !else_can && !restrict(n.b, v, !v)) return false;
+                    if (else_can && !then_can && !restrict(n.c, v, !v)) return false;
+                    break;
+                }
+                default:
+                    break;
+            }
+            continue;
         }
 
         if (w == 1) {
@@ -602,17 +944,18 @@ bool contract_box(
     const BVContext& ctx,
     const std::vector<BVNodeId>& order,
     const std::vector<uint32_t>& float_vars,
+    const IntFacts& ints,
     BVNodeId root,
     std::vector<FInterval>& fiv,
     std::vector<BoolDom>& bdom
 ) {
     for (int sweep = 0; sweep < 4; ++sweep) {
-        forward_eval(ctx, order, fiv, bdom);
+        forward_eval(ctx, order, ints, fiv, bdom);
         if (!apply_mvf_refinement(ctx, order, float_vars, fiv, bdom)) return false;
         if (ctx.nodes()[root].width == 1 && !bdom[root].can_true) return false;
-        if (!backward_contract(ctx, order, root, fiv, bdom)) return false;
+        if (!backward_contract(ctx, order, ints, root, fiv, bdom)) return false;
     }
-    forward_eval(ctx, order, fiv, bdom);
+    forward_eval(ctx, order, ints, fiv, bdom);
     if (!apply_mvf_refinement(ctx, order, float_vars, fiv, bdom)) return false;
     if (ctx.nodes()[root].width == 1 && !bdom[root].can_true) return false;
     for (const auto& v : ctx.vars()) {
@@ -621,23 +964,15 @@ bool contract_box(
     return true;
 }
 
-} // namespace
-
-SolveOutcome solve_fp_icp(
-    const BVContext& ctx,
-    BVNodeId bad_cond,
-    const FloatIcpOptions& opts
-) {
-    SolveOutcome out;
+// The cone of `roots`, children first, and the float variables in it.
+void cone_of(const BVContext& ctx, const std::vector<BVNodeId>& roots,
+             std::vector<BVNodeId>& order, std::vector<uint32_t>& float_vars) {
     const auto& nodes = ctx.nodes();
-    if (bad_cond >= nodes.size()) return out;
-
-    // Collect topological order for cone of `bad_cond`
-    std::vector<BVNodeId> order;
     std::vector<uint8_t> vis(nodes.size(), 0);
-    std::vector<BVNodeId> stack = {bad_cond};
+    std::vector<BVNodeId> stack(roots.begin(), roots.end());
     while (!stack.empty()) {
         BVNodeId u = stack.back();
+        if (u >= nodes.size()) { stack.pop_back(); continue; }
         if (vis[u]) {
             stack.pop_back();
             if (vis[u] == 1) {
@@ -658,21 +993,211 @@ SolveOutcome solve_fp_icp(
             }
         }
     }
-
-    std::vector<uint32_t> float_vars;
     for (uint32_t vi = 0; vi < ctx.vars().size(); ++vi) {
-        if (ctx.vars()[vi].is_float) float_vars.push_back(vi);
+        if (ctx.vars()[vi].is_float && vis[ctx.vars()[vi].node_id] == 2) float_vars.push_back(vi);
     }
+}
+
+} // namespace
+
+FpRange enclose_fp(
+    const BVContext& ctx,
+    BVNodeId value,
+    BVNodeId cond,
+    const FloatIcpOptions& opts
+) {
+    return enclose_fp(ctx, std::vector<BVNodeId>{value}, cond, opts)[0];
+}
+
+std::vector<FpRange> enclose_fp(
+    const BVContext& ctx,
+    const std::vector<BVNodeId>& values,
+    BVNodeId cond,
+    const FloatIcpOptions& opts
+) {
+    std::vector<FpRange> outs(values.size());
+    const auto& nodes = ctx.nodes();
+    if (cond >= nodes.size()) return outs;
+    for (BVNodeId v : values) {
+        if (v >= nodes.size()) return outs;
+    }
+    auto set_unreachable = [&]() {
+        for (auto& o : outs) {
+            o.reachable = false;
+            o.lo = o.hi = 0.0;
+            o.may_be_nan = false;
+        }
+        return outs;
+    };
+    // `per_value[i]` is the interval of values[i].
+    auto set_from = [&](const std::vector<FInterval>& per_value) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            const FInterval& v = per_value[i];
+            outs[i].lo = v.real_empty() ? 0.0 : v.lo;
+            outs[i].hi = v.real_empty() ? 0.0 : v.hi;
+            outs[i].may_be_nan = v.may_be_nan;
+        }
+        return outs;
+    };
+
+    std::vector<BVNodeId> roots = values;
+    roots.push_back(cond);
+    std::vector<BVNodeId> order;
+    std::vector<uint32_t> float_vars;
+    cone_of(ctx, roots, order, float_vars);
+    const IntFacts ints = integer_ranges(ctx, order, opts.int_var_bounds);
+
+    std::vector<FInterval> fiv(nodes.size(), iv_all());
+    std::vector<BoolDom> bdom(nodes.size(), BoolDom{true, true});
+    if (!contract_box(ctx, order, float_vars, ints, cond, fiv, bdom)) return set_unreachable();
+
+    // Boxes over the float variables, split widest-first while the budget
+    // lasts; the range is the join of what is left.
+    std::deque<std::vector<FInterval>> boxes;
+    {
+        std::vector<FInterval> root(float_vars.size());
+        bool bounded = true;
+        for (size_t fi = 0; fi < float_vars.size(); ++fi) {
+            root[fi] = fiv[ctx.vars()[float_vars[fi]].node_id];
+            if (root[fi].may_be_nan || !std::isfinite(root[fi].lo) || !std::isfinite(root[fi].hi)) bounded = false;
+        }
+        if (!bounded) {
+            std::vector<FInterval> per_value(values.size());
+            for (size_t i = 0; i < values.size(); ++i) per_value[i] = fiv[values[i]];
+            return set_from(per_value);
+        }
+        boxes.push_back(std::move(root));
+    }
+
+    auto width_of = [](const std::vector<FInterval>& b) {
+        double w = 0.0;
+        for (const auto& iv : b) w = std::max(w, iv.hi - iv.lo);
+        return w;
+    };
+    std::vector<FInterval> joined(values.size(), iv_empty());
+    bool any_leaf = false;
+    uint32_t processed = 0;
+    // Best first: the box whose values are widest is split next, so the
+    // budget goes where the enclosure is loose. A box is split on the
+    // condition of a select its values pass through while one is undecided
+    // (each arm then contracts under its own guard: `l > 0.001 ? x / l : 0`
+    // is bounded only once the arms are apart), else across its widest
+    // variable.
+    struct Leaf {
+        double score = 0.0;
+        std::vector<FInterval> box;
+        std::vector<FInterval> vals;
+        std::vector<std::pair<BVNodeId, bool>> assumed;
+        BVNodeId split_on = UINT32_MAX;
+        bool operator<(const Leaf& o) const noexcept { return score < o.score; }
+    };
+    auto eval = [&](std::vector<FInterval> box, std::vector<std::pair<BVNodeId, bool>> assumed, Leaf& leaf) {
+        std::fill(fiv.begin(), fiv.end(), iv_all());
+        std::fill(bdom.begin(), bdom.end(), BoolDom{true, true});
+        for (size_t fi = 0; fi < float_vars.size(); ++fi) fiv[ctx.vars()[float_vars[fi]].node_id] = box[fi];
+        for (const auto& [c, v] : assumed) bdom[c] = {v, !v};
+        ++processed;
+        if (!contract_box(ctx, order, float_vars, ints, cond, fiv, bdom)) return false;
+        for (size_t fi = 0; fi < float_vars.size(); ++fi) box[fi] = fiv[ctx.vars()[float_vars[fi]].node_id];
+        leaf.box = std::move(box);
+        leaf.assumed = std::move(assumed);
+        leaf.vals.resize(values.size());
+        leaf.score = 0.0;
+        for (size_t i = 0; i < values.size(); ++i) {
+            const FInterval& v = fiv[values[i]];
+            leaf.vals[i] = v;
+            const double wv = v.may_be_nan ? INFINITY : v.real_empty() ? 0.0 : v.hi - v.lo;
+            leaf.score = std::max(leaf.score, std::isnan(wv) ? INFINITY : wv);
+        }
+        // The outermost undecided float select (the cone is children first).
+        leaf.split_on = UINT32_MAX;
+        for (size_t ri = order.size(); ri > 0; --ri) {
+            const BVNode& n = nodes[order[ri - 1]];
+            if (n.op == BVOp::Ite && (n.width == 32 || n.width == 64) && bdom[n.a].can_true && bdom[n.a].can_false) {
+                leaf.split_on = n.a;
+                break;
+            }
+        }
+        return true;
+    };
+    std::priority_queue<Leaf> open;
+    std::vector<Leaf> done;
+    {
+        Leaf root;
+        if (eval(std::move(boxes.front()), {}, root)) open.push(std::move(root));
+        boxes.clear();
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    while (!open.empty()) {
+        const bool timed_out = opts.timeout_ms > 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() >=
+                static_cast<int64_t>(opts.timeout_ms);
+        if (timed_out || processed + 2 > opts.max_boxes) break;
+        Leaf top = open.top();
+        open.pop();
+        if (top.score > 0.0 && top.split_on != UINT32_MAX) {
+            for (const bool v : {true, false}) {
+                auto assumed = top.assumed;
+                assumed.push_back({top.split_on, v});
+                Leaf arm;
+                if (eval(top.box, std::move(assumed), arm)) open.push(std::move(arm));
+            }
+            continue;
+        }
+        if (top.score == 0.0 || float_vars.empty() || width_of(top.box) <= opts.epsilon) {
+            done.push_back(std::move(top));
+            continue;
+        }
+        size_t d = 0;
+        for (size_t fi = 1; fi < top.box.size(); ++fi) {
+            if (top.box[fi].hi - top.box[fi].lo > top.box[d].hi - top.box[d].lo) d = fi;
+        }
+        const double mid = top.box[d].lo + 0.5 * (top.box[d].hi - top.box[d].lo);
+        if (!(mid > top.box[d].lo && mid < top.box[d].hi)) {
+            done.push_back(std::move(top));
+            continue;
+        }
+        std::vector<FInterval> left = top.box, right = top.box;
+        left[d].hi = mid;
+        right[d].lo = mid;
+        Leaf a, b;
+        if (eval(std::move(left), top.assumed, a)) open.push(std::move(a));
+        if (eval(std::move(right), top.assumed, b)) open.push(std::move(b));
+    }
+    while (!open.empty()) {
+        done.push_back(open.top());
+        open.pop();
+    }
+    for (const Leaf& leaf : done) {
+        any_leaf = true;
+        for (size_t i = 0; i < values.size(); ++i) joined[i] = iv_join(joined[i], leaf.vals[i]);
+    }
+
+    if (!any_leaf) return set_unreachable();
+    return set_from(joined);
+}
+
+SolveOutcome solve_fp_icp(
+    const BVContext& ctx,
+    BVNodeId bad_cond,
+    const FloatIcpOptions& opts
+) {
+    SolveOutcome out;
+    const auto& nodes = ctx.nodes();
+    if (bad_cond >= nodes.size()) return out;
+
+    std::vector<BVNodeId> order;
+    std::vector<uint32_t> float_vars;
+    cone_of(ctx, {bad_cond}, order, float_vars);
+    // Integer nodes are over-approximated (their ranges, never split), so an
+    // integer variable in the cone does not stand in the way of a refutation.
+    const IntFacts ints = integer_ranges(ctx, order, opts.int_var_bounds);
 
     // Seed root box from full range and tighten with initial contraction
     std::vector<FInterval> root_fiv(nodes.size(), iv_all());
     std::vector<BoolDom> root_bdom(nodes.size(), BoolDom{true, true});
-    for (uint32_t vi : float_vars) {
-        BVNodeId vid = ctx.vars()[vi].node_id;
-        root_fiv[vid] = iv_all();
-    }
 
-    if (!contract_box(ctx, order, float_vars, bad_cond, root_fiv, root_bdom) ||
+    if (!contract_box(ctx, order, float_vars, ints, bad_cond, root_fiv, root_bdom) ||
         check_float_relational_unsat(ctx, bad_cond, false)) {
         // Soundly refuted over [-inf, +inf] + NaN!
         out.status = SolveOutcome::Unsat;
@@ -684,13 +1209,6 @@ SolveOutcome solve_fp_icp(
         const FInterval& fv = root_fiv[ctx.vars()[vi].node_id];
         if (fv.may_be_nan || !std::isfinite(fv.lo) || !std::isfinite(fv.hi)) {
             all_finitely_bounded = false;
-        }
-    }
-    for (uint32_t vi = 0; vi < ctx.vars().size(); ++vi) {
-        if (!ctx.vars()[vi].is_float) {
-            // Non-constant int variables in cone prevent claiming Unsat in FP ICP
-            all_finitely_bounded = false;
-            break;
         }
     }
 
@@ -750,8 +1268,16 @@ SolveOutcome solve_fp_icp(
         }
     }
 
+    // Integer variables take a value inside their bounds (0 when it is).
+    std::vector<uint64_t> base_model(ctx.vars().size(), 0);
+    for (const auto& [vi, b] : opts.int_var_bounds) {
+        if (vi < base_model.size()) {
+            base_model[vi] = static_cast<uint64_t>(std::clamp<int64_t>(0, b.first, b.second)) &
+                             width_mask(ctx.vars()[vi].width);
+        }
+    }
     auto test_point = [&](const std::vector<double>& pt, std::vector<uint64_t>& model_out) -> bool {
-        model_out.assign(ctx.vars().size(), 0);
+        model_out = base_model;
         for (size_t fi = 0; fi < float_vars.size(); ++fi) {
             uint32_t vi = float_vars[fi];
             model_out[vi] = double_to_bits(pt[fi], ctx.vars()[vi].width);
@@ -812,7 +1338,7 @@ SolveOutcome solve_fp_icp(
         // 4. Residual-guided signed secant + ULP neighborhood search if there are FEq constraints
         if (!eq_pairs.empty() && k > 0) {
             for (size_t i = 0; i < k; ++i) pt[i] = 0.5 * (bx.var_ivs[i].lo + bx.var_ivs[i].hi);
-            std::vector<uint64_t> tmp_model(ctx.vars().size(), 0);
+            std::vector<uint64_t> tmp_model = base_model;
             std::vector<uint64_t> node_vals;
             auto eval_node_vals = [&](const std::vector<double>& p) {
                 for (size_t i = 0; i < k; ++i) {
@@ -931,7 +1457,7 @@ SolveOutcome solve_fp_icp(
             fiv[ctx.vars()[float_vars[fi]].node_id] = cur.var_ivs[fi];
         }
 
-        if (!contract_box(ctx, order, float_vars, bad_cond, fiv, bdom)) {
+        if (!contract_box(ctx, order, float_vars, ints, bad_cond, fiv, bdom)) {
             continue;
         }
 

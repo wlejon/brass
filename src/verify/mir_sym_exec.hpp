@@ -1,6 +1,7 @@
 #pragma once
 #include <brass/verify/smt_equiv.hpp>
 #include "bv_solver.hpp"
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -50,6 +51,16 @@ struct SymCapturedEdge {
     SymVecMap vec_vals;
 };
 
+// One executed instruction, as SymExecRegionConfig::on_instruction sees it:
+// `cond` is the path condition it ran under, `vals` / `vec_vals` the values
+// so far, its own result included (which the observer may replace).
+struct SymInstEvent {
+    const Instruction* inst = nullptr;
+    BVNodeId cond = 0;
+    std::unordered_map<const Value*, BVNodeId>* vals = nullptr;
+    SymVecMap* vec_vals = nullptr;
+};
+
 struct SymExecRegionConfig {
     const BasicBlock* start_block = nullptr;
     const BasicBlock* capture_block = nullptr;
@@ -58,6 +69,15 @@ struct SymExecRegionConfig {
     std::unordered_map<const Value*, BVNodeId> initial_vals;
     SymVecMap initial_vec_vals;
     std::vector<std::vector<BVNodeId>> param_vec_vars;
+    // Called after every instruction runs (an instruction in an unrolled loop
+    // once per unrolled visit); it may replace the instruction's result.
+    std::function<void(SymInstEvent&)> on_instruction;
+    // Gives the value of a call before the executor's own handling: true when
+    // it modelled the call, with the result in `scalar` (a scalar result) or
+    // `lanes` (a vector result). Calls it declines go to the executor, which
+    // refuses calls it cannot show are pure.
+    std::function<bool(const Instruction* call, const std::vector<BVNodeId>& args, BVNodeId cond,
+                       BVNodeId& scalar, std::vector<BVNodeId>& lanes)> model_call;
 };
 
 struct SymExecOutput {
