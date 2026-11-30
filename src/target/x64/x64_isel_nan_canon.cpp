@@ -35,12 +35,21 @@ constexpr int kUnordQ = 3;  // vcmppd predicate UNORD_Q
 void X64ISel::find_nan_canon_stores(const Function& mir_fn, std::unordered_map<const Value*, uint32_t>& folded_uses) {
     nan_canon_stores_.clear();
     xmm_constants_.clear();
-    if (!avx_) return;
     for (const auto* bb : mir_fn.blocks()) {
         for (const auto* inst : *bb) {
             const Opcode op = inst->opcode();
             if ((op != Opcode::store && op != Opcode::store_indexed) || skipped_insts_.count(inst)) continue;
             const Value* src = inst->operand(op == Opcode::store ? 1 : 2);
+            if (const Instruction* bc = def_of(src);
+                bc && bc->opcode() == Opcode::bitcast_i64_f64 && bc->operand_count() == 1 &&
+                bc->operand(0)->type() == Type::f64() && !skipped_insts_.count(bc)) {
+                nan_canon_stores_[inst] = NanCanonStore{bc->operand(0), 0, /*raw=*/true};
+                if (bc->parent() == bb && use_count_[src] == 1) {
+                    skipped_insts_.insert(bc);
+                }
+                continue;
+            }
+            if (!avx_) continue;
             const Instruction* sel = def_of(src);
             if (!sel || sel->opcode() != Opcode::select || sel->parent() != bb || use_count_[src] != 1) continue;
             if (src->type().is_float() || src->type().size_in_bytes() != 8) continue;
@@ -56,7 +65,7 @@ void X64ISel::find_nan_canon_stores(const Function& mir_fn, std::unordered_map<c
             if (!ki.is_imm) continue;
             const Instruction* bc = def_of(bits);
             if (!bc || bc->opcode() != Opcode::bitcast_i64_f64 || bc->operand(0) != f) continue;
-            nan_canon_stores_[inst] = NanCanonStore{f, ki.val};
+            nan_canon_stores_[inst] = NanCanonStore{f, ki.val, /*raw=*/false};
             skipped_insts_.insert(sel);
             if (use_count_[bits] == 1) skipped_insts_.insert(bc);
             folded_uses[k]++;
@@ -98,6 +107,14 @@ bool X64ISel::lower_nan_canon_store(const Instruction& inst, const LirOperand& m
     if (it == nan_canon_stores_.end()) return false;
     const NanCanonStore& c = it->second;
     const VReg f = get_vreg(c.f);
+    if (c.raw) {
+        auto st = std::make_unique<LirInst>(LirOpcode::Movsd);
+        st->add_def(mem_op);
+        st->add_use(LirOperand::vreg(f, 8));
+        st->mir_origin = &inst;
+        lir_bb.append_inst(std::move(st));
+        return true;
+    }
 
     const VReg nan_mask = lir_fn_->allocate_vreg(RegClass::XMM, 8);
     auto cmp = std::make_unique<LirInst>(LirOpcode::Vcmppd);

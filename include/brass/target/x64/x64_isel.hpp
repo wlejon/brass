@@ -286,6 +286,7 @@ private:
     struct NanCanonStore {
         const Value* f = nullptr;
         int64_t canon = 0;
+        bool raw = false;
     };
     std::unordered_map<const Instruction*, NanCanonStore> nan_canon_stores_;
     // EXIT-ONLY STATE (x64_isel_guard_state.cpp): a guard state value read
