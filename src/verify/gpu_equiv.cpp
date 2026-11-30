@@ -133,7 +133,7 @@ BVNodeId GpuSymEnv::eval_uf(
     }
     std::string vname = "uf_" + std::string(sym) + "_" + std::to_string(uf_calls.size());
     BVNodeId res = ctx.make_var(vname, ret_width);
-    if (!abstract_uf) {
+    if (!abstract_uf || sym == "gpu_warp_bfly_reduce") {
         for (const auto& entry : uf_calls) {
             if (entry.sym != sym || entry.args.size() != args.size() || ctx.width(entry.ret_val) != ret_width) {
                 continue;
@@ -234,6 +234,8 @@ void init_gpu_sym_env(
     env.raw_subgroup_lane = ctx.make_var("gpu_raw_lane" + suf, 32);
     env.laneid = bv_bin(ctx, BVOp::And, 32, env.raw_subgroup_lane, bv_const(ctx, 32, 31));
     env.lanebase = bv_bin(ctx, BVOp::And, 32, env.raw_subgroup_lane, bv_const(ctx, 32, ~31u));
+    env.subgroup_id = env.lanebase;
+    env.subgroup_size = 32;
     bounds = bv_bin(ctx, BVOp::And, 1, bounds,
         bv_bin(ctx, BVOp::Ult, 1, env.raw_subgroup_lane, bv_const(ctx, 32, 64)));
     env.coord_bounds = bounds;

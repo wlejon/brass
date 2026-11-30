@@ -92,6 +92,8 @@ struct GpuSymEnv {
     bool abstract_uf = false;
     bool reset_shared_at_barrier = false;
     uint32_t shared_bar_epoch = 0;
+    BVNodeId subgroup_id = 0;
+    uint32_t subgroup_size = 32;
 
     BVNodeId read_init_byte(BVContext& ctx, std::vector<ByteEntry>& table, std::string_view prefix, BVNodeId byte_addr);
     BVNodeId read_mem(BVContext& ctx, bool is_shared, const std::vector<GpuSymStore>& stores, BVNodeId addr, uint32_t num_bytes);

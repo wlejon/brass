@@ -112,6 +112,10 @@ void setup_two_thread_envs(
     };
     bind_lane(env_a, lin_a);
     bind_lane(env_b, lin_b);
+    env_a.subgroup_id = sg_id_a;
+    env_b.subgroup_id = sg_id_b;
+    env_a.subgroup_size = sg_size;
+    env_b.subgroup_size = sg_size;
 }
 
 BarrierUniformityResult check_traces_barrier_uniformity(

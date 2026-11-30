@@ -182,6 +182,30 @@ GpuExecTrace execute_gpu_ptx(
 
     std::unordered_map<BVNodeId, BVNodeId> mul_log2e_arg;
     std::unordered_map<BVNodeId, BVNodeId> lg2_arg;
+    struct BflyShfl { BVNodeId src; uint32_t bit; uint32_t seq; BVNodeId cond; };
+    enum class BflyOp : uint8_t { None, SMin, SMax, UMin, UMax, Add, And, Or, Xor, FMin, FMax };
+    struct BflyState { BflyOp op; uint32_t mask; BVNodeId cond; };
+    std::unordered_map<BVNodeId, BflyShfl> bfly_shfls;
+    std::unordered_map<BVNodeId, BflyState> bfly_states;
+    auto track_bfly_reduce = [&](BflyOp op, BVNodeId a, BVNodeId b, BVNodeId cond, BVNodeId& res) {
+        if (!env.reset_shared_at_barrier || env.subgroup_size != 32 || op == BflyOp::None || ctx.width(res) != 32) return;
+        for (int pass = 0; pass < 2; ++pass) {
+            BVNodeId sh = pass == 0 ? a : b;
+            BVNodeId other = pass == 0 ? b : a;
+            auto it = bfly_shfls.find(sh);
+            if (it == bfly_shfls.end() || it->second.src != other || it->second.cond != cond) continue;
+            uint32_t mask = it->second.bit;
+            auto st = bfly_states.find(other);
+            if (st != bfly_states.end() && st->second.op == op && st->second.cond == cond) mask |= st->second.mask;
+            if (mask == 0x1Fu) {
+                res = env.eval_uf(ctx, "gpu_warp_bfly_reduce",
+                                  {env.subgroup_id, bv_const(ctx, 32, it->second.seq)}, 32, false);
+            } else {
+                bfly_states[res] = {op, mask, cond};
+            }
+            return;
+        }
+    };
 
     auto route_edge = [&](size_t dst_idx, BVNodeId edge_cond,
                           const std::unordered_map<uint64_t, BVNodeId>& next_regs) {
@@ -470,6 +494,7 @@ GpuExecTrace execute_gpu_ptx(
                     res = gpu_add_addr64(ctx, a, b);
                 } else {
                     res = bv_bin(ctx, inst.op == ptx::Opcode::add ? BVOp::Add : BVOp::Sub, dw, a, b);
+                    if (!inst.has_guard && inst.op == ptx::Opcode::add) track_bfly_reduce(BflyOp::Add, a, b, eff_cond, res);
                 }
                 break;
             }
@@ -555,14 +580,20 @@ GpuExecTrace execute_gpu_ptx(
             case ptx::Opcode::max: {
                 BVNodeId a = eval_op(inst.srcs[0], dw);
                 BVNodeId b = eval_op(inst.srcs[1], dw);
+                BflyOp bf_op = BflyOp::None;
                 if (ptx::is_float(inst.type)) {
                     res = env.eval_uf(ctx, inst.op == ptx::Opcode::min ? "gpu_fmin" : "gpu_fmax", {a, b}, dw, true);
+                    bf_op = inst.op == ptx::Opcode::min ? BflyOp::FMin : BflyOp::FMax;
                 } else {
                     BVOp cop = ptx::is_signed(inst.type)
                         ? (inst.op == ptx::Opcode::min ? BVOp::Slt : BVOp::Sgt)
                         : (inst.op == ptx::Opcode::min ? BVOp::Ult : BVOp::Ugt);
                     res = bv_ite(ctx, dw, bv_bin(ctx, cop, 1, a, b), a, b);
+                    bf_op = ptx::is_signed(inst.type)
+                        ? (inst.op == ptx::Opcode::min ? BflyOp::SMin : BflyOp::SMax)
+                        : (inst.op == ptx::Opcode::min ? BflyOp::UMin : BflyOp::UMax);
                 }
+                if (!inst.has_guard) track_bfly_reduce(bf_op, a, b, eff_cond, res);
                 break;
             }
             case ptx::Opcode::and_:
@@ -573,6 +604,11 @@ GpuExecTrace execute_gpu_ptx(
                 BVOp bop = (inst.op == ptx::Opcode::and_) ? BVOp::And
                          : (inst.op == ptx::Opcode::or_)  ? BVOp::Or : BVOp::Xor;
                 res = bv_bin(ctx, bop, dw, a, b);
+                if (!inst.has_guard) {
+                    BflyOp bf_op = (inst.op == ptx::Opcode::and_) ? BflyOp::And
+                                 : (inst.op == ptx::Opcode::or_)  ? BflyOp::Or : BflyOp::Xor;
+                    track_bfly_reduce(bf_op, a, b, eff_cond, res);
+                }
                 break;
             }
             case ptx::Opcode::not_:
@@ -632,6 +668,21 @@ GpuExecTrace execute_gpu_ptx(
                     }
                 }
                 res = bv_ite(ctx, dw, c1, tv, fv);
+                if (!inst.has_guard) {
+                    const BVNode& cn = bv_node(ctx, c1);
+                    bool fwd = (cn.a == tv && cn.b == fv), rev = (cn.a == fv && cn.b == tv);
+                    if (fwd || rev) {
+                        bool is_lt = (cn.op == BVOp::Slt || cn.op == BVOp::Sle || cn.op == BVOp::Ult || cn.op == BVOp::Ule);
+                        bool is_gt = (cn.op == BVOp::Sgt || cn.op == BVOp::Sge || cn.op == BVOp::Ugt || cn.op == BVOp::Uge);
+                        bool is_s = (cn.op == BVOp::Slt || cn.op == BVOp::Sle || cn.op == BVOp::Sgt || cn.op == BVOp::Sge);
+                        if (is_lt || is_gt) {
+                            BflyOp bf_op = (fwd == is_lt)
+                                ? (is_s ? BflyOp::SMin : BflyOp::UMin)
+                                : (is_s ? BflyOp::SMax : BflyOp::UMax);
+                            track_bfly_reduce(bf_op, tv, fv, eff_cond, res);
+                        }
+                    }
+                }
                 break;
             }
             case ptx::Opcode::cvt: {
@@ -731,6 +782,13 @@ GpuExecTrace execute_gpu_ptx(
                               : (inst.shfl_mode == ptx::ShflMode::idx) ? 3 : 0;
                 trace.barriers.push_back({eff_cond, bv_const(ctx, 32, mode), true, barrier_seq++});
                 res = env.eval_shuffle_mode(ctx, mode, v32, d32);
+                if (env.reset_shared_at_barrier && !inst.has_guard && mode == 2 &&
+                    bv_node(ctx, d32).op == BVOp::Const) {
+                    uint64_t bit = bv_node(ctx, d32).imm;
+                    if (bit == 1 || bit == 2 || bit == 4 || bit == 8 || bit == 16) {
+                        bfly_shfls[res] = {v32, static_cast<uint32_t>(bit), barrier_seq - 1, eff_cond};
+                    }
+                }
                 break;
             }
             case ptx::Opcode::atom: {
