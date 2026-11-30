@@ -1,8 +1,10 @@
 #include "gpu_equiv_internal.hpp"
+#include "gpu_loop_invariant.hpp"
 #include <brass/mir/block.hpp>
 #include <brass/mir/instruction.hpp>
 #include <brass/mir/opcodes.hpp>
 #include <brass/target/gpu_intrinsics.hpp>
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <unordered_map>
@@ -21,6 +23,29 @@ GpuExecTrace execute_gpu_mir(
     trace.domain_assumption = bv_true(ctx);
 
     if (fn.blocks().empty()) return trace;
+
+    const auto& fn_blocks = fn.blocks();
+    std::unordered_map<const BasicBlock*, size_t> bb_to_idx;
+    for (size_t i = 0; i < fn_blocks.size(); ++i) {
+        bb_to_idx[fn_blocks[i]] = i;
+    }
+    std::vector<std::vector<size_t>> cfg_succs(fn_blocks.size());
+    for (size_t i = 0; i < fn_blocks.size(); ++i) {
+        const Instruction* term = fn_blocks[i]->terminator();
+        if (!term) continue;
+        auto push_tgt = [&](const BasicBlock* b) {
+            auto it = bb_to_idx.find(b);
+            if (it != bb_to_idx.end()) cfg_succs[i].push_back(it->second);
+        };
+        if (term->opcode() == Opcode::br) push_tgt(term->branch_target().block);
+        else if (term->opcode() == Opcode::br_if) {
+            push_tgt(term->true_target().block);
+            push_tgt(term->false_target().block);
+        }
+    }
+    GpuCfgLoops cfg_loops = analyze_gpu_cfg_loops(cfg_succs);
+    std::unordered_map<size_t, GpuActiveLoopCutset> active_cutsets;
+    uint32_t cutset_seq = 0;
 
     struct ActiveState {
         const BasicBlock* bb = nullptr;
@@ -43,7 +68,7 @@ GpuExecTrace execute_gpu_mir(
     uint32_t total_steps = 0;
     uint32_t barrier_seq = 0;
 
-    auto route_edge = [&](const BranchTarget& target, BVNodeId edge_cond,
+    auto route_edge = [&](size_t from_idx, const BranchTarget& target, BVNodeId edge_cond,
                           const std::unordered_map<uint32_t, BVNodeId>& cur_vals) {
         if (bv_node(ctx, edge_cond).op == BVOp::Const && bv_node(ctx, edge_cond).imm == 0) return;
         if (!target.block) return;
@@ -52,7 +77,27 @@ GpuExecTrace execute_gpu_mir(
         for (size_t i = 0; i < params.size() && i < target.args.size(); ++i) {
             if (params[i] && target.args[i]) {
                 auto it = cur_vals.find(target.args[i]->id());
-                if (it != cur_vals.end()) next_vals[params[i]->id()] = it->second;
+                if (it != cur_vals.end()) {
+                    next_vals[params[i]->id()] = it->second;
+                } else if (target.args[i]->is_instruction() && target.args[i]->defining_instruction()) {
+                    const Instruction* d = target.args[i]->defining_instruction();
+                    if (d->opcode() == Opcode::iconst_i32) {
+                        next_vals[params[i]->id()] = bv_const(ctx, 32, static_cast<uint32_t>(d->imm_i32()));
+                    } else if (d->opcode() == Opcode::iconst_i64) {
+                        next_vals[params[i]->id()] = bv_const(ctx, 64, static_cast<uint64_t>(d->imm_i64()));
+                    }
+                }
+            }
+        }
+        auto dit = bb_to_idx.find(target.block);
+        if (dit != bb_to_idx.end() && !active_cutsets.empty()) {
+            auto cit = active_cutsets.find(dit->second);
+            if (cit != active_cutsets.end()) {
+                auto niv = next_vals.find(static_cast<uint32_t>(cit->second.iv_key));
+                BVNodeId next_iv = (niv != next_vals.end()) ? niv->second : bv_const(ctx, cit->second.iv_width, 0);
+                if (record_backedge_loop_cutset(ctx, active_cutsets, from_idx, dit->second, edge_cond, next_iv, trace)) {
+                    return;
+                }
             }
         }
         for (auto& st : worklist) {
@@ -79,9 +124,38 @@ GpuExecTrace execute_gpu_mir(
             trace.error_msg = "MIR GPU symbolic execution exceeded block step budget";
             return trace;
         }
-        ActiveState cur = std::move(worklist.front());
-        worklist.erase(worklist.begin());
+        auto best_it = std::min_element(worklist.begin(), worklist.end(),
+            [&](const ActiveState& a, const ActiveState& b) {
+                size_t ia = bb_to_idx[a.bb], ib = bb_to_idx[b.bb];
+                return cfg_loops.rpo_rank[ia] != cfg_loops.rpo_rank[ib]
+                    ? cfg_loops.rpo_rank[ia] < cfg_loops.rpo_rank[ib] : ia < ib;
+            });
+        ActiveState cur = std::move(*best_it);
+        worklist.erase(best_it);
         if (bv_node(ctx, cur.cond).op == BVOp::Const && bv_node(ctx, cur.cond).imm == 0) continue;
+
+        const size_t cur_idx = bb_to_idx[cur.bb];
+        for (auto ci = active_cutsets.begin(); ci != active_cutsets.end();) {
+            bool alive = ci->second.loop->blocks.count(cur_idx) > 0;
+            for (const auto& ws : worklist) {
+                if (alive || ci->second.loop->blocks.count(bb_to_idx[ws.bb])) { alive = true; break; }
+            }
+            ci = alive ? std::next(ci) : active_cutsets.erase(ci);
+        }
+        if (env.inductive_loops && !active_cutsets.count(cur_idx)) {
+            auto lit = cfg_loops.by_header.find(cur_idx);
+            if (lit != cfg_loops.by_header.end() && lit->second.single_entry) {
+                GpuActiveLoopCutset cutset;
+                MirLoopFork fork;
+                if (try_prepare_mir_loop_cutset(ctx, fn, env, trace, lit->second, bb_to_idx,
+                                                cur.bb, cur.cond, cur.vals, cutset_seq, cutset, fork)) {
+                    active_cutsets[cur_idx] = std::move(cutset);
+                    route_edge(cur_idx, fork.body_target, fork.body_cond, fork.body_vals);
+                    route_edge(cur_idx, fork.exit_target, fork.exit_cond, fork.exit_vals);
+                    continue;
+                }
+            }
+        }
 
         if (++visits[cur.bb] > max_visits) {
             BVNodeId not_c = bv_un(ctx, BVOp::Not, 1, cur.cond);
@@ -683,14 +757,14 @@ GpuExecTrace execute_gpu_mir(
                 break;
             }
             case Opcode::br:
-                route_edge(inst->branch_target(), cur.cond, cur.vals);
+                route_edge(cur_idx, inst->branch_target(), cur.cond, cur.vals);
                 break;
             case Opcode::br_if: {
                 BVNodeId c1 = as_cond1(inst->operand(0));
                 BVNodeId t_cond = bv_bin(ctx, BVOp::And, 1, cur.cond, c1);
                 BVNodeId f_cond = bv_bin(ctx, BVOp::And, 1, cur.cond, bv_un(ctx, BVOp::Not, 1, c1));
-                route_edge(inst->true_target(), t_cond, cur.vals);
-                route_edge(inst->false_target(), f_cond, cur.vals);
+                route_edge(cur_idx, inst->true_target(), t_cond, cur.vals);
+                route_edge(cur_idx, inst->false_target(), f_cond, cur.vals);
                 break;
             }
             case Opcode::ret:

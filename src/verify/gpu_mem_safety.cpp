@@ -1,4 +1,5 @@
 #include "gpu_mem_safety_internal.hpp"
+#include "gpu_loop_invariant.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -325,6 +326,16 @@ GpuMemorySafetyResult check_trace_memory_safety(
             } else if (res.status == EquivStatus::ProvenEquivalent) {
                 res.status = EquivStatus::Unknown;
             }
+        }
+    }
+
+    if (!trace.loop_obligations.empty() && res.status == EquivStatus::ProvenEquivalent) {
+        std::string ob_diag;
+        BVNodeId ob_domain = with_div_guards(
+            bv_bin(ctx, BVOp::And, 1, light_domain, trace.domain_assumption));
+        if (!verify_loop_obligations(ctx, ob_domain, trace.loop_obligations, opts.max_sat_conflicts, ob_diag)) {
+            res.status = EquivStatus::Unknown;
+            if (res.diagnostic.empty()) res.diagnostic = std::move(ob_diag);
         }
     }
 

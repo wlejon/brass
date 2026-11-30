@@ -614,6 +614,219 @@ TEST_CASE("GPU Mem Safety - Divisibility ParamConstraint Proves GLU-Style Indexi
     CHECK(verify_spirv_memory_safety(spv_mod, opts).is_safe());
 }
 
+TEST_CASE("GPU MemSafety - Inductive Cutset Proves Unbounded for_range and Window Loops") {
+    // 1. Unbounded for_range(0, n, 1) writing out[i]
+    {
+        Module mod("ind_for_range");
+        Function* fn = mod.create_function("for_range_safe", Type::void_type(), {Type::ptr(), Type::i32()});
+        KernelBuilder kb(mod, fn);
+        Builder& b = kb.builder();
+        BasicBlock* entry = b.append_block("entry");
+        b.position_at_end(entry);
+        Value* out = b.add_block_param(entry, Type::ptr());
+        Value* n = b.add_block_param(entry, Type::i32());
+        kb.for_range(kb.const_i32(0), n, kb.const_i32(1), [&](Value* i) {
+            kb.store_f32_indexed(out, i, kb.const_f32(1.0f));
+        });
+        b.build_ret_void();
+        fn->rebuild_cfg_predecessors();
+
+        GpuProverOptions opts;
+        opts.loop_unroll_bound = 1;
+        opts.buffers = {GpuBufferSpec{0, 0, 1, 4, 16}};
+        CHECK(verify_gpu_memory_safety(*fn, opts).is_safe());
+        CHECK(verify_spirv_memory_safety(lower_spirv(*fn), opts).is_safe());
+        CHECK(verify_ptx_memory_safety(lower_ptx(*fn), opts).is_safe());
+    }
+
+    // 2. Symbolic symmetric window for_range_reduce(-r, r + 1, 1) loading weights[k + r]
+    {
+        Module mod("ind_window_reduce");
+        Function* fn = mod.create_function(
+            "window_safe", Type::void_type(), {Type::ptr(), Type::ptr(), Type::i32(), Type::i32()});
+        KernelBuilder kb(mod, fn);
+        Builder& b = kb.builder();
+        BasicBlock* entry = b.append_block("entry");
+        b.position_at_end(entry);
+        Value* dst = b.add_block_param(entry, Type::ptr());
+        Value* weights = b.add_block_param(entry, Type::ptr());
+        Value* n = b.add_block_param(entry, Type::i32());
+        Value* radius = b.add_block_param(entry, Type::i32());
+        Value* tid = kb.global_tid_x();
+        kb.if_then(b.build_slt(tid, n), [&] {
+            Value* neg_r = b.build_sub(kb.const_i32(0), radius);
+            Value* r_p1 = b.build_add(radius, kb.const_i32(1));
+            Value* sum = kb.for_range_reduce(neg_r, r_p1, kb.const_i32(1), kb.const_f32(0.0f),
+                [&](Value* k, Value* acc) {
+                    Value* w = kb.load_f32_indexed(weights, b.build_add(k, radius), 4, 0);
+                    return b.build_add(acc, w);
+                });
+            kb.store_f32_indexed(dst, tid, sum);
+        });
+        b.build_ret_void();
+        fn->rebuild_cfg_predecessors();
+
+        GpuProverOptions opts;
+        opts.loop_unroll_bound = 1;
+        opts.buffers = {
+            GpuBufferSpec{0, 0, 2, 4, 16},
+            GpuBufferSpec{1, 20, -1, 4, 16},
+        };
+        opts.param_constraints = {{3, UINT32_MAX, 0, 2}};
+        CHECK(verify_gpu_memory_safety(*fn, opts).is_safe());
+        CHECK(verify_spirv_memory_safety(lower_spirv(*fn), opts).is_safe());
+        CHECK(verify_ptx_memory_safety(lower_ptx(*fn), opts).is_safe());
+    }
+}
+
+TEST_CASE("GPU MemSafety - Inductive Cutset Handles Grid-Stride, Nested Loops, and Negative Soundness") {
+    // 3. Grid-stride unsigned loop: for (i = gid; i <u total; i += grid_stride)
+    {
+        Module mod("ind_grid_stride");
+        Function* fn = mod.create_function("grid_stride_safe", Type::void_type(), {Type::ptr(), Type::i32()});
+        KernelBuilder kb(mod, fn);
+        Builder& b = kb.builder();
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* hdr = b.append_block("hdr");
+        BasicBlock* body = b.append_block("body");
+        BasicBlock* done = b.append_block("done");
+        b.position_at_end(entry);
+        Value* dst = b.add_block_param(entry, Type::ptr());
+        Value* total = b.add_block_param(entry, Type::i32());
+        Value* gid = kb.global_tid_x();
+        Value* stride = b.build_mul(kb.nctaid_x(), kb.const_i32(64));
+        b.build_br(hdr, {gid});
+        b.position_at_end(hdr);
+        Value* iv = b.add_block_param(hdr, Type::i32());
+        b.build_br_if(b.build_ult(iv, total), body, {}, done, {});
+        b.position_at_end(body);
+        kb.store_f32_indexed(dst, iv, kb.const_f32(1.0f));
+        b.build_br(hdr, {b.build_add(iv, stride)});
+        b.position_at_end(done);
+        b.build_ret_void();
+        fn->rebuild_cfg_predecessors();
+
+        GpuProverOptions opts;
+        opts.local_size_x = 64;
+        opts.grid_size_x = 16;
+        opts.loop_unroll_bound = 1;
+        opts.buffers = {GpuBufferSpec{0, 0, 1, 4, 16}};
+        CHECK(verify_gpu_memory_safety(*fn, opts).is_safe());
+        CHECK(verify_spirv_memory_safety(lower_spirv(*fn), opts).is_safe());
+        CHECK(verify_ptx_memory_safety(lower_ptx(*fn), opts).is_safe());
+    }
+
+    // 4. Nested loop: outer grid-stride p <u hw, inner for (nn = 0; nn < 25; ++nn)
+    {
+        Module mod("ind_nested");
+        Function* fn = mod.create_function(
+            "nested_safe", Type::void_type(), {Type::ptr(), Type::ptr(), Type::i32()});
+        KernelBuilder kb(mod, fn);
+        Builder& b = kb.builder();
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* ohdr = b.append_block("ohdr");
+        BasicBlock* obody = b.append_block("obody");
+        BasicBlock* ihdr = b.append_block("ihdr");
+        BasicBlock* ibody = b.append_block("ibody");
+        BasicBlock* ost = b.append_block("ost");
+        BasicBlock* done = b.append_block("done");
+        b.position_at_end(entry);
+        Value* src = b.add_block_param(entry, Type::ptr());
+        Value* dst = b.add_block_param(entry, Type::ptr());
+        Value* hw = b.add_block_param(entry, Type::i32());
+        Value* gid = kb.global_tid_x();
+        Value* stride = b.build_mul(kb.nctaid_x(), kb.const_i32(64));
+        b.build_br(ohdr, {gid});
+        b.position_at_end(ohdr);
+        Value* p = b.add_block_param(ohdr, Type::i32());
+        b.build_br_if(b.build_ult(p, hw), obody, {}, done, {});
+        b.position_at_end(obody);
+        b.build_br(ihdr, {kb.const_i32(0), kb.const_f32(0.0f)});
+        b.position_at_end(ihdr);
+        Value* nn = b.add_block_param(ihdr, Type::i32());
+        Value* acc = b.add_block_param(ihdr, Type::f32());
+        b.build_br_if(b.build_slt(nn, kb.const_i32(25)), ibody, {}, ost, {});
+        b.position_at_end(ibody);
+        Value* idx = b.build_add(b.build_mul(p, kb.const_i32(25)), nn);
+        Value* nxt_acc = b.build_add(acc, kb.load_f32_indexed(src, idx, 4, 0));
+        b.build_br(ihdr, {b.build_add(nn, kb.const_i32(1)), nxt_acc});
+        b.position_at_end(ost);
+        kb.store_f32_indexed(dst, p, acc);
+        b.build_br(ohdr, {b.build_add(p, stride)});
+        b.position_at_end(done);
+        b.build_ret_void();
+        fn->rebuild_cfg_predecessors();
+
+        GpuProverOptions opts;
+        opts.local_size_x = 64;
+        opts.grid_size_x = 16;
+        opts.loop_unroll_bound = 1;
+        opts.buffers = {
+            GpuBufferSpec{0, 0, 2, 4, 16, -1, -1, 25},
+            GpuBufferSpec{1, 0, 2, 4, 16},
+        };
+        CHECK(verify_gpu_memory_safety(*fn, opts).is_safe());
+        CHECK(verify_spirv_memory_safety(lower_spirv(*fn), opts).is_safe());
+        CHECK(verify_ptx_memory_safety(lower_ptx(*fn), opts).is_safe());
+    }
+
+    // 5. Negative OOB inside unbounded for_range: buf[i + 1] with len n -> Counterexample
+    {
+        Module mod("ind_neg_oob");
+        Function* fn = mod.create_function("oob_for_range", Type::void_type(), {Type::ptr(), Type::i32()});
+        KernelBuilder kb(mod, fn);
+        Builder& b = kb.builder();
+        BasicBlock* entry = b.append_block("entry");
+        b.position_at_end(entry);
+        Value* out = b.add_block_param(entry, Type::ptr());
+        Value* n = b.add_block_param(entry, Type::i32());
+        kb.for_range(kb.const_i32(0), n, kb.const_i32(1), [&](Value* i) {
+            kb.store_f32_indexed(out, b.build_add(i, kb.const_i32(1)), kb.const_f32(1.0f));
+        });
+        b.build_ret_void();
+        fn->rebuild_cfg_predecessors();
+
+        GpuProverOptions opts;
+        opts.loop_unroll_bound = 1;
+        opts.buffers = {GpuBufferSpec{0, 0, 1, 4, 16}};
+        CHECK(verify_gpu_memory_safety(*fn, opts).is_counterexample());
+        CHECK(verify_spirv_memory_safety(lower_spirv(*fn), opts).is_counterexample());
+        CHECK(verify_ptx_memory_safety(lower_ptx(*fn), opts).is_counterexample());
+    }
+
+    // 6. Negative wrap-around soundness: signed i += 16 with unconstrained n wraps below 0 -> refuses
+    {
+        Module mod("ind_neg_wrap");
+        Function* fn = mod.create_function("wrap_step", Type::void_type(), {Type::ptr(), Type::i32()});
+        KernelBuilder kb(mod, fn);
+        Builder& b = kb.builder();
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* hdr = b.append_block("hdr");
+        BasicBlock* body = b.append_block("body");
+        BasicBlock* done = b.append_block("done");
+        b.position_at_end(entry);
+        Value* out = b.add_block_param(entry, Type::ptr());
+        Value* n = b.add_block_param(entry, Type::i32());
+        b.build_br(hdr, {kb.const_i32(0)});
+        b.position_at_end(hdr);
+        Value* iv = b.add_block_param(hdr, Type::i32());
+        b.build_br_if(b.build_slt(iv, n), body, {}, done, {});
+        b.position_at_end(body);
+        kb.store_f32_indexed(out, iv, kb.const_f32(1.0f));
+        b.build_br(hdr, {b.build_add(iv, kb.const_i32(16))});
+        b.position_at_end(done);
+        b.build_ret_void();
+        fn->rebuild_cfg_predecessors();
+
+        GpuProverOptions opts;
+        opts.loop_unroll_bound = 1;
+        opts.buffers = {GpuBufferSpec{0, 0x400000000ULL, -1, 4, 16}};
+        CHECK(!verify_gpu_memory_safety(*fn, opts).is_safe());
+        CHECK(!verify_spirv_memory_safety(lower_spirv(*fn), opts).is_safe());
+        CHECK(!verify_ptx_memory_safety(lower_ptx(*fn), opts).is_safe());
+    }
+}
+
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif

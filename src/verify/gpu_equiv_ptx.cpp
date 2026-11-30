@@ -1,4 +1,5 @@
 #include "gpu_equiv_internal.hpp"
+#include "gpu_loop_invariant.hpp"
 #include <brass/target/ptx/ptx_cleanup.hpp>
 #include <brass/target/ptx/ptx_isel.hpp>
 #include <algorithm>
@@ -104,7 +105,6 @@ GpuExecTrace execute_gpu_ptx(
 
     const size_t num_blocks = fn.blocks.size();
     std::vector<std::vector<size_t>> cfg_succs(num_blocks);
-    std::vector<std::vector<size_t>> cfg_preds(num_blocks);
     for (size_t u = 0; u < num_blocks; ++u) {
         bool uncond_term = false;
         for (const auto& inst : fn.blocks[u]->insts) {
@@ -122,49 +122,10 @@ GpuExecTrace execute_gpu_ptx(
         if (!uncond_term && u + 1 < num_blocks) {
             cfg_succs[u].push_back(u + 1);
         }
-        for (size_t v : cfg_succs[u]) cfg_preds[v].push_back(u);
     }
-    for (size_t u = 0; u < num_blocks; ++u) {
-        if (cfg_succs[u].size() <= 1) continue;
-        std::vector<uint8_t> can_reach_u(num_blocks, 0);
-        std::vector<size_t> rev_q{u};
-        can_reach_u[u] = 1;
-        for (size_t qi = 0; qi < rev_q.size(); ++qi) {
-            for (size_t p : cfg_preds[rev_q[qi]]) {
-                if (!can_reach_u[p]) { can_reach_u[p] = 1; rev_q.push_back(p); }
-            }
-        }
-        std::stable_partition(cfg_succs[u].begin(), cfg_succs[u].end(),
-                              [&](size_t v) { return can_reach_u[v] != 0; });
-    }
-    std::vector<size_t> postorder;
-    postorder.reserve(num_blocks);
-    std::vector<uint8_t> dfs_state(num_blocks, 0);
-    for (size_t root = 0; root < num_blocks; ++root) {
-        if (dfs_state[root] != 0) continue;
-        std::vector<std::pair<size_t, size_t>> stk{{root, 0}};
-        dfs_state[root] = 1;
-        while (!stk.empty()) {
-            auto& [u, si] = stk.back();
-            // Explore non-looping branches first so loop bodies get smaller RPO and drain before exits.
-            if (si < cfg_succs[u].size()) {
-                size_t v = cfg_succs[u][cfg_succs[u].size() - 1 - si];
-                ++si;
-                if (dfs_state[v] == 0) {
-                    dfs_state[v] = 1;
-                    stk.push_back({v, 0});
-                }
-            } else {
-                dfs_state[u] = 2;
-                postorder.push_back(u);
-                stk.pop_back();
-            }
-        }
-    }
-    std::vector<size_t> rpo_rank(num_blocks, 0);
-    for (size_t i = 0; i < postorder.size(); ++i) {
-        rpo_rank[postorder[postorder.size() - 1 - i]] = i;
-    }
+    GpuCfgLoops cfg_loops = analyze_gpu_cfg_loops(cfg_succs);
+    std::unordered_map<size_t, GpuActiveLoopCutset> active_cutsets;
+    uint32_t cutset_seq = 0;
 
     struct ActiveState {
         size_t block_idx = 0;
@@ -207,10 +168,20 @@ GpuExecTrace execute_gpu_ptx(
         }
     };
 
-    auto route_edge = [&](size_t dst_idx, BVNodeId edge_cond,
+    auto route_edge = [&](size_t from_idx, size_t dst_idx, BVNodeId edge_cond,
                           const std::unordered_map<uint64_t, BVNodeId>& next_regs) {
         if (bv_node(ctx, edge_cond).op == BVOp::Const && bv_node(ctx, edge_cond).imm == 0) return;
         if (dst_idx >= fn.blocks.size()) return;
+        if (from_idx < fn.blocks.size() && !active_cutsets.empty()) {
+            auto cit = active_cutsets.find(dst_idx);
+            if (cit != active_cutsets.end()) {
+                auto niv = next_regs.find(cit->second.iv_key);
+                BVNodeId next_iv = (niv != next_regs.end()) ? niv->second : bv_const(ctx, cit->second.iv_width, 0);
+                if (record_backedge_loop_cutset(ctx, active_cutsets, from_idx, dst_idx, edge_cond, next_iv, trace)) {
+                    return;
+                }
+            }
+        }
         for (auto& st : worklist) {
             if (st.block_idx == dst_idx) {
                 BVNodeId merged = bv_bin(ctx, BVOp::Or, 1, st.cond, edge_cond);
@@ -238,13 +209,36 @@ GpuExecTrace execute_gpu_ptx(
         auto best_it = std::min_element(
             worklist.begin(), worklist.end(),
             [&](const ActiveState& a, const ActiveState& b) {
-                return (rpo_rank[a.block_idx] != rpo_rank[b.block_idx])
-                    ? (rpo_rank[a.block_idx] < rpo_rank[b.block_idx])
-                    : (a.block_idx < b.block_idx);
+                size_t ra = cfg_loops.rpo_rank[a.block_idx];
+                size_t rb = cfg_loops.rpo_rank[b.block_idx];
+                return ra != rb ? ra < rb : a.block_idx < b.block_idx;
             });
         ActiveState cur = std::move(*best_it);
         worklist.erase(best_it);
         if (bv_node(ctx, cur.cond).op == BVOp::Const && bv_node(ctx, cur.cond).imm == 0) continue;
+
+        for (auto ci = active_cutsets.begin(); ci != active_cutsets.end();) {
+            bool alive = ci->second.loop->blocks.count(cur.block_idx) > 0;
+            for (const auto& ws : worklist) {
+                if (alive || ci->second.loop->blocks.count(ws.block_idx)) { alive = true; break; }
+            }
+            ci = alive ? std::next(ci) : active_cutsets.erase(ci);
+        }
+        if (env.inductive_loops && !active_cutsets.count(cur.block_idx)) {
+            auto lit = cfg_loops.by_header.find(cur.block_idx);
+            if (lit != cfg_loops.by_header.end() && lit->second.single_entry) {
+                GpuActiveLoopCutset cutset;
+                PtxLoopFork fork;
+                if (try_prepare_ptx_loop_cutset(ctx, fn, env, trace, lit->second, cur.block_idx,
+                                                cur.cond, cur.regs, label_to_idx, param_map,
+                                                cutset_seq, cutset, fork)) {
+                    active_cutsets[cur.block_idx] = std::move(cutset);
+                    route_edge(cur.block_idx, fork.body_idx, fork.body_cond, fork.body_regs);
+                    route_edge(cur.block_idx, fork.exit_idx, fork.exit_cond, fork.exit_regs);
+                    continue;
+                }
+            }
+        }
 
         if (++visits[cur.block_idx] > max_visits) {
             BVNodeId not_c = bv_un(ctx, BVOp::Not, 1, cur.cond);
@@ -352,11 +346,11 @@ GpuExecTrace execute_gpu_ptx(
                 size_t dst_idx = (lit != label_to_idx.end()) ? lit->second : fn.blocks.size();
                 if (inst.has_guard) {
                     auto taken_regs = specialize_regs_for_guard(ctx, cur.regs, guard_v, true);
-                    route_edge(dst_idx, eff_cond, taken_regs);
+                    route_edge(cur.block_idx, dst_idx, eff_cond, taken_regs);
                     cur.regs = specialize_regs_for_guard(ctx, cur.regs, guard_v, false);
                     cur.cond = bv_bin(ctx, BVOp::And, 1, cur.cond, bv_un(ctx, BVOp::Not, 1, guard_v));
                 } else {
-                    route_edge(dst_idx, cur.cond, cur.regs);
+                    route_edge(cur.block_idx, dst_idx, cur.cond, cur.regs);
                     cur.cond = bv_false(ctx);
                     terminated = true;
                     break;
@@ -928,7 +922,7 @@ GpuExecTrace execute_gpu_ptx(
 
         if (!terminated && (bv_node(ctx, cur.cond).op != BVOp::Const || bv_node(ctx, cur.cond).imm != 0)) {
             if (cur.block_idx + 1 < fn.blocks.size()) {
-                route_edge(cur.block_idx + 1, cur.cond, cur.regs);
+                route_edge(cur.block_idx, cur.block_idx + 1, cur.cond, cur.regs);
             } else {
                 trace.returned = bv_bin(ctx, BVOp::Or, 1, trace.returned, cur.cond);
             }

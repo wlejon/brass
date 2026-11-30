@@ -815,8 +815,10 @@ TEST_CASE("GPU Prover - Soundness: Missing Buffer Spec -> Unknown, Shared Alignm
         fn_sh->rebuild_cfg_predecessors();
 
         auto spv_sh = lower_spirv(*fn_sh);
-        CHECK_EQ(verify_spirv_memory_safety(spv_sh, opts).status, EquivStatus::Unknown);
-        CHECK_EQ(verify_spirv_barrier_uniformity(spv_sh, opts).status, EquivStatus::Unknown);
+        GpuProverOptions fb_opts = opts;
+        fb_opts.enable_inductive_loops = false;
+        CHECK_EQ(verify_spirv_memory_safety(spv_sh, fb_opts).status, EquivStatus::Unknown);
+        CHECK_EQ(verify_spirv_barrier_uniformity(spv_sh, fb_opts).status, EquivStatus::Unknown);
     }
 }
 

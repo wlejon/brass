@@ -94,11 +94,13 @@ bool execute_spirv_function_body(
     }
 
     std::vector<bool> is_loop_branch_block(fn.blocks.size(), false);
+    std::vector<std::vector<size_t>> cfg_succs(fn.blocks.size());
     for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
         auto check_target = [&](spirv::Id lbl) {
             auto tit = label_to_idx.find(lbl);
-            if (tit != label_to_idx.end() && tit->second <= bi) {
-                is_loop_branch_block[bi] = true;
+            if (tit != label_to_idx.end()) {
+                cfg_succs[bi].push_back(tit->second);
+                if (tit->second <= bi) is_loop_branch_block[bi] = true;
             }
         };
         for (const auto& inst : fn.blocks[bi].insts) {
@@ -117,6 +119,9 @@ bool execute_spirv_function_body(
             }
         }
     }
+    GpuCfgLoops cfg_loops = analyze_gpu_cfg_loops(cfg_succs);
+    std::unordered_map<size_t, GpuActiveLoopCutset> active_cutsets;
+    uint32_t cutset_seq = 0;
 
     std::vector<SpirvExecState> worklist;
     worklist.push_back(std::move(init_state));
@@ -150,6 +155,17 @@ bool execute_spirv_function_body(
                         next_comps[inst.result] = cit->second;
                     }
                     break;
+                }
+            }
+        }
+        if (!active_cutsets.empty()) {
+            auto cit = active_cutsets.find(dst_idx);
+            auto fit = label_to_idx.find(from_label);
+            if (cit != active_cutsets.end() && fit != label_to_idx.end()) {
+                auto niv = next_vals.find(static_cast<spirv::Id>(cit->second.iv_key));
+                BVNodeId next_iv = (niv != next_vals.end()) ? niv->second : bv_const(ctx, cit->second.iv_width, 0);
+                if (record_backedge_loop_cutset(ctx, active_cutsets, fit->second, dst_idx, edge_cond, next_iv, trace)) {
+                    return;
                 }
             }
         }
@@ -213,12 +229,36 @@ bool execute_spirv_function_body(
             return false;
         }
         auto min_it = std::min_element(worklist.begin(), worklist.end(),
-                                       [](const SpirvExecState& a, const SpirvExecState& b) {
-                                           return a.block_idx < b.block_idx;
+                                       [&](const SpirvExecState& a, const SpirvExecState& b) {
+                                           size_t ra = cfg_loops.rpo_rank[a.block_idx];
+                                           size_t rb = cfg_loops.rpo_rank[b.block_idx];
+                                           return ra != rb ? ra < rb : a.block_idx < b.block_idx;
                                        });
         SpirvExecState cur = std::move(*min_it);
         worklist.erase(min_it);
         if (bv_node(ctx, cur.cond).op == BVOp::Const && bv_node(ctx, cur.cond).imm == 0) continue;
+
+        for (auto ci = active_cutsets.begin(); ci != active_cutsets.end();) {
+            bool alive = ci->second.loop->blocks.count(cur.block_idx) > 0;
+            for (const auto& ws : worklist) {
+                if (alive || ci->second.loop->blocks.count(ws.block_idx)) { alive = true; break; }
+            }
+            ci = alive ? std::next(ci) : active_cutsets.erase(ci);
+        }
+        if (env.inductive_loops && call_depth == 0 && !active_cutsets.count(cur.block_idx)) {
+            auto lit = cfg_loops.by_header.find(cur.block_idx);
+            if (lit != cfg_loops.by_header.end() && lit->second.single_entry) {
+                GpuActiveLoopCutset cutset;
+                SpirvLoopFork fork;
+                if (try_prepare_spirv_loop_cutset(sc, fn, cur, lit->second, label_to_idx,
+                                                  cutset_seq, cutset, fork)) {
+                    active_cutsets[cur.block_idx] = std::move(cutset);
+                    route_edge(fork.from_lbl, fork.body_lbl, fork.body_cond, fork.body_state);
+                    route_edge(fork.from_lbl, fork.exit_lbl, fork.exit_cond, fork.exit_state);
+                    continue;
+                }
+            }
+        }
 
         if (++total_visits[cur.block_idx] > max_const_visits ||
             sym_visits[cur.block_idx] >= max_sym_visits) {

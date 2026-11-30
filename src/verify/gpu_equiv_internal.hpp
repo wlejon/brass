@@ -49,6 +49,14 @@ struct GpuSymBarrier {
     uint32_t inst_index = 0;
 };
 
+struct GpuLoopObligation {
+    BVNodeId entry_cond = 0;
+    BVNodeId base_check = 0;
+    BVNodeId step_cond = 0;
+    BVNodeId step_check = 0;
+    std::string label;
+};
+
 struct GpuExecTrace {
     bool supported = true;
     std::string error_msg;
@@ -61,6 +69,7 @@ struct GpuExecTrace {
     std::vector<GpuSymStore> shared_stores;
     std::vector<GpuSymAccess> accesses;
     std::vector<GpuSymBarrier> barriers;
+    std::vector<GpuLoopObligation> loop_obligations;
 };
 
 struct GpuSymEnv {
@@ -94,6 +103,8 @@ struct GpuSymEnv {
     uint32_t shared_bar_epoch = 0;
     BVNodeId subgroup_id = 0;
     uint32_t subgroup_size = 32;
+    bool inductive_loops = false;
+    uint32_t global_loop_epoch = 0;
 
     BVNodeId read_init_byte(BVContext& ctx, std::vector<ByteEntry>& table, std::string_view prefix, BVNodeId byte_addr);
     BVNodeId read_mem(BVContext& ctx, bool is_shared, const std::vector<GpuSymStore>& stores, BVNodeId addr, uint32_t num_bytes);

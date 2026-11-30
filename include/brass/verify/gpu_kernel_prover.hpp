@@ -51,6 +51,7 @@ struct GpuProverOptions {
     uint32_t max_paths = 64;
     uint32_t max_sat_conflicts = 10000;
     bool check_global_bounds = true;
+    bool enable_inductive_loops = true;
     std::vector<GpuBufferSpec> buffers;
     std::vector<GpuParamConstraint> param_constraints;
 };

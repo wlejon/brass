@@ -206,6 +206,7 @@ TEST_CASE("GPU Sandbox - Portability, Safety Proofs, and Equivalence Gate") {
         GpuSandboxOptions loop_opts = opts;
         loop_opts.prover_opts.buffers = {GpuBufferSpec{0, 64, -1, 4, 4}};
         loop_opts.prover_opts.loop_unroll_bound = 2;
+        loop_opts.prover_opts.enable_inductive_loops = false;
         const auto res = verify_gpu_kernel_sandbox(*fn, loop_opts);
         CHECK(res.proof_tier == SandboxProofTier::StaticFallbackLoopBound);
         CHECK(!res.global_bounds_proven);

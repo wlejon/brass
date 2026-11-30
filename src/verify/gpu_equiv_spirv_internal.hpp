@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu_equiv_internal.hpp"
+#include "gpu_loop_invariant.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -151,5 +152,25 @@ bool handle_spirv_function_call(
     bool is_fl,
     const spirv::TypeInfo* rti,
     BVNodeId& out_res);
+
+struct SpirvLoopFork {
+    spirv::Id from_lbl = 0;
+    spirv::Id body_lbl = 0;
+    spirv::Id exit_lbl = 0;
+    BVNodeId body_cond = 0;
+    BVNodeId exit_cond = 0;
+    SpirvExecState body_state;
+    SpirvExecState exit_state;
+};
+
+bool try_prepare_spirv_loop_cutset(
+    SpirvExecContext& sc,
+    const spirv::Function& fn,
+    const SpirvExecState& cur,
+    const GpuNaturalLoop& loop,
+    const std::unordered_map<spirv::Id, size_t>& label_to_idx,
+    uint32_t& cutset_seq,
+    GpuActiveLoopCutset& out_cutset,
+    SpirvLoopFork& out_fork);
 
 } // namespace brass::verify::spirv_detail

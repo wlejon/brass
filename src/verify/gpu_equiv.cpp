@@ -59,6 +59,8 @@ BVNodeId GpuSymEnv::read_mem(
     if (abstract_uf && stores.size() > 8) {
         std::string sym_abs = (is_shared && shared_bar_epoch > 0)
             ? ("gpu_smem_e" + std::to_string(shared_bar_epoch) + "_abs")
+            : (!is_shared && global_loop_epoch > 0)
+            ? ("gpu_gmem_e" + std::to_string(global_loop_epoch) + "_abs")
             : (is_shared ? "gpu_smem_abs" : "gpu_gmem_abs");
         return eval_uf(
             ctx,
@@ -71,6 +73,8 @@ BVNodeId GpuSymEnv::read_mem(
     std::string_view prefix = is_shared ? "gpu_smem_b" : "gpu_gmem_b";
     std::string epoch_sym = (is_shared && shared_bar_epoch > 0)
         ? ("gpu_smem_e" + std::to_string(shared_bar_epoch))
+        : (!is_shared && global_loop_epoch > 0)
+        ? ("gpu_gmem_e" + std::to_string(global_loop_epoch))
         : std::string{};
     BVNodeId result = 0;
     for (uint32_t b = 0; b < num_bytes; ++b) {
