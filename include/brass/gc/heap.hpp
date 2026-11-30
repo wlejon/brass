@@ -252,6 +252,24 @@ public:
         zero_payload(at + kHeaderBytes, total - kHeaderBytes);
         return at + kHeaderBytes;
     }
+    // Like try_allocate_young, omitting zero-fill. For LayoutKind::Leaf
+    // layouts only (matching kAllocUninitialized), whose callers write every
+    // byte they later read.
+    uintptr_t try_allocate_young_uninitialized(size_t bytes, LayoutId layout, uint8_t host_bits = 0) noexcept {
+        const size_t total = payload_bytes_for(bytes) + kHeaderBytes;
+        if (total > max_young_total_) return 0;
+        if (total > static_cast<size_t>(alloc_->end - alloc_->top)) {
+            return refill_young(total, layout, host_bits, false);
+        }
+        const uintptr_t at = alloc_->top;
+        alloc_->top = at + total;
+        auto* header = reinterpret_cast<ObjectHeader*>(at);
+        header->size = static_cast<uint32_t>(total - kHeaderBytes);
+        header->layout = layout;
+        header->gc_bits = 0;
+        header->host_bits = host_bits;
+        return at + kHeaderBytes;
+    }
     // Zeroes a fresh payload. Most objects are a few words, and a size known
     // only at run time (brass_gc_alloc's) would otherwise cost a call into the
     // C library's memset per allocation, which is most of an allocation.
@@ -597,7 +615,7 @@ private:
     // at a chunk's bound (HeapState::update_fast_limit), the next chunk is
     // opened and the object taken from it, with its start recorded, without
     // the slow path's mutator frame or stack maps; else 0. Never collects.
-    uintptr_t refill_young(size_t total, LayoutId layout, uint8_t host_bits) noexcept;
+    uintptr_t refill_young(size_t total, LayoutId layout, uint8_t host_bits, bool zero = true) noexcept;
     void remember_range_old(uintptr_t object, uintptr_t begin, uintptr_t end) noexcept;
     // Dirties the card of old address `a` and marks its region (kCardRegionShift).
     void dirty_card(uintptr_t a) noexcept {

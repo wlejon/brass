@@ -9,6 +9,7 @@
 #include "ir_clone.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -150,11 +151,153 @@ BasicBlock* join_that_takes(const BasicBlock* bb, const std::vector<Instruction*
     return nullptr;
 }
 
+bool is_overflow_check_op(Opcode op) {
+    switch (op) {
+        case Opcode::sadd_overflow:
+        case Opcode::uadd_overflow:
+        case Opcode::ssub_overflow:
+        case Opcode::usub_overflow:
+        case Opcode::smul_overflow:
+        case Opcode::umul_overflow:
+            return true;
+        default:
+            return false;
+    }
+}
+
+Opcode overflow_arith_op(Opcode op) {
+    switch (op) {
+        case Opcode::sadd_overflow:
+        case Opcode::uadd_overflow: return Opcode::add;
+        case Opcode::ssub_overflow:
+        case Opcode::usub_overflow: return Opcode::sub;
+        default: return Opcode::mul;
+    }
+}
+
+bool as_i32_imm(const Value* v, int64_t& out) {
+    const Instruction* def = v && v->is_instruction() ? v->defining_instruction() : nullptr;
+    if (!def || (def->opcode() != Opcode::iconst_i32 && def->opcode() != Opcode::iconst_i64)) return false;
+    out = def->imm_i64();
+    return out >= INT32_MIN && out <= INT32_MAX;
+}
+
+bool same_val_or_i32_imm(const Value* x, const Value* y) {
+    if (x == y) return true;
+    int64_t xi = 0, yi = 0;
+    return as_i32_imm(x, xi) && as_i32_imm(y, yi) && xi == yi;
+}
+
+bool matches_overflow_sum(const Instruction& check, const Instruction& cand) {
+    if (cand.opcode() != overflow_arith_op(check.opcode()) || cand.operand_count() != 2 || cand.result() == nullptr ||
+        check.operand_count() != 2 || check.operand(0) == nullptr) {
+        return false;
+    }
+    if (cand.result()->type() != check.operand(0)->type()) return false;
+    const Value* a = check.operand(0);
+    const Value* b = check.operand(1);
+    const Value* x = cand.operand(0);
+    const Value* y = cand.operand(1);
+    if (same_val_or_i32_imm(x, a) && same_val_or_i32_imm(y, b)) return true;
+    return cand.opcode() != Opcode::sub && same_val_or_i32_imm(x, b) && same_val_or_i32_imm(y, a);
+}
+
+using UserMap = std::unordered_map<const Value*, std::vector<Instruction*>>;
+
+bool is_cmp_or_overflow_val(const Value* v) {
+    const Instruction* def = v && v->is_instruction() ? v->defining_instruction() : nullptr;
+    return def && (is_comparison(def->opcode()) || is_overflow_check_op(def->opcode())) && def->operand_count() == 2;
+}
+
+bool find_overflow_branch(const Instruction& term, const UserMap& users, const Instruction*& out_check,
+                          const BasicBlock*& out_passes) {
+    if (term.opcode() != Opcode::br_if || term.operand_count() == 0) return false;
+    const BasicBlock* bb = term.parent();
+    const Value* cond = term.operand(0);
+    bool negate = false;
+    for (int depth = 0; depth < 6 && cond; ++depth) {
+        const Instruction* def = cond->is_instruction() ? cond->defining_instruction() : nullptr;
+        if (!def || def->parent() != bb || def->operand_count() != 2) return false;
+        const auto u = users.find(cond);
+        if (u == users.end() || u->second.size() != 1) return false;
+        const Value* a = def->operand(0);
+        const Value* b = def->operand(1);
+        int64_t ia = 0, ib = 0;
+        const bool has_ia = as_i32_imm(a, ia);
+        const bool has_ib = as_i32_imm(b, ib);
+        const Value* inner = nullptr;
+        bool flips = false;
+        if (def->opcode() == Opcode::and_) {
+            if (has_ib && ib == 1 && is_cmp_or_overflow_val(a)) inner = a;
+            else if (has_ia && ia == 1 && is_cmp_or_overflow_val(b)) inner = b;
+        } else if ((def->opcode() == Opcode::eq || def->opcode() == Opcode::ne) && a && !a->type().is_float()) {
+            if (has_ib && ib == 0 && is_cmp_or_overflow_val(a)) inner = a;
+            else if (has_ia && ia == 0 && is_cmp_or_overflow_val(b)) inner = b;
+            flips = def->opcode() == Opcode::eq;
+        }
+        if (!inner) {
+            if (!is_overflow_check_op(def->opcode())) return false;
+            out_check = def;
+            out_passes = negate ? term.true_target().block : term.false_target().block;
+            return out_passes != nullptr;
+        }
+        negate = negate != flips;
+        cond = inner;
+    }
+    return false;
+}
+
+void collect_overflow_pairs(const Function& fn, const UserMap& users, std::unordered_set<const Instruction*>& pinned,
+                            std::unordered_map<const Instruction*, const BasicBlock*>& pin_in_pass) {
+    for (const BasicBlock* bb : fn.blocks()) {
+        if (!bb || !bb->terminator()) continue;
+        const Instruction* check = nullptr;
+        const BasicBlock* passes = nullptr;
+        if (!find_overflow_branch(*bb->terminator(), users, check, passes)) continue;
+        for (const Instruction* inst : *bb) {
+            if (inst && matches_overflow_sum(*check, *inst)) pin_in_pass.emplace(inst, passes);
+        }
+        const BasicBlock* cur = passes;
+        const BasicBlock* prev = bb;
+        for (int depth = 0; depth < 4; ++depth) {
+            if (!cur || cur == prev || cur->predecessors().size() != 1 || cur->predecessors()[0] != prev) break;
+            bool has_call = false;
+            bool found = false;
+            for (const Instruction* inst : *cur) {
+                if (!inst) continue;
+                if (matches_overflow_sum(*check, *inst)) {
+                    pinned.insert(inst);
+                    found = true;
+                    break;
+                }
+                if (inst->is_call()) {
+                    has_call = true;
+                    break;
+                }
+            }
+            if (found || has_call) break;
+            const Instruction* term = cur->terminator();
+            if (!term) break;
+            const BasicBlock* next = nullptr;
+            if (term->opcode() == Opcode::br && term->branch_target().args.empty()) {
+                next = term->branch_target().block;
+            } else if (term->opcode() == Opcode::br_if) {
+                const auto& t = term->true_target();
+                const auto& f = term->false_target();
+                if (f.block && f.block->is_cold() && t.args.empty()) next = t.block;
+                else if (t.block && t.block->is_cold() && f.args.empty()) next = f.block;
+            }
+            if (!next) break;
+            prev = cur;
+            cur = next;
+        }
+    }
+}
+
 // The values `inst` is made of that would have to stay live in its place were
 // it and what feeds only it computed later: its operands, through those
 // defined in its block for it alone, constants left out. False when there are
 // more than `limit`.
-using UserMap = std::unordered_map<const Value*, std::vector<Instruction*>>;
 bool inputs_within(const Instruction& inst, const UserMap& users, size_t limit, std::vector<const Value*>& inputs,
                    unsigned depth = 0) {
     for (const Value* v : inst.operands()) {
@@ -250,6 +393,9 @@ size_t sink_code(Function& fn) {
             if (inst) for_each_use(*inst, [&](Value* v) { users[v].push_back(inst); });
         }
     }
+    std::unordered_set<const Instruction*> pinned;
+    std::unordered_map<const Instruction*, const BasicBlock*> pin_in_pass;
+    collect_overflow_pairs(fn, users, pinned, pin_in_pass);
 
     size_t moved = 0;
     // Dominator preorder: what a block receives is weighed again against its
@@ -272,7 +418,9 @@ size_t sink_code(Function& fn) {
         for (Instruction* inst = term->prev(); inst;) {
             Instruction* prev = inst->prev();
             const auto it = users.find(inst->result());
-            if (!to_readers && sinkable(*inst, gc_after) && it != users.end() && !it->second.empty()) {
+            if (pinned.count(inst) != 0) {
+                // Keep overflow-matched arithmetic beside its check for X64ISel::matching_sum.
+            } else if (!to_readers && sinkable(*inst, gc_after) && it != users.end() && !it->second.empty()) {
                 // Each use's edge: the target that dominates it.
                 std::vector<std::pair<BasicBlock*, std::vector<Instruction*>>> groups;
                 bool all = true;
@@ -328,6 +476,11 @@ size_t sink_code(Function& fn) {
                     bb->remove_instruction(inst);
                     groups[0].first->prepend_instruction(inst);
                     users[inst->result()] = std::move(groups[0].second);
+                    if (groups.size() == 1) {
+                        if (auto pit = pin_in_pass.find(inst); pit != pin_in_pass.end() && pit->second == groups[0].first) {
+                            pinned.insert(inst);
+                        }
+                    }
                     moved += groups.size();
                 } else if (BasicBlock* join = gc_after ? nullptr : join_that_takes(bb, it->second, resumed)) {
                     bb->remove_instruction(inst);

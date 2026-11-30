@@ -470,7 +470,7 @@ void HeapState::clear_young_starts(uintptr_t lo, uintptr_t hi) noexcept {
 
 // ---- allocation ---------------------------------------------------------------
 
-uintptr_t Heap::refill_young(size_t total, LayoutId layout, uint8_t host_bits) noexcept {
+uintptr_t Heap::refill_young(size_t total, LayoutId layout, uint8_t host_bits, bool zero) noexcept {
     HeapState& s = *s_;
     // Anything the slow path would act on first (a requested collection,
     // stress) is left to it, and so is a window at the end of its fragment
@@ -492,7 +492,7 @@ uintptr_t Heap::refill_young(size_t total, LayoutId layout, uint8_t host_bits) n
     h->layout = layout;
     h->gc_bits = 0;
     h->host_bits = host_bits;
-    zero_payload(top + kHeaderBytes, total - kHeaderBytes);
+    if (zero) zero_payload(top + kHeaderBytes, total - kHeaderBytes);
     return top + kHeaderBytes;
 }
 
