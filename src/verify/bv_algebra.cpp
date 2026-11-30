@@ -619,6 +619,10 @@ bool is_min_max_node(const BVContext& ctx, BVNodeId id, bool& is_max, BVNodeId& 
     if (id >= nodes.size()) return false;
     const BVNode& n = nodes[id];
     if (n.op != BVOp::Ite) return false;
+    auto strip_sext = [&](BVNodeId x) {
+        while (x < nodes.size() && nodes[x].op == BVOp::SExt) x = nodes[x].a;
+        return x;
+    };
     BVNodeId cond_id = unwrap_bool_id(ctx, n.a);
     BVOp cmp_op = nodes[cond_id].op;
     BVNodeId ca = nodes[cond_id].a, cb = nodes[cond_id].b;
@@ -634,17 +638,19 @@ bool is_min_max_node(const BVContext& ctx, BVNodeId id, bool& is_max, BVNodeId& 
             default: return false;
         }
     }
+    BVNodeId sca = strip_sext(ca), scb = strip_sext(cb);
+    BVNodeId snb = strip_sext(n.b), snc = strip_sext(n.c);
     // max(x, y): (x > y) ? x : y  OR (x >= y) ? x : y OR (x < y) ? y : x OR (x <= y) ? y : x
-    if ((cmp_op == BVOp::Sgt || cmp_op == BVOp::Sge) && ca == n.b && cb == n.c) {
+    if ((cmp_op == BVOp::Sgt || cmp_op == BVOp::Sge) && sca == snb && scb == snc) {
         is_max = true; a = n.b; b = n.c; return true;
     }
-    if ((cmp_op == BVOp::Slt || cmp_op == BVOp::Sle) && ca == n.b && cb == n.c) {
+    if ((cmp_op == BVOp::Slt || cmp_op == BVOp::Sle) && sca == snb && scb == snc) {
         is_max = false; a = n.b; b = n.c; return true;
     }
-    if ((cmp_op == BVOp::Sgt || cmp_op == BVOp::Sge) && ca == n.c && cb == n.b) {
+    if ((cmp_op == BVOp::Sgt || cmp_op == BVOp::Sge) && sca == snc && scb == snb) {
         is_max = false; a = n.b; b = n.c; return true;
     }
-    if ((cmp_op == BVOp::Slt || cmp_op == BVOp::Sle) && ca == n.c && cb == n.b) {
+    if ((cmp_op == BVOp::Slt || cmp_op == BVOp::Sle) && sca == snc && scb == snb) {
         is_max = true; a = n.b; b = n.c; return true;
     }
     return false;
@@ -848,62 +854,67 @@ bool check_branch_separable_unsat(const BVContext& ctx, const std::vector<Signed
         }
         if (np_pairs.size() < 2 || c_term == UINT32_MAX) continue;
 
-        // Look for any atom comparing minD > neg_c or maxD < neg_c
+        // Look for any atom comparing minD > neg_c (Sgt(minD, -c) or Slt(-c, minD)) or maxD < neg_c
         for (const auto& cmp_at : atoms) {
-            bool check_min_gt = false;
-            BVNodeId d_node = 0, rhs_neg_c = 0;
-            if (cmp_at.cmp == BVOp::Sgt) {
-                check_min_gt = true; d_node = cmp_at.a; rhs_neg_c = cmp_at.b;
-            } else if (cmp_at.cmp == BVOp::Slt) {
-                check_min_gt = false; d_node = cmp_at.a; rhs_neg_c = cmp_at.b;
-            } else {
-                continue;
-            }
-            // Also check rhs_neg_c == -c_term  OR  rhs_neg_c == (0 - c_term)
-            bool is_neg_c = (nodes[rhs_neg_c].op == BVOp::Neg && nodes[rhs_neg_c].a == c_term) ||
-                            (nodes[rhs_neg_c].op == BVOp::Sub &&
-                             nodes[nodes[rhs_neg_c].a].op == BVOp::Const &&
-                             nodes[nodes[rhs_neg_c].a].imm == 0 &&
-                             nodes[rhs_neg_c].b == c_term);
-            if (!is_neg_c) continue;
+            for (int flip = 0; flip < 2; ++flip) {
+                bool check_min_gt = false;
+                BVNodeId d_node = 0, rhs_neg_c = 0;
+                if (cmp_at.cmp == BVOp::Sgt) {
+                    check_min_gt = (flip == 0);
+                    d_node = flip ? cmp_at.b : cmp_at.a;
+                    rhs_neg_c = flip ? cmp_at.a : cmp_at.b;
+                } else if (cmp_at.cmp == BVOp::Slt) {
+                    check_min_gt = (flip != 0);
+                    d_node = flip ? cmp_at.b : cmp_at.a;
+                    rhs_neg_c = flip ? cmp_at.a : cmp_at.b;
+                } else {
+                    break;
+                }
+                bool is_neg_c = (nodes[rhs_neg_c].op == BVOp::Neg && nodes[rhs_neg_c].a == c_term) ||
+                                (nodes[rhs_neg_c].op == BVOp::Sub &&
+                                 nodes[rhs_neg_c].a < nodes.size() &&
+                                 nodes[nodes[rhs_neg_c].a].op == BVOp::Const &&
+                                 nodes[nodes[rhs_neg_c].a].imm == 0 &&
+                                 nodes[rhs_neg_c].b == c_term);
+                if (!is_neg_c) continue;
 
-            std::vector<BVNodeId> d_terms;
-            flatten_add(ctx, d_node, d_terms);
-            if (d_terms.size() != np_pairs.size()) continue;
+                std::vector<BVNodeId> d_terms;
+                flatten_add(ctx, d_node, d_terms);
+                if (d_terms.size() != np_pairs.size()) continue;
 
-            // Every term d_terms[k] must be min(n_k * a_k, n_k * b_k) [if check_min_gt]
-            // or max(n_k * a_k, n_k * b_k) [if !check_min_gt], where a_k <= p_k <= b_k!
-            bool matched_all = true;
-            for (size_t k = 0; k < np_pairs.size(); ++k) {
-                bool is_max = false;
-                BVNodeId mm1 = 0, mm2 = 0;
-                if (!is_min_max_node(ctx, d_terms[k], is_max, mm1, mm2) || is_max == check_min_gt) {
-                    matched_all = false;
-                    break;
+                bool matched_all = true;
+                for (size_t k = 0; k < np_pairs.size(); ++k) {
+                    bool is_max = false;
+                    BVNodeId mm1 = 0, mm2 = 0;
+                    if (!is_min_max_node(ctx, d_terms[k], is_max, mm1, mm2) || is_max == check_min_gt) {
+                        matched_all = false;
+                        break;
+                    }
+                    BVNodeId u1 = 0, v1 = 0, u2 = 0, v2 = 0;
+                    if (!is_prod(ctx, mm1, u1, v1) || !is_prod(ctx, mm2, u2, v2)) {
+                        matched_all = false;
+                        break;
+                    }
+                    auto [nk, pk] = np_pairs[k];
+                    auto match_axis = [&](BVNodeId n_cand, BVNodeId p_cand) -> bool {
+                        BVNodeId ak = 0, bk = 0;
+                        if (u1 == n_cand && u2 == n_cand) { ak = v1; bk = v2; }
+                        else if (v1 == n_cand && v2 == n_cand) { ak = u1; bk = u2; }
+                        else if (u1 == n_cand && v2 == n_cand) { ak = v1; bk = u2; }
+                        else if (v1 == n_cand && u2 == n_cand) { ak = u1; bk = v2; }
+                        else return false;
+                        return (rel.le(canon_rel(ak), canon_rel(p_cand)) &&
+                                rel.le(canon_rel(p_cand), canon_rel(bk))) ||
+                               (rel.le(canon_rel(bk), canon_rel(p_cand)) &&
+                                rel.le(canon_rel(p_cand), canon_rel(ak)));
+                    };
+                    if (!match_axis(nk, pk) && !match_axis(pk, nk)) {
+                        matched_all = false;
+                        break;
+                    }
                 }
-                BVNodeId u1 = 0, v1 = 0, u2 = 0, v2 = 0;
-                if (!is_prod(ctx, mm1, u1, v1) || !is_prod(ctx, mm2, u2, v2)) {
-                    matched_all = false;
-                    break;
-                }
-                auto [nk, pk] = np_pairs[k];
-                auto match_axis = [&](BVNodeId n_cand, BVNodeId p_cand) -> bool {
-                    BVNodeId ak = 0, bk = 0;
-                    if (u1 == n_cand && u2 == n_cand) { ak = v1; bk = v2; }
-                    else if (v1 == n_cand && v2 == n_cand) { ak = u1; bk = u2; }
-                    else if (u1 == n_cand && v2 == n_cand) { ak = v1; bk = u2; }
-                    else if (v1 == n_cand && u2 == n_cand) { ak = u1; bk = v2; }
-                    else return false;
-                    // For both ak <= pk <= bk OR bk <= pk <= ak: min(n*ak, n*bk) <= n*pk <= max(n*ak, n*bk)
-                    return (rel.le(canon_rel(ak), canon_rel(p_cand)) && rel.le(canon_rel(p_cand), canon_rel(bk))) ||
-                           (rel.le(canon_rel(bk), canon_rel(p_cand)) && rel.le(canon_rel(p_cand), canon_rel(ak)));
-                };
-                if (!match_axis(nk, pk) && !match_axis(pk, nk)) {
-                    matched_all = false;
-                    break;
-                }
+                if (matched_all) return true;
             }
-            if (matched_all) return true;
         }
     }
 
