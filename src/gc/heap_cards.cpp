@@ -187,9 +187,10 @@ void gather_mature_cards(GcState& g, std::vector<CardWork>& out, bool clean) {
 }
 
 // gather_dirty_cards and collect_dirty_cards: the pieces, the cards cleaned
-// or not.
-void gather_card_work(GcState& g, std::vector<CardWork>& out, bool clean) {
+// or not. Returns the number of mature CardWork entries at the front of `out`.
+size_t gather_card_work(GcState& g, std::vector<CardWork>& out, bool clean) {
     gather_mature_cards(g, out, clean);
+    const size_t mature_count = out.size();
     std::vector<CardRange> ranges;
     gather_large_ranges(g, ranges, clean);
     for (size_t i = 0; i < ranges.size(); ++i) {
@@ -216,13 +217,58 @@ void gather_card_work(GcState& g, std::vector<CardWork>& out, bool clean) {
             out.push_back(CardWork{object, at, std::min(ranges[i].end, at + kCardWorkSliceBytes), 0});
         }
     }
+    return mature_count;
 }
 
 } // namespace
 
-void gather_dirty_cards(GcState& g, std::vector<CardWork>& out) { gather_card_work(g, out, true); }
+size_t gather_dirty_cards(GcState& g, std::vector<CardWork>& out) { return gather_card_work(g, out, true); }
 
-void collect_dirty_cards(GcState& g, std::vector<CardWork>& out) { gather_card_work(g, out, false); }
+void strip_pretenured_from_cards(std::vector<CardWork>& cards, size_t mature_count,
+                                 const std::vector<uintptr_t>& pretenured) {
+    if (mature_count == 0 || pretenured.empty()) return;
+    size_t last_idx = mature_count;
+    uintptr_t last_card = 0;
+    bool any_empty = false;
+    const auto begin = cards.begin();
+    const auto end = begin + static_cast<std::ptrdiff_t>(mature_count);
+    for (const uintptr_t obj : pretenured) {
+        const uintptr_t card_lo = obj & ~(kCardBytes - 1);
+        size_t idx = mature_count;
+        if (last_idx < mature_count && card_lo == last_card) {
+            idx = last_idx;
+        } else if (last_idx + 1 < mature_count && cards[last_idx + 1].object == card_lo) {
+            idx = last_idx + 1;
+        } else {
+            const auto it = std::lower_bound(begin, end, card_lo,
+                                             [](const CardWork& w, uintptr_t c) { return w.object < c; });
+            if (it != end && it->object == card_lo) idx = static_cast<size_t>(it - begin);
+        }
+        if (idx < mature_count) {
+            last_idx = idx;
+            last_card = card_lo;
+            const unsigned bit = static_cast<unsigned>((obj - card_lo) / kGranuleBytes);
+            cards[idx].starts &= ~(uint64_t{1} << bit);
+            if (cards[idx].starts == 0) any_empty = true;
+        }
+    }
+    if (!any_empty) return;
+    size_t out = 0;
+    for (size_t i = 0; i < mature_count; ++i) {
+        if (cards[i].starts != 0) {
+            if (out != i) cards[out] = cards[i];
+            ++out;
+        }
+    }
+    const size_t large_count = cards.size() - mature_count;
+    if (out != mature_count && large_count > 0) {
+        std::move(cards.begin() + static_cast<std::ptrdiff_t>(mature_count), cards.end(),
+                  cards.begin() + static_cast<std::ptrdiff_t>(out));
+    }
+    cards.resize(out + large_count);
+}
+
+void collect_dirty_cards(GcState& g, std::vector<CardWork>& out) { (void)gather_card_work(g, out, false); }
 
 void scan_card_work(Tracer& t, const CardWork& w) {
     if (w.starts != 0) {

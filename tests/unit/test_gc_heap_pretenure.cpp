@@ -15,6 +15,9 @@
 
 #include <brass/gc/heap.hpp>
 
+#include <memory>
+#include <vector>
+
 using namespace brass::gc;
 using brass::test::collect_scrubbed;
 using brass::test::from_own_frame;
@@ -270,4 +273,119 @@ TEST_CASE("gc::Heap pretenuring - a memento follows its object and counts its pr
     CHECK(from_own_frame([&] { return h.is_old(static_cast<uintptr_t>(*kept.slot)); }));
     CHECK_EQ(promoted, uint64_t{1});
     set_memento_layout(0xFFFF);
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define PRETENURE_TEST_NOINLINE __declspec(noinline)
+#else
+#define PRETENURE_TEST_NOINLINE __attribute__((noinline))
+#endif
+
+PRETENURE_TEST_NOINLINE void allocate_pin_and_verify_first(Heap& h, uintptr_t owner_old) {
+    // Hold `pinned_young` on the C++ stack across h.collect(Minor) so it stays pinned in eden.
+    volatile uintptr_t pinned_young = h.allocate(16, kNode);
+    reinterpret_cast<uint64_t*>(pinned_young)[1] = 424242u;
+    in_own_frame([&] {
+        const uintptr_t grand = h.allocate(16, kNode);
+        reinterpret_cast<uint64_t*>(grand)[1] = 777777u;
+        reinterpret_cast<uint64_t*>(pinned_young)[0] = grand;
+    });
+    // Store without write barrier, as a newly allocated pretenured object does.
+    reinterpret_cast<uint64_t*>(owner_old)[0] = pinned_young;
+    h.collect(CollectionKind::Minor);
+    const uintptr_t pinned_copy = pinned_young;
+    CHECK(h.is_young(pinned_copy));
+    CHECK_EQ(Heap::load(owner_old, 0), static_cast<uint64_t>(pinned_copy));
+    CHECK_EQ(Heap::load(pinned_copy, 1), uint64_t{424242u});
+    CHECK_EQ(Heap::load(static_cast<uintptr_t>(Heap::load(pinned_copy, 0)), 1), uint64_t{777777u});
+}
+
+TEST_CASE("gc::Heap pretenuring - parallel minor promotes many pretenured objects alongside shared cards and pinned children") {
+    HeapConfig c = plain_config();
+    c.eden_bytes = size_t{2} << 20;
+    c.verify = true;
+    c.parallel_minor = ParallelMinor::Always;
+    c.minor_threads = 4;
+    c.mark_threads = 4;
+    Heap h(c);
+    REQUIRE(h.stress() == StressMode::None);
+    PretenureSite site;
+
+    // 1) Allocate non-pretenured objects and promote them so they sit on mature blocks/cards.
+    constexpr size_t kOldHolders = 32;
+    std::vector<std::unique_ptr<HeapRoot<Heap>>> old_holders;
+    old_holders.reserve(kOldHolders);
+    for (size_t i = 0; i < kOldHolders; ++i) {
+        old_holders.push_back(std::make_unique<HeapRoot<Heap>>(h));
+        in_own_frame([&] { *old_holders.back()->slot = h.allocate(16, kNode); });
+    }
+    collect_scrubbed(h, CollectionKind::Minor);
+    collect_scrubbed(h, CollectionKind::Minor);
+    for (const auto& r : old_holders) REQUIRE(h.is_old(static_cast<uintptr_t>(*r->slot)));
+
+    // 2) Allocate 1,536 pretenured objects across many cards, some sharing cards with `old_holders`.
+    constexpr size_t kPretenuredCount = 1536;
+    std::vector<std::unique_ptr<HeapRoot<Heap>>> pretenured_roots;
+    pretenured_roots.reserve(kPretenuredCount);
+    for (size_t i = 0; i < kPretenuredCount; ++i) {
+        pretenured_roots.push_back(std::make_unique<HeapRoot<Heap>>(h));
+        in_own_frame([&] {
+            const uintptr_t obj = h.try_allocate_pretenured(16, kNode, site);
+            REQUIRE(obj != 0);
+            if (site.refused == 0 && (i % PretenureSite::kProbeEvery) != 0 && h.is_old(obj)) {
+                const uintptr_t child = h.allocate(16, kNode);
+                reinterpret_cast<uint64_t*>(child)[1] = static_cast<uint64_t>(i + 100);
+                reinterpret_cast<uint64_t*>(obj)[0] = child;
+            }
+            reinterpret_cast<uint64_t*>(obj)[1] = static_cast<uint64_t>(i);
+            *pretenured_roots.back()->slot = obj;
+        });
+    }
+
+    // Also store fresh young children into a couple of non-pretenured old_holders
+    // (mixed onto cards alongside pretenured objects).
+    in_own_frame([&] {
+        for (size_t i = 0; i < 4; ++i) {
+            const uintptr_t child = h.allocate(16, kNode);
+            reinterpret_cast<uint64_t*>(child)[1] = 9000u + i;
+            h.store(static_cast<uintptr_t>(*old_holders[i]->slot), 0, child);
+        }
+    });
+
+    // Attach a deep young chain to one pretenured object and a stack-pinned child to another.
+    HeapRoot<Heap> deep_owner(h);
+    HeapRoot<Heap> pinned_owner(h);
+    constexpr size_t kDeep = 256;
+    in_own_frame([&] {
+        CHECK(h.is_young(h.try_allocate_pretenured(16, kNode, site)));
+        *deep_owner.slot = h.try_allocate_pretenured(16, kNode, site);
+        REQUIRE(h.is_old(static_cast<uintptr_t>(*deep_owner.slot)));
+        *pinned_owner.slot = h.try_allocate_pretenured(16, kNode, site);
+        REQUIRE(h.is_old(static_cast<uintptr_t>(*pinned_owner.slot)));
+    });
+    make_young_chain(h, reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(*deep_owner.slot)), kDeep, 1);
+
+    allocate_pin_and_verify_first(h, static_cast<uintptr_t>(*pinned_owner.slot));
+
+    CHECK(chain_intact(deep_owner.slot, kDeep + 1, 0));
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(from_own_frame([&] {
+            return Heap::load(static_cast<uintptr_t>(Heap::load(*old_holders[i]->slot, 0)), 1) == 9000u + i;
+        }));
+    }
+    for (size_t i = 0; i < kPretenuredCount; ++i) {
+        const uintptr_t obj = static_cast<uintptr_t>(*pretenured_roots[i]->slot);
+        CHECK_EQ(Heap::load(obj, 1), static_cast<uint64_t>(i));
+        const uintptr_t child = static_cast<uintptr_t>(Heap::load(obj, 0));
+        if (child != 0) {
+            CHECK(h.is_old(child));
+            CHECK_EQ(Heap::load(child, 1), static_cast<uint64_t>(i + 100));
+        }
+    }
+
+    // Now the stack frame pinning `pinned_ret` has exited: a second minor collection
+    // MUST still find `pinned_ret` via `pinned_owner`'s re-dirtied card and copy/promote it cleanly.
+    collect_scrubbed(h, CollectionKind::Minor);
+    CHECK(from_own_frame([&] { return Heap::load(static_cast<uintptr_t>(Heap::load(*pinned_owner.slot, 0)), 1) == 424242u; }));
+    CHECK(chain_intact(deep_owner.slot, kDeep + 1, 0));
 }

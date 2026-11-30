@@ -34,6 +34,14 @@ namespace brass::gc::detail {
 
 namespace {
 
+#if defined(_MSC_VER)
+#define BRASS_MARK_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define BRASS_MARK_NOINLINE __attribute__((noinline))
+#else
+#define BRASS_MARK_NOINLINE
+#endif
+
 constexpr size_t kChunk = 256;   // mark-stack entries handed between threads at once
 constexpr size_t kRing = 16;     // objects prefetched ahead of the one being scanned
 constexpr unsigned kShareEvery = 64;
@@ -116,7 +124,44 @@ void mark_visit(Tracer& t, uint64_t* slot, uint64_t word) {
 }
 
 template <bool Parallel>
-void mark_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {
+inline void handle_mark_run_hit(MarkWorker& w, HeapState& s, const Heap& heap, uint64_t word, uintptr_t a,
+                                bool young_in_place) noexcept {
+    if (!heap.is_reference_tag(word)) return;
+    if (s.in_mature(a)) {
+        const uint32_t index = s.block_index(a);
+        if (index >= s.blocks.size() || !s.blocks[index]->in_use) bad_reference(a);
+        BlockMeta& meta = *s.blocks[index];
+        const size_t granule = (a - s.block_base(index)) / kGranuleBytes;
+        if (claim<Parallel>(meta.marks[granule >> 6], uint64_t{1} << (granule & 63))) w.stack.push_back(a);
+    } else if (s.in_large(a)) {
+        if (claim_large<Parallel>(header_of(a)->gc_bits)) w.stack.push_back(a);
+    } else if (young_in_place) {
+        const size_t bit = s.young_bit(a);
+        if (claim<Parallel>(s.young_marks[bit >> 6], uint64_t{1} << (bit & 63))) w.stack.push_back(a);
+    }
+}
+
+template <bool Parallel>
+BRASS_MARK_NOINLINE void mark_visit_run_hit_and_rest(Tracer& t, uint64_t* slots, uint64_t* end,
+                                                     uint64_t word, uintptr_t a) noexcept {
+    MarkWorker& w = worker_of(t);
+    HeapState& s = w.sh.s;
+    const Heap& heap = w.sh.heap;
+    const uintptr_t lo = t.range_lo();
+    const uintptr_t span = t.range_span();
+    const bool young_in_place = s.young_in_place;
+    handle_mark_run_hit<Parallel>(w, s, heap, word, a, young_in_place);
+    for (++slots; slots != end; ++slots) {
+        const uint64_t next_word = *slots;
+        const uintptr_t next_a = static_cast<uintptr_t>(next_word & kAddressMask);
+        if (next_a - lo < span) [[unlikely]] {
+            handle_mark_run_hit<Parallel>(w, s, heap, next_word, next_a, young_in_place);
+        }
+    }
+}
+
+template <bool Parallel>
+BRASS_MARK_NOINLINE void mark_visit_run_large(Tracer& t, uint64_t* slots, size_t count) noexcept {
     MarkWorker& w = worker_of(t);
     HeapState& s = w.sh.s;
     const Heap& heap = w.sh.heap;
@@ -124,20 +169,26 @@ void mark_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {
     const uintptr_t span = t.range_span();
     const bool young_in_place = s.young_in_place;
     visit_run_loop(slots, count, lo, span, [&](uint64_t*, uint64_t word, uintptr_t a) {
-        if (!heap.is_reference_tag(word)) return;
-        if (s.in_mature(a)) {
-            const uint32_t index = s.block_index(a);
-            if (index >= s.blocks.size() || !s.blocks[index]->in_use) bad_reference(a);
-            BlockMeta& meta = *s.blocks[index];
-            const size_t granule = (a - s.block_base(index)) / kGranuleBytes;
-            if (claim<Parallel>(meta.marks[granule >> 6], uint64_t{1} << (granule & 63))) w.stack.push_back(a);
-        } else if (s.in_large(a)) {
-            if (claim_large<Parallel>(header_of(a)->gc_bits)) w.stack.push_back(a);
-        } else if (young_in_place) {
-            const size_t bit = s.young_bit(a);
-            if (claim<Parallel>(s.young_marks[bit >> 6], uint64_t{1} << (bit & 63))) w.stack.push_back(a);
-        }
+        handle_mark_run_hit<Parallel>(w, s, heap, word, a, young_in_place);
     });
+}
+
+template <bool Parallel>
+void mark_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {
+    if (count >= 32 && detail::run_filter_avx2) [[unlikely]] {
+        mark_visit_run_large<Parallel>(t, slots, count);
+        return;
+    }
+    const uintptr_t lo = t.range_lo();
+    const uintptr_t span = t.range_span();
+    for (uint64_t* const end = slots + count; slots != end; ++slots) {
+        const uint64_t word = *slots;
+        const uintptr_t a = static_cast<uintptr_t>(word & kAddressMask);
+        if (a - lo < span) [[unlikely]] {
+            mark_visit_run_hit_and_rest<Parallel>(t, slots, end, word, a);
+            return;
+        }
+    }
 }
 
 void mark_weak(Tracer& t, uint64_t* slot, uint64_t cleared) {

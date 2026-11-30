@@ -46,6 +46,14 @@ namespace brass::gc::detail {
 
 namespace {
 
+#if defined(_MSC_VER)
+#define BRASS_COLLECT_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define BRASS_COLLECT_NOINLINE __attribute__((noinline))
+#else
+#define BRASS_COLLECT_NOINLINE
+#endif
+
 constexpr uint8_t kPoisonByte = 0xDB;
 
 GcState& gc_state(Tracer& t) noexcept { return *static_cast<GcState*>(t.state()); }
@@ -214,7 +222,51 @@ void minor_visit(Tracer& t, uint64_t* slot, uint64_t word) {
     if (t.owner_old() && g.heap.is_young(a)) g.s.remember_slot(t.owner(), slot);
 }
 
-void minor_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {
+inline void handle_minor_run_hit(Tracer& t, GcState& g, const Heap& heap, uint64_t* slot, uint64_t word,
+                                 uintptr_t a, uintptr_t owner, bool owner_old, bool shade_on) noexcept {
+    if (!heap.is_reference_tag(word)) return;
+    if (g.in_from(a)) {
+        const ObjectHeader* h = header_of(a);
+        if (h->forwarded()) {
+            const uintptr_t now = *reinterpret_cast<const uintptr_t*>(a);
+            *slot = (word & ~kAddressMask) | now;
+            if (owner_old && heap.is_young(now)) g.s.remember_slot(owner, slot);
+            return;
+        }
+        if ((h->gc_bits & kGcPinned) == 0) {
+            minor_evacuate_and_scan(t, g, slot, word, a);
+            return;
+        }
+        if (owner_old && heap.is_young(a)) g.s.remember_slot(owner, slot);
+        return;
+    }
+    if (shade_on && !heap.is_young(a)) {
+        if (owner_old) shade(g.s, a);
+        return;
+    }
+    if (owner_old && heap.is_young(a)) g.s.remember_slot(owner, slot);
+}
+
+BRASS_COLLECT_NOINLINE void minor_visit_run_hit_and_rest(Tracer& t, uint64_t* slots, uint64_t* end,
+                                                         uint64_t word, uintptr_t a) noexcept {
+    GcState& g = gc_state(t);
+    const uintptr_t lo = t.range_lo();
+    const uintptr_t span = t.range_span();
+    const bool owner_old = t.owner_old();
+    const uintptr_t owner = t.owner();
+    const bool shade_on = g.shade;
+    const Heap& heap = g.heap;
+    handle_minor_run_hit(t, g, heap, slots, word, a, owner, owner_old, shade_on);
+    for (++slots; slots != end; ++slots) {
+        const uint64_t next_word = *slots;
+        const uintptr_t next_a = static_cast<uintptr_t>(next_word & kAddressMask);
+        if (next_a - lo < span) [[unlikely]] {
+            handle_minor_run_hit(t, g, heap, slots, next_word, next_a, owner, owner_old, shade_on);
+        }
+    }
+}
+
+BRASS_COLLECT_NOINLINE void minor_visit_run_large(Tracer& t, uint64_t* slots, size_t count) noexcept {
     GcState& g = gc_state(t);
     const uintptr_t lo = t.range_lo();
     const uintptr_t span = t.range_span();
@@ -223,28 +275,25 @@ void minor_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {
     const bool shade_on = g.shade;
     const Heap& heap = g.heap;
     visit_run_loop(slots, count, lo, span, [&](uint64_t* slot, uint64_t word, uintptr_t a) {
-        if (!heap.is_reference_tag(word)) return;
-        if (g.in_from(a)) {
-            const ObjectHeader* h = header_of(a);
-            if (h->forwarded()) {
-                const uintptr_t now = *reinterpret_cast<const uintptr_t*>(a);
-                *slot = (word & ~kAddressMask) | now;
-                if (owner_old && heap.is_young(now)) g.s.remember_slot(owner, slot);
-                return;
-            }
-            if ((h->gc_bits & kGcPinned) == 0) {
-                minor_evacuate_and_scan(t, g, slot, word, a);
-                return;
-            }
-            if (owner_old && heap.is_young(a)) g.s.remember_slot(owner, slot);
-            return;
-        }
-        if (shade_on && !heap.is_young(a)) {
-            if (owner_old) shade(g.s, a);
-            return;
-        }
-        if (owner_old && heap.is_young(a)) g.s.remember_slot(owner, slot);
+        handle_minor_run_hit(t, g, heap, slot, word, a, owner, owner_old, shade_on);
     });
+}
+
+void minor_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {
+    if (count >= 32 && detail::run_filter_avx2) [[unlikely]] {
+        minor_visit_run_large(t, slots, count);
+        return;
+    }
+    const uintptr_t lo = t.range_lo();
+    const uintptr_t span = t.range_span();
+    for (uint64_t* const end = slots + count; slots != end; ++slots) {
+        const uint64_t word = *slots;
+        const uintptr_t a = static_cast<uintptr_t>(word & kAddressMask);
+        if (a - lo < span) [[unlikely]] {
+            minor_visit_run_hit_and_rest(t, slots, end, word, a);
+            return;
+        }
+    }
 }
 
 void drain(Tracer& t, GcState& g) {
@@ -304,15 +353,15 @@ void evacuate(GcState& young, PhaseClock& clock) {
     // updated like any other's): before anything is copied, so no slot is
     // ever rewritten to a copy of it.
     pin_stack_objects(young);
-    promote_pretenured(young);
-    // Large enough to pay for the helpers: the same evacuation on several
-    // threads (heap_minor_parallel.cpp).
+    // Large enough to pay for the helpers: pretenuring and the evacuation run
+    // on several threads (heap_minor_parallel.cpp).
     const unsigned threads = parallel_minor_threads(young);
-    const uint64_t began = gc_now_ns();
     if (threads > 1) {
         evacuate_parallel(young, clock, threads);
         return;
     }
+    const uint64_t began = gc_now_ns();
+    promote_pretenured(young);
     // Shading, old references reach minor_visit too: the range is the heap.
     const uintptr_t lo = young.heap.young_base();
     const size_t span = young.heap.young_span();

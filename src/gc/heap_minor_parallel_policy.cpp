@@ -42,6 +42,9 @@ size_t dirty_regions(const HeapState& s) {
 // A dirty region's card work, counted as this much copying: scanning the
 // objects on a dirty card costs about what copying a few KB does.
 constexpr uint64_t kDirtyRegionBytes = 4 * 1024;
+// Pretenured objects created since the last minor collection are scanned (and
+// their young referents promoted) in parallel alongside dirty cards.
+constexpr uint64_t kPretenuredObjectBytes = 128;
 // The pause goal: a minor collection expected to take at least this long on
 // one thread copies on several.
 constexpr double kParallelMinorMs = 1.0;
@@ -72,7 +75,8 @@ unsigned parallel_minor_threads(GcState& g) {
     // 1.02 ms on 8 threads, 0.90 on 16). Judged by the copying alone: the
     // card work of a shrunk eden's small minor collections, thousands of
     // cards, is shared well by the usual threads.
-    if (static_cast<double>(young) * s.minor_survival >= kLargeMinorCopyBytes) {
+    const uint64_t pretenured_bytes = kPretenuredObjectBytes * static_cast<uint64_t>(s.pretenured.size());
+    if (static_cast<double>(young) * s.minor_survival + static_cast<double>(pretenured_bytes) >= kLargeMinorCopyBytes) {
         most = std::max(most, large_minor_thread_count(c));
     }
     if (c.parallel_minor == ParallelMinor::Auto) {
@@ -84,12 +88,13 @@ unsigned parallel_minor_threads(GcState& g) {
         // their wake-up). bro's gc_pause probe ran 7-12% slower with its
         // 0.4-0.8 ms minors halved on 8 threads. The estimate: the copying
         // expected (the last minor collection's survival rate times what
-        // this one collects) and the card work, at what serial collections
-        // have cost per byte of that (note_serial_evacuation).
+        // this one collects), the card work, and pretenured promotions, at
+        // what serial collections have cost per byte of that (note_serial_evacuation).
         const uint64_t expected = static_cast<uint64_t>(s.minor_survival * static_cast<double>(young));
-        const uint64_t work = expected + kDirtyRegionBytes * dirty_regions(s);
+        const uint64_t extra_work = kDirtyRegionBytes * dirty_regions(s) + pretenured_bytes;
+        const uint64_t work = expected + extra_work;
         const double ms = static_cast<double>(work) * s.minor_ns_per_byte / 1e6;
-        g.serial_card_bytes = work - expected;
+        g.serial_card_bytes = extra_work;
         if (ms < kParallelMinorMs) return 1;
         // And not while the parallel ones have been clearly the slower per
         // byte.

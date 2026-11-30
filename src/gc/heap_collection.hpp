@@ -255,7 +255,13 @@ struct CardWork {
 // promotion is writing. Each object is in exactly one piece but for large
 // objects whose layout scans ranges, which are cut into pieces of
 // kCardWorkSliceBytes at most so that threads share a large array.
-void gather_dirty_cards(GcState& g, std::vector<CardWork>& out);
+// Returns the number of mature CardWork entries at the front of `out`
+// (strictly sorted by card address).
+size_t gather_dirty_cards(GcState& g, std::vector<CardWork>& out);
+// Removes mature objects already handled by parallel pretenured promotion from
+// the sorted mature prefix `cards[0 .. mature_count)` and compacts out empty cards.
+void strip_pretenured_from_cards(std::vector<CardWork>& cards, size_t mature_count,
+                                 const std::vector<uintptr_t>& pretenured);
 // The same pieces for a marking cycle's in-place finish, with every card left
 // dirty: the young objects the slots name stay young, so the cards must go on
 // remembering them.

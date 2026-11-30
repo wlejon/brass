@@ -76,16 +76,13 @@
 // threads drain again), weak slots, ephemerons and finalizers settled
 // exactly as in the serial copy (heap_weak.cpp).
 
-#include "heap_collection.hpp"
+#include "heap_minor_parallel_internal.hpp"
 #include "heap_mark_threads.hpp"
 
 #include <brass/core/atomic_ref.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <cstring>
-#include <memory>
-#include <mutex>
 #include <thread>
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -96,22 +93,9 @@
 
 namespace brass::gc::detail {
 
+namespace par_minor {
+
 namespace {
-
-constexpr size_t kBufferAlign = 64 * kGranuleBytes;  // one word of young start bits
-constexpr size_t kBufferBytes = 16 * 1024;
-constexpr size_t kChunk = 128;          // grey entries handed between threads at once
-constexpr unsigned kShareEvery = 32;    // objects scanned between looks at whether a thread idles
-constexpr size_t kCardsAtOnce = 16;     // card work pieces a thread takes at once
-
-#if defined(_MSC_VER)
-#define BRASS_PAR_NOINLINE __declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-#define BRASS_PAR_NOINLINE __attribute__((noinline))
-#else
-#define BRASS_PAR_NOINLINE
-#endif
-
 
 inline void copy_small_aligned(void* dst, const void* src, size_t bytes) noexcept {
     if (bytes <= 128 &&
@@ -138,103 +122,6 @@ inline void cpu_relax() noexcept {
 #endif
 }
 
-struct ParMinor;
-
-// Lines apart: a thread writes its tracer's owner and its counters for every
-// object, and two threads' workers allocated side by side would share a cache
-// line otherwise (adjacent-line prefetch counted).
-constexpr size_t kApart = 128;
-
-struct alignas(kApart) Worker {
-    ParMinor& pm;
-    Tracer tracer;
-    // Cached read-only per-collection bounds/tags so par_visit's fast path
-    // avoids chasing worker -> pm -> g -> heap -> ref_tags on every slot.
-    const uint64_t* ref_tags = nullptr;
-    uintptr_t eden_lo = 0;
-    size_t eden_span = 0;
-    uintptr_t from_lo = 0;
-    size_t from_span = 0;
-    uintptr_t to_lo = 0;
-    size_t to_res_span = 0;
-    uintptr_t young_lo = 0;
-    size_t young_span = 0;
-    bool shade = false;
-    std::vector<uintptr_t> stack;
-    // Copies being scanned as they are made, and the bytes the object taken
-    // from the stack may still copy so (kCopyBudget; heap_collect.cpp's
-    // drain, minor_visit).
-    unsigned copy_depth = 0;
-    size_t copy_budget = 0;
-    std::vector<WeakEntry> weak;
-    std::vector<EphemeronEntry> ephemerons;
-    // During a cycle: what this thread shaded, and old owners' weak slots and
-    // ephemerons naming old targets, handed to the cycle afterwards.
-    std::vector<uintptr_t> shaded;
-    std::vector<WeakEntry> cycle_weak;
-    std::vector<EphemeronEntry> cycle_ephemerons;
-    uintptr_t buffer_cursor = 0;  // the survivor buffer
-    uintptr_t buffer_limit = 0;
-    BumpRegion small;   // the mature regions it promotes into
-    BumpRegion medium;
-    uint64_t copied_bytes = 0;
-    uint64_t copied_objects = 0;
-    uint64_t promoted_bytes = 0;
-    uint64_t promoted_objects = 0;
-    uint64_t tenured_bytes = 0;
-    bool overflow = false;
-    uint64_t cards_done_ns = 0;  // when it found the card work all taken (logging only)
-
-    Worker(ParMinor& p, Heap& heap, uintptr_t lo, uintptr_t hi);
-
-    [[nodiscard]] bool is_ref_tag(uint64_t word) const noexcept {
-        if (!ref_tags) return true;
-        const uint64_t tag = word >> kTagShift;
-        return ((ref_tags[tag >> 6] >> (tag & 63)) & 1) != 0;
-    }
-    [[nodiscard]] bool in_from(uintptr_t a) const noexcept {
-        return a - eden_lo < eden_span ||
-               a - from_lo < from_span ||
-               (a - to_lo < to_res_span && (header_of(a)->gc_bits & kGcResident) != 0);
-    }
-    [[nodiscard]] bool is_young(uintptr_t a) const noexcept { return a - young_lo < young_span; }
-};
-
-struct ParMinor {
-    // Read by every thread, written only before they start.
-    GcState& g;
-    HeapState& s;
-    std::vector<CardWork> cards;
-    unsigned threads = 1;  // threads draining (the termination count)
-    uintptr_t survivor_end = 0;
-    size_t buffer_bytes = kBufferBytes;
-    // Blocks and large-object pages that existed when the collection began:
-    // an old address past them is an object this collection promoted.
-    uint32_t block_bound = 0;
-    uint32_t page_bound = 0;
-    std::vector<std::unique_ptr<Worker>> workers;
-    // Written while they run, each on lines of its own.
-    alignas(kApart) std::atomic<size_t> card_next{0};
-    alignas(kApart) std::atomic<uintptr_t> survivor_top{0};
-    // A to-space that residents split (GcState::to_frags) hands out its
-    // buffers under a lock instead, fragment by fragment.
-    bool fragmented = false;
-    alignas(kApart) std::mutex frag_mutex;
-    size_t frag_index = 0;
-    uintptr_t frag_cursor = 0;  // in to_frags[frag_index]; 0: not yet taken from
-    uintptr_t handed_hi = 0;    // the end of the highest buffer handed out
-    alignas(kApart) std::atomic<size_t> pool_size{0};
-    std::atomic<unsigned> idle{0};
-    alignas(kApart) std::mutex pool_mutex;
-    std::vector<std::vector<uintptr_t>> pool;
-    // The old spaces' allocators, block lists and frontiers.
-    alignas(kApart) std::mutex alloc_mutex;
-
-    explicit ParMinor(GcState& state) : g(state), s(state.s) {}
-};
-
-Worker& worker_of(Tracer& t) noexcept { return *static_cast<Worker*>(t.state()); }
-
 // ---- remembering, with stores other threads may race ----
 
 void store_card(uint8_t& card, uint8_t value) noexcept {
@@ -245,6 +132,10 @@ void store_card(uint8_t& card, uint8_t value) noexcept {
 void mark_region(HeapState& s, uintptr_t a) noexcept {
     store_card(s.regions[(a - s.mature_lo) >> kCardRegionShift], 1);
 }
+
+void push_shaded(Worker& w, uintptr_t a) { w.shaded.push_back(a); }
+
+} // namespace
 
 // HeapState::mark_card(a, kCardDirty).
 void dirty(HeapState& s, uintptr_t a) noexcept {
@@ -278,8 +169,6 @@ void remember(HeapState& s, uintptr_t owner, const void* slot) noexcept {
 }
 
 // ---- shading during a cycle, with claims other threads may race ----
-
-void push_shaded(Worker& w, uintptr_t a) { w.shaded.push_back(a); }
 
 // shade(s, a) for an old object met through an old object's slot.
 void shade_old(Worker& w, uintptr_t a) {
@@ -325,6 +214,8 @@ bool marked(const ParMinor& pm, uintptr_t a) noexcept {
     }
     return true;
 }
+
+namespace {
 
 // ---- allocation ----
 
@@ -482,7 +373,7 @@ uintptr_t copy(Worker& w, uintptr_t object, uint8_t bits) {
     ObjectHeader* h = header_of(object);
     const size_t total = kHeaderBytes + h->size;
     const unsigned age = std::min<unsigned>(((bits & kGcAgeMask) >> kGcAgeShift) + 1u, 7u);
-    const bool young_enough = age < g.tenure_age;
+    const bool young_enough = !w.force_promote && age < g.tenure_age;
     uint64_t* const memento =
         g.memento_layout == kNoMemento ? nullptr : memento_counter(s, g.memento_layout, object, total);
     uintptr_t dest = young_enough ? survivor_allocate(w, memento ? total + kMementoBytes : total) : 0;
@@ -539,6 +430,8 @@ uintptr_t copy(Worker& w, uintptr_t object, uint8_t bits) {
     return moved;
 }
 
+} // namespace
+
 // Where from-space object `object` is now, copying it if no thread has.
 uintptr_t forward(Worker& w, uintptr_t object, uint8_t b) {
     AtomicRef<uint8_t> bits(header_of(object)->gc_bits);
@@ -568,157 +461,6 @@ uintptr_t live_now(const GcState& g, uintptr_t a) noexcept {
     return (b & kGcForwarded) ? *reinterpret_cast<const uintptr_t*>(a) : 0;
 }
 
-// ---- the tracer's slow paths: minor_visit, weak_visit, ephemeron_visit ----
-
-BRASS_PAR_NOINLINE void par_remember_slow(Worker& w, uintptr_t owner, const void* slot) noexcept {
-    remember(w.pm.s, owner, slot);
-}
-
-BRASS_PAR_NOINLINE void par_shade_old_slow(Worker& w, uintptr_t a) {
-    shade_old(w, a);
-}
-
-// Evacuation and bounded depth-first scan outlined from par_visit so the
-// common already-forwarded / non-reference / pinned paths stay leaf-like.
-BRASS_PAR_NOINLINE void par_evacuate_and_scan(Tracer& t, Worker& w, uint64_t* slot, uint64_t word,
-                                              uintptr_t a, uint8_t b) {
-    const size_t grey = w.stack.size();
-    const uintptr_t now = forward(w, a, b);
-    *slot = (word & ~kAddressMask) | now;
-    // Copied by this thread just now: scanned at once, as the serial
-    // evacuation does (minor_visit), so its parts follow it in this
-    // thread's buffers. Never while the roots or a card are visited
-    // (no budget then): the threads share what those copy.
-    if (w.stack.size() > grey) {
-        const size_t total = kHeaderBytes + header_of(now)->size;
-        if (total <= w.copy_budget && w.copy_depth < kCopyDepth) {
-            const uintptr_t owner = t.owner();
-            const bool owner_old = t.owner_old();
-            w.copy_budget -= total;
-            w.stack.pop_back();
-            ++w.copy_depth;
-            scan_object(t, now, w.pm.g.heap.is_old(now));
-            --w.copy_depth;
-            t.set_owner(owner, owner_old);
-        }
-    }
-    if (t.owner_old() && w.is_young(now)) remember(w.pm.s, t.owner(), slot);
-}
-
-void par_visit(Tracer& t, uint64_t* slot, uint64_t word) {
-    Worker& w = worker_of(t);
-    if (!w.is_ref_tag(word)) return;
-    const uintptr_t a = static_cast<uintptr_t>(word & kAddressMask);
-    if (w.in_from(a)) {
-        const uint8_t b = AtomicRef<uint8_t>(header_of(a)->gc_bits).load(std::memory_order_acquire);
-        if (b & kGcForwarded) {
-            const uintptr_t now = *reinterpret_cast<const uintptr_t*>(a);
-            *slot = (word & ~kAddressMask) | now;
-            if (t.owner_old() && w.is_young(now)) par_remember_slow(w, t.owner(), slot);
-            return;
-        }
-        if (b & kGcPinned) {
-            if (t.owner_old() && w.is_young(a)) par_remember_slow(w, t.owner(), slot);
-            return;
-        }
-        par_evacuate_and_scan(t, w, slot, word, a, b);
-        return;
-    }
-    if (w.shade && !w.is_young(a)) {
-        // minor_visit: an old object an old one names is shaded.
-        if (t.owner_old()) par_shade_old_slow(w, a);
-        return;
-    }
-    if (t.owner_old() && w.is_young(a)) par_remember_slow(w, t.owner(), slot);
-}
-
-void par_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {
-    Worker& w = worker_of(t);
-    const uintptr_t lo = t.range_lo();
-    const uintptr_t span = t.range_span();
-    const bool owner_old = t.owner_old();
-    const uintptr_t owner = t.owner();
-    const uint64_t* const ref_tags = w.ref_tags;
-    const uintptr_t eden_lo = w.eden_lo;
-    const size_t eden_span = w.eden_span;
-    const uintptr_t from_lo = w.from_lo;
-    const size_t from_span = w.from_span;
-    const uintptr_t to_lo = w.to_lo;
-    const size_t to_res_span = w.to_res_span;
-    const uintptr_t young_lo = w.young_lo;
-    const size_t young_span = w.young_span;
-    const bool shade_on = w.shade;
-    const auto is_young = [young_lo, young_span](uintptr_t addr) noexcept {
-        return addr - young_lo < young_span;
-    };
-    visit_run_loop(slots, count, lo, span, [&](uint64_t* slot, uint64_t word, uintptr_t a) {
-        if (ref_tags && ((ref_tags[(word >> kTagShift) >> 6] >> ((word >> kTagShift) & 63)) & 1) == 0) return;
-        const bool from_hit = a - eden_lo < eden_span || a - from_lo < from_span ||
-                              (a - to_lo < to_res_span && (header_of(a)->gc_bits & kGcResident) != 0);
-        if (from_hit) {
-            const uint8_t b = AtomicRef<uint8_t>(header_of(a)->gc_bits).load(std::memory_order_acquire);
-            if (b & kGcForwarded) {
-                const uintptr_t now = *reinterpret_cast<const uintptr_t*>(a);
-                *slot = (word & ~kAddressMask) | now;
-                if (owner_old && is_young(now)) par_remember_slow(w, owner, slot);
-                return;
-            }
-            if (b & kGcPinned) {
-                if (owner_old && is_young(a)) par_remember_slow(w, owner, slot);
-                return;
-            }
-            par_evacuate_and_scan(t, w, slot, word, a, b);
-            return;
-        }
-        if (shade_on && !is_young(a)) {
-            if (owner_old) par_shade_old_slow(w, a);
-            return;
-        }
-        if (owner_old && is_young(a)) par_remember_slow(w, owner, slot);
-    });
-}
-
-void par_weak(Tracer& t, uint64_t* slot, uint64_t cleared) {
-    Worker& w = worker_of(t);
-    GcState& g = w.pm.g;
-    if (!g.heap.is_reference_tag(*slot)) return;
-    if (g.shade && !g.heap.is_young(static_cast<uintptr_t>(*slot & kAddressMask))) {
-        if (t.owner_old()) w.cycle_weak.push_back(WeakEntry{slot, cleared, t.owner(), true});
-        return;
-    }
-    w.weak.push_back(WeakEntry{slot, cleared, t.owner(), t.owner_old()});
-}
-
-void par_ephemeron(Tracer& t, uint64_t* key, uint64_t* value, uint64_t cleared_key, uint64_t cleared_value) {
-    Worker& w = worker_of(t);
-    GcState& g = w.pm.g;
-    const uint64_t word = *key;
-    const uintptr_t a = static_cast<uintptr_t>(word & kAddressMask);
-    if (a == 0 || !g.heap.contains(a) || !g.heap.is_reference_tag(word)) {
-        t.visit(value);
-        return;
-    }
-    if (g.shade && !g.heap.is_young(a)) {
-        if (!marked(w.pm, a) && t.owner_old()) {
-            w.cycle_ephemerons.push_back(EphemeronEntry{key, value, cleared_key, cleared_value, t.owner(), true});
-            if (g.heap.holds_young(*value)) t.visit(value);
-            return;
-        }
-        t.visit(value);
-        return;
-    }
-    // A key another thread is copying right now reads as not yet alive: the
-    // fixpoint looks again once every thread is done.
-    const uintptr_t live = live_now(g, a);
-    if (!live) {
-        w.ephemerons.push_back(EphemeronEntry{key, value, cleared_key, cleared_value, t.owner(), t.owner_old()});
-        return;
-    }
-    *key = (word & ~kAddressMask) | live;
-    if (t.owner_old() && g.heap.is_young(live)) dirty(g.s, t.owner());
-    t.visit(value);
-}
-
 Worker::Worker(ParMinor& p, Heap& heap, uintptr_t lo, uintptr_t hi)
     : pm(p),
       tracer(heap, Tracer::Purpose::Minor, lo, hi, &par_visit, &par_weak, &par_ephemeron, this, &par_visit_run),
@@ -733,7 +475,33 @@ Worker::Worker(ParMinor& p, Heap& heap, uintptr_t lo, uintptr_t hi)
       young_span(heap.young_span()),
       shade(p.g.shade) {}
 
-// ---- sharing the work and ending it (heap_mark.cpp's protocol) ----
+namespace {
+
+// ---- pretenured promotion + work sharing and ending (heap_mark.cpp's protocol) ----
+
+void work_pretenured(Worker& w) {
+    ParMinor& pm = w.pm;
+    const std::vector<uintptr_t>& list = *pm.pretenured;
+    const size_t count = list.size();
+    const size_t step = std::clamp<size_t>(count / (size_t{8} * pm.threads), 1, kPretenuredAtOnce);
+    w.force_promote = true;
+    for (;;) {
+        const size_t at = pm.pretenured_next.fetch_add(step, std::memory_order_relaxed);
+        if (at >= count) break;
+        const size_t end = std::min(count, at + step);
+        for (size_t i = at; i < end; ++i) {
+            w.copy_budget = kCopyBudget;
+            scan_object(w.tracer, list[i], true);
+        }
+        w.copy_budget = 0;
+    }
+    w.force_promote = false;
+}
+
+void helper_pretenured(void* context, unsigned helper) {
+    ParMinor& pm = *static_cast<ParMinor*>(context);
+    work_pretenured(*pm.workers[helper + 1]);
+}
 
 void share(Worker& w) {
     ParMinor& pm = w.pm;
@@ -874,8 +642,10 @@ void ephemeron_fixpoint(ParMinor& pm, MarkThreads& helpers, unsigned helper_coun
 }
 
 } // namespace
+} // namespace par_minor
 
 void evacuate_parallel(GcState& g, PhaseClock& clock, unsigned threads) {
+    using namespace par_minor;
     HeapState& s = g.s;
     ParMinor pm(g);
     pm.block_bound = static_cast<uint32_t>(s.blocks.size());
@@ -920,9 +690,19 @@ void evacuate_parallel(GcState& g, PhaseClock& clock, unsigned threads) {
     first.ephemerons.insert(first.ephemerons.end(), g.ephemerons.begin(), g.ephemerons.end());
     g.ephemerons.clear();
 
-    gather_dirty_cards(g, pm.cards);
+    const size_t mature_cards = gather_dirty_cards(g, pm.cards);
+    if (!s.pretenured.empty()) strip_pretenured_from_cards(pm.cards, mature_cards, s.pretenured);
     clock.lap(kPhaseCards);
     s.parallel_promotion = true;
+    if (!s.pretenured.empty()) {
+        pm.pretenured = &s.pretenured;
+        pm.pretenured_next.store(0, std::memory_order_relaxed);
+        helpers.run(helper_count, &helper_pretenured, &pm);
+        work_pretenured(*pm.workers[0]);
+        helpers.wait();
+        s.pretenured.clear();
+        clock.lap(kPhaseTrace);
+    }
     visit_roots(s, pm.workers[0]->tracer);
     clock.lap(kPhaseRoots);
     const uint64_t parallel_from = s.log ? gc_now_ns() : 0;
