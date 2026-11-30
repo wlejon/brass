@@ -102,6 +102,7 @@ private:
     Value* copy_chain(Value* v);
     // `behind_tests`: the tests an iteration makes before `cur` have been
     // made ahead of it in the preheader (the header's guards, below).
+    bool base_proven_before_preheader(const Instruction* cur) const;
     bool hoistable(BasicBlock* bb, Instruction* cur, bool behind_tests);
     bool try_hoist(BasicBlock* bb, Instruction* cur, bool behind_tests = false);
     // The header's guards (the file comment): `v` as the first iteration
@@ -319,6 +320,74 @@ Value* Licm::copy_chain(Value* v) {
     return copy->result();
 }
 
+bool Licm::base_proven_before_preheader(const Instruction* cur) const {
+    if (!cur || cur->opcode() != Opcode::load || !cur->non_trapping_load() || cur->alias_class() == 0 ||
+        cur->operand_count() == 0) {
+        return false;
+    }
+    const uint8_t ac = cur->alias_class();
+    const Value* base = cur->operand(0);
+    auto dominates_preheader = [&](const BasicBlock* load_bb) {
+        return load_bb && (load_bb == preheader_ || (!loop_.contains(load_bb) && dom_.dominates(load_bb, loop_.header())));
+    };
+    auto is_nonzero_mask = [](const Value* op) {
+        const Instruction* d = op && op->is_instruction() ? op->defining_instruction() : nullptr;
+        return d && (d->opcode() == Opcode::iconst_i64 || d->opcode() == Opcode::iconst_i32) && d->imm_i64() != 0;
+    };
+    // Case B: payload extracted via `and(load(non_trapping, ac, preheader_or_dom), mask)`,
+    // e.g. TypedArray buffer -> ArrayBuffer pointer in view_data.
+    if (base && base->is_instruction()) {
+        const Instruction* def = base->defining_instruction();
+        if (def && def->opcode() == Opcode::and_ && def->operand_count() == 2) {
+            const Instruction* prior = nullptr;
+            if (is_nonzero_mask(def->operand(1)) && def->operand(0) && def->operand(0)->is_instruction()) {
+                prior = def->operand(0)->defining_instruction();
+            } else if (is_nonzero_mask(def->operand(0)) && def->operand(1) && def->operand(1)->is_instruction()) {
+                prior = def->operand(1)->defining_instruction();
+            }
+            if (prior && prior->opcode() == Opcode::load && prior->non_trapping_load() &&
+                prior->alias_class() == ac && dominates_preheader(prior->parent())) {
+                return true;
+            }
+        }
+    }
+    // Case A: base unwraps to the same root as an already-executed non_trapping_load
+    // with the same alias class in the preheader or along its dominator chain.
+    auto strip_ptr_masks = [](const Value* v) {
+        for (int depth = 0; v && depth < 4; ++depth) {
+            if (!v->is_instruction()) break;
+            const Instruction* def = v->defining_instruction();
+            if (!def || def->operand_count() != 2) break;
+            if (def->opcode() != Opcode::and_ && def->opcode() != Opcode::xor_) break;
+            auto is_const = [](const Value* op) {
+                const Instruction* d = op && op->is_instruction() ? op->defining_instruction() : nullptr;
+                return d && (d->opcode() == Opcode::iconst_i64 || d->opcode() == Opcode::iconst_i32);
+            };
+            if (is_const(def->operand(1))) v = def->operand(0);
+            else if (is_const(def->operand(0))) v = def->operand(1);
+            else break;
+        }
+        return v;
+    };
+    const Value* target_root = strip_ptr_masks(base);
+    auto block_proves_base = [&](const BasicBlock* blk) {
+        if (!blk) return false;
+        for (const Instruction* prior : *blk) {
+            if (prior->opcode() == Opcode::load && prior->non_trapping_load() && prior->alias_class() == ac &&
+                prior->operand_count() > 0 && strip_ptr_masks(prior->operand(0)) == target_root) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (block_proves_base(preheader_)) return true;
+    for (const BasicBlock* d = dom_.immediate_dominator(loop_.header()); d; d = dom_.immediate_dominator(d)) {
+        if (d == preheader_) continue;
+        if (block_proves_base(d)) return true;
+    }
+    return false;
+}
+
 bool Licm::hoistable(BasicBlock* bb, Instruction* cur, bool behind_tests) {
     const bool is_load = cur->opcode() == Opcode::load;
     const bool is_untag = cur->opcode() == Opcode::bitcast_i64_tagged;
@@ -333,6 +402,7 @@ bool Licm::hoistable(BasicBlock* bb, Instruction* cur, bool behind_tests) {
     for (Value* op : cur->operands()) {
         if (!invariant(op) && !((is_load || !gc_sensitive) && address_chain(op))) return false;
     }
+    bool proven_before = false;
     if (is_load) {
         if (is_derived_gcref(cur->result())) return false;
         const Value* base = cur->operand(0);
@@ -345,7 +415,8 @@ bool Licm::hoistable(BasicBlock* bb, Instruction* cur, bool behind_tests) {
                 }
             }
         }
-        if (!dominates_latches) return false;
+        proven_before = base_proven_before_preheader(cur);
+        if (!dominates_latches && !proven_before) return false;
         // A compare of the base before the load: a null test it may stand
         // behind.
         auto compared = [&](const BasicBlock* check_bb, const Instruction* stop_at) {
@@ -358,14 +429,16 @@ bool Licm::hoistable(BasicBlock* bb, Instruction* cur, bool behind_tests) {
             }
             return false;
         };
-        if ((bb != loop_.header() && compared(loop_.header(), nullptr)) || compared(bb, cur)) return false;
+        if (!proven_before && ((bb != loop_.header() && compared(loop_.header(), nullptr)) || compared(bb, cur))) {
+            return false;
+        }
     }
     // A load through an address made of a tagged value's bits, whatever it
     // reads (a kind, a length, an address).
     const bool tagged_address = is_load && sensitive_(cur->operand(0));
     if (is_load || gc_sensitive) {
         scan();
-        if (tagged_address && !behind_tests && tested_before(cur)) return false;
+        if (tagged_address && !behind_tests && !proven_before && tested_before(cur)) return false;
         if (clobbered(cur, is_load)) return false;
     }
     return true;
