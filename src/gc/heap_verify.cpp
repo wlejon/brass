@@ -82,8 +82,16 @@ uintptr_t eden_object_at(HeapState& s, uintptr_t a) noexcept {
     const auto holds = [a](uintptr_t p) { return a + kHeaderBytes >= p && a < p + header_of(p)->size; };
     const uintptr_t top = Collector::buffer(s.heap).top;
     if (a >= s.eden_synced && a < top) {
-        size_t k = s.eden_sync_frag;
-        while (k < s.eden_frag && a >= s.eden_frags[k].hi) ++k;
+        // The first fragment from the sync point on that ends past `a` (the
+        // window's own, eden_frag, when none before it does). A binary search:
+        // each object the stack holds stays in eden as a resident, so a deep
+        // recursion that allocates a frame leaves a fragment per frame, and a
+        // collection asks this of every one of them.
+        const auto first = s.eden_frags.begin() + static_cast<std::ptrdiff_t>(s.eden_sync_frag);
+        const auto last = s.eden_frags.begin() + static_cast<std::ptrdiff_t>(s.eden_frag);
+        const size_t k = static_cast<size_t>(
+            std::upper_bound(first, last, a, [](uintptr_t x, const YoungFragment& f) { return x < f.hi; }) -
+            s.eden_frags.begin());
         const uintptr_t lo = k == s.eden_sync_frag ? s.eden_synced : s.eden_frags[k].lo;
         const uintptr_t used = k == s.eden_frag ? top : s.eden_frags[k].used;
         if (a >= lo && a < used) {
