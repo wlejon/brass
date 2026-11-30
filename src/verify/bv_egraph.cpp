@@ -282,6 +282,7 @@ public:
                     en.ch = {find(map_out[n.a]), find(map_out[n.b]), find(map_out[n.c])};
                     break;
                 case BVOp::UF:
+                    en.extra = 0; // children are represented structurally in en.ch
                     for (BVNodeId a : ctx.uf_args(id)) en.ch.push_back(find(map_out[a]));
                     break;
                 default:
@@ -442,7 +443,6 @@ private:
             hashcons_.erase(pnode);
             canonicalize(pnode);
             pcls = find(pcls);
-            hashcons_[pnode] = pcls;
         }
         for (auto& [pnode, pcls] : parents) {
             canonicalize(pnode);
@@ -450,8 +450,10 @@ private:
             auto it = seen.find(pnode);
             if (it != seen.end()) {
                 merge(it->second, pcls);
+                hashcons_[pnode] = find(it->second);
             } else {
                 seen.emplace(pnode, pcls);
+                hashcons_[pnode] = pcls;
                 classes_[cid].parents.emplace_back(pnode, pcls);
             }
         }
