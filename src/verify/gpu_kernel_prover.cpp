@@ -22,6 +22,20 @@ bool spirv_has_workgroup_storage(const spirv::Module& mod) {
     return false;
 }
 
+bool ptx_has_barriers_or_collectives(const ptx::Function& fn) {
+    for (const auto& blk : fn.blocks) {
+        if (!blk) continue;
+        for (const auto& inst : blk->insts) {
+            if (inst.op == ptx::Opcode::bar || inst.op == ptx::Opcode::shfl ||
+                inst.op == ptx::Opcode::vote || inst.op == ptx::Opcode::ldmatrix ||
+                inst.op == ptx::Opcode::mma_sync) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool spirv_has_barriers_or_collectives(const spirv::Module& mod) {
     for (const auto& fn : mod.functions) {
         for (const auto& blk : fn.blocks) {
@@ -373,10 +387,15 @@ BarrierUniformityResult verify_spirv_barrier_uniformity(
 BarrierUniformityResult verify_ptx_barrier_uniformity(
     const ptx::Function& ptx_fn,
     const GpuProverOptions& opts) {
+    if (!ptx_has_barriers_or_collectives(ptx_fn)) {
+        return BarrierUniformityResult{};
+    }
     BVContext ctx;
     GpuSymEnv env_a, env_b;
     BVNodeId same_sg = 0;
     setup_two_thread_envs(ctx, env_a, env_b, {}, opts, same_sg);
+    env_a.abstract_uf = true;
+    env_b.abstract_uf = true;
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
@@ -388,7 +407,7 @@ BarrierUniformityResult verify_ptx_barrier_uniformity(
     env_b.global_init_bytes = env_a.global_init_bytes;
     env_b.shared_init_bytes = env_a.shared_init_bytes;
     GpuExecTrace trace_b = execute_gpu_ptx(ctx, ptx_fn, env_b, eq_opts);
-    return check_traces_barrier_uniformity(ctx, env_a, env_b, trace_a, trace_b, same_sg, true, opts);
+    return check_traces_barrier_uniformity(ctx, env_a, env_b, trace_a, trace_b, same_sg, true, opts, true);
 }
 
 TileBoundsProofResult prove_tile_interior_bounds(

@@ -56,6 +56,14 @@ BVNodeId GpuSymEnv::read_mem(
     BVNodeId addr,
     uint32_t num_bytes) {
     addr = gpu_coerce_width(ctx, addr, 64, false);
+    if (abstract_uf && stores.size() > 8) {
+        return eval_uf(
+            ctx,
+            is_shared ? "gpu_smem_abs" : "gpu_gmem_abs",
+            {addr, bv_const(ctx, 32, static_cast<uint32_t>(stores.size()))},
+            num_bytes * 8,
+            false);
+    }
     auto& init_table = is_shared ? shared_init_bytes : global_init_bytes;
     std::string_view prefix = is_shared ? "gpu_smem_b" : "gpu_gmem_b";
     BVNodeId result = 0;
