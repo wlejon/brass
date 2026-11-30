@@ -534,10 +534,20 @@ private:
         auto ca = classes_[a].const_val;
         auto cb = classes_[b].const_val;
 
-        // Commutativity
+        // Commutativity (note: FAdd/FMul are IEEE-754 commutative in value; no FAdd/FMul associativity)
         if (n.op == BVOp::Add || n.op == BVOp::Mul || n.op == BVOp::And ||
-            n.op == BVOp::Or || n.op == BVOp::Xor || n.op == BVOp::Eq || n.op == BVOp::Ne) {
+            n.op == BVOp::Or || n.op == BVOp::Xor || n.op == BVOp::Eq || n.op == BVOp::Ne ||
+            n.op == BVOp::FAdd || n.op == BVOp::FMul || n.op == BVOp::FEq || n.op == BVOp::FNe) {
             emit(make_bin(n.op, w, b, a));
+        }
+        if (n.op == BVOp::FAdd && a == b && (w == 32 || w == 64)) {
+            uint64_t two_bits = (w == 64) ? 0x4000000000000000ULL : 0x40000000ULL;
+            emit(make_bin(BVOp::FMul, w, make_const(two_bits, w), a));
+        }
+        if (n.op == BVOp::FMul && (w == 32 || w == 64)) {
+            uint64_t two_bits = (w == 64) ? 0x4000000000000000ULL : 0x40000000ULL;
+            if (ca && *ca == two_bits) emit(make_bin(BVOp::FAdd, w, b, b));
+            if (cb && *cb == two_bits) emit(make_bin(BVOp::FAdd, w, a, a));
         }
 
         // Associativity + absorption + identities

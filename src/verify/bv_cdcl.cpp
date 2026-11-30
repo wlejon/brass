@@ -689,6 +689,59 @@ SolveOutcome solve_nonzero_impl(
         return out;
     }
 
+    // Fast level-0 structural contradiction check & algebraic congruence check
+    // (runs before Array/UF Ackermann lowering so EGraph preserves UF/Select congruence directly)
+    if (root.width == 1) {
+        std::vector<BVNodeId> stack = {bad_cond};
+        std::vector<BVNodeId> pos_lits;
+        std::vector<BVNodeId> neg_lits;
+        while (!stack.empty()) {
+            BVNodeId u = stack.back();
+            stack.pop_back();
+            const BVNode& n = nodes[u];
+            if (n.op == BVOp::Const && n.imm == 0) {
+                out.status = SolveOutcome::Unsat;
+                return out;
+            }
+            if (n.op == BVOp::And && n.width == 1) {
+                stack.push_back(n.a);
+                stack.push_back(n.b);
+                continue;
+            }
+            if (n.op == BVOp::Not && n.width == 1) {
+                neg_lits.push_back(n.a);
+            } else {
+                pos_lits.push_back(u);
+            }
+            BVNodeId x = UINT32_MAX, y = UINT32_MAX;
+            if (n.op == BVOp::Ne) {
+                x = n.a; y = n.b;
+            } else if (n.op == BVOp::Not && nodes[n.a].op == BVOp::Eq) {
+                x = nodes[n.a].a; y = nodes[n.a].b;
+            } else if (n.op == BVOp::Not && nodes[n.a].op == BVOp::Or) {
+                const BVNode& inner_or = nodes[n.a];
+                if (nodes[inner_or.b].op == BVOp::Eq) {
+                    x = nodes[inner_or.b].a; y = nodes[inner_or.b].b;
+                } else if (nodes[inner_or.a].op == BVOp::Eq) {
+                    x = nodes[inner_or.a].a; y = nodes[inner_or.a].b;
+                }
+            }
+            if (x != UINT32_MAX &&
+                ((!cone_has_arrays_or_uf(ctx, x) && !cone_has_arrays_or_uf(ctx, y) &&
+                  ring_proves_equal(ctx, x, y)) ||
+                 egraph_prove_equiv(ctx, x, y))) {
+                out.status = SolveOutcome::Unsat;
+                return out;
+            }
+        }
+        for (BVNodeId p : pos_lits) {
+            if (std::find(neg_lits.begin(), neg_lits.end(), p) != neg_lits.end()) {
+                out.status = SolveOutcome::Unsat;
+                return out;
+            }
+        }
+    }
+
     // Theory lowering for Arrays (Select/Store) & Uninterpreted Functions (EUF)
     if (cone_has_arrays_or_uf(ctx, bad_cond)) {
         BVContext lowered_ctx;
@@ -708,64 +761,6 @@ SolveOutcome solve_nonzero_impl(
             }
         }
         return out;
-    }
-
-    // Fast level-0 structural contradiction check on top-level 1-bit And conjuncts
-    if (root.width == 1 && root.op == BVOp::And) {
-        std::vector<BVNodeId> stack = {bad_cond};
-        std::vector<BVNodeId> pos_lits;
-        std::vector<BVNodeId> neg_lits;
-        while (!stack.empty()) {
-            BVNodeId u = stack.back();
-            stack.pop_back();
-            const BVNode& n = nodes[u];
-            if (n.op == BVOp::Const && n.imm == 0) {
-                out.status = SolveOutcome::Unsat;
-                return out;
-            }
-            if (n.op == BVOp::And && n.width == 1) {
-                stack.push_back(n.a);
-                stack.push_back(n.b);
-            } else if (n.op == BVOp::Not && n.width == 1) {
-                neg_lits.push_back(n.a);
-            } else {
-                pos_lits.push_back(u);
-            }
-        }
-        for (BVNodeId p : pos_lits) {
-            if (std::find(neg_lits.begin(), neg_lits.end(), p) != neg_lits.end()) {
-                out.status = SolveOutcome::Unsat;
-                return out;
-            }
-        }
-    }
-
-    // A top-level conjunct x != y with x and y equal as ring polynomials is
-    // never true, so neither is the conjunction (bv_ring.cpp).
-    if (root.width == 1) {
-        std::vector<BVNodeId> stack = {bad_cond};
-        while (!stack.empty()) {
-            const BVNode& n = nodes[stack.back()];
-            stack.pop_back();
-            if (n.op == BVOp::And && n.width == 1) {
-                stack.push_back(n.a);
-                stack.push_back(n.b);
-                continue;
-            }
-            BVNodeId x = UINT32_MAX, y = UINT32_MAX;
-            if (n.op == BVOp::Ne) {
-                x = n.a;
-                y = n.b;
-            } else if (n.op == BVOp::Not && nodes[n.a].op == BVOp::Eq) {
-                x = nodes[n.a].a;
-                y = nodes[n.a].b;
-            }
-            if (x != UINT32_MAX &&
-                (ring_proves_equal(ctx, x, y) || egraph_prove_equiv(ctx, x, y))) {
-                out.status = SolveOutcome::Unsat;
-                return out;
-            }
-        }
     }
 
     // Stage 1: Fast concrete boundary & algebraic constant search
