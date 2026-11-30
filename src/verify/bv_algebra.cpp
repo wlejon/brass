@@ -19,15 +19,15 @@ bool ring_proves_equal(const BVContext& ctx, BVNodeId a, BVNodeId b);
 
 namespace alg_detail {
 
-bool width_signed_range(uint32_t w, __int128& lo, __int128& hi) noexcept {
+bool width_signed_range(uint32_t w, i128& lo, i128& hi) noexcept {
     if (w == 0) return false;
     if (w >= 63) {
-        lo = -(static_cast<__int128>(1) << 62);
-        hi = (static_cast<__int128>(1) << 62) - 1;
+        lo = -(static_cast<i128>(1) << 62);
+        hi = (static_cast<i128>(1) << 62) - 1;
         return true;
     }
-    lo = -(static_cast<__int128>(1) << (w - 1));
-    hi = (static_cast<__int128>(1) << (w - 1)) - 1;
+    lo = -(static_cast<i128>(1) << (w - 1));
+    hi = (static_cast<i128>(1) << (w - 1)) - 1;
     return true;
 }
 
@@ -551,7 +551,7 @@ bool collect_dnf_branches(
 // Small difference-logic matrix over BVNodeIds for relational assumptions (u <= v + c)
 struct DiffRelGraph {
     std::vector<BVNodeId> ids;
-    std::vector<std::vector<__int128>> dist; // u - v <= dist[idx(u)][idx(v)]
+    std::vector<std::vector<i128>> dist; // u - v <= dist[idx(u)][idx(v)]
     std::vector<bool> valid;                 // shortest path computed
 
     int intern(BVNodeId id) {
@@ -563,7 +563,7 @@ struct DiffRelGraph {
         return idx;
     }
 
-    void add_edge(BVNodeId u, BVNodeId v, __int128 c) {
+    void add_edge(BVNodeId u, BVNodeId v, i128 c) {
         int ui = intern(u);
         int vi = intern(v);
         edges_.push_back({ui, vi, c});
@@ -571,8 +571,8 @@ struct DiffRelGraph {
 
     void solve_closure() {
         const size_t n = ids.size();
-        const __int128 kInf = (static_cast<__int128>(1) << 110);
-        dist.assign(n, std::vector<__int128>(n, kInf));
+        const i128 kInf = (static_cast<i128>(1) << 110);
+        dist.assign(n, std::vector<i128>(n, kInf));
         for (size_t i = 0; i < n; ++i) dist[i][i] = 0;
         for (const auto& e : edges_) {
             if (e.c < dist[e.u][e.v]) dist[e.u][e.v] = e.c;
@@ -582,7 +582,7 @@ struct DiffRelGraph {
                 if (dist[i][k] >= kInf / 2) continue;
                 for (size_t j = 0; j < n; ++j) {
                     if (dist[k][j] >= kInf / 2) continue;
-                    __int128 nd = dist[i][k] + dist[k][j];
+                    i128 nd = dist[i][k] + dist[k][j];
                     if (nd < dist[i][j]) dist[i][j] = nd;
                 }
             }
@@ -603,7 +603,7 @@ struct DiffRelGraph {
         return dist[ui][vi] <= 0;
     }
 
-    struct Edge { int u, v; __int128 c; };
+    struct Edge { int u, v; i128 c; };
     std::vector<Edge> edges_;
 
     int find(BVNodeId id) const noexcept {
@@ -726,7 +726,7 @@ void flatten_add(const BVContext& ctx, BVNodeId id, std::vector<BVNodeId>& out) 
 bool check_branch_separable_unsat(const BVContext& ctx, const std::vector<SignedAtom>& atoms) {
     const auto& nodes = ctx.nodes();
     // 1. Check all vars have tight bounded signed ranges (<= 2^20) so products/sums cannot overflow 64-bit
-    std::vector<__int128> v_lo(ctx.vars().size()), v_hi(ctx.vars().size());
+    std::vector<i128> v_lo(ctx.vars().size()), v_hi(ctx.vars().size());
     for (size_t i = 0; i < ctx.vars().size(); ++i) {
         if (!width_signed_range(ctx.vars()[i].width, v_lo[i], v_hi[i])) return false;
     }
@@ -750,12 +750,12 @@ bool check_branch_separable_unsat(const BVContext& ctx, const std::vector<Signed
             uint32_t vi = static_cast<uint32_t>(nodes[vid].imm);
             int64_t c = sign_extend_bits(nodes[cid].imm, nodes[cid].width);
             if (op == BVOp::Eq) {
-                v_lo[vi] = std::max<__int128>(v_lo[vi], c);
-                v_hi[vi] = std::min<__int128>(v_hi[vi], c);
-            } else if (op == BVOp::Sle) v_hi[vi] = std::min<__int128>(v_hi[vi], c);
-            else if (op == BVOp::Slt) v_hi[vi] = std::min<__int128>(v_hi[vi], static_cast<__int128>(c) - 1);
-            else if (op == BVOp::Sge) v_lo[vi] = std::max<__int128>(v_lo[vi], c);
-            else if (op == BVOp::Sgt) v_lo[vi] = std::max<__int128>(v_lo[vi], static_cast<__int128>(c) + 1);
+                v_lo[vi] = std::max<i128>(v_lo[vi], c);
+                v_hi[vi] = std::min<i128>(v_hi[vi], c);
+            } else if (op == BVOp::Sle) v_hi[vi] = std::min<i128>(v_hi[vi], c);
+            else if (op == BVOp::Slt) v_hi[vi] = std::min<i128>(v_hi[vi], static_cast<i128>(c) - 1);
+            else if (op == BVOp::Sge) v_lo[vi] = std::max<i128>(v_lo[vi], c);
+            else if (op == BVOp::Sgt) v_lo[vi] = std::max<i128>(v_lo[vi], static_cast<i128>(c) + 1);
         };
         upd(at.a, at.b, at.cmp);
         BVOp rev = at.cmp;
@@ -769,7 +769,7 @@ bool check_branch_separable_unsat(const BVContext& ctx, const std::vector<Signed
     for (size_t vi = 0; vi < ctx.vars().size(); ++vi) {
         if (v_lo[vi] > v_hi[vi]) return true;
         // Require products/squares of 3 terms to fit comfortably without BV wrap
-        __int128 safe_lim = (ctx.vars()[vi].width <= 32) ? (1LL << 13) : (1LL << 20);
+        i128 safe_lim = (ctx.vars()[vi].width <= 32) ? (1LL << 13) : (1LL << 20);
         if (ctx.vars()[vi].width <= 16) safe_lim = 100;
         if (v_lo[vi] < -safe_lim || v_hi[vi] > safe_lim) return false;
     }

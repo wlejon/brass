@@ -12,17 +12,17 @@
 namespace brass::verify::alg_detail {
 namespace {
 
-constexpr __int128 kSafeArithLim = (static_cast<__int128>(1) << 52);
-__int128 abs128(__int128 x) noexcept { return x < 0 ? -x : x; }
-bool to_i64_safe(__int128 x, int64_t& out) noexcept {
+constexpr i128 kSafeArithLim = (static_cast<i128>(1) << 52);
+i128 abs128(i128 x) noexcept { return x < 0 ? -x : x; }
+bool to_i64_safe(i128 x, int64_t& out) noexcept {
     if (x < INT64_MIN + 4 || x > INT64_MAX - 4) return false;
     out = static_cast<int64_t>(x);
     return true;
 }
 
 struct AffineLin {
-    __int128 c = 0;
-    std::vector<std::pair<uint32_t, __int128>> terms; // LraSimplex var -> coeff
+    i128 c = 0;
+    std::vector<std::pair<uint32_t, i128>> terms; // LraSimplex var -> coeff
 };
 
 bool add_lin(const AffineLin& a, const AffineLin& b, bool sub, AffineLin& out) {
@@ -30,7 +30,7 @@ bool add_lin(const AffineLin& a, const AffineLin& b, bool sub, AffineLin& out) {
     if (abs128(out.c) > kSafeArithLim) return false;
     out.terms = a.terms;
     for (auto [v, k] : b.terms) {
-        __int128 sk = sub ? -k : k;
+        i128 sk = sub ? -k : k;
         bool merged = false;
         for (auto& kv : out.terms) {
             if (kv.first == v) {
@@ -99,7 +99,7 @@ SolveOutcome solve_srem_ite_branch_lia(
     }
 
     // Collect conservative explicit var bounds from `atoms` so width==64 JS inputs stay non-wrapping
-    std::vector<__int128> v_lo(ctx.vars().size()), v_hi(ctx.vars().size());
+    std::vector<i128> v_lo(ctx.vars().size()), v_hi(ctx.vars().size());
     for (size_t i = 0; i < ctx.vars().size(); ++i) {
         if (!width_signed_range(ctx.vars()[i].width, v_lo[i], v_hi[i])) return out;
     }
@@ -114,16 +114,16 @@ SolveOutcome solve_srem_ite_branch_lia(
             uint32_t vi = static_cast<uint32_t>(nodes[vid].imm);
             int64_t c = sign_extend_bits(nodes[cid].imm, nodes[cid].width);
             if (op == BVOp::Eq) {
-                v_lo[vi] = std::max<__int128>(v_lo[vi], c);
-                v_hi[vi] = std::min<__int128>(v_hi[vi], c);
+                v_lo[vi] = std::max<i128>(v_lo[vi], c);
+                v_hi[vi] = std::min<i128>(v_hi[vi], c);
             } else if (op == BVOp::Sle) {
-                v_hi[vi] = std::min<__int128>(v_hi[vi], c);
+                v_hi[vi] = std::min<i128>(v_hi[vi], c);
             } else if (op == BVOp::Slt) {
-                v_hi[vi] = std::min<__int128>(v_hi[vi], static_cast<__int128>(c) - 1);
+                v_hi[vi] = std::min<i128>(v_hi[vi], static_cast<i128>(c) - 1);
             } else if (op == BVOp::Sge) {
-                v_lo[vi] = std::max<__int128>(v_lo[vi], c);
+                v_lo[vi] = std::max<i128>(v_lo[vi], c);
             } else if (op == BVOp::Sgt) {
-                v_lo[vi] = std::max<__int128>(v_lo[vi], static_cast<__int128>(c) + 1);
+                v_lo[vi] = std::max<i128>(v_lo[vi], static_cast<i128>(c) + 1);
             }
         };
         update_var_bound(at.a, at.b, at.cmp);
@@ -161,13 +161,13 @@ SolveOutcome solve_srem_ite_branch_lia(
             return out;
         }
         // Must have bounded non-wrapping signed range (<= 2^40)
-        if (v_lo[vi] < -(static_cast<__int128>(1) << 40) ||
-            v_hi[vi] > (static_cast<__int128>(1) << 40)) {
+        if (v_lo[vi] < -(static_cast<i128>(1) << 40) ||
+            v_hi[vi] > (static_cast<i128>(1) << 40)) {
             return out;
         }
         if (ctx.vars()[vi].width <= 32 &&
-            (v_lo[vi] < -(static_cast<__int128>(1) << (ctx.vars()[vi].width - 2)) ||
-             v_hi[vi] > (static_cast<__int128>(1) << (ctx.vars()[vi].width - 2)) - 1)) {
+            (v_lo[vi] < -(static_cast<i128>(1) << (ctx.vars()[vi].width - 2)) ||
+             v_hi[vi] > (static_cast<i128>(1) << (ctx.vars()[vi].width - 2)) - 1)) {
             // 16-bit/32-bit needs headroom so intermediate sums like x + 2*L don't wrap bitwidth
             return out;
         }
@@ -283,7 +283,7 @@ SolveOutcome solve_srem_ite_branch_lia(
             if (abs128(cst.c) > (1LL << 30)) return false;
             dst.c = lin.c * cst.c;
             for (auto [v, k] : lin.terms) {
-                __int128 nk = k * cst.c;
+                i128 nk = k * cst.c;
                 if (abs128(nk) > kSafeArithLim) return false;
                 dst.terms.push_back({v, nk});
             }
@@ -293,7 +293,7 @@ SolveOutcome solve_srem_ite_branch_lia(
         if (n.op == BVOp::Shl && nodes[n.b].op == BVOp::Const && nodes[n.b].imm < 20) {
             AffineLin a;
             if (!self(self, n.a, a)) return false;
-            __int128 mul_k = static_cast<__int128>(1) << nodes[n.b].imm;
+            i128 mul_k = static_cast<i128>(1) << nodes[n.b].imm;
             dst.c = a.c * mul_k;
             for (auto [v, k] : a.terms) dst.terms.push_back({v, k * mul_k});
             lin_memo.emplace(id, dst);

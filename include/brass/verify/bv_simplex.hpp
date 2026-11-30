@@ -1,5 +1,6 @@
 #pragma once
 
+#include <brass/core/int128.hpp>
 #include <brass/verify/bv_solver.hpp>
 #include <cstdint>
 #include <utility>
@@ -13,7 +14,7 @@ enum class SimplexStatus : uint8_t {
     Unknown,
 };
 
-// Exact rational (__int128, overflow-guarded) Dutertre-de Moura Dual Simplex
+// Exact rational (i128, overflow-guarded) Dutertre-de Moura Dual Simplex
 // solver for Linear Real Arithmetic (LRA) and Branch-and-Bound Linear Integer
 // Arithmetic (LIA). Overflow sets internal failure and returns Unknown cleanly.
 class LraSimplex {
@@ -37,8 +38,8 @@ public:
 private:
     struct Impl;
     struct Rational {
-        __int128 num = 0;
-        __int128 den = 1;
+        i128 num = 0;
+        i128 den = 1;
     };
     struct Bound {
         bool has = false;
