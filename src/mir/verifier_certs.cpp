@@ -58,7 +58,7 @@ bool cert_is_non_pointer_value(const Value* val, int depth) noexcept {
         case Opcode::clz: case Opcode::ctz: case Opcode::popcnt:
         case Opcode::sext_i64: case Opcode::zext_i64:
         case Opcode::fptosi_i64: case Opcode::fptosi_i64_f32:
-        case Opcode::bitcast_f64_i64:
+        case Opcode::bitcast_i64_f64:
             return true;
         default:
             break;
