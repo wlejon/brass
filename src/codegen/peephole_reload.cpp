@@ -314,29 +314,158 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
     return changed;
 }
 
+namespace {
+
+bool is_implicit_scratch_reg(bool a64, PReg r) noexcept {
+    if (!r.is_valid()) return true;
+    if (a64) {
+        return r.is_gpr() ? (r.code == 15 || r.code == 16 || r.code == 17)
+                          : (r.code == 27 || r.code == 30 || r.code == 31);
+    }
+    return r.is_gpr() ? (r.code == 10 || r.code == 11) : (r.code == 14 || r.code == 15);
+}
+
+bool erase_pcopy_entries(LirInst& pc, const std::vector<bool>& drop) {
+    size_t kept = 0;
+    const size_t n = pc.defs.size();
+    const bool has_dc = pc.def_constraints.size() == n;
+    const bool has_uc = pc.use_constraints.size() == n;
+    for (size_t k = 0; k < n; ++k) {
+        if (drop[k]) continue;
+        if (kept != k) {
+            pc.defs[kept] = pc.defs[k];
+            pc.uses[kept] = pc.uses[k];
+            if (has_dc) pc.def_constraints[kept] = pc.def_constraints[k];
+            if (has_uc) pc.use_constraints[kept] = pc.use_constraints[k];
+        }
+        ++kept;
+    }
+    pc.defs.resize(kept);
+    pc.uses.resize(kept);
+    if (has_dc) pc.def_constraints.resize(kept);
+    if (has_uc) pc.use_constraints.resize(kept);
+    return kept > 0;
+}
+
+}  // namespace
+
 bool PeepholeOptimizer::eliminate_store_after_load(LirBlock& block) {
     const bool a64 = fn_.calling_conv.target().is_aarch64();
     const PReg fp = a64 ? PReg::aarch64_gpr(aarch64::GPR::X29) : PReg::gpr(x64::GPR::RBP);
     const PReg sp = a64 ? PReg::aarch64_gpr(aarch64::GPR::SP) : PReg::gpr(x64::GPR::RSP);
-    auto is_implicit_scratch = [a64](PReg r) noexcept {
-        if (!r.is_valid()) return true;
-        if (a64) {
-            return r.is_gpr() ? (r.code == 15 || r.code == 16 || r.code == 17)
-                              : (r.code == 27 || r.code == 30 || r.code == 31);
-        }
-        return r.is_gpr() ? (r.code == 10 || r.code == 11) : (r.code == 14 || r.code == 15);
-    };
     auto is_plain_slot_op = [](LirOpcode op) noexcept {
         return op == LirOpcode::Mov || op == LirOpcode::Mov32 || op == LirOpcode::Movsd ||
                op == LirOpcode::Movss || op == LirOpcode::Movaps || op == LirOpcode::Vmovaps ||
                op == LirOpcode::Vmovups;
     };
+    auto pcopy_safe = [this](const LirInst& pc) noexcept {
+        return pc.opcode == LirOpcode::ParallelCopy && !is_protected(pc) && pc.resume_id == 0 &&
+               pc.safepoint_id == 0 && pc.clobbered_gprs == 0 && pc.clobbered_xmms == 0 &&
+               !pc.is_branch() && !pc.is_terminator() && pc.defs.size() == pc.uses.size();
+    };
+    auto op_matches_store = [&](LirOpcode op, bool is_gpr, bool is_32_gpr, uint8_t slot_sz) noexcept {
+        if (!is_plain_slot_op(op)) return false;
+        if (is_gpr) return op == (is_32_gpr ? LirOpcode::Mov32 : LirOpcode::Mov);
+        if (slot_sz == 4) return op == LirOpcode::Movss;
+        if (slot_sz == 8) return op == LirOpcode::Movsd;
+        return op == LirOpcode::Movaps || op == LirOpcode::Vmovaps || op == LirOpcode::Vmovups;
+    };
+    auto aliases_slot_mem = [&](const LirOperand& d, int32_t slot) noexcept {
+        if (d.is_spill_slot() && (d.spill_slot == slot || d.size > 8)) return true;
+        if (d.is_mem()) {
+            const auto& m = d.mem_val;
+            if (m.base_preg == fp || m.base_preg == sp || m.index_preg == fp || m.index_preg == sp ||
+                (!m.base_preg.is_valid() && !m.index_preg.is_valid())) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     bool changed = false;
     const size_t n = block.instructions.size();
+    auto scan_from = [&](size_t start_idx, PReg dst_reg, int32_t slot, uint8_t def_sz, uint8_t slot_sz,
+                         bool is_gpr, bool is_32_gpr) {
+        size_t scanned = 0;
+        for (size_t j = start_idx + 1; j < n && scanned < 128; ++j) {
+            if (!block.instructions[j]) continue;
+            ++scanned;
+            LirInst& cand = *block.instructions[j];
+            if (cand.opcode == LirOpcode::ParallelCopy) {
+                if (!pcopy_safe(cand)) break;
+                std::vector<bool> drop(cand.defs.size(), false);
+                bool any_drop = false;
+                bool blocks = false;
+                for (size_t m = 0; m < cand.defs.size(); ++m) {
+                    const LirOperand& cd = cand.defs[m];
+                    const LirOperand& cu = cand.uses[m];
+                    if (cd.is_spill_slot() && cd.spill_slot == slot && cd.size == slot_sz &&
+                        cu.is_preg() && cu.preg_val == dst_reg && cu.size == def_sz) {
+                        drop[m] = true;
+                        any_drop = true;
+                        stats_.redundant_moves_eliminated++;
+                        continue;
+                    }
+                    if ((cd.is_preg() && cd.preg_val == dst_reg) || aliases_slot_mem(cd, slot)) {
+                        blocks = true;
+                    }
+                }
+                if (any_drop) {
+                    changed = true;
+                    if (!erase_pcopy_entries(cand, drop)) block.instructions[j].reset();
+                }
+                if (blocks) break;
+                continue;
+            }
+            if (ends_all(cand) || is_protected(cand) || cand.is_branch() || cand.is_terminator()) break;
+            if (op_matches_store(cand.opcode, is_gpr, is_32_gpr, slot_sz) &&
+                cand.defs.size() == 1 && cand.uses.size() == 1 &&
+                cand.defs[0].is_spill_slot() && cand.defs[0].spill_slot == slot &&
+                cand.defs[0].size == slot_sz && cand.uses[0].is_preg() &&
+                cand.uses[0].preg_val == dst_reg && cand.uses[0].size == def_sz) {
+                block.instructions[j].reset();
+                stats_.redundant_moves_eliminated++;
+                changed = true;
+                continue;
+            }
+            if (defines_register(cand, dst_reg)) break;
+            bool aliased = false;
+            for (const LirOperand& d : cand.defs) {
+                if (aliases_slot_mem(d, slot)) {
+                    aliased = true;
+                    break;
+                }
+            }
+            if (aliased) break;
+        }
+    };
+
     for (size_t i = 0; i < n; ++i) {
         if (!block.instructions[i]) continue;
         const LirInst& load_inst = *block.instructions[i];
+        if (load_inst.opcode == LirOpcode::ParallelCopy) {
+            if (!pcopy_safe(load_inst)) continue;
+            for (size_t k = 0; k < load_inst.defs.size(); ++k) {
+                if (!load_inst.defs[k].is_preg() || !load_inst.uses[k].is_spill_slot()) continue;
+                const PReg dst_reg = load_inst.defs[k].preg_val;
+                if (is_implicit_scratch_reg(a64, dst_reg)) continue;
+                const int32_t slot = load_inst.uses[k].spill_slot;
+                bool clobbered_in_pc = false;
+                for (size_t m = 0; m < load_inst.defs.size(); ++m) {
+                    if (aliases_slot_mem(load_inst.defs[m], slot) ||
+                        (m > k && load_inst.defs[m].is_preg() && load_inst.defs[m].preg_val == dst_reg)) {
+                        clobbered_in_pc = true;
+                        break;
+                    }
+                }
+                if (clobbered_in_pc) continue;
+                const uint8_t def_sz = load_inst.defs[k].size;
+                const uint8_t slot_sz = load_inst.uses[k].size;
+                const bool is_gpr = dst_reg.is_gpr();
+                scan_from(i, dst_reg, slot, def_sz, slot_sz, is_gpr, is_gpr && def_sz == 4);
+            }
+            continue;
+        }
         if (!is_plain_slot_op(load_inst.opcode) || is_protected(load_inst) ||
             load_inst.clobbered_gprs != 0 || load_inst.clobbered_xmms != 0 ||
             load_inst.defs.size() != 1 || load_inst.uses.size() != 1 ||
@@ -344,45 +473,91 @@ bool PeepholeOptimizer::eliminate_store_after_load(LirBlock& block) {
             continue;
         }
         const PReg dst_reg = load_inst.defs[0].preg_val;
-        if (is_implicit_scratch(dst_reg)) continue;
+        if (is_implicit_scratch_reg(a64, dst_reg)) continue;
         const int32_t slot = load_inst.uses[0].spill_slot;
         const uint8_t def_sz = load_inst.defs[0].size;
         const uint8_t slot_sz = load_inst.uses[0].size;
+        const bool is_gpr = dst_reg.is_gpr();
+        scan_from(i, dst_reg, slot, def_sz, slot_sz, is_gpr, is_gpr && load_inst.opcode == LirOpcode::Mov32);
+    }
+    if (changed) {
+        std::erase_if(block.instructions, [](const std::unique_ptr<LirInst>& p) { return !p; });
+    }
+    return changed;
+}
 
-        size_t scanned = 0;
-        for (size_t j = i + 1; j < n && scanned < 128; ++j) {
-            if (!block.instructions[j]) continue;
-            ++scanned;
-            const LirInst& cand = *block.instructions[j];
-            if (ends_all(cand) || is_protected(cand) || cand.is_branch() || cand.is_terminator()) {
-                break;
-            }
-            if (cand.opcode == load_inst.opcode && cand.defs.size() == 1 && cand.uses.size() == 1 &&
-                cand.defs[0].is_spill_slot() && cand.defs[0].spill_slot == slot &&
-                cand.defs[0].size == def_sz && cand.uses[0].is_preg() &&
-                cand.uses[0].preg_val == dst_reg && cand.uses[0].size == slot_sz) {
-                block.instructions[j].reset();
-                stats_.redundant_moves_eliminated++;
-                changed = true;
-                continue;
-            }
-            if (defines_register(cand, dst_reg)) break;
-            bool aliases_slot = false;
-            for (const LirOperand& d : cand.defs) {
-                if (d.is_spill_slot() && (d.spill_slot == slot || d.size > 8)) {
-                    aliases_slot = true;
-                    break;
-                }
-                if (d.is_mem()) {
-                    const auto& m = d.mem_val;
-                    if (m.base_preg == fp || m.base_preg == sp || m.index_preg == fp || m.index_preg == sp ||
-                        (!m.base_preg.is_valid() && !m.index_preg.is_valid())) {
-                        aliases_slot = true;
+bool PeepholeOptimizer::eliminate_dead_parallel_copy_defs(LirBlock& block) {
+    const bool a64 = fn_.calling_conv.target().is_aarch64();
+    auto pcopy_safe = [this](const LirInst& pc) noexcept {
+        return pc.opcode == LirOpcode::ParallelCopy && !is_protected(pc) && pc.resume_id == 0 &&
+               pc.safepoint_id == 0 && pc.clobbered_gprs == 0 && pc.clobbered_xmms == 0 &&
+               !pc.is_branch() && !pc.is_terminator() && pc.defs.size() == pc.uses.size();
+    };
+
+    bool changed = false;
+    const size_t n = block.instructions.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (!block.instructions[i]) continue;
+        LirInst& pc = *block.instructions[i];
+        if (!pcopy_safe(pc) || pc.defs.empty()) continue;
+
+        std::vector<bool> dead(pc.defs.size(), false);
+        bool any_dead = false;
+        for (size_t k = 0; k < pc.defs.size(); ++k) {
+            if (!pc.defs[k].is_preg()) continue;
+            const PReg reg = pc.defs[k].preg_val;
+            if (is_implicit_scratch_reg(a64, reg)) continue;
+            const uint8_t def_sz = pc.defs[k].size;
+
+            size_t scanned = 0;
+            for (size_t j = i + 1; j < n && scanned < 64; ++j) {
+                if (!block.instructions[j]) continue;
+                ++scanned;
+                const LirInst& cand = *block.instructions[j];
+                if (cand.opcode == LirOpcode::ParallelCopy) {
+                    if (!pcopy_safe(cand) || uses_register(cand, reg)) break;
+                    bool full_kill = false;
+                    bool any_def = false;
+                    for (const LirOperand& d : cand.defs) {
+                        if (d.is_preg() && d.preg_val == reg) {
+                            any_def = true;
+                            if (d.size >= def_sz || (reg.is_gpr() && d.size >= 4)) full_kill = true;
+                        }
+                    }
+                    if (full_kill) {
+                        dead[k] = true;
+                        any_dead = true;
+                        stats_.dead_moves_eliminated++;
                         break;
                     }
+                    if (any_def || defines_register(cand, reg)) break;
+                    continue;
+                }
+                if (uses_register(cand, reg)) break;
+                if (ends_all(cand) || is_protected(cand) || cand.is_branch() || cand.is_terminator() ||
+                    cand.opcode == LirOpcode::Cmovcc) {
+                    break;
+                }
+                if (defines_register(cand, reg)) {
+                    bool full_kill = false;
+                    for (const LirOperand& d : cand.defs) {
+                        if (d.is_preg() && d.preg_val == reg &&
+                            (d.size >= def_sz || (reg.is_gpr() && d.size >= 4))) {
+                            full_kill = true;
+                        }
+                    }
+                    if (full_kill) {
+                        dead[k] = true;
+                        any_dead = true;
+                        stats_.dead_moves_eliminated++;
+                    }
+                    break;
                 }
             }
-            if (aliases_slot) break;
+        }
+        if (any_dead) {
+            changed = true;
+            if (!erase_pcopy_entries(pc, dead)) block.instructions[i].reset();
         }
     }
     if (changed) {

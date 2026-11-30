@@ -19,8 +19,10 @@ namespace {
 size_t count_lir_slot_stores(const LirBlock& blk, int32_t slot) {
     size_t n = 0;
     for (const auto& inst : blk.instructions) {
-        if (!inst || inst->defs.empty()) continue;
-        if (inst->defs[0].is_spill_slot() && inst->defs[0].spill_slot == slot) ++n;
+        if (!inst) continue;
+        for (const auto& d : inst->defs) {
+            if (d.is_spill_slot() && d.spill_slot == slot) ++n;
+        }
     }
     return n;
 }
@@ -28,8 +30,10 @@ size_t count_lir_slot_stores(const LirBlock& blk, int32_t slot) {
 size_t count_lir_slot_loads(const LirBlock& blk, int32_t slot) {
     size_t n = 0;
     for (const auto& inst : blk.instructions) {
-        if (!inst || inst->uses.empty()) continue;
-        if (inst->uses[0].is_spill_slot() && inst->uses[0].spill_slot == slot) ++n;
+        if (!inst) continue;
+        for (const auto& u : inst->uses) {
+            if (u.is_spill_slot() && u.spill_slot == slot) ++n;
+        }
     }
     return n;
 }
@@ -402,4 +406,109 @@ TEST_CASE("x64 edge_slot_still_holds - skips unmodified back-edge spill store an
     }
     // Note `acc`/`iv` could hold their own slots if spilled, while the 14 read-only `live` vars never store back.
     CHECK(body_slot_stores <= size_t{2});
+}
+
+TEST_CASE("x64 peephole - ParallelCopy store-after-load and dead-def cleanup") {
+    LirFunction lir;
+    lir.name = "pcopy_sal_dead";
+    lir.calling_conv = CallingConvention::sysv64();
+    lir.frame.num_spill_slots = 2;
+    LirBlock* bb = lir.create_block("entry");
+
+    // 1) ParallelCopy(r12 <- slot0, rbx <- rcx), use rbx only, Mov(slot0 <- r12), then overwrite r12.
+    auto pc1 = std::make_unique<LirInst>(LirOpcode::ParallelCopy);
+    pc1->add_def(LirOperand::preg_gpr(x64::GPR::R12, 8));
+    pc1->add_use(LirOperand::slot(0, 8));
+    pc1->add_def(LirOperand::preg_gpr(x64::GPR::RBX, 8));
+    pc1->add_use(LirOperand::preg_gpr(x64::GPR::RCX, 8));
+    bb->append_inst(std::move(pc1));
+
+    auto st0 = std::make_unique<LirInst>(LirOpcode::Mov);
+    st0->add_def(LirOperand::slot(0, 8));
+    st0->add_use(LirOperand::preg_gpr(x64::GPR::R12, 8));
+    bb->append_inst(std::move(st0));
+
+    // Overwrite r12 unconditionally (making the r12 <- slot0 ParallelCopy entry dead once st0 is removed).
+    auto ov_r12 = std::make_unique<LirInst>(LirOpcode::Mov);
+    ov_r12->add_def(LirOperand::preg_gpr(x64::GPR::R12, 8));
+    ov_r12->add_use(LirOperand::preg_gpr(x64::GPR::RBX, 8));
+    bb->append_inst(std::move(ov_r12));
+
+    // 2) ParallelCopy(r14 <- slot1), then ParallelCopy(slot1 <- r14, rax <- r12, r14 <- rbx).
+    auto pc2 = std::make_unique<LirInst>(LirOpcode::ParallelCopy);
+    pc2->add_def(LirOperand::preg_gpr(x64::GPR::R14, 8));
+    pc2->add_use(LirOperand::slot(1, 8));
+    bb->append_inst(std::move(pc2));
+
+    auto pc3 = std::make_unique<LirInst>(LirOpcode::ParallelCopy);
+    pc3->add_def(LirOperand::slot(1, 8));
+    pc3->add_use(LirOperand::preg_gpr(x64::GPR::R14, 8));
+    pc3->add_def(LirOperand::preg_gpr(x64::GPR::RAX, 8));
+    pc3->add_use(LirOperand::preg_gpr(x64::GPR::R12, 8));
+    pc3->add_def(LirOperand::preg_gpr(x64::GPR::R14, 8));
+    pc3->add_use(LirOperand::preg_gpr(x64::GPR::RBX, 8));
+    bb->append_inst(std::move(pc3));
+
+    auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+    ret->add_use(LirOperand::preg_gpr(x64::GPR::RAX, 8), FixedConstraint::gpr(x64::GPR::RAX));
+    bb->append_inst(std::move(ret));
+
+    run_lir_peephole_optimizations(lir);
+
+    // st0, the dead r12 <- slot0 load, the slot1 <- r14 store, AND the dead r14 <- slot1 load must ALL vanish!
+    CHECK_EQ(count_lir_slot_stores(*bb, 0), size_t{0});
+    CHECK_EQ(count_lir_slot_stores(*bb, 1), size_t{0});
+    CHECK_EQ(count_lir_slot_loads(*bb, 0), size_t{0});
+    CHECK_EQ(count_lir_slot_loads(*bb, 1), size_t{0});
+}
+
+TEST_CASE("x64 peephole - ParallelCopy preserves modified or clobbered spill stores") {
+    LirFunction lir;
+    lir.name = "pcopy_sal_neg";
+    lir.calling_conv = CallingConvention::sysv64();
+    lir.frame.num_spill_slots = 2;
+    LirBlock* bb = lir.create_block("entry");
+
+    // Modified register between ParallelCopy load and ParallelCopy store -> store MUST remain.
+    auto pc1 = std::make_unique<LirInst>(LirOpcode::ParallelCopy);
+    pc1->add_def(LirOperand::preg_gpr(x64::GPR::R12, 8));
+    pc1->add_use(LirOperand::slot(0, 8));
+    pc1->add_def(LirOperand::preg_gpr(x64::GPR::R14, 8));
+    pc1->add_use(LirOperand::slot(1, 8));
+    bb->append_inst(std::move(pc1));
+
+    auto mod_r12 = std::make_unique<LirInst>(LirOpcode::Add);
+    mod_r12->add_def(LirOperand::preg_gpr(x64::GPR::R12, 8));
+    mod_r12->add_use(LirOperand::preg_gpr(x64::GPR::R12, 8));
+    mod_r12->add_use(LirOperand::imm(1, 8));
+    bb->append_inst(std::move(mod_r12));
+
+    // Overwrite slot1 -> store from r14 MUST remain.
+    auto ov_s1 = std::make_unique<LirInst>(LirOpcode::Mov);
+    ov_s1->add_def(LirOperand::slot(1, 8));
+    ov_s1->add_use(LirOperand::imm(99, 8));
+    bb->append_inst(std::move(ov_s1));
+
+    auto pc2 = std::make_unique<LirInst>(LirOpcode::ParallelCopy);
+    pc2->add_def(LirOperand::slot(0, 8));
+    pc2->add_use(LirOperand::preg_gpr(x64::GPR::R12, 8));
+    pc2->add_def(LirOperand::slot(1, 8));
+    pc2->add_use(LirOperand::preg_gpr(x64::GPR::R14, 8));
+    bb->append_inst(std::move(pc2));
+
+    auto mv_ret = std::make_unique<LirInst>(LirOpcode::Mov);
+    mv_ret->add_def(LirOperand::preg_gpr(x64::GPR::RAX, 8), FixedConstraint::gpr(x64::GPR::RAX));
+    mv_ret->add_use(LirOperand::preg_gpr(x64::GPR::R12, 8));
+    bb->append_inst(std::move(mv_ret));
+
+    auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+    ret->add_use(LirOperand::preg_gpr(x64::GPR::RAX, 8), FixedConstraint::gpr(x64::GPR::RAX));
+    bb->append_inst(std::move(ret));
+
+    run_lir_peephole_optimizations(lir);
+
+    CHECK_EQ(count_lir_slot_stores(*bb, 0), size_t{1});
+    CHECK_EQ(count_lir_slot_stores(*bb, 1), size_t{2});
+    CHECK_EQ(count_lir_slot_loads(*bb, 0), size_t{1});
+    CHECK_EQ(count_lir_slot_loads(*bb, 1), size_t{1});
 }
