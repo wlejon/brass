@@ -77,12 +77,12 @@ std::vector<Value*> params_of(BasicBlock* bb) {
     return std::vector<Value*>(bb->params().begin(), bb->params().end());
 }
 
-// sp < [tls + offset], built at the builder's position.
+// sp >= [tls + offset], built at the builder's position (true along the hot backedge).
 Value* build_poll_condition(Builder& b, int32_t offset) {
     Value* tls = b.build_pinned_tls_read();
     Value* limit = b.build_load(Type::i64(), tls, offset);
     Value* sp = b.build_read_sp();
-    return b.build_ult(sp, limit);
+    return b.build_uge(sp, limit);
 }
 
 // A loop the parallel transform outlined (loop_parallel_transform.cpp) runs
@@ -225,7 +225,7 @@ size_t insert_interrupt_polls(Function& fn) {
         Value* cond = build_poll_condition(b, poll.tls_offset);
         const std::vector<Value*> args = params_of(pb);
         const Span<Value* const> span(args.data(), args.size());
-        b.build_br_if(cond, cold, span, header, span);
+        b.build_br_if(cond, header, span, cold, span);
         poll_block[header] = pb;
         return pb;
     };
@@ -243,7 +243,7 @@ size_t insert_interrupt_polls(Function& fn) {
             b.set_current_loc(term->loc());
             Value* cond = build_poll_condition(b, poll.tls_offset);
             const Span<Value* const> span(args.data(), args.size());
-            b.build_br_if(cond, cold, span, header, span);
+            b.build_br_if(cond, header, span, cold, span);
             src->remove_instruction(term);
             ++polled;
             continue;

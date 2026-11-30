@@ -221,6 +221,32 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
         }
     }
 
+    // Backward cold propagation: any non-entry block whose every outgoing
+    // edge goes to a cold block (e.g. a critical-edge copy block entering a
+    // cold handler or IC miss) is cold too.
+    {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& b : fn.blocks) {
+                if (!b || b->id == entry_id || cold_blocks.count(b->id)) continue;
+                const auto& ts = targets_of[b->id].targets;
+                if (ts.empty()) continue;
+                bool all_cold = true;
+                for (uint32_t x : ts) {
+                    if (!cold_blocks.count(x)) {
+                        all_cold = false;
+                        break;
+                    }
+                }
+                if (all_cold) {
+                    cold_blocks.insert(b->id);
+                    changed = true;
+                }
+            }
+        }
+    }
+
     // Emission reads the mark: a cold block is not aligned.
     for (uint32_t id : cold_blocks) id_to_block[id]->cold = true;
 

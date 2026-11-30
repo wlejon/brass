@@ -499,6 +499,7 @@ void LinearScanAllocator::split_critical_edges() {
 
         LirBlock* nb = fn_.create_block_with_id(next_id++, pred->name + ".edge");
         nb->loop_depth = std::min(pred->loop_depth, succ->loop_depth);
+        nb->cold = pred->cold || succ->cold;
         emit_moves(e.moves, nb->instructions);
         auto jmp = std::make_unique<LirInst>(LirOpcode::Jmp);
         jmp->add_use(LirOperand::label(succ->id));
