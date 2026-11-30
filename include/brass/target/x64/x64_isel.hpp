@@ -15,6 +15,14 @@ namespace brass::x64 {
 // helper called from generated code hands it back untouched.
 inline constexpr GPR kPinnedTlsGpr = GPR::R13;
 
+// The register-to-register copy of a value of `size` bytes: a whole YMM for a
+// 32-byte vector, a whole XMM for 16, the scalar move below that.
+inline codegen::LirOpcode copy_opcode(bool is_xmm, uint8_t size) {
+    using codegen::LirOpcode;
+    if (is_xmm) return size == 32 ? LirOpcode::Vmovaps : size == 16 ? LirOpcode::Movaps : LirOpcode::Movsd;
+    return size == 4 ? LirOpcode::Mov32 : LirOpcode::Mov;
+}
+
 class X64ISel {
 public:
     X64ISel();

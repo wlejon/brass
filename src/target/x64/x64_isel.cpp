@@ -813,9 +813,7 @@ void X64ISel::lower_branch(const Instruction& inst, LirBlock& lir_bb) {
             VReg param_v = get_vreg(target.block->param(0));
             uint8_t sz = param_v.size;
             if (arg_v != param_v) {
-                auto mov_inst = std::make_unique<LirInst>(
-                    param_v.is_xmm() ? ((sz == 16) ? LirOpcode::Movaps : LirOpcode::Movsd) : (sz == 4 ? LirOpcode::Mov32 : LirOpcode::Mov)
-                );
+                auto mov_inst = std::make_unique<LirInst>(copy_opcode(param_v.is_xmm(), sz));
                 mov_inst->add_def(LirOperand::vreg(param_v, sz));
                 mov_inst->add_use(LirOperand::vreg(arg_v, sz));
                 lir_bb.append_inst(std::move(mov_inst));
