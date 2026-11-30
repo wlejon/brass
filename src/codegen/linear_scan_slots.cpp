@@ -53,100 +53,194 @@ int32_t LinearScanAllocator::allocate_spill_slot(bool is_gcref, uint8_t size) {
     return slot;
 }
 
-// One spill slot per value, shared by all its spilled pieces, and by any
-// value whose live interval meets none of the slot's other owners': a slot
-// only ever holds its value where that value is live (stored at its def or a
-// split, read in its spilled pieces), so two values never live at the same
-// position can take turns in it. Fewer slots is a smaller frame and fewer
-// slots for clear_dead_callee_gprs_at_calls to zero at every call.
-int32_t LinearScanAllocator::slot_of(VReg v) {
-    int32_t& slot = vreg_slot_[v.id];
-    if (slot >= 0) return slot;
-    const LiveInterval* mine = liveness_.get_interval(v);
-    const bool shareable = v.size <= 8 && mine && !mine->segments.empty() && !constant_vregs_.count(v.id);
-    // Inclusive at both ends: a value read by an instruction and one written
-    // by it are both live there, which keeps a reload and a write-back of the
-    // same instruction out of one slot.
-    //
-    // The one exception is a copy between the two: where one value is copied
-    // into the other and dies there, the two meet at the copy alone, and
-    // sharing the slot makes that copy a move of the slot onto itself,
-    // which is no move (a block argument handed through memory to its
-    // parameter).
-    auto meets = [this](const LiveInterval& a, const LiveInterval& b) {
+// Assign spill slots for every spilled value (and call-spanning GC refs) after
+// register scan completes:
+// 1) Coalesce copy-connected spilled partners in descending loop-weight order
+//    before unrelated slot packing can hijack their slots.
+// 2) Pack non-interfering coalesced groups onto shared slots.
+void LinearScanAllocator::assign_spill_slots() {
+    const size_t num_vregs = fn_.vreg_table.size();
+    if (num_vregs == 0) return;
+
+    std::vector<uint8_t> needs_slot(num_vregs, 0);
+    for (const AllocPiece& p : pieces_) {
+        if (p.spilled && p.vreg().is_valid() && p.vreg().id < num_vregs) {
+            needs_slot[p.vreg().id] = 1;
+        }
+    }
+    for (const LiveInterval& iv : liveness_.intervals()) {
+        if (iv.vreg.is_valid() && iv.vreg.id < num_vregs && !vreg_pieces_[iv.vreg.id].empty() &&
+            iv.vreg.is_gcref && iv.spans_call) {
+            needs_slot[iv.vreg.id] = 1;
+        }
+    }
+
+    auto is_shareable = [&](uint32_t id) -> bool {
+        if (id >= num_vregs || !needs_slot[id]) return false;
+        const VReg v = fn_.vreg_table[id].vreg;
+        const LiveInterval* iv = liveness_.get_interval(v);
+        return v.size <= 8 && iv && !iv->segments.empty() && !constant_vregs_.count(id);
+    };
+
+    // Two-pointer sorted-segment interference check. An isolated touch at an odd
+    // position `lo == hi` is only a layout-adjacent block boundary (bl.end_id + 1
+    // vs bl.start_id - 1), never a shared execution point; a length <= 1 touch
+    // at a direct copy position `c` allows copy-partner slot coalescing.
+    auto meets = [this](const LiveInterval& a, const LiveInterval& b) -> bool {
         if (a.end_id < b.start_id || b.end_id < a.start_id) return false;
         const std::vector<uint32_t>* copies = nullptr;
         if (auto it = copy_positions_.find(copy_key(a.vreg.id, b.vreg.id)); it != copy_positions_.end()) {
             copies = &it->second;
         }
-        for (const auto& x : a.segments) {
-            for (const auto& y : b.segments) {
-                const uint32_t lo = std::max(x.start, y.start);
-                const uint32_t hi = std::min(x.end, y.end);
-                if (lo > hi) continue;
-                bool at_copy = false;
-                if (copies && hi - lo <= 1) {
-                    for (uint32_t c : *copies) {
-                        if (lo >= c && hi <= c + 1) {
-                            at_copy = true;
-                            break;
+        size_t ia = 0;
+        size_t ib = 0;
+        while (ia < a.segments.size() && ib < b.segments.size()) {
+            const auto& x = a.segments[ia];
+            const auto& y = b.segments[ib];
+            const uint32_t lo = std::max(x.start, y.start);
+            const uint32_t hi = std::min(x.end, y.end);
+            if (lo <= hi) {
+                const bool odd_touch = (lo == hi && (lo & 1u) != 0);
+                if (!odd_touch) {
+                    bool at_copy = false;
+                    if (copies && hi - lo <= 1) {
+                        for (uint32_t c : *copies) {
+                            if (lo >= c && hi <= c + 1) {
+                                at_copy = true;
+                                break;
+                            }
                         }
                     }
+                    if (!at_copy) return true;
                 }
-                if (!at_copy) return true;
             }
+            if (x.end <= y.end) ++ia;
+            if (y.end <= x.end) ++ib;
         }
         return false;
     };
-    if (shareable) {
-        // A bounded search: the slots checked and the owners compared are
-        // capped, so a function with thousands of spilled values stays
-        // linear and only loses some sharing.
-        constexpr size_t kMaxSlotsChecked = 64;
-        constexpr size_t kMaxOwners = 16;
-        size_t checked = 0;
-        // A slot a copy partner already holds comes first: sharing it is
-        // what removes the copy.
-        std::vector<SlotOwners*> order;
-        if (auto h = coalesce_hints_.find(v.id); h != coalesce_hints_.end()) {
-            for (VReg partner : h->second) {
-                if (partner.id >= vreg_slot_.size() || vreg_slot_[partner.id] < 0) continue;
-                if (copy_positions_.find(copy_key(v.id, partner.id)) == copy_positions_.end()) continue;
-                for (auto& so : shared_slots_) {
-                    if (so.slot == vreg_slot_[partner.id]) order.push_back(&so);
-                }
-            }
+
+    struct CopyEdge {
+        uint32_t u = 0;
+        uint32_t v = 0;
+        double weight = 0.0;
+    };
+    std::vector<CopyEdge> edges;
+    for (const auto& [key, positions] : copy_positions_) {
+        const uint32_t u = static_cast<uint32_t>(key >> 32);
+        const uint32_t v = static_cast<uint32_t>(key & 0xFFFFFFFFu);
+        if (!is_shareable(u) || !is_shareable(v) || u == v) continue;
+        const VReg vu = fn_.vreg_table[u].vreg;
+        const VReg vv = fn_.vreg_table[v].vreg;
+        if (vu.is_gcref != vv.is_gcref || vu.is_gpr() != vv.is_gpr() || vu.size != vv.size) continue;
+        double w = 0.0;
+        for (uint32_t c : positions) w += weight_at(c);
+        edges.push_back(CopyEdge{u, v, w});
+    }
+    std::sort(edges.begin(), edges.end(), [](const CopyEdge& a, const CopyEdge& b) {
+        if (a.weight != b.weight) return a.weight > b.weight;
+        if (a.u != b.u) return a.u < b.u;
+        return a.v < b.v;
+    });
+
+    std::vector<uint32_t> parent(num_vregs);
+    std::vector<std::vector<uint32_t>> members(num_vregs);
+    for (uint32_t id = 0; id < num_vregs; ++id) {
+        parent[id] = id;
+        if (is_shareable(id)) members[id].push_back(id);
+    }
+    auto find_root = [&](uint32_t x) -> uint32_t {
+        uint32_t r = x;
+        while (parent[r] != r) r = parent[r];
+        while (parent[x] != r) {
+            uint32_t next = parent[x];
+            parent[x] = r;
+            x = next;
         }
-        for (auto it = shared_slots_.rbegin(); it != shared_slots_.rend() && order.size() < kMaxSlotsChecked + 8; ++it) {
-            order.push_back(&*it);
-        }
-        for (SlotOwners* sop : order) {
-            if (checked >= kMaxSlotsChecked) break;
-            SlotOwners& so = *sop;
-            // One register class per slot: the dead-slot clearing reads GPR
-            // liveness only, so an XMM value never shares with a GPR one.
-            if (so.is_gcref != v.is_gcref || so.size != v.size || so.is_gpr != v.is_gpr() ||
-                so.vregs.size() >= kMaxOwners) {
-                continue;
-            }
-            ++checked;
-            bool clash = false;
-            for (uint32_t o : so.vregs) {
-                const LiveInterval* other = liveness_.get_interval(fn_.vreg_table[o].vreg);
-                if (!other || meets(*mine, *other)) {
+        return r;
+    };
+
+    // Pass 1: coalesce copy-connected spilled values in descending weight order.
+    constexpr size_t kMaxCopyOwners = 16;
+    for (const CopyEdge& e : edges) {
+        const uint32_t ru = find_root(e.u);
+        const uint32_t rv = find_root(e.v);
+        if (ru == rv) continue;
+        if (members[ru].size() + members[rv].size() > kMaxCopyOwners) continue;
+        bool clash = false;
+        for (uint32_t x : members[ru]) {
+            const LiveInterval* ivx = liveness_.get_interval(fn_.vreg_table[x].vreg);
+            for (uint32_t y : members[rv]) {
+                const LiveInterval* ivy = liveness_.get_interval(fn_.vreg_table[y].vreg);
+                if (!ivx || !ivy || meets(*ivx, *ivy)) {
                     clash = true;
                     break;
                 }
             }
-            if (clash) continue;
-            so.vregs.push_back(v.id);
-            slot = so.slot;
-            return slot;
+            if (clash) break;
+        }
+        if (clash) continue;
+        parent[rv] = ru;
+        members[ru].insert(members[ru].end(), members[rv].begin(), members[rv].end());
+        members[rv].clear();
+    }
+
+    // Pass 2: allocate unshareable slots, then pack coalesced groups sorted by start.
+    std::vector<std::pair<uint32_t, uint32_t>> groups;
+    for (uint32_t id = 0; id < num_vregs; ++id) {
+        if (!needs_slot[id]) continue;
+        if (!is_shareable(id)) {
+            const VReg v = fn_.vreg_table[id].vreg;
+            vreg_slot_[id] = allocate_spill_slot(v.is_gcref, v.size);
+            continue;
+        }
+        if (parent[id] == id) {
+            uint32_t min_start = UINT32_MAX;
+            for (uint32_t x : members[id]) {
+                min_start = std::min(min_start, liveness_.get_interval(fn_.vreg_table[x].vreg)->start_id);
+            }
+            groups.emplace_back(min_start, id);
         }
     }
-    slot = allocate_spill_slot(v.is_gcref, v.size);
-    if (shareable) shared_slots_.push_back(SlotOwners{slot, v.is_gcref, v.is_gpr(), v.size, {v.id}});
-    return slot;
+    std::sort(groups.begin(), groups.end());
+
+    constexpr size_t kMaxSlotsChecked = 64;
+    constexpr size_t kMaxOwners = 16;
+    for (const auto& [_, root] : groups) {
+        const auto& grp = members[root];
+        const VReg v0 = fn_.vreg_table[grp[0]].vreg;
+        int32_t assigned = -1;
+        size_t checked = 0;
+        for (auto it = shared_slots_.rbegin(); it != shared_slots_.rend() && checked < kMaxSlotsChecked; ++it) {
+            SlotOwners& so = *it;
+            if (so.is_gcref != v0.is_gcref || so.size != v0.size || so.is_gpr != v0.is_gpr() ||
+                so.vregs.size() + grp.size() > kMaxOwners) {
+                continue;
+            }
+            ++checked;
+            bool clash = false;
+            for (uint32_t x : grp) {
+                const LiveInterval* ivx = liveness_.get_interval(fn_.vreg_table[x].vreg);
+                for (uint32_t o : so.vregs) {
+                    const LiveInterval* ivo = liveness_.get_interval(fn_.vreg_table[o].vreg);
+                    if (!ivx || !ivo || meets(*ivx, *ivo)) {
+                        clash = true;
+                        break;
+                    }
+                }
+                if (clash) break;
+            }
+            if (clash) continue;
+            so.vregs.insert(so.vregs.end(), grp.begin(), grp.end());
+            assigned = so.slot;
+            break;
+        }
+        if (assigned < 0) {
+            assigned = allocate_spill_slot(v0.is_gcref, v0.size);
+            shared_slots_.push_back(SlotOwners{assigned, v0.is_gcref, v0.is_gpr(), v0.size, grp});
+        }
+        for (uint32_t x : grp) vreg_slot_[x] = assigned;
+    }
 }
 
 // Spill slots are allocated in interval-encounter order, which often puts

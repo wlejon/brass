@@ -237,7 +237,7 @@ private:
     void mark_callee_saved(PReg reg);
     int32_t allocate_spill_slot(bool is_gcref, uint8_t size);
     int32_t allocate_spill_slot(bool is_gcref) { return allocate_spill_slot(is_gcref, 8); }
-    int32_t slot_of(VReg v);
+    void assign_spill_slots();
     void reorder_spill_slots();
 
     // linear_scan_pieces.cpp: the interval-splitting scan.

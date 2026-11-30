@@ -442,7 +442,6 @@ void LinearScanAllocator::spill_and_requeue(uint32_t idx, uint32_t after, std::v
     const VReg v = p.vreg();
     p.spilled = true;
     p.reg = PReg{};
-    slot_of(v);
     if (unsplittable_[v.id]) return;
     const uint32_t floor = std::max(p.start, scan_pos_);
     uint32_t lo = std::max(floor, after) + 1;
@@ -469,7 +468,6 @@ void LinearScanAllocator::evict_from(uint32_t idx, uint32_t pos, std::vector<uin
         AllocPiece& w = pieces_[idx];
         w.spilled = true;
         w.reg = PReg{};
-        slot_of(w.vreg());
         return;
     }
     const uint32_t last = pos == 0 ? kNever : last_use_at_or_before(a, pos - 1);
@@ -677,7 +675,6 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
             AllocPiece& w = pieces_[idx];
             w.spilled = true;
             w.reg = PReg{};
-            slot_of(v);
             return;
         }
         for (uint32_t a : holders[best.code]) evict_from(a, p.start, unhandled);
@@ -980,7 +977,6 @@ void LinearScanAllocator::run_scan() {
         // its slot, where the stack map finds it.
         if (v.is_gcref && pieces_[idx].base->spans_call && unsplittable_[v.id]) {
             pieces_[idx].spilled = true;
-            slot_of(v);
             continue;
         }
         if (!try_allocate_free(idx, unhandled)) allocate_blocked(idx, unhandled);

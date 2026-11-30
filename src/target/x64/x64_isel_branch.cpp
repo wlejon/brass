@@ -315,6 +315,7 @@ void X64ISel::lower_branch_if(const Instruction& inst, LirBlock& lir_bb) {
         const auto& with_args = true_side ? t_target : f_target;
         const auto& plain = true_side ? f_target : t_target;
         auto* trampoline = lir_fn_->create_block(true_side ? "br_if_true" : "br_if_false");
+        trampoline->cold = with_args.block->is_cold();
         link_blocks(lir_bb, *trampoline);
         if (auto* target_lir = lir_fn_->get_block_by_id(with_args.block->id())) link_blocks(*trampoline, *target_lir);
 
@@ -333,8 +334,13 @@ void X64ISel::lower_branch_if(const Instruction& inst, LirBlock& lir_bb) {
         jmp_on->add_use(LirOperand::label(with_args.block->id()));
         trampoline->append_inst(std::move(jmp_on));
     } else {
+        auto* true_trampoline = lir_fn_->create_block("br_if_true");
         auto* false_trampoline = lir_fn_->create_block("br_if_false");
+        true_trampoline->cold = t_target.block->is_cold();
+        false_trampoline->cold = f_target.block->is_cold();
+        link_blocks(lir_bb, *true_trampoline);
         link_blocks(lir_bb, *false_trampoline);
+        if (auto* t_lir = lir_fn_->get_block_by_id(t_target.block->id())) link_blocks(*true_trampoline, *t_lir);
         if (auto* f_lir = lir_fn_->get_block_by_id(f_target.block->id())) link_blocks(*false_trampoline, *f_lir);
 
         auto jcc_inst = std::make_unique<LirInst>(LirOpcode::Jcc);
@@ -342,15 +348,17 @@ void X64ISel::lower_branch_if(const Instruction& inst, LirBlock& lir_bb) {
         jcc_inst->add_use(LirOperand::label(false_trampoline->id));
         lir_bb.append_inst(std::move(jcc_inst));
 
-        emit_target_args(lir_bb, t_target);
+        auto jmp_true = std::make_unique<LirInst>(LirOpcode::Jmp);
+        jmp_true->add_use(LirOperand::label(true_trampoline->id));
+        jmp_true->mir_origin = &inst;
+        lir_bb.append_inst(std::move(jmp_true));
 
+        emit_target_args(*true_trampoline, t_target);
         auto jmp_t = std::make_unique<LirInst>(LirOpcode::Jmp);
         jmp_t->add_use(LirOperand::label(t_target.block->id()));
-        jmp_t->mir_origin = &inst;
-        lir_bb.append_inst(std::move(jmp_t));
+        true_trampoline->append_inst(std::move(jmp_t));
 
         emit_target_args(*false_trampoline, f_target);
-
         auto jmp_f = std::make_unique<LirInst>(LirOpcode::Jmp);
         jmp_f->add_use(LirOperand::label(f_target.block->id()));
         false_trampoline->append_inst(std::move(jmp_f));

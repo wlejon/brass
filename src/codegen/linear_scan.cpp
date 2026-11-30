@@ -704,6 +704,7 @@ void LinearScanAllocator::allocate() {
     // lowest indices (disp8 on x64 and within the 64-bit dead-slot mask).
     mark_unsplittable_live_ins();
     run_scan();
+    assign_spill_slots();
     collect_resolution_moves();
     reorder_spill_slots();
     if (shuffle_marks_wanted()) tag_isel_moves();
