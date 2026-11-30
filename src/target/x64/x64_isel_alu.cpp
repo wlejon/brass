@@ -204,11 +204,38 @@ void X64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
         case Opcode::trunc_i32: {
             VReg dst = get_vreg(inst.result());
             VReg src = get_vreg(inst.operand(0));
-            auto lir_inst = std::make_unique<LirInst>(LirOpcode::Mov32);
-            lir_inst->add_def(LirOperand::vreg(dst, 4));
-            lir_inst->add_use(LirOperand::vreg(src, 4));
-            lir_inst->mir_origin = &inst;
-            lir_bb.append_inst(std::move(lir_inst));
+            const Instruction* def = inst.operand(0)->defining_instruction();
+            bool upper_zero = false;
+            if (def && !skipped_insts_.count(def)) {
+                if (def->opcode() == Opcode::zext_i64) {
+                    upper_zero = true;
+                } else if (def->opcode() == Opcode::and_ && def->operand_count() == 2) {
+                    for (size_t k = 0; k < 2; ++k) {
+                        const ImmIntInfo imm = get_imm_int_info(def->operand(k));
+                        if (imm.is_imm && static_cast<uint64_t>(imm.val) <= 0xFFFFFFFFULL) {
+                            upper_zero = true;
+                            break;
+                        }
+                    }
+                } else if (def->opcode() == Opcode::lshr && def->operand_count() == 2) {
+                    const ImmIntInfo sh = get_imm_int_info(def->operand(1));
+                    if (sh.is_imm && (static_cast<uint64_t>(sh.val) & 63u) >= 32u) upper_zero = true;
+                }
+            }
+            if (upper_zero) {
+                // Upper 32 bits are already zero, so trunc_i32 coalesces to a copy.
+                auto lir_inst = std::make_unique<LirInst>(LirOpcode::Mov);
+                lir_inst->add_def(LirOperand::vreg(dst, 8));
+                lir_inst->add_use(LirOperand::vreg(src, 8));
+                lir_inst->mir_origin = &inst;
+                lir_bb.append_inst(std::move(lir_inst));
+            } else {
+                auto lir_inst = std::make_unique<LirInst>(LirOpcode::Mov32);
+                lir_inst->add_def(LirOperand::vreg(dst, 4));
+                lir_inst->add_use(LirOperand::vreg(src, 4));
+                lir_inst->mir_origin = &inst;
+                lir_bb.append_inst(std::move(lir_inst));
+            }
             break;
         }
         case Opcode::trunc_i8: {

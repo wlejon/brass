@@ -211,21 +211,31 @@ bool writes_zero_extended_i32(Opcode op) noexcept {
 void X64ISel::lower_zext_i64(const Instruction& inst, LirBlock& lir_bb) {
     VReg dst = get_vreg(inst.result());
     VReg src = get_vreg(inst.operand(0));
-    if (inst.operand(0)->type() == Type::i8()) {
+    const Instruction* def = inst.operand(0)->defining_instruction();
+    const Type op_type = inst.operand(0)->type();
+    if ((op_type == Type::i8() || op_type == Type::i16()) && def &&
+        (def->opcode() == Opcode::load || def->opcode() == Opcode::load_indexed) && !skipped_insts_.count(def)) {
+        // lower_load / lower_load_indexed already emitted Movzx8/Movzx16 into a
+        // 32-bit GPR (zero-extending all 64 bits; spilled defs store all 8 bytes).
+        auto lir_inst = std::make_unique<LirInst>(LirOpcode::Mov);
+        lir_inst->add_def(LirOperand::vreg(dst, 8));
+        lir_inst->add_use(LirOperand::vreg(src, 8));
+        lir_inst->mir_origin = &inst;
+        lir_bb.append_inst(std::move(lir_inst));
+    } else if (op_type == Type::i8()) {
         auto lir_inst = std::make_unique<LirInst>(LirOpcode::Movzx8);
         lir_inst->add_def(LirOperand::vreg(dst, 4));
         lir_inst->add_use(LirOperand::vreg(src, 1));
         lir_inst->mir_origin = &inst;
         lir_bb.append_inst(std::move(lir_inst));
-    } else if (inst.operand(0)->type() == Type::i16()) {
+    } else if (op_type == Type::i16()) {
         auto lir_inst = std::make_unique<LirInst>(LirOpcode::Movzx16);
         lir_inst->add_def(LirOperand::vreg(dst, 4));
         lir_inst->add_use(LirOperand::vreg(src, 2));
         lir_inst->mir_origin = &inst;
         lir_bb.append_inst(std::move(lir_inst));
-    } else if (const Instruction* def = inst.operand(0)->defining_instruction();
-               def && writes_zero_extended_i32(def->opcode()) &&
-               inst.operand(0)->type() == Type::i32() && !skipped_insts_.count(def)) {
+    } else if (def && writes_zero_extended_i32(def->opcode()) &&
+               op_type == Type::i32() && !skipped_insts_.count(def)) {
         // Any 32-bit GPR-writing op cleared bits 32..63 (and a spilled
         // def stores all 8 bytes), so zext coalesces to a copy.
         auto lir_inst = std::make_unique<LirInst>(LirOpcode::Mov);

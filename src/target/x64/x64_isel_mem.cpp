@@ -305,8 +305,9 @@ void X64ISel::lower_load(const Instruction& inst, LirBlock& lir_bb) {
     LirOpcode op = dst.is_xmm() ? (sz == 4 ? LirOpcode::Movss : LirOpcode::Movsd)
                                 : (sz == 1 ? LirOpcode::Movzx8 : sz == 2 ? LirOpcode::Movzx16
                                            : (sz == 4 ? LirOpcode::Mov32 : LirOpcode::Mov));
+    uint8_t def_sz = (!dst.is_xmm() && (sz == 1 || sz == 2)) ? 4 : sz;
     auto lir_inst = std::make_unique<LirInst>(op);
-    lir_inst->add_def(LirOperand::vreg(dst, sz));
+    lir_inst->add_def(LirOperand::vreg(dst, def_sz));
     lir_inst->add_use(mem_op);
     lir_inst->mir_origin = &inst;
     lir_bb.append_inst(std::move(lir_inst));
@@ -347,8 +348,9 @@ void X64ISel::lower_load_indexed(const Instruction& inst, LirBlock& lir_bb) {
     LirOpcode op = dst.is_xmm() ? (sz == 4 ? LirOpcode::Movss : LirOpcode::Movsd)
                                 : (sz == 1 ? LirOpcode::Movzx8 : sz == 2 ? LirOpcode::Movzx16
                                            : (sz == 4 ? LirOpcode::Mov32 : LirOpcode::Mov));
+    uint8_t def_sz = (!dst.is_xmm() && (sz == 1 || sz == 2)) ? 4 : sz;
     auto lir_inst = std::make_unique<LirInst>(op);
-    lir_inst->add_def(LirOperand::vreg(dst, sz));
+    lir_inst->add_def(LirOperand::vreg(dst, def_sz));
     lir_inst->add_use(mem_op);
     lir_inst->mir_origin = &inst;
     lir_bb.append_inst(std::move(lir_inst));

@@ -423,6 +423,79 @@ bool fold_constants(Function& fn) {
                 } else if (op0 == op1 && (op == Opcode::and_ || op == Opcode::or_) && same_type(op0)) {
                     replacement = op0;
                 }
+                // Fold `eq`/`ne` of an integer comparison against 0 or 1.
+                if (!replacement && (op == Opcode::eq || op == Opcode::ne) && res_type == Type::i32() &&
+                    (has_c0 != has_c1)) {
+                    const int64_t k = has_c0 ? c0 : c1;
+                    Value* x = has_c0 ? op1 : op0;
+                    const Instruction* cmp = (x && x->is_instruction()) ? x->defining_instruction() : nullptr;
+                    if ((k == 0 || k == 1) && cmp && is_comparison(cmp->opcode()) && cmp->operand_count() == 2 &&
+                        cmp->type() == Type::i32() && cmp->operand(0) && cmp->operand(0)->type().is_integer()) {
+                        if ((op == Opcode::ne && k == 0) || (op == Opcode::eq && k == 1)) {
+                            replacement = x;
+                        } else {
+                            Value* a = pending.resolve(cmp->operand(0));
+                            Value* c = pending.resolve(cmp->operand(1));
+                            b.position_before(cur);
+                            switch (cmp->opcode()) {
+                                case Opcode::eq: replacement = b.build_ne(a, c); break;
+                                case Opcode::ne: replacement = b.build_eq(a, c); break;
+                                case Opcode::slt: replacement = b.build_sge(a, c); break;
+                                case Opcode::sle: replacement = b.build_sgt(a, c); break;
+                                case Opcode::sgt: replacement = b.build_sle(a, c); break;
+                                case Opcode::sge: replacement = b.build_slt(a, c); break;
+                                case Opcode::ult: replacement = b.build_uge(a, c); break;
+                                case Opcode::ule: replacement = b.build_ugt(a, c); break;
+                                case Opcode::ugt: replacement = b.build_ule(a, c); break;
+                                case Opcode::uge: replacement = b.build_ult(a, c); break;
+                                default: break;
+                            }
+                        }
+                    }
+                }
+                // Narrow unsigned 32-bit float comparisons `(a >>> 0) OP (b >>> 0)` to integer compares.
+                if (!replacement && is_comparison(op) && res_type == Type::i32() && op0 && op1 &&
+                    op0->type() == Type::f64() && op1->type() == Type::f64()) {
+                    auto match_u32 = [&](Value* v, uint32_t& c, bool& is_c) -> Value* {
+                        const Instruction* d = (v && v->is_instruction()) ? v->defining_instruction() : nullptr;
+                        if (!d) return nullptr;
+                        if (d->opcode() == Opcode::sitofp_f64_i64 && d->operand_count() == 1 &&
+                            d->operand(0) && d->operand(0)->is_instruction()) {
+                            const Instruction* z = d->operand(0)->defining_instruction();
+                            if (z && z->opcode() == Opcode::zext_i64 && z->operand_count() == 1 &&
+                                z->operand(0) && z->operand(0)->type() == Type::i32()) {
+                                is_c = false;
+                                return pending.resolve(z->operand(0));
+                            }
+                        } else if (d->opcode() == Opcode::fconst_f64) {
+                            const double fv = d->imm_f64();
+                            if (std::isfinite(fv) && fv >= 0.0 && fv <= 4294967295.0 && std::trunc(fv) == fv) {
+                                c = static_cast<uint32_t>(fv);
+                                is_c = true;
+                                return v;
+                            }
+                        }
+                        return nullptr;
+                    };
+                    uint32_t c_lhs = 0, c_rhs = 0;
+                    bool is_c0 = false, is_c1 = false;
+                    Value* lhs_i = match_u32(op0, c_lhs, is_c0);
+                    Value* rhs_i = match_u32(op1, c_rhs, is_c1);
+                    if (lhs_i && rhs_i && (!is_c0 || !is_c1)) {
+                        b.position_before(cur);
+                        if (is_c0) lhs_i = b.build_iconst_i32(static_cast<int32_t>(c_lhs));
+                        if (is_c1) rhs_i = b.build_iconst_i32(static_cast<int32_t>(c_rhs));
+                        switch (op) {
+                            case Opcode::slt: replacement = b.build_ult(lhs_i, rhs_i); break;
+                            case Opcode::sle: replacement = b.build_ule(lhs_i, rhs_i); break;
+                            case Opcode::sgt: replacement = b.build_ugt(lhs_i, rhs_i); break;
+                            case Opcode::sge: replacement = b.build_uge(lhs_i, rhs_i); break;
+                            case Opcode::eq: replacement = b.build_eq(lhs_i, rhs_i); break;
+                            case Opcode::ne: replacement = b.build_ne(lhs_i, rhs_i); break;
+                            default: break;
+                        }
+                    }
+                }
                 // A boxed number's check against the bound of the numbers
                 // (number_bits.hpp).
                 if (!replacement && int_result && width == 64 && (has_c0 != has_c1) &&
