@@ -113,6 +113,7 @@ const std::map<std::string, Sig>& signatures() {
 
         {"bar.sync", Sig::bar}, {"ptx_sync", Sig::bar}, {"ptx_bar_sync", Sig::bar_id},
         {"ptx_bar_sync_count", Sig::bar_id_count}, {"ptx_subgroup_barrier", Sig::bar},
+        {"ptx_membar_gl", Sig::bar},
 
         {"ptx_shfl_down_sync_f32", Sig::shfl_sync_f32}, {"shfl_down_sync_f32", Sig::shfl_sync_f32},
         {"ptx_shfl_down_f32", Sig::shfl_f32}, {"ptx_shfl_up_f32", Sig::shfl_f32},

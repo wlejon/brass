@@ -233,7 +233,6 @@ TEST_CASE("C-API - Unified GC Allocation, Safepoint, and Write Barrier") {
     brass_module_add_external_symbol(mod, "brass_gc_alloc");
 
     BrassType i64_t = brass_type_i64();
-    BrassType i32_t = brass_type_i32();
     BrassType gcref_t = brass_type_gcref();
 
     // alloc_pair(val: i64) -> gcref: allocates an object with 1 ref slot and 1 i64 payload
