@@ -574,6 +574,7 @@ size_t brass_stack_walk_from_here(
 #elif defined(BRASS_NATIVE_UNWIND)
     // This function's caller, as the unwinder recovers it; the compiled
     // frames from there to the first generated one are stepped by their CFI.
+    UnwindRowCacheScope row_cache;
     Cursor cur;
     if (!brass_capture_frame(cur.f, 0)) return 0;
     return walk_stack(0, 0, stack_maps, visitor, user_data, stop_at, &cur);

@@ -498,8 +498,8 @@ struct CachedRow {
     CfiStep kind = CfiStep::Failed;
     Row row;
 };
-constexpr size_t kRowCacheBits = 10;
-constexpr size_t kRowCacheSize = size_t{1} << kRowCacheBits;  // 1024 direct-mapped entries
+constexpr size_t kRowCacheBits = 12;
+constexpr size_t kRowCacheSize = size_t{1} << kRowCacheBits;  // 4096 direct-mapped entries
 
 thread_local unsigned t_row_cache_depth = 0;
 thread_local uint32_t t_row_cache_epoch = 0;
@@ -723,6 +723,7 @@ __attribute__((noinline)) bool brass_capture_frame(NativeUnwindFrame& f, unsigne
     // frame asked for: libgcc's _Unwind_Backtrace builds a whole context per
     // frame to the same end, and capturing at every Error's creation made
     // it a seventh of the cost of one. Its walk stays the fallback.
+    UnwindRowCacheScope row_cache;
     {
         NativeUnwindFrame cur;
 #if defined(__x86_64__)
