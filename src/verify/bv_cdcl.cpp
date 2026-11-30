@@ -1,8 +1,11 @@
 #include "bv_solver.hpp"
-#include "bv_cdcl_solver.hpp"
+#include "bv_bitblast.hpp"
 #include "bv_blast_fp.hpp"
+#include <brass/verify/bv_icp_float.hpp>
+#include <brass/verify/bv_preprocess.hpp>
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -10,500 +13,665 @@
 
 namespace brass::verify {
 
+BitBlaster::BitBlaster(const BVContext& c) : ctx(c) {
+    sync_nodes();
+}
+
+void BitBlaster::sync_nodes() {
+    const size_t n = ctx.nodes().size();
+    if (bits.size() < n) {
+        size_t old_n = bits.size();
+        bits.resize(n);
+        blasted.resize(n, 0);
+        local_iv.resize(n);
+        for (size_t i = old_n; i < n; ++i) {
+            local_iv[i] = ctx.interval(static_cast<BVNodeId>(i));
+        }
+    }
+}
+
 namespace {
 
-// ---------------------------------------------------------------------------
-// Stage 2: Bit-Blaster from BVContext DAG to CDCL SAT
-// ---------------------------------------------------------------------------
-struct BitBlaster {
-    const BVContext& ctx;
-    CDCLSolver sat;
-    std::vector<std::vector<CDCLSolver::Lit>> bits;
-    bool has_unsupported_op = false;
+bool sync_interval_consistency(BVInterval& iv, uint32_t w) noexcept {
+    if (w == 0) return true;
+    const uint64_t m = width_mask(w);
+    iv.known_zeros |= ~m;
+    iv.known_ones &= m;
+    if ((iv.known_zeros & iv.known_ones) != 0) return false;
 
-    explicit BitBlaster(const BVContext& c) : ctx(c), bits(c.nodes().size()) {}
+    iv.umin = std::max(iv.umin, iv.known_ones);
+    iv.umax = std::min(iv.umax, m & ~iv.known_zeros);
+    if (iv.umin > iv.umax || iv.smin > iv.smax) return false;
 
-    using Lit = CDCLSolver::Lit;
-
-    Lit bit_at(const std::vector<Lit>& v, size_t i) const noexcept {
-        return (i < v.size()) ? v[i] : sat.false_lit();
+    if (iv.smin >= 0) {
+        iv.umin = std::max(iv.umin, static_cast<uint64_t>(iv.smin));
+        iv.umax = std::min(iv.umax, static_cast<uint64_t>(iv.smax));
+    } else if (iv.smax < 0) {
+        iv.umin = std::max(iv.umin, static_cast<uint64_t>(iv.smin) & m);
+        iv.umax = std::min(iv.umax, static_cast<uint64_t>(iv.smax) & m);
     }
+    if (iv.umin > iv.umax) return false;
 
-    std::vector<uint64_t> extract_model() const {
-        std::vector<uint64_t> model(ctx.vars().size(), 0);
-        for (size_t vi = 0; vi < ctx.vars().size(); ++vi) {
-            BVNodeId vid = ctx.vars()[vi].node_id;
-            uint64_t val = 0;
-            const auto& vbits = bits[vid];
-            for (size_t bi = 0; bi < vbits.size(); ++bi) {
-                if (sat.value_lit(vbits[bi]) == 1) val |= (1ULL << bi);
+    const uint64_t sign_bit = 1ULL << (w - 1);
+    if ((iv.umax & sign_bit) == 0) {
+        iv.smin = std::max(iv.smin, static_cast<int64_t>(iv.umin));
+        iv.smax = std::min(iv.smax, static_cast<int64_t>(iv.umax));
+    } else if ((iv.umin & sign_bit) != 0) {
+        iv.smin = std::max(iv.smin, sign_extend_bits(iv.umin, w));
+        iv.smax = std::min(iv.smax, sign_extend_bits(iv.umax, w));
+    }
+    if (iv.smin > iv.smax) return false;
+
+    const uint64_t diff = iv.umin ^ iv.umax;
+    const uint32_t diff_bits = (diff == 0) ? 0u : static_cast<uint32_t>(64 - std::countl_zero(diff));
+    if (diff_bits < 64) {
+        const uint64_t fixed_hi = (~width_mask(diff_bits)) & m;
+        iv.known_zeros |= fixed_hi & ~iv.umin;
+        iv.known_ones |= fixed_hi & iv.umin;
+    }
+    if ((iv.known_zeros & iv.known_ones) != 0) return false;
+
+    iv.umin = std::max(iv.umin, iv.known_ones);
+    iv.umax = std::min(iv.umax, m & ~iv.known_zeros);
+    return iv.umin <= iv.umax && iv.smin <= iv.smax;
+}
+
+bool tighten_signed_le(BVInterval& iv, uint32_t w, int64_t hi) noexcept {
+    iv.smax = std::min(iv.smax, hi);
+    return sync_interval_consistency(iv, w);
+}
+
+bool tighten_signed_ge(BVInterval& iv, uint32_t w, int64_t lo) noexcept {
+    iv.smin = std::max(iv.smin, lo);
+    return sync_interval_consistency(iv, w);
+}
+
+bool tighten_unsigned_le(BVInterval& iv, uint32_t w, uint64_t hi) noexcept {
+    iv.umax = std::min(iv.umax, hi);
+    return sync_interval_consistency(iv, w);
+}
+
+bool tighten_unsigned_ge(BVInterval& iv, uint32_t w, uint64_t lo) noexcept {
+    iv.umin = std::max(iv.umin, lo);
+    return sync_interval_consistency(iv, w);
+}
+
+bool apply_cmp_const(
+    const BVContext& ctx,
+    std::vector<BVInterval>& ivs,
+    const std::vector<uint8_t>& blasted,
+    BVOp op,
+    BVNodeId lhs,
+    uint64_t cval,
+    uint32_t w
+) noexcept {
+    const uint64_t m = width_mask(w);
+    const uint64_t uc = cval & m;
+    const int64_t sc = sign_extend_bits(uc, w);
+    const int64_t s_lo = (w >= 64) ? INT64_MIN : -(1LL << (w - 1));
+    const int64_t s_hi = (w >= 64) ? INT64_MAX : ((1LL << (w - 1)) - 1LL);
+
+    // Unwrap SExt/ZExt chains while preserving semantics.
+    auto tighten_node = [&](auto&& self, BVNodeId target, BVOp cop, uint64_t ubound, int64_t sbound, uint32_t cw) -> bool {
+        if (target < blasted.size() && blasted[target]) return true;
+        const BVNode& tn = ctx.nodes()[target];
+        const uint32_t tw = tn.width;
+        if (tn.op == BVOp::Var) {
+            BVInterval& iv = ivs[target];
+            switch (cop) {
+                case BVOp::Eq:
+                    iv.umin = std::max(iv.umin, ubound & width_mask(tw));
+                    iv.umax = std::min(iv.umax, ubound & width_mask(tw));
+                    iv.smin = std::max(iv.smin, sbound);
+                    iv.smax = std::min(iv.smax, sbound);
+                    return sync_interval_consistency(iv, tw);
+                case BVOp::Ule: return tighten_unsigned_le(iv, tw, ubound);
+                case BVOp::Ult: return ubound > 0 && tighten_unsigned_le(iv, tw, ubound - 1);
+                case BVOp::Uge: return tighten_unsigned_ge(iv, tw, ubound);
+                case BVOp::Ugt: return ubound < width_mask(cw) && tighten_unsigned_ge(iv, tw, ubound + 1);
+                case BVOp::Sle: return tighten_signed_le(iv, tw, sbound);
+                case BVOp::Slt: return sbound > s_lo && tighten_signed_le(iv, tw, sbound - 1);
+                case BVOp::Sge: return tighten_signed_ge(iv, tw, sbound);
+                case BVOp::Sgt: return sbound < s_hi && tighten_signed_ge(iv, tw, sbound + 1);
+                default: return true;
             }
-            model[vi] = val;
         }
-        return model;
-    }
-
-    void add_adder(const std::vector<Lit>& a, const std::vector<Lit>& b,
-                   Lit cin, std::vector<Lit>& sum, Lit* cout_last = nullptr, Lit* cin_last = nullptr) {
-        const size_t w = std::max(a.size(), b.size());
-        sum.resize(w);
-        Lit carry = cin;
-        for (size_t i = 0; i < w; ++i) {
-            Lit ai = bit_at(a, i);
-            Lit bi = bit_at(b, i);
-            if (i + 1 == w && cin_last) *cin_last = carry;
-            Lit axb = sat.mk_xor(ai, bi);
-            sum[i] = sat.mk_xor(axb, carry);
-            if (i + 1 < w || cout_last) {
-                Lit ab = sat.mk_and(ai, bi);
-                Lit c_axb = sat.mk_and(carry, axb);
-                carry = sat.mk_or(ab, c_axb);
+        if (tn.op == BVOp::SExt) {
+            uint32_t aw = ctx.nodes()[tn.a].width;
+            int64_t amin = (aw >= 64) ? INT64_MIN : -(1LL << (aw - 1));
+            int64_t amax = (aw >= 64) ? INT64_MAX : ((1LL << (aw - 1)) - 1LL);
+            if (cop == BVOp::Eq) {
+                if (sbound < amin || sbound > amax) return false;
+                return self(self, tn.a, BVOp::Eq, static_cast<uint64_t>(sbound) & width_mask(aw), sbound, aw);
+            }
+            if (cop == BVOp::Sle || cop == BVOp::Slt) {
+                int64_t lim = (cop == BVOp::Slt) ? (sbound == INT64_MIN ? INT64_MIN : sbound - 1) : sbound;
+                if (cop == BVOp::Slt && sbound == INT64_MIN) return false;
+                if (lim < amin) return false;
+                return self(self, tn.a, BVOp::Sle, 0, std::min(lim, amax), aw);
+            }
+            if (cop == BVOp::Sge || cop == BVOp::Sgt) {
+                int64_t lim = (cop == BVOp::Sgt) ? (sbound == INT64_MAX ? INT64_MAX : sbound + 1) : sbound;
+                if (cop == BVOp::Sgt && sbound == INT64_MAX) return false;
+                if (lim > amax) return false;
+                return self(self, tn.a, BVOp::Sge, 0, std::max(lim, amin), aw);
             }
         }
-        if (cout_last) *cout_last = carry;
-    }
-
-    void blast_cond_neg(const std::vector<Lit>& a, Lit cond, std::vector<Lit>& out) {
-        const size_t w = a.size();
-        std::vector<Lit> flipped(w);
-        std::vector<Lit> zero(w, sat.false_lit());
-        for (size_t i = 0; i < w; ++i) {
-            flipped[i] = sat.mk_xor(a[i], cond);
+        if (tn.op == BVOp::ZExt) {
+            uint32_t aw = ctx.nodes()[tn.a].width;
+            uint64_t amax = width_mask(aw);
+            if (cop == BVOp::Eq) {
+                if (ubound > amax) return false;
+                return self(self, tn.a, BVOp::Eq, ubound, sign_extend_bits(ubound, aw), aw);
+            }
+            if (cop == BVOp::Ule || cop == BVOp::Ult) {
+                if (cop == BVOp::Ult && ubound == 0) return false;
+                uint64_t lim = (cop == BVOp::Ult) ? (ubound - 1) : ubound;
+                return self(self, tn.a, BVOp::Ule, std::min(lim, amax), 0, aw);
+            }
+            if (cop == BVOp::Uge || cop == BVOp::Ugt) {
+                if (cop == BVOp::Ugt && ubound >= amax) return false;
+                uint64_t lim = (cop == BVOp::Ugt) ? (ubound + 1) : ubound;
+                if (lim > amax) return false;
+                return self(self, tn.a, BVOp::Uge, lim, 0, aw);
+            }
         }
-        add_adder(flipped, zero, cond, out);
-    }
+        if (tn.op == BVOp::And && cop == BVOp::Eq) {
+            const BVNode& ka = ctx.nodes()[tn.a];
+            const BVNode& kb = ctx.nodes()[tn.b];
+            BVNodeId inner = UINT32_MAX;
+            uint64_t mask = 0;
+            if (kb.op == BVOp::Const) { inner = tn.a; mask = kb.imm & width_mask(tw); }
+            else if (ka.op == BVOp::Const) { inner = tn.b; mask = ka.imm & width_mask(tw); }
+            if (inner != UINT32_MAX && inner < blasted.size() && !blasted[inner] &&
+                ctx.nodes()[inner].op == BVOp::Var) {
+                if ((ubound & ~mask) != 0) return false;
+                BVInterval& iv = ivs[inner];
+                iv.known_zeros |= (mask & ~ubound);
+                iv.known_ones |= (mask & ubound);
+                return sync_interval_consistency(iv, ctx.nodes()[inner].width);
+            }
+        }
+        return true;
+    };
 
-    void blast_umul(const std::vector<Lit>& ba, const std::vector<Lit>& bb,
-                    std::vector<Lit>& out, Lit* out_ovf = nullptr) {
-        const size_t w = std::max(ba.size(), bb.size());
-        std::vector<Lit> acc(w, sat.false_lit());
-        Lit ovf = sat.false_lit();
-        for (size_t i = 0; i < w; ++i) {
-            Lit bi = bit_at(bb, i);
-            if (bi == sat.false_lit()) continue;
-            std::vector<Lit> partial(w, sat.false_lit());
-            for (size_t j = 0; j < w; ++j) {
-                if (i + j < w) {
-                    partial[i + j] = sat.mk_and(bit_at(ba, j), bi);
-                } else if (out_ovf) {
-                    ovf = sat.mk_or(ovf, sat.mk_and(bit_at(ba, j), bi));
+    return tighten_node(tighten_node, lhs, op, uc, sc, w);
+}
+
+BVOp flip_cmp_op(BVOp op) noexcept {
+    switch (op) {
+        case BVOp::Ult: return BVOp::Ugt;
+        case BVOp::Ule: return BVOp::Uge;
+        case BVOp::Ugt: return BVOp::Ult;
+        case BVOp::Uge: return BVOp::Ule;
+        case BVOp::Slt: return BVOp::Sgt;
+        case BVOp::Sle: return BVOp::Sge;
+        case BVOp::Sgt: return BVOp::Slt;
+        case BVOp::Sge: return BVOp::Sle;
+        default: return op;
+    }
+}
+
+BVOp invert_cmp_op(BVOp op) noexcept {
+    switch (op) {
+        case BVOp::Eq:  return BVOp::Ne;
+        case BVOp::Ne:  return BVOp::Eq;
+        case BVOp::Ult: return BVOp::Uge;
+        case BVOp::Ule: return BVOp::Ugt;
+        case BVOp::Ugt: return BVOp::Ule;
+        case BVOp::Uge: return BVOp::Ult;
+        case BVOp::Slt: return BVOp::Sge;
+        case BVOp::Sle: return BVOp::Sgt;
+        case BVOp::Sgt: return BVOp::Sle;
+        case BVOp::Sge: return BVOp::Slt;
+        default: return op;
+    }
+}
+
+} // namespace
+
+bool BitBlaster::propagate_conjunct_bounds(BVNodeId cond) {
+    sync_nodes();
+    const auto& nodes = ctx.nodes();
+    if (cond >= nodes.size()) return true;
+
+    std::vector<BVNodeId> stack = {cond};
+    while (!stack.empty()) {
+        BVNodeId u = stack.back();
+        stack.pop_back();
+        const BVNode& n = nodes[u];
+        if (n.op == BVOp::Const && n.imm == 0) {
+            local_unsat = true;
+            return false;
+        }
+        if (n.op == BVOp::And && n.width == 1) {
+            stack.push_back(n.a);
+            stack.push_back(n.b);
+            continue;
+        }
+        BVOp op = n.op;
+        BVNodeId a = n.a;
+        BVNodeId b = n.b;
+        if (op == BVOp::Not && n.width == 1) {
+            const BVNode& inner = nodes[n.a];
+            BVOp inv = invert_cmp_op(inner.op);
+            if (inv == inner.op) continue;
+            op = inv;
+            a = inner.a;
+            b = inner.b;
+        }
+        switch (op) {
+            case BVOp::Eq:
+            case BVOp::Ult: case BVOp::Ule: case BVOp::Ugt: case BVOp::Uge:
+            case BVOp::Slt: case BVOp::Sle: case BVOp::Sgt: case BVOp::Sge: {
+                const BVNode& na = nodes[a];
+                const BVNode& nb = nodes[b];
+                if (nb.op == BVOp::Const) {
+                    if (!apply_cmp_const(ctx, local_iv, blasted, op, a, nb.imm, nb.width)) {
+                        local_unsat = true;
+                        return false;
+                    }
+                } else if (na.op == BVOp::Const) {
+                    if (!apply_cmp_const(ctx, local_iv, blasted, flip_cmp_op(op), b, na.imm, na.width)) {
+                        local_unsat = true;
+                        return false;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
+std::vector<uint64_t> BitBlaster::extract_model() const {
+    std::vector<uint64_t> model(ctx.vars().size(), 0);
+    for (size_t vi = 0; vi < ctx.vars().size(); ++vi) {
+        BVNodeId vid = ctx.vars()[vi].node_id;
+        uint64_t val = 0;
+        const auto& vbits = bits[vid];
+        for (size_t bi = 0; bi < vbits.size(); ++bi) {
+            if (sat.value_lit(vbits[bi]) == 1) val |= (1ULL << bi);
+        }
+        model[vi] = val;
+    }
+    return model;
+}
+
+void BitBlaster::blast_node(size_t id) {
+    if (blasted[id]) return;
+    blasted[id] = 1;
+
+    const BVNode& n = ctx.nodes()[id];
+    const uint32_t w = n.width;
+    auto& out = bits[id];
+    out.resize(w, sat.false_lit());
+
+    switch (n.op) {
+        case BVOp::Const:
+            for (uint32_t i = 0; i < w; ++i) {
+                out[i] = ((n.imm >> i) & 1ULL) ? sat.true_lit() : sat.false_lit();
+            }
+            break;
+
+        case BVOp::Var: {
+            const BVInterval& iv = local_iv[id];
+            const bool is_fp = (n.imm < ctx.vars().size()) && ctx.vars()[n.imm].is_float;
+            uint32_t sig_hi = (w > 0) ? (w - 1u) : 0u;
+            if (!is_fp && w > 1) {
+                for (uint32_t k = 0; k < w - 1u && k < 63u; ++k) {
+                    int64_t lo = -(1LL << k);
+                    int64_t hi = (1LL << k) - 1LL;
+                    if (iv.smin >= lo && iv.smax <= hi) {
+                        sig_hi = k;
+                        break;
+                    }
                 }
             }
-            std::vector<Lit> next_acc;
-            Lit cout = sat.false_lit();
-            add_adder(acc, partial, sat.false_lit(), next_acc, out_ovf ? &cout : nullptr, nullptr);
-            if (out_ovf) ovf = sat.mk_or(ovf, cout);
-            acc = std::move(next_acc);
-        }
-        out = std::move(acc);
-        if (out_ovf) *out_ovf = ovf;
-    }
-
-    void blast_udiv_urem(const std::vector<Lit>& ba, const std::vector<Lit>& bb,
-                         std::vector<Lit>& quot, std::vector<Lit>& rem) {
-        const size_t w = std::max(ba.size(), bb.size());
-        quot.assign(w, sat.false_lit());
-        rem.assign(w, sat.false_lit());
-        if (w == 0) return;
-
-        Lit b_nz = sat.false_lit();
-        for (size_t j = 0; j < w; ++j) b_nz = sat.mk_or(b_nz, bit_at(bb, j));
-
-        std::vector<Lit> nb_ext(w + 1);
-        for (size_t j = 0; j < w; ++j) nb_ext[j] = CDCLSolver::neg(bit_at(bb, j));
-        nb_ext[w] = sat.true_lit();
-
-        for (size_t step = 0; step < w; ++step) {
-            size_t i = w - 1 - step;
-            std::vector<Lit> r_sh(w + 1);
-            r_sh[0] = bit_at(ba, i);
-            for (size_t j = 0; j < w; ++j) r_sh[j + 1] = rem[j];
-
-            std::vector<Lit> diff;
-            Lit cout = sat.false_lit();
-            add_adder(r_sh, nb_ext, sat.true_lit(), diff, &cout, nullptr);
-
-            quot[i] = sat.mk_and(b_nz, cout);
-            for (size_t j = 0; j < w; ++j) {
-                rem[j] = sat.mk_ite(cout, diff[j], r_sh[j]);
+            for (uint32_t i = 0; i <= sig_hi && i < w; ++i) {
+                if ((iv.known_zeros >> i) & 1ULL) {
+                    out[i] = sat.false_lit();
+                } else if ((iv.known_ones >> i) & 1ULL) {
+                    out[i] = sat.true_lit();
+                } else {
+                    out[i] = CDCLSolver::mk_lit(sat.new_var());
+                }
             }
+            for (uint32_t i = sig_hi + 1u; i < w; ++i) {
+                out[i] = out[sig_hi];
+            }
+            break;
         }
-        for (size_t j = 0; j < w; ++j) {
-            rem[j] = sat.mk_and(b_nz, rem[j]);
+
+        case BVOp::Extract: {
+            const auto& ba = bits[n.a];
+            for (uint32_t i = 0; i < w; ++i) {
+                out[i] = bit_at(ba, n.extra + i);
+            }
+            break;
+        }
+
+        case BVOp::Concat: {
+            const auto& bhi = bits[n.a];
+            const auto& blo = bits[n.b];
+            uint32_t lo_w = static_cast<uint32_t>(blo.size());
+            for (uint32_t i = 0; i < lo_w && i < w; ++i) out[i] = blo[i];
+            for (uint32_t i = 0; i < bhi.size() && lo_w + i < w; ++i) out[lo_w + i] = bhi[i];
+            break;
+        }
+
+        case BVOp::ZExt: {
+            const auto& ba = bits[n.a];
+            for (size_t i = 0; i < ba.size() && i < w; ++i) out[i] = ba[i];
+            for (size_t i = ba.size(); i < w; ++i) out[i] = sat.false_lit();
+            break;
+        }
+
+        case BVOp::SExt: {
+            const auto& ba = bits[n.a];
+            Lit sign_b = ba.empty() ? sat.false_lit() : ba.back();
+            for (size_t i = 0; i < ba.size() && i < w; ++i) out[i] = ba[i];
+            for (size_t i = ba.size(); i < w; ++i) out[i] = sign_b;
+            break;
+        }
+
+        case BVOp::Not: {
+            for (uint32_t i = 0; i < w; ++i) out[i] = CDCLSolver::neg(bit_at(bits[n.a], i));
+            break;
+        }
+
+        case BVOp::Neg: {
+            blast_cond_neg(bits[n.a], sat.true_lit(), out);
+            break;
+        }
+
+        case BVOp::And: {
+            for (uint32_t i = 0; i < w; ++i) out[i] = sat.mk_and(bit_at(bits[n.a], i), bit_at(bits[n.b], i));
+            break;
+        }
+
+        case BVOp::Or: {
+            for (uint32_t i = 0; i < w; ++i) out[i] = sat.mk_or(bit_at(bits[n.a], i), bit_at(bits[n.b], i));
+            break;
+        }
+
+        case BVOp::Xor: {
+            for (uint32_t i = 0; i < w; ++i) out[i] = sat.mk_xor(bit_at(bits[n.a], i), bit_at(bits[n.b], i));
+            break;
+        }
+
+        case BVOp::Add: {
+            add_adder(bits[n.a], bits[n.b], sat.false_lit(), out);
+            break;
+        }
+
+        case BVOp::Sub: {
+            std::vector<Lit> nb(w);
+            for (uint32_t i = 0; i < w; ++i) nb[i] = CDCLSolver::neg(bit_at(bits[n.b], i));
+            add_adder(bits[n.a], nb, sat.true_lit(), out);
+            break;
+        }
+
+        case BVOp::Mul: {
+            blast_umul(bits[n.a], bits[n.b], out);
+            break;
+        }
+
+        case BVOp::UDiv:
+        case BVOp::URem: {
+            std::vector<Lit> quot, rem;
+            blast_udiv_urem(bits[n.a], bits[n.b], quot, rem);
+            out = (n.op == BVOp::UDiv) ? std::move(quot) : std::move(rem);
+            break;
+        }
+
+        case BVOp::SDiv:
+        case BVOp::SRem: {
+            const auto& ba = bits[n.a];
+            const auto& bb = bits[n.b];
+            Lit sign_a = bit_at(ba, w - 1);
+            Lit sign_b = bit_at(bb, w - 1);
+            std::vector<Lit> abs_a, abs_b, uq, ur;
+            blast_cond_neg(ba, sign_a, abs_a);
+            blast_cond_neg(bb, sign_b, abs_b);
+            blast_udiv_urem(abs_a, abs_b, uq, ur);
+            if (n.op == BVOp::SDiv) {
+                blast_cond_neg(uq, sat.mk_xor(sign_a, sign_b), out);
+            } else {
+                blast_cond_neg(ur, sign_a, out);
+            }
+            break;
+        }
+
+        case BVOp::Shl:
+        case BVOp::LShr:
+        case BVOp::AShr: {
+            std::vector<Lit> cur(w, sat.false_lit());
+            for (uint32_t i = 0; i < w; ++i) cur[i] = bit_at(bits[n.a], i);
+            const auto& sh = bits[n.b];
+            uint32_t sh_mask = shift_mask(w);
+            for (uint32_t s = 0; s < 6 && s < sh.size(); ++s) {
+                uint32_t step = 1u << s;
+                if ((sh_mask & step) == 0u) continue;
+                Lit sel = sh[s];
+                if (sel == sat.false_lit()) continue;
+                std::vector<Lit> next(w);
+                Lit fill = (n.op == BVOp::AShr) ? bit_at(cur, w - 1) : sat.false_lit();
+                for (uint32_t i = 0; i < w; ++i) {
+                    Lit shifted = sat.false_lit();
+                    if (n.op == BVOp::Shl) {
+                        shifted = (i >= step) ? cur[i - step] : sat.false_lit();
+                    } else {
+                        shifted = (i + step < w) ? cur[i + step] : fill;
+                    }
+                    next[i] = sat.mk_ite(sel, shifted, cur[i]);
+                }
+                cur = std::move(next);
+            }
+            out = std::move(cur);
+            break;
+        }
+
+        case BVOp::Eq:  out[0] = blast_eq(bits[n.a], bits[n.b]); break;
+        case BVOp::Ne:  out[0] = CDCLSolver::neg(blast_eq(bits[n.a], bits[n.b])); break;
+        case BVOp::Ult: out[0] = blast_ult(bits[n.a], bits[n.b]); break;
+        case BVOp::Ule: out[0] = CDCLSolver::neg(blast_ult(bits[n.b], bits[n.a])); break;
+        case BVOp::Ugt: out[0] = blast_ult(bits[n.b], bits[n.a]); break;
+        case BVOp::Uge: out[0] = CDCLSolver::neg(blast_ult(bits[n.a], bits[n.b])); break;
+        case BVOp::Slt: out[0] = blast_slt(bits[n.a], bits[n.b]); break;
+        case BVOp::Sle: out[0] = CDCLSolver::neg(blast_slt(bits[n.b], bits[n.a])); break;
+        case BVOp::Sgt: out[0] = blast_slt(bits[n.b], bits[n.a]); break;
+        case BVOp::Sge: out[0] = CDCLSolver::neg(blast_slt(bits[n.a], bits[n.b])); break;
+
+        case BVOp::Ite: {
+            Lit c = bit_at(bits[n.a], 0);
+            const auto& bt = bits[n.b];
+            const auto& bf = bits[n.c];
+            for (uint32_t i = 0; i < w; ++i) {
+                out[i] = sat.mk_ite(c, bit_at(bt, i), bit_at(bf, i));
+            }
+            break;
+        }
+
+        case BVOp::Clz: {
+            const auto& ba = bits[n.a];
+            std::vector<Lit> cur(w);
+            for (uint32_t j = 0; j < w; ++j) {
+                cur[j] = ((static_cast<uint64_t>(w) >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
+            }
+            for (uint32_t bit = 0; bit < w; ++bit) {
+                uint64_t lz = static_cast<uint64_t>(w - 1u - bit);
+                Lit b_lit = bit_at(ba, bit);
+                for (uint32_t j = 0; j < w; ++j) {
+                    Lit lz_j = ((lz >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
+                    cur[j] = sat.mk_ite(b_lit, lz_j, cur[j]);
+                }
+            }
+            out = std::move(cur);
+            break;
+        }
+
+        case BVOp::Ctz: {
+            const auto& ba = bits[n.a];
+            std::vector<Lit> cur(w);
+            for (uint32_t j = 0; j < w; ++j) {
+                cur[j] = ((static_cast<uint64_t>(w) >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
+            }
+            for (uint32_t rev = 0; rev < w; ++rev) {
+                uint64_t bit = static_cast<uint64_t>(w - 1u - rev);
+                Lit b_lit = bit_at(ba, static_cast<size_t>(bit));
+                for (uint32_t j = 0; j < w; ++j) {
+                    Lit tz_j = ((bit >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
+                    cur[j] = sat.mk_ite(b_lit, tz_j, cur[j]);
+                }
+            }
+            out = std::move(cur);
+            break;
+        }
+
+        case BVOp::Popcnt: {
+            const auto& ba = bits[n.a];
+            std::vector<Lit> acc(w, sat.false_lit());
+            for (uint32_t bit = 0; bit < w; ++bit) {
+                std::vector<Lit> one_bit(w, sat.false_lit());
+                one_bit[0] = bit_at(ba, bit);
+                std::vector<Lit> next_acc;
+                add_adder(acc, one_bit, sat.false_lit(), next_acc);
+                acc = std::move(next_acc);
+            }
+            out = std::move(acc);
+            break;
+        }
+
+        case BVOp::UAddOvf: {
+            std::vector<Lit> sum;
+            Lit cout = sat.false_lit();
+            add_adder(bits[n.a], bits[n.b], sat.false_lit(), sum, &cout, nullptr);
+            out[0] = cout;
+            break;
+        }
+
+        case BVOp::USubOvf:
+            out[0] = blast_ult(bits[n.a], bits[n.b]);
+            break;
+
+        case BVOp::UMulOvf: {
+            std::vector<Lit> prod;
+            blast_umul(bits[n.a], bits[n.b], prod, &out[0]);
+            break;
+        }
+
+        case BVOp::SAddOvf: {
+            std::vector<Lit> sum;
+            Lit cout = sat.false_lit();
+            Lit cin_msb = sat.false_lit();
+            add_adder(bits[n.a], bits[n.b], sat.false_lit(), sum, &cout, &cin_msb);
+            out[0] = sat.mk_xor(cout, cin_msb);
+            break;
+        }
+
+        case BVOp::SSubOvf: {
+            const auto& ba = bits[n.a];
+            const auto& bb = bits[n.b];
+            const size_t aw = std::max(ba.size(), bb.size());
+            std::vector<Lit> nb(aw);
+            for (size_t i = 0; i < aw; ++i) nb[i] = CDCLSolver::neg(bit_at(bb, i));
+            std::vector<Lit> sum;
+            Lit cout = sat.false_lit();
+            Lit cin_msb = sat.false_lit();
+            add_adder(ba, nb, sat.true_lit(), sum, &cout, &cin_msb);
+            out[0] = sat.mk_xor(cout, cin_msb);
+            break;
+        }
+
+        case BVOp::SMulOvf: {
+            const auto& ba = bits[n.a];
+            const auto& bb = bits[n.b];
+            const size_t aw = std::max<size_t>(1, std::max(ba.size(), bb.size()));
+            Lit sign_a = bit_at(ba, aw - 1);
+            Lit sign_b = bit_at(bb, aw - 1);
+            std::vector<Lit> pa(aw), pb(aw);
+            for (size_t i = 0; i < aw; ++i) {
+                pa[i] = bit_at(ba, i);
+                pb[i] = bit_at(bb, i);
+            }
+            std::vector<Lit> abs_a, abs_b, u_prod;
+            blast_cond_neg(pa, sign_a, abs_a);
+            blast_cond_neg(pb, sign_b, abs_b);
+            Lit umul_ovf = sat.false_lit();
+            blast_umul(abs_a, abs_b, u_prod, &umul_ovf);
+            Lit same_sign = CDCLSolver::neg(sat.mk_xor(sign_a, sign_b));
+            Lit low_nz = sat.false_lit();
+            for (size_t i = 0; i + 1 < aw; ++i) {
+                low_nz = sat.mk_or(low_nz, bit_at(u_prod, i));
+            }
+            Lit msb_bad = sat.mk_and(bit_at(u_prod, aw - 1), sat.mk_or(same_sign, low_nz));
+            out[0] = sat.mk_or(umul_ovf, msb_bad);
+            break;
+        }
+
+        default: {
+            if (!blast_fp_node(sat, ctx, n, bits, out)) {
+                has_unsupported_op = true;
+                for (uint32_t i = 0; i < w; ++i) {
+                    out[i] = CDCLSolver::mk_lit(sat.new_var());
+                }
+            }
+            break;
         }
     }
+}
 
-    Lit blast_ult(const std::vector<Lit>& a, const std::vector<Lit>& b) {
-        const size_t w = std::max(a.size(), b.size());
-        std::vector<Lit> nb(w);
-        for (size_t i = 0; i < w; ++i) nb[i] = CDCLSolver::neg(bit_at(b, i));
-        std::vector<Lit> diff;
-        Lit cout = sat.false_lit();
-        add_adder(a, nb, sat.true_lit(), diff, &cout, nullptr);
-        return CDCLSolver::neg(cout);
-    }
+void BitBlaster::blast_cone(BVNodeId root) {
+    sync_nodes();
+    const auto& nodes = ctx.nodes();
+    if (root >= nodes.size() || blasted[root]) return;
 
-    Lit blast_slt(const std::vector<Lit>& a, const std::vector<Lit>& b) {
-        const size_t w = std::max(a.size(), b.size());
-        if (w == 0) return sat.false_lit();
-        std::vector<Lit> sa(w), sb(w);
-        for (size_t i = 0; i < w; ++i) {
-            sa[i] = bit_at(a, i);
-            sb[i] = bit_at(b, i);
-        }
-        sa[w - 1] = CDCLSolver::neg(sa[w - 1]);
-        sb[w - 1] = CDCLSolver::neg(sb[w - 1]);
-        return blast_ult(sa, sb);
-    }
-
-    Lit blast_eq(const std::vector<Lit>& a, const std::vector<Lit>& b) {
-        const size_t w = std::max(a.size(), b.size());
-        Lit acc = sat.true_lit();
-        for (size_t i = 0; i < w; ++i) {
-            Lit eq_i = CDCLSolver::neg(sat.mk_xor(bit_at(a, i), bit_at(b, i)));
-            acc = sat.mk_and(acc, eq_i);
-        }
-        return acc;
-    }
-
-    void blast_all(BVNodeId root) {
-        const auto& nodes = ctx.nodes();
-        std::vector<uint8_t> reachable(nodes.size(), 0);
-        std::vector<BVNodeId> stack = {root};
-        reachable[root] = 1;
-        while (!stack.empty()) {
-            BVNodeId u = stack.back();
+    std::vector<BVNodeId> order;
+    std::vector<uint8_t> visited(nodes.size(), 0);
+    std::vector<BVNodeId> stack = {root};
+    while (!stack.empty()) {
+        BVNodeId u = stack.back();
+        if (blasted[u]) {
             stack.pop_back();
-            const BVNode& n = nodes[u];
-            for (BVNodeId ch : {n.a, n.b, n.c}) {
-                if (ch < nodes.size() && !reachable[ch]) {
-                    reachable[ch] = 1;
-                    stack.push_back(ch);
-                }
-            }
+            continue;
         }
-
-        for (size_t id = 0; id < nodes.size(); ++id) {
-            if (!reachable[id]) continue;
-            const BVNode& n = nodes[id];
-            const uint32_t w = n.width;
-            auto& out = bits[id];
-            out.resize(w, sat.false_lit());
-
-            switch (n.op) {
-                case BVOp::Const:
-                    for (uint32_t i = 0; i < w; ++i) {
-                        out[i] = ((n.imm >> i) & 1ULL) ? sat.true_lit() : sat.false_lit();
-                    }
-                    break;
-
-                case BVOp::Var:
-                    for (uint32_t i = 0; i < w; ++i) {
-                        out[i] = CDCLSolver::mk_lit(sat.new_var());
-                    }
-                    break;
-
-                case BVOp::Extract: {
-                    const auto& ba = bits[n.a];
-                    for (uint32_t i = 0; i < w; ++i) {
-                        out[i] = bit_at(ba, n.extra + i);
-                    }
-                    break;
-                }
-
-                case BVOp::Concat: {
-                    const auto& bhi = bits[n.a];
-                    const auto& blo = bits[n.b];
-                    uint32_t lo_w = static_cast<uint32_t>(blo.size());
-                    for (uint32_t i = 0; i < lo_w && i < w; ++i) out[i] = blo[i];
-                    for (uint32_t i = 0; i < bhi.size() && lo_w + i < w; ++i) out[lo_w + i] = bhi[i];
-                    break;
-                }
-
-                case BVOp::ZExt: {
-                    const auto& ba = bits[n.a];
-                    for (size_t i = 0; i < ba.size() && i < w; ++i) out[i] = ba[i];
-                    for (size_t i = ba.size(); i < w; ++i) out[i] = sat.false_lit();
-                    break;
-                }
-                case BVOp::SExt: {
-                    const auto& ba = bits[n.a];
-                    Lit sign_b = ba.empty() ? sat.false_lit() : ba.back();
-                    for (size_t i = 0; i < ba.size() && i < w; ++i) out[i] = ba[i];
-                    for (size_t i = ba.size(); i < w; ++i) out[i] = sign_b;
-                    break;
-                }
-                case BVOp::Not: {
-                    for (uint32_t i = 0; i < w; ++i) out[i] = CDCLSolver::neg(bit_at(bits[n.a], i));
-                    break;
-                }
-                case BVOp::Neg: {
-                    blast_cond_neg(bits[n.a], sat.true_lit(), out);
-                    break;
-                }
-                case BVOp::And: {
-                    for (uint32_t i = 0; i < w; ++i) out[i] = sat.mk_and(bit_at(bits[n.a], i), bit_at(bits[n.b], i));
-                    break;
-                }
-                case BVOp::Or: {
-                    for (uint32_t i = 0; i < w; ++i) out[i] = sat.mk_or(bit_at(bits[n.a], i), bit_at(bits[n.b], i));
-                    break;
-                }
-                case BVOp::Xor: {
-                    for (uint32_t i = 0; i < w; ++i) out[i] = sat.mk_xor(bit_at(bits[n.a], i), bit_at(bits[n.b], i));
-                    break;
-                }
-                case BVOp::Add: {
-                    add_adder(bits[n.a], bits[n.b], sat.false_lit(), out);
-                    break;
-                }
-                case BVOp::Sub: {
-                    std::vector<Lit> nb(w);
-                    for (uint32_t i = 0; i < w; ++i) nb[i] = CDCLSolver::neg(bit_at(bits[n.b], i));
-                    add_adder(bits[n.a], nb, sat.true_lit(), out);
-                    break;
-                }
-                case BVOp::Mul: {
-                    const auto& ba = bits[n.a];
-                    const auto& bb = bits[n.b];
-                    auto mul_half = [&](uint32_t ja_off, uint32_t ja_len, uint32_t ib_lim) {
-                        std::vector<Lit> acc(w, sat.false_lit());
-                        for (uint32_t i = 0; i < ib_lim; ++i) {
-                            Lit bi = bit_at(bb, i);
-                            if (bi == sat.false_lit()) continue;
-                            std::vector<Lit> partial(w, sat.false_lit());
-                            for (uint32_t j = 0; j < ja_len && i + j < w; ++j)
-                                partial[i + j] = sat.mk_and(bit_at(ba, ja_off + j), bi);
-                            std::vector<Lit> next_acc;
-                            add_adder(acc, partial, sat.false_lit(), next_acc);
-                            acc = std::move(next_acc);
-                        }
-                        return acc;
-                    };
-                    bool has_hi = false;
-                    if (w == 32) {
-                        for (uint32_t j = 16; j < 32; ++j)
-                            if (bit_at(ba, j) != sat.false_lit()) { has_hi = true; break; }
-                    }
-                    if (!has_hi) {
-                        out = mul_half(0, w, w);
-                    } else {
-                        std::vector<Lit> lo = mul_half(0, 16, 32), hi = mul_half(16, 16, 16), hi_sh(32, sat.false_lit());
-                        for (uint32_t j = 0; j < 16; ++j) hi_sh[16 + j] = hi[j];
-                        add_adder(lo, hi_sh, sat.false_lit(), out);
-                    }
-                    break;
-                }
-                case BVOp::UDiv:
-                case BVOp::URem: {
-                    std::vector<Lit> quot, rem;
-                    blast_udiv_urem(bits[n.a], bits[n.b], quot, rem);
-                    out = (n.op == BVOp::UDiv) ? std::move(quot) : std::move(rem);
-                    break;
-                }
-                case BVOp::SDiv:
-                case BVOp::SRem: {
-                    const auto& ba = bits[n.a];
-                    const auto& bb = bits[n.b];
-                    Lit sign_a = bit_at(ba, w - 1);
-                    Lit sign_b = bit_at(bb, w - 1);
-                    std::vector<Lit> abs_a, abs_b, uq, ur;
-                    blast_cond_neg(ba, sign_a, abs_a);
-                    blast_cond_neg(bb, sign_b, abs_b);
-                    blast_udiv_urem(abs_a, abs_b, uq, ur);
-                    if (n.op == BVOp::SDiv) {
-                        blast_cond_neg(uq, sat.mk_xor(sign_a, sign_b), out);
-                    } else {
-                        blast_cond_neg(ur, sign_a, out);
-                    }
-                    break;
-                }
-
-                case BVOp::Shl:
-                case BVOp::LShr:
-                case BVOp::AShr: {
-                    std::vector<Lit> cur(w, sat.false_lit());
-                    for (uint32_t i = 0; i < w; ++i) cur[i] = bit_at(bits[n.a], i);
-                    const auto& sh = bits[n.b];
-                    uint32_t sh_mask = shift_mask(w);
-                    for (uint32_t s = 0; s < 6 && s < sh.size(); ++s) {
-                        uint32_t step = 1u << s;
-                        if ((sh_mask & step) == 0u) continue;
-                        Lit sel = sh[s];
-                        if (sel == sat.false_lit()) continue;
-                        std::vector<Lit> next(w);
-                        Lit fill = (n.op == BVOp::AShr) ? bit_at(cur, w - 1) : sat.false_lit();
-                        for (uint32_t i = 0; i < w; ++i) {
-                            Lit shifted = sat.false_lit();
-                            if (n.op == BVOp::Shl) {
-                                shifted = (i >= step) ? cur[i - step] : sat.false_lit();
-                            } else {
-                                shifted = (i + step < w) ? cur[i + step] : fill;
-                            }
-                            next[i] = sat.mk_ite(sel, shifted, cur[i]);
-                        }
-                        cur = std::move(next);
-                    }
-                    out = std::move(cur);
-                    break;
-                }
-
-                case BVOp::Eq:  out[0] = blast_eq(bits[n.a], bits[n.b]); break;
-                case BVOp::Ne:  out[0] = CDCLSolver::neg(blast_eq(bits[n.a], bits[n.b])); break;
-                case BVOp::Ult: out[0] = blast_ult(bits[n.a], bits[n.b]); break;
-                case BVOp::Ule: out[0] = CDCLSolver::neg(blast_ult(bits[n.b], bits[n.a])); break;
-                case BVOp::Ugt: out[0] = blast_ult(bits[n.b], bits[n.a]); break;
-                case BVOp::Uge: out[0] = CDCLSolver::neg(blast_ult(bits[n.a], bits[n.b])); break;
-                case BVOp::Slt: out[0] = blast_slt(bits[n.a], bits[n.b]); break;
-                case BVOp::Sle: out[0] = CDCLSolver::neg(blast_slt(bits[n.b], bits[n.a])); break;
-                case BVOp::Sgt: out[0] = blast_slt(bits[n.b], bits[n.a]); break;
-                case BVOp::Sge: out[0] = CDCLSolver::neg(blast_slt(bits[n.a], bits[n.b])); break;
-
-                case BVOp::Ite: {
-                    Lit c = bit_at(bits[n.a], 0);
-                    const auto& bt = bits[n.b];
-                    const auto& bf = bits[n.c];
-                    for (uint32_t i = 0; i < w; ++i) {
-                        out[i] = sat.mk_ite(c, bit_at(bt, i), bit_at(bf, i));
-                    }
-                    break;
-                }
-
-                case BVOp::Clz: {
-                    const auto& ba = bits[n.a];
-                    std::vector<Lit> cur(w);
-                    for (uint32_t j = 0; j < w; ++j) {
-                        cur[j] = ((static_cast<uint64_t>(w) >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
-                    }
-                    for (uint32_t bit = 0; bit < w; ++bit) {
-                        uint64_t lz = static_cast<uint64_t>(w - 1u - bit);
-                        Lit b_lit = bit_at(ba, bit);
-                        for (uint32_t j = 0; j < w; ++j) {
-                            Lit lz_j = ((lz >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
-                            cur[j] = sat.mk_ite(b_lit, lz_j, cur[j]);
-                        }
-                    }
-                    out = std::move(cur);
-                    break;
-                }
-
-                case BVOp::Ctz: {
-                    const auto& ba = bits[n.a];
-                    std::vector<Lit> cur(w);
-                    for (uint32_t j = 0; j < w; ++j) {
-                        cur[j] = ((static_cast<uint64_t>(w) >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
-                    }
-                    for (uint32_t rev = 0; rev < w; ++rev) {
-                        uint64_t bit = static_cast<uint64_t>(w - 1u - rev);
-                        Lit b_lit = bit_at(ba, static_cast<size_t>(bit));
-                        for (uint32_t j = 0; j < w; ++j) {
-                            Lit tz_j = ((bit >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
-                            cur[j] = sat.mk_ite(b_lit, tz_j, cur[j]);
-                        }
-                    }
-                    out = std::move(cur);
-                    break;
-                }
-
-                case BVOp::Popcnt: {
-                    const auto& ba = bits[n.a];
-                    std::vector<Lit> acc(w, sat.false_lit());
-                    for (uint32_t bit = 0; bit < w; ++bit) {
-                        std::vector<Lit> one_bit(w, sat.false_lit());
-                        one_bit[0] = bit_at(ba, bit);
-                        std::vector<Lit> next_acc;
-                        add_adder(acc, one_bit, sat.false_lit(), next_acc);
-                        acc = std::move(next_acc);
-                    }
-                    out = std::move(acc);
-                    break;
-                }
-
-                case BVOp::UAddOvf: {
-                    std::vector<Lit> sum;
-                    Lit cout = sat.false_lit();
-                    add_adder(bits[n.a], bits[n.b], sat.false_lit(), sum, &cout, nullptr);
-                    out[0] = cout;
-                    break;
-                }
-
-                case BVOp::USubOvf:
-                    out[0] = blast_ult(bits[n.a], bits[n.b]);
-                    break;
-
-                case BVOp::UMulOvf: {
-                    std::vector<Lit> prod;
-                    blast_umul(bits[n.a], bits[n.b], prod, &out[0]);
-                    break;
-                }
-
-                case BVOp::SAddOvf: {
-                    std::vector<Lit> sum;
-                    Lit cout = sat.false_lit();
-                    Lit cin_msb = sat.false_lit();
-                    add_adder(bits[n.a], bits[n.b], sat.false_lit(), sum, &cout, &cin_msb);
-                    out[0] = sat.mk_xor(cout, cin_msb);
-                    break;
-                }
-
-                case BVOp::SSubOvf: {
-                    const auto& ba = bits[n.a];
-                    const auto& bb = bits[n.b];
-                    const size_t aw = std::max(ba.size(), bb.size());
-                    std::vector<Lit> nb(aw);
-                    for (size_t i = 0; i < aw; ++i) nb[i] = CDCLSolver::neg(bit_at(bb, i));
-                    std::vector<Lit> sum;
-                    Lit cout = sat.false_lit();
-                    Lit cin_msb = sat.false_lit();
-                    add_adder(ba, nb, sat.true_lit(), sum, &cout, &cin_msb);
-                    out[0] = sat.mk_xor(cout, cin_msb);
-                    break;
-                }
-
-                case BVOp::SMulOvf: {
-                    const auto& ba = bits[n.a];
-                    const auto& bb = bits[n.b];
-                    const size_t aw = std::max<size_t>(1, std::max(ba.size(), bb.size()));
-                    Lit sign_a = bit_at(ba, aw - 1);
-                    Lit sign_b = bit_at(bb, aw - 1);
-                    std::vector<Lit> pa(aw), pb(aw);
-                    for (size_t i = 0; i < aw; ++i) {
-                        pa[i] = bit_at(ba, i);
-                        pb[i] = bit_at(bb, i);
-                    }
-                    std::vector<Lit> abs_a, abs_b, u_prod;
-                    blast_cond_neg(pa, sign_a, abs_a);
-                    blast_cond_neg(pb, sign_b, abs_b);
-                    Lit umul_ovf = sat.false_lit();
-                    blast_umul(abs_a, abs_b, u_prod, &umul_ovf);
-                    Lit same_sign = CDCLSolver::neg(sat.mk_xor(sign_a, sign_b));
-                    Lit low_nz = sat.false_lit();
-                    for (size_t i = 0; i + 1 < aw; ++i) {
-                        low_nz = sat.mk_or(low_nz, bit_at(u_prod, i));
-                    }
-                    Lit msb_bad = sat.mk_and(bit_at(u_prod, aw - 1), sat.mk_or(same_sign, low_nz));
-                    out[0] = sat.mk_or(umul_ovf, msb_bad);
-                    break;
-                }
-
-                default: {
-                    if (!blast_fp_node(sat, ctx, n, bits, out)) {
-                        has_unsupported_op = true;
-                        for (uint32_t i = 0; i < w; ++i) {
-                            out[i] = CDCLSolver::mk_lit(sat.new_var());
-                        }
-                    }
-                    break;
-                }
+        if (visited[u]) {
+            stack.pop_back();
+            if (visited[u] == 1) {
+                visited[u] = 2;
+                order.push_back(u);
+            }
+            continue;
+        }
+        visited[u] = 1;
+        const BVNode& n = nodes[u];
+        for (BVNodeId ch : {n.a, n.b, n.c}) {
+            if (ch < nodes.size() && !blasted[ch] && !visited[ch]) {
+                stack.push_back(ch);
             }
         }
     }
-};
+
+    for (BVNodeId id : order) {
+        blast_node(id);
+    }
+}
+
+void BitBlaster::blast_all(BVNodeId root) {
+    propagate_conjunct_bounds(root);
+    blast_cone(root);
+}
+
+namespace {
 
 SolveOutcome solve_nonzero_impl(
     const BVContext& ctx,
     BVNodeId bad_cond,
-    uint32_t max_sat_conflicts
+    uint32_t max_sat_conflicts,
+    bool allow_substitution
 ) {
     SolveOutcome out;
     const auto& nodes = ctx.nodes();
@@ -581,17 +749,34 @@ SolveOutcome solve_nonzero_impl(
         return out;
     }
 
+    // Stage 1.5: Word-level bound propagation, difference logic, and equality substitution
+    if (allow_substitution && !ctx.vars().empty()) {
+        PreprocessOutcome pp = preprocess_and_solve(
+            ctx, bad_cond, max_sat_conflicts, max_sat_conflicts > 0);
+        if (pp.kind == PreprocessOutcome::Sat) {
+            out.status = SolveOutcome::Sat;
+            out.model = std::move(pp.model);
+            return out;
+        }
+        if (pp.kind == PreprocessOutcome::Unsat) {
+            out.status = SolveOutcome::Unsat;
+            return out;
+        }
+    }
+
     // A zero conflict budget asks for the cheap tiers only.
     if (max_sat_conflicts == 0) {
         out.status = SolveOutcome::Unknown;
         return out;
     }
 
-    // Stage 2: Exact Bit-Blasted CDCL SAT
+    // Stage 2: Exact Bit-Blasted CDCL SAT with domain narrowing
     BitBlaster blaster(ctx);
-    blaster.blast_all(bad_cond);
+    if (!blaster.propagate_conjunct_bounds(bad_cond)) {
+        out.status = SolveOutcome::Unsat;
+        return out;
+    }
 
-    // Inductive LSB-to-MSB bit-sliced equivalence check when bad_cond is (lhs != rhs) && domain
     if (root.width == 1) {
         BVNodeId neq_eq_node = UINT32_MAX;
         std::vector<BVNodeId> dom_nodes, stack = {bad_cond};
@@ -610,6 +795,7 @@ SolveOutcome solve_nonzero_impl(
             }
         }
         if (neq_eq_node != UINT32_MAX) {
+            blaster.blast_cone(bad_cond);
             for (BVNodeId d : dom_nodes) {
                 if (!blaster.sat.add_clause(blaster.bits[d][0])) {
                     out.status = SolveOutcome::Unsat;
@@ -651,13 +837,36 @@ SolveOutcome solve_nonzero_impl(
         }
     }
 
-    CDCLSolver::Lit root_lit = blaster.sat.false_lit();
-    for (CDCLSolver::Lit b : blaster.bits[bad_cond]) {
-        root_lit = blaster.sat.mk_or(root_lit, b);
-    }
-    if (!blaster.sat.add_clause(root_lit)) {
-        out.status = SolveOutcome::Unsat;
-        return out;
+    if (root.width == 1) {
+        std::vector<BVNodeId> conjuncts, stack = {bad_cond};
+        while (!stack.empty()) {
+            BVNodeId u = stack.back();
+            stack.pop_back();
+            const BVNode& n = nodes[u];
+            if (n.op == BVOp::And && n.width == 1) {
+                stack.push_back(n.a);
+                stack.push_back(n.b);
+            } else {
+                conjuncts.push_back(u);
+            }
+        }
+        for (BVNodeId c : conjuncts) {
+            blaster.blast_cone(c);
+            if (!blaster.sat.add_clause(blaster.bits[c][0])) {
+                out.status = SolveOutcome::Unsat;
+                return out;
+            }
+        }
+    } else {
+        blaster.blast_cone(bad_cond);
+        CDCLSolver::Lit root_lit = blaster.sat.false_lit();
+        for (CDCLSolver::Lit b : blaster.bits[bad_cond]) {
+            root_lit = blaster.sat.mk_or(root_lit, b);
+        }
+        if (!blaster.sat.add_clause(root_lit)) {
+            out.status = SolveOutcome::Unsat;
+            return out;
+        }
     }
 
     SolveOutcome::Status st = blaster.sat.solve(max_sat_conflicts);
@@ -684,22 +893,43 @@ SolveOutcome solve_nonzero_impl(
                     "falling back to SolveOutcome::Unknown\n");
             }
         }
+        if (blaster.has_unsupported_op) {
+            FloatIcpOptions fopts;
+            fopts.allow_special_values = true;
+            SolveOutcome fp_out = solve_fp_icp(ctx, bad_cond, fopts);
+            if (fp_out.status != SolveOutcome::Unknown) return fp_out;
+        }
         out.status = SolveOutcome::Unknown;
         return out;
     }
 
+    if (blaster.has_unsupported_op) {
+        FloatIcpOptions fopts;
+        fopts.allow_special_values = true;
+        SolveOutcome fp_out = solve_fp_icp(ctx, bad_cond, fopts);
+        if (fp_out.status != SolveOutcome::Unknown) return fp_out;
+    }
     out.status = SolveOutcome::Unknown;
     return out;
 }
 
 } // namespace
 
+SolveOutcome solve_nonzero_internal(
+    const BVContext& ctx,
+    BVNodeId bad_cond,
+    uint32_t max_sat_conflicts,
+    bool allow_substitution
+) {
+    return solve_nonzero_impl(ctx, bad_cond, max_sat_conflicts, allow_substitution);
+}
+
 SolveOutcome solve_nonzero(
     const BVContext& ctx,
     BVNodeId bad_cond,
     uint32_t max_sat_conflicts
 ) {
-    SolveOutcome out = solve_nonzero_impl(ctx, bad_cond, max_sat_conflicts);
+    SolveOutcome out = solve_nonzero_impl(ctx, bad_cond, max_sat_conflicts, true);
     if (out.status == SolveOutcome::Unsat) {
         debug_verify_unsat_samples(ctx, bad_cond);
     } else if (out.status == SolveOutcome::Sat && !out.model.empty()) {

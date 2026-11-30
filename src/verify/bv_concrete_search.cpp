@@ -529,11 +529,13 @@ uint64_t BVContext::eval_node_concrete(const BVNode& n, uint64_t va, uint64_t vb
         }
         case BVOp::SMulOvf: {
             int64_t sa = sign_extend_bits(va, aw), sb = sign_extend_bits(vb, aw);
-            if (aw <= 32) {
-                int64_t p = sa * sb, min_s = -(1LL << (aw - 1)), max_s = (1LL << (aw - 1)) - 1LL;
+            if (mul_s64_overflow(sa, sb)) return 1;
+            if (aw < 64) {
+                int64_t p = sa * sb;
+                int64_t min_s = -(1LL << (aw - 1)), max_s = (1LL << (aw - 1)) - 1LL;
                 return (p < min_s || p > max_s) ? 1 : 0;
             }
-            return mul_s64_overflow(sa, sb) ? 1 : 0;
+            return 0;
         }
         case BVOp::FAdd: return (w == 32) ? f32_to_bits(fparith::add(bits_to_f32(va), bits_to_f32(vb))) : f64_to_bits(fparith::add(bits_to_f64(va), bits_to_f64(vb)));
         case BVOp::FSub: return (w == 32) ? f32_to_bits(fparith::sub(bits_to_f32(va), bits_to_f32(vb))) : f64_to_bits(fparith::sub(bits_to_f64(va), bits_to_f64(vb)));

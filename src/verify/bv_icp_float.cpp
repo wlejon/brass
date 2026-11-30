@@ -1,0 +1,800 @@
+#include <brass/verify/bv_icp_float.hpp>
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <queue>
+#include <vector>
+
+namespace brass::verify {
+
+namespace {
+
+struct FInterval {
+    double lo = -INFINITY;
+    double hi = +INFINITY;
+    bool may_be_nan = true;
+
+    bool real_empty() const noexcept { return lo > hi; }
+    bool empty() const noexcept { return !may_be_nan && lo > hi; }
+};
+
+struct BoolDom {
+    bool can_true = true;
+    bool can_false = true;
+    bool empty() const noexcept { return !can_true && !can_false; }
+};
+
+double bits_to_double(uint64_t bits, uint32_t w) noexcept {
+    if (w == 32) {
+        uint32_t b32 = static_cast<uint32_t>(bits);
+        float f = 0.0f;
+        std::memcpy(&f, &b32, sizeof(f));
+        return static_cast<double>(f);
+    }
+    double d = 0.0;
+    std::memcpy(&d, &bits, sizeof(d));
+    return d;
+}
+
+uint64_t double_to_bits(double v, uint32_t w) noexcept {
+    if (w == 32) {
+        float f = static_cast<float>(v);
+        uint32_t b32 = 0;
+        std::memcpy(&b32, &f, sizeof(b32));
+        return static_cast<uint64_t>(b32);
+    }
+    uint64_t b64 = 0;
+    std::memcpy(&b64, &v, sizeof(b64));
+    return b64;
+}
+
+double round_down(double x, uint32_t w) noexcept {
+    if (std::isnan(x)) return -INFINITY;
+    if (w == 32) {
+        float f = static_cast<float>(x);
+        if (f == -std::numeric_limits<float>::infinity()) return -INFINITY;
+        return static_cast<double>(std::nextafterf(f, -std::numeric_limits<float>::infinity()));
+    }
+    if (x == -INFINITY) return -INFINITY;
+    return std::nextafter(x, -INFINITY);
+}
+
+double round_up(double x, uint32_t w) noexcept {
+    if (std::isnan(x)) return +INFINITY;
+    if (w == 32) {
+        float f = static_cast<float>(x);
+        if (f == std::numeric_limits<float>::infinity()) return +INFINITY;
+        return static_cast<double>(std::nextafterf(f, std::numeric_limits<float>::infinity()));
+    }
+    if (x == +INFINITY) return +INFINITY;
+    return std::nextafter(x, +INFINITY);
+}
+
+FInterval iv_empty() noexcept { return {1.0, -1.0, false}; }
+FInterval iv_all() noexcept { return {-INFINITY, +INFINITY, true}; }
+
+FInterval iv_intersect(const FInterval& a, const FInterval& b) noexcept {
+    FInterval r;
+    r.lo = std::max(a.lo, b.lo);
+    r.hi = std::min(a.hi, b.hi);
+    r.may_be_nan = a.may_be_nan && b.may_be_nan;
+    return r;
+}
+
+FInterval iv_join(const FInterval& a, const FInterval& b) noexcept {
+    if (a.real_empty() && b.real_empty()) return {1.0, -1.0, a.may_be_nan || b.may_be_nan};
+    if (a.real_empty()) return {b.lo, b.hi, a.may_be_nan || b.may_be_nan};
+    if (b.real_empty()) return {a.lo, a.hi, a.may_be_nan || b.may_be_nan};
+    return {std::min(a.lo, b.lo), std::max(a.hi, b.hi), a.may_be_nan || b.may_be_nan};
+}
+
+FInterval iv_add(const FInterval& a, const FInterval& b, uint32_t w) noexcept {
+    if (a.empty() || b.empty()) return iv_empty();
+    bool nan = a.may_be_nan || b.may_be_nan;
+    if (a.real_empty() || b.real_empty()) return {1.0, -1.0, nan};
+    if ((a.lo == -INFINITY && b.hi == +INFINITY) || (a.hi == +INFINITY && b.lo == -INFINITY)) {
+        return iv_all();
+    }
+    double lo = (a.lo == -INFINITY || b.lo == -INFINITY) ? -INFINITY : round_down(a.lo + b.lo, w);
+    double hi = (a.hi == +INFINITY || b.hi == +INFINITY) ? +INFINITY : round_up(a.hi + b.hi, w);
+    if (std::isnan(lo) || std::isnan(hi)) return iv_all();
+    return {lo, hi, nan};
+}
+
+FInterval iv_sub(const FInterval& a, const FInterval& b, uint32_t w) noexcept {
+    FInterval nb{-b.hi, -b.lo, b.may_be_nan};
+    return iv_add(a, nb, w);
+}
+
+FInterval iv_mul(const FInterval& a, const FInterval& b, uint32_t w) noexcept {
+    if (a.empty() || b.empty()) return iv_empty();
+    bool nan = a.may_be_nan || b.may_be_nan;
+    if (a.real_empty() || b.real_empty()) return {1.0, -1.0, nan};
+    if ((std::isinf(a.lo) || std::isinf(a.hi)) && (b.lo <= 0.0 && b.hi >= 0.0)) return iv_all();
+    if ((std::isinf(b.lo) || std::isinf(b.hi)) && (a.lo <= 0.0 && a.hi >= 0.0)) return iv_all();
+    double p[4] = {a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi};
+    for (double v : p) {
+        if (std::isnan(v)) return iv_all();
+    }
+    double mn = std::min({p[0], p[1], p[2], p[3]});
+    double mx = std::max({p[0], p[1], p[2], p[3]});
+    return {round_down(mn, w), round_up(mx, w), nan};
+}
+
+FInterval iv_div(const FInterval& a, const FInterval& b, uint32_t w) noexcept {
+    if (a.empty() || b.empty()) return iv_empty();
+    bool nan = a.may_be_nan || b.may_be_nan;
+    if (a.real_empty() || b.real_empty()) return {1.0, -1.0, nan};
+    if (b.lo <= 0.0 && b.hi >= 0.0) {
+        return {-INFINITY, +INFINITY, nan || (a.lo <= 0.0 && a.hi >= 0.0)};
+    }
+    if ((std::isinf(a.lo) || std::isinf(a.hi)) && (std::isinf(b.lo) || std::isinf(b.hi))) {
+        return iv_all();
+    }
+    double q[4] = {a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi};
+    for (double v : q) {
+        if (std::isnan(v)) return iv_all();
+    }
+    double mn = std::min({q[0], q[1], q[2], q[3]});
+    double mx = std::max({q[0], q[1], q[2], q[3]});
+    return {round_down(mn, w), round_up(mx, w), nan};
+}
+
+FInterval iv_sqrt(const FInterval& a, uint32_t w) noexcept {
+    if (a.empty()) return iv_empty();
+    bool nan = a.may_be_nan || (a.lo < 0.0);
+    if (a.real_empty() || a.hi < 0.0) return {1.0, -1.0, nan};
+    double slo = (a.lo <= 0.0) ? 0.0 : round_down(std::sqrt(a.lo), w);
+    double shi = (a.hi == +INFINITY) ? +INFINITY : round_up(std::sqrt(a.hi), w);
+    return {slo, shi, nan};
+}
+
+FInterval iv_abs(const FInterval& a) noexcept {
+    if (a.empty()) return iv_empty();
+    if (a.real_empty()) return {1.0, -1.0, a.may_be_nan};
+    if (a.lo >= 0.0) return a;
+    if (a.hi <= 0.0) return {-a.hi, -a.lo, a.may_be_nan};
+    return {0.0, std::max(-a.lo, a.hi), a.may_be_nan};
+}
+
+// Forward-evaluate the cone into `fiv` and `bdom`.
+void forward_eval(
+    const BVContext& ctx,
+    const std::vector<BVNodeId>& order,
+    std::vector<FInterval>& fiv,
+    std::vector<BoolDom>& bdom
+) {
+    const auto& nodes = ctx.nodes();
+    for (BVNodeId id : order) {
+        const BVNode& n = nodes[id];
+        const uint32_t w = n.width;
+        switch (n.op) {
+            case BVOp::Const: {
+                if (w == 1) {
+                    bdom[id] = {(n.imm & 1ULL) != 0, (n.imm & 1ULL) == 0};
+                }
+                if (w == 32 || w == 64) {
+                    double dv = bits_to_double(n.imm, w);
+                    if (std::isnan(dv)) fiv[id] = {1.0, -1.0, true};
+                    else fiv[id] = {dv, dv, false};
+                }
+                break;
+            }
+            case BVOp::Var:
+                // Already seeded in fiv[id] / bdom[id]
+                break;
+            case BVOp::FAdd: fiv[id] = iv_add(fiv[n.a], fiv[n.b], w); break;
+            case BVOp::FSub: fiv[id] = iv_sub(fiv[n.a], fiv[n.b], w); break;
+            case BVOp::FMul: fiv[id] = iv_mul(fiv[n.a], fiv[n.b], w); break;
+            case BVOp::FDiv: fiv[id] = iv_div(fiv[n.a], fiv[n.b], w); break;
+            case BVOp::FSqrt: fiv[id] = iv_sqrt(fiv[n.a], w); break;
+            case BVOp::FAbs: fiv[id] = iv_abs(fiv[n.a]); break;
+            case BVOp::FNeg: fiv[id] = {-fiv[n.a].hi, -fiv[n.a].lo, fiv[n.a].may_be_nan}; break;
+            case BVOp::FFloor:
+                if (fiv[n.a].real_empty()) fiv[id] = {1.0, -1.0, fiv[n.a].may_be_nan};
+                else fiv[id] = {std::floor(fiv[n.a].lo), std::floor(fiv[n.a].hi), fiv[n.a].may_be_nan};
+                break;
+            case BVOp::FCeil:
+                if (fiv[n.a].real_empty()) fiv[id] = {1.0, -1.0, fiv[n.a].may_be_nan};
+                else fiv[id] = {std::ceil(fiv[n.a].lo), std::ceil(fiv[n.a].hi), fiv[n.a].may_be_nan};
+                break;
+            case BVOp::FTrunc:
+                if (fiv[n.a].real_empty()) fiv[id] = {1.0, -1.0, fiv[n.a].may_be_nan};
+                else fiv[id] = {std::trunc(fiv[n.a].lo), std::trunc(fiv[n.a].hi), fiv[n.a].may_be_nan};
+                break;
+            case BVOp::FRound:
+                if (fiv[n.a].real_empty()) fiv[id] = {1.0, -1.0, fiv[n.a].may_be_nan};
+                else fiv[id] = {std::round(fiv[n.a].lo), std::round(fiv[n.a].hi), fiv[n.a].may_be_nan};
+                break;
+            case BVOp::FMin: {
+                const auto& a = fiv[n.a];
+                const auto& b = fiv[n.b];
+                if (a.real_empty() && b.real_empty()) fiv[id] = {1.0, -1.0, a.may_be_nan || b.may_be_nan};
+                else if (a.real_empty()) fiv[id] = b;
+                else if (b.real_empty()) fiv[id] = a;
+                else fiv[id] = {std::min(a.lo, b.lo), std::min(a.hi, b.hi), a.may_be_nan && b.may_be_nan};
+                break;
+            }
+            case BVOp::FMax: {
+                const auto& a = fiv[n.a];
+                const auto& b = fiv[n.b];
+                if (a.real_empty() && b.real_empty()) fiv[id] = {1.0, -1.0, a.may_be_nan || b.may_be_nan};
+                else if (a.real_empty()) fiv[id] = b;
+                else if (b.real_empty()) fiv[id] = a;
+                else fiv[id] = {std::max(a.lo, b.lo), std::max(a.hi, b.hi), a.may_be_nan && b.may_be_nan};
+                break;
+            }
+            case BVOp::FFma: {
+                FInterval prod = iv_mul(fiv[n.a], fiv[n.b], 64);
+                fiv[id] = iv_add(prod, fiv[n.c], w);
+                break;
+            }
+            case BVOp::FpExt:
+            case BVOp::FpTrunc:
+                fiv[id] = fiv[n.a];
+                if (n.op == BVOp::FpTrunc && !fiv[id].real_empty()) {
+                    fiv[id].lo = round_down(fiv[id].lo, 32);
+                    fiv[id].hi = round_up(fiv[id].hi, 32);
+                }
+                break;
+            case BVOp::SiToFp: {
+                const auto& iv = ctx.interval(n.a);
+                fiv[id] = {round_down(static_cast<double>(iv.smin), w),
+                           round_up(static_cast<double>(iv.smax), w), false};
+                break;
+            }
+            case BVOp::FLt: {
+                const auto& a = fiv[n.a];
+                const auto& b = fiv[n.b];
+                bdom[id].can_true = !a.real_empty() && !b.real_empty() && (a.lo < b.hi);
+                bdom[id].can_false = a.may_be_nan || b.may_be_nan || a.real_empty() || b.real_empty() || (a.hi >= b.lo);
+                break;
+            }
+            case BVOp::FLe: {
+                const auto& a = fiv[n.a];
+                const auto& b = fiv[n.b];
+                bdom[id].can_true = !a.real_empty() && !b.real_empty() && (a.lo <= b.hi);
+                bdom[id].can_false = a.may_be_nan || b.may_be_nan || a.real_empty() || b.real_empty() || (a.hi > b.lo);
+                break;
+            }
+            case BVOp::FGt: {
+                const auto& a = fiv[n.a];
+                const auto& b = fiv[n.b];
+                bdom[id].can_true = !a.real_empty() && !b.real_empty() && (a.hi > b.lo);
+                bdom[id].can_false = a.may_be_nan || b.may_be_nan || a.real_empty() || b.real_empty() || (a.lo <= b.hi);
+                break;
+            }
+            case BVOp::FGe: {
+                const auto& a = fiv[n.a];
+                const auto& b = fiv[n.b];
+                bdom[id].can_true = !a.real_empty() && !b.real_empty() && (a.hi >= b.lo);
+                bdom[id].can_false = a.may_be_nan || b.may_be_nan || a.real_empty() || b.real_empty() || (a.lo < b.hi);
+                break;
+            }
+            case BVOp::FEq: {
+                const auto& a = fiv[n.a];
+                const auto& b = fiv[n.b];
+                bool overlap = !a.real_empty() && !b.real_empty() && std::max(a.lo, b.lo) <= std::min(a.hi, b.hi);
+                bdom[id].can_true = overlap;
+                bdom[id].can_false = a.may_be_nan || b.may_be_nan || !overlap || (a.lo != a.hi) || (b.lo != b.hi);
+                break;
+            }
+            case BVOp::FNe: {
+                const auto& a = fiv[n.a];
+                const auto& b = fiv[n.b];
+                bool overlap = !a.real_empty() && !b.real_empty() && std::max(a.lo, b.lo) <= std::min(a.hi, b.hi);
+                bdom[id].can_false = overlap;
+                bdom[id].can_true = a.may_be_nan || b.may_be_nan || !overlap || (a.lo != a.hi) || (b.lo != b.hi);
+                break;
+            }
+            case BVOp::Not:
+                if (w == 1) bdom[id] = {bdom[n.a].can_false, bdom[n.a].can_true};
+                break;
+            case BVOp::And:
+                if (w == 1) {
+                    bdom[id].can_true = bdom[n.a].can_true && bdom[n.b].can_true;
+                    bdom[id].can_false = bdom[n.a].can_false || bdom[n.b].can_false;
+                }
+                break;
+            case BVOp::Or:
+                if (w == 1) {
+                    bdom[id].can_true = bdom[n.a].can_true || bdom[n.b].can_true;
+                    bdom[id].can_false = bdom[n.a].can_false && bdom[n.b].can_false;
+                }
+                break;
+            case BVOp::Ite: {
+                const auto& cd = bdom[n.a];
+                if (w == 1) {
+                    bdom[id].can_true = (cd.can_true && bdom[n.b].can_true) || (cd.can_false && bdom[n.c].can_true);
+                    bdom[id].can_false = (cd.can_true && bdom[n.b].can_false) || (cd.can_false && bdom[n.c].can_false);
+                }
+                if (w == 32 || w == 64) {
+                    if (cd.can_true && !cd.can_false) fiv[id] = fiv[n.b];
+                    else if (!cd.can_true && cd.can_false) fiv[id] = fiv[n.c];
+                    else fiv[id] = iv_join(fiv[n.b], fiv[n.c]);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
+// Backward HC4Revise contraction. Returns false if contradiction detected.
+bool backward_contract(
+    const BVContext& ctx,
+    const std::vector<BVNodeId>& order,
+    BVNodeId root,
+    std::vector<FInterval>& fiv,
+    std::vector<BoolDom>& bdom
+) {
+    const auto& nodes = ctx.nodes();
+    if (nodes[root].width == 1) {
+        bdom[root].can_false = false;
+        if (bdom[root].empty()) return false;
+    }
+
+    for (size_t ri = order.size(); ri > 0; --ri) {
+        BVNodeId id = order[ri - 1];
+        const BVNode& n = nodes[id];
+        const uint32_t w = n.width;
+        if (w == 1 && bdom[id].empty()) return false;
+        if ((w == 32 || w == 64) && n.op != BVOp::Eq && n.op != BVOp::Ne && fiv[id].empty()) {
+            // Note: integer nodes may have empty fiv if not float, skip those unless float op.
+        }
+
+        if (w == 1) {
+            const BoolDom bd = bdom[id];
+            if (bd.can_true && !bd.can_false) {
+                switch (n.op) {
+                    case BVOp::Not: bdom[n.a].can_true = false; break;
+                    case BVOp::And: bdom[n.a].can_false = false; bdom[n.b].can_false = false; break;
+                    case BVOp::Or:
+                        if (!bdom[n.a].can_true) bdom[n.b].can_false = false;
+                        if (!bdom[n.b].can_true) bdom[n.a].can_false = false;
+                        break;
+                    case BVOp::FLt:
+                    case BVOp::FLe: {
+                        fiv[n.a].may_be_nan = false;
+                        fiv[n.b].may_be_nan = false;
+                        double bhi = fiv[n.b].hi;
+                        double alo = fiv[n.a].lo;
+                        if (n.op == BVOp::FLt) {
+                            bhi = std::isinf(bhi) && bhi > 0 ? std::numeric_limits<double>::max() : round_down(bhi, nodes[n.a].width);
+                            alo = std::isinf(alo) && alo < 0 ? -std::numeric_limits<double>::max() : round_up(alo, nodes[n.b].width);
+                        }
+                        fiv[n.a].hi = std::min(fiv[n.a].hi, bhi);
+                        fiv[n.b].lo = std::max(fiv[n.b].lo, alo);
+                        break;
+                    }
+                    case BVOp::FGt:
+                    case BVOp::FGe: {
+                        fiv[n.a].may_be_nan = false;
+                        fiv[n.b].may_be_nan = false;
+                        double blo = fiv[n.b].lo;
+                        double ahi = fiv[n.a].hi;
+                        if (n.op == BVOp::FGt) {
+                            blo = std::isinf(blo) && blo < 0 ? -std::numeric_limits<double>::max() : round_up(blo, nodes[n.a].width);
+                            ahi = std::isinf(ahi) && ahi > 0 ? std::numeric_limits<double>::max() : round_down(ahi, nodes[n.b].width);
+                        }
+                        fiv[n.a].lo = std::max(fiv[n.a].lo, blo);
+                        fiv[n.b].hi = std::min(fiv[n.b].hi, ahi);
+                        break;
+                    }
+                    case BVOp::FEq: {
+                        fiv[n.a].may_be_nan = false;
+                        fiv[n.b].may_be_nan = false;
+                        FInterval inter = iv_intersect(fiv[n.a], fiv[n.b]);
+                        fiv[n.a] = inter;
+                        fiv[n.b] = inter;
+                        break;
+                    }
+                    default: break;
+                }
+            } else if (!bd.can_true && bd.can_false) {
+                switch (n.op) {
+                    case BVOp::Not: bdom[n.a].can_false = false; break;
+                    case BVOp::Or: bdom[n.a].can_true = false; bdom[n.b].can_true = false; break;
+                    case BVOp::And:
+                        if (!bdom[n.a].can_false) bdom[n.b].can_true = false;
+                        if (!bdom[n.b].can_false) bdom[n.a].can_true = false;
+                        break;
+                    case BVOp::FLt:
+                        if (!fiv[n.a].may_be_nan && !fiv[n.b].may_be_nan) {
+                            fiv[n.a].lo = std::max(fiv[n.a].lo, fiv[n.b].lo);
+                            fiv[n.b].hi = std::min(fiv[n.b].hi, fiv[n.a].hi);
+                        }
+                        break;
+                    case BVOp::FGt:
+                        if (!fiv[n.a].may_be_nan && !fiv[n.b].may_be_nan) {
+                            fiv[n.a].hi = std::min(fiv[n.a].hi, fiv[n.b].hi);
+                            fiv[n.b].lo = std::max(fiv[n.b].lo, fiv[n.a].lo);
+                        }
+                        break;
+                    case BVOp::FNe:
+                        fiv[n.a].may_be_nan = false;
+                        fiv[n.b].may_be_nan = false;
+                        {
+                            FInterval inter = iv_intersect(fiv[n.a], fiv[n.b]);
+                            fiv[n.a] = inter;
+                            fiv[n.b] = inter;
+                        }
+                        break;
+                    default: break;
+                }
+            }
+        }
+
+        const FInterval& z = fiv[id];
+        switch (n.op) {
+            case BVOp::FAdd:
+                fiv[n.a] = iv_intersect(fiv[n.a], iv_sub(z, fiv[n.b], w));
+                fiv[n.b] = iv_intersect(fiv[n.b], iv_sub(z, fiv[n.a], w));
+                if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
+                break;
+            case BVOp::FSub:
+                fiv[n.a] = iv_intersect(fiv[n.a], iv_add(z, fiv[n.b], w));
+                fiv[n.b] = iv_intersect(fiv[n.b], iv_sub(fiv[n.a], z, w));
+                if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
+                break;
+            case BVOp::FMul:
+                if (fiv[n.b].lo > 0.0 || fiv[n.b].hi < 0.0) {
+                    fiv[n.a] = iv_intersect(fiv[n.a], iv_div(z, fiv[n.b], w));
+                }
+                if (fiv[n.a].lo > 0.0 || fiv[n.a].hi < 0.0) {
+                    fiv[n.b] = iv_intersect(fiv[n.b], iv_div(z, fiv[n.a], w));
+                }
+                if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
+                break;
+            case BVOp::FDiv:
+                if (!fiv[n.b].may_be_nan && (fiv[n.b].lo > 0.0 || fiv[n.b].hi < 0.0) &&
+                    std::isfinite(fiv[n.b].lo) && std::isfinite(fiv[n.b].hi)) {
+                    fiv[n.a] = iv_intersect(fiv[n.a], iv_mul(z, fiv[n.b], w));
+                }
+                if (!z.may_be_nan && (z.lo > 0.0 || z.hi < 0.0) &&
+                    !fiv[n.a].may_be_nan && std::isfinite(fiv[n.a].lo) && std::isfinite(fiv[n.a].hi)) {
+                    fiv[n.b] = iv_intersect(fiv[n.b], iv_div(fiv[n.a], z, w));
+                }
+                if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
+                break;
+            case BVOp::FSqrt:
+                if (!z.may_be_nan && !z.real_empty() && z.lo >= 0.0) {
+                    FInterval sq{round_down(z.lo * z.lo, w),
+                                 std::isinf(z.hi) ? +INFINITY : round_up(z.hi * z.hi, w), false};
+                    fiv[n.a] = iv_intersect(fiv[n.a], sq);
+                }
+                if (fiv[n.a].empty()) return false;
+                break;
+            case BVOp::FAbs:
+                if (!z.real_empty()) {
+                    fiv[n.a].lo = std::max(fiv[n.a].lo, -z.hi);
+                    fiv[n.a].hi = std::min(fiv[n.a].hi, z.hi);
+                    if (!z.may_be_nan) fiv[n.a].may_be_nan = false;
+                    if (fiv[n.a].lo > -z.lo) fiv[n.a].lo = std::max(fiv[n.a].lo, z.lo);
+                    if (fiv[n.a].hi < z.lo) fiv[n.a].hi = std::min(fiv[n.a].hi, -z.lo);
+                    if (fiv[n.a].empty()) return false;
+                }
+                break;
+            case BVOp::FNeg:
+                fiv[n.a] = iv_intersect(fiv[n.a], {-z.hi, -z.lo, z.may_be_nan});
+                if (fiv[n.a].empty()) return false;
+                break;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
+bool contract_box(
+    const BVContext& ctx,
+    const std::vector<BVNodeId>& order,
+    BVNodeId root,
+    std::vector<FInterval>& fiv,
+    std::vector<BoolDom>& bdom
+) {
+    for (int sweep = 0; sweep < 4; ++sweep) {
+        forward_eval(ctx, order, fiv, bdom);
+        if (ctx.nodes()[root].width == 1 && !bdom[root].can_true) return false;
+        if (!backward_contract(ctx, order, root, fiv, bdom)) return false;
+    }
+    forward_eval(ctx, order, fiv, bdom);
+    if (ctx.nodes()[root].width == 1 && !bdom[root].can_true) return false;
+    for (const auto& v : ctx.vars()) {
+        if (v.is_float && fiv[v.node_id].empty()) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+SolveOutcome solve_fp_icp(
+    const BVContext& ctx,
+    BVNodeId bad_cond,
+    const FloatIcpOptions& opts
+) {
+    SolveOutcome out;
+    const auto& nodes = ctx.nodes();
+    if (bad_cond >= nodes.size()) return out;
+
+    // Collect topological order for cone of `bad_cond`
+    std::vector<BVNodeId> order;
+    std::vector<uint8_t> vis(nodes.size(), 0);
+    std::vector<BVNodeId> stack = {bad_cond};
+    while (!stack.empty()) {
+        BVNodeId u = stack.back();
+        if (vis[u]) {
+            stack.pop_back();
+            if (vis[u] == 1) {
+                vis[u] = 2;
+                order.push_back(u);
+            }
+            continue;
+        }
+        vis[u] = 1;
+        const BVNode& n = nodes[u];
+        for (BVNodeId ch : {n.a, n.b, n.c}) {
+            if (ch < nodes.size() && !vis[ch]) stack.push_back(ch);
+        }
+    }
+
+    std::vector<uint32_t> float_vars;
+    for (uint32_t vi = 0; vi < ctx.vars().size(); ++vi) {
+        if (ctx.vars()[vi].is_float) float_vars.push_back(vi);
+    }
+
+    // Seed root box from full range and tighten with initial contraction
+    std::vector<FInterval> root_fiv(nodes.size(), iv_all());
+    std::vector<BoolDom> root_bdom(nodes.size(), BoolDom{true, true});
+    for (uint32_t vi : float_vars) {
+        BVNodeId vid = ctx.vars()[vi].node_id;
+        root_fiv[vid] = iv_all();
+    }
+
+    if (!contract_box(ctx, order, bad_cond, root_fiv, root_bdom)) {
+        // Soundly refuted over [-inf, +inf] + NaN!
+        out.status = SolveOutcome::Unsat;
+        return out;
+    }
+
+    bool all_finitely_bounded = !opts.allow_special_values;
+    for (uint32_t vi : float_vars) {
+        const FInterval& fv = root_fiv[ctx.vars()[vi].node_id];
+        if (fv.may_be_nan || !std::isfinite(fv.lo) || !std::isfinite(fv.hi)) {
+            all_finitely_bounded = false;
+        }
+    }
+    for (uint32_t vi = 0; vi < ctx.vars().size(); ++vi) {
+        if (!ctx.vars()[vi].is_float) {
+            // Non-constant int variables in cone prevent claiming Unsat in FP ICP
+            all_finitely_bounded = false;
+            break;
+        }
+    }
+
+    // Clip unbounded dimensions to [default_lo, default_hi] for search
+    struct Box {
+        std::vector<FInterval> var_ivs;
+        double max_width = 0.0;
+    };
+
+    auto measure_width = [&](const std::vector<FInterval>& v_ivs) -> double {
+        double mw = 0.0;
+        for (const auto& iv : v_ivs) {
+            if (!iv.real_empty() && std::isfinite(iv.lo) && std::isfinite(iv.hi)) {
+                mw = std::max(mw, iv.hi - iv.lo);
+            }
+        }
+        return mw;
+    };
+
+    Box root_box;
+    root_box.var_ivs.resize(float_vars.size());
+    for (size_t fi = 0; fi < float_vars.size(); ++fi) {
+        FInterval fv = root_fiv[ctx.vars()[float_vars[fi]].node_id];
+        fv.lo = std::max(fv.lo, opts.default_lo);
+        fv.hi = std::min(fv.hi, opts.default_hi);
+        fv.may_be_nan = false;
+        if (fv.real_empty()) {
+            // Only NaN/outside default box remained -> cannot claim Unsat if unbounded
+            return out;
+        }
+        root_box.var_ivs[fi] = fv;
+    }
+    root_box.max_width = measure_width(root_box.var_ivs);
+
+    // Collect top-level FEq nodes for residual-guided local search
+    std::vector<std::pair<BVNodeId, BVNodeId>> eq_pairs;
+    {
+        std::vector<BVNodeId> stk = {bad_cond};
+        while (!stk.empty()) {
+            BVNodeId u = stk.back();
+            stk.pop_back();
+            const BVNode& n = nodes[u];
+            if (n.op == BVOp::And && n.width == 1) {
+                stk.push_back(n.a);
+                stk.push_back(n.b);
+            } else if (n.op == BVOp::FEq) {
+                eq_pairs.push_back({n.a, n.b});
+            }
+        }
+    }
+
+    auto test_point = [&](const std::vector<double>& pt, std::vector<uint64_t>& model_out) -> bool {
+        model_out.assign(ctx.vars().size(), 0);
+        for (size_t fi = 0; fi < float_vars.size(); ++fi) {
+            uint32_t vi = float_vars[fi];
+            model_out[vi] = double_to_bits(pt[fi], ctx.vars()[vi].width);
+        }
+        return ctx.eval_concrete(bad_cond, model_out) != 0;
+    };
+
+    auto try_sample_box = [&](const Box& bx, std::vector<uint64_t>& model_out) -> bool {
+        const size_t k = float_vars.size();
+        std::vector<double> pt(k, 0.0);
+        // 1. Midpoint
+        for (size_t i = 0; i < k; ++i) {
+            pt[i] = 0.5 * (bx.var_ivs[i].lo + bx.var_ivs[i].hi);
+        }
+        if (test_point(pt, model_out)) return true;
+
+        // 2. Zero clamped to box
+        for (size_t i = 0; i < k; ++i) {
+            pt[i] = std::clamp(0.0, bx.var_ivs[i].lo, bx.var_ivs[i].hi);
+        }
+        if (test_point(pt, model_out)) return true;
+
+        // 3. Lower and upper corners
+        for (size_t i = 0; i < k; ++i) pt[i] = bx.var_ivs[i].lo;
+        if (test_point(pt, model_out)) return true;
+        for (size_t i = 0; i < k; ++i) pt[i] = bx.var_ivs[i].hi;
+        if (test_point(pt, model_out)) return true;
+
+        // 4. Residual-guided coordinate secant if there are FEq constraints
+        if (!eq_pairs.empty() && k > 0) {
+            for (size_t i = 0; i < k; ++i) pt[i] = 0.5 * (bx.var_ivs[i].lo + bx.var_ivs[i].hi);
+            std::vector<uint64_t> tmp_model(ctx.vars().size(), 0);
+            std::vector<uint64_t> node_vals;
+            auto eval_residual = [&](const std::vector<double>& p) -> double {
+                for (size_t i = 0; i < k; ++i) {
+                    tmp_model[float_vars[i]] = double_to_bits(p[i], ctx.vars()[float_vars[i]].width);
+                }
+                ctx.evaluate_all(tmp_model, node_vals);
+                double sum = 0.0;
+                for (auto [ea, eb] : eq_pairs) {
+                    double da = bits_to_double(node_vals[ea], nodes[ea].width);
+                    double db = bits_to_double(node_vals[eb], nodes[eb].width);
+                    if (!std::isfinite(da) || !std::isfinite(db)) return 1e300;
+                    sum += std::fabs(da - db);
+                }
+                return sum;
+            };
+            double cur_res = eval_residual(pt);
+            for (int iter = 0; iter < 6 && cur_res > 0.0; ++iter) {
+                for (size_t i = 0; i < k; ++i) {
+                    double lo = bx.var_ivs[i].lo, hi = bx.var_ivs[i].hi;
+                    double h = std::max(1e-12, 1e-5 * (hi - lo));
+                    double orig = pt[i];
+                    pt[i] = std::clamp(orig + h, lo, hi);
+                    double r_p = eval_residual(pt);
+                    pt[i] = std::clamp(orig - h, lo, hi);
+                    double r_m = eval_residual(pt);
+                    pt[i] = orig;
+                    double best_x = orig, best_r = cur_res;
+                    if (r_p < best_r) { best_r = r_p; best_x = std::clamp(orig + h, lo, hi); }
+                    if (r_m < best_r) { best_r = r_m; best_x = std::clamp(orig - h, lo, hi); }
+                    // Secant step toward 0 along steepest coordinate
+                    double slope = (r_p - r_m) / (2.0 * h);
+                    if (std::fabs(slope) > 1e-15) {
+                        double step = std::clamp(orig - cur_res / slope, lo, hi);
+                        pt[i] = step;
+                        double r_s = eval_residual(pt);
+                        if (r_s < best_r) { best_r = r_s; best_x = step; }
+                    }
+                    pt[i] = best_x;
+                    cur_res = best_r;
+                    if (test_point(pt, model_out)) return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto cmp_box = [](const Box& a, const Box& b) { return a.max_width < b.max_width; };
+    std::priority_queue<Box, std::vector<Box>, decltype(cmp_box)> pq(cmp_box);
+    pq.push(std::move(root_box));
+
+    uint32_t processed = 0;
+    bool has_unresolved = false;
+
+    std::vector<FInterval> fiv(nodes.size());
+    std::vector<BoolDom> bdom(nodes.size());
+
+    while (!pq.empty()) {
+        if (processed >= opts.max_boxes) {
+            has_unresolved = true;
+            break;
+        }
+        if (opts.timeout_ms > 0 && (processed & 31u) == 0) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (elapsed >= static_cast<int64_t>(opts.timeout_ms)) {
+                has_unresolved = true;
+                break;
+            }
+        }
+
+        Box cur = pq.top();
+        pq.pop();
+        ++processed;
+
+        std::fill(fiv.begin(), fiv.end(), iv_all());
+        std::fill(bdom.begin(), bdom.end(), BoolDom{true, true});
+        for (size_t fi = 0; fi < float_vars.size(); ++fi) {
+            fiv[ctx.vars()[float_vars[fi]].node_id] = cur.var_ivs[fi];
+        }
+
+        if (!contract_box(ctx, order, bad_cond, fiv, bdom)) {
+            continue;
+        }
+
+        Box contracted;
+        contracted.var_ivs.resize(float_vars.size());
+        for (size_t fi = 0; fi < float_vars.size(); ++fi) {
+            contracted.var_ivs[fi] = fiv[ctx.vars()[float_vars[fi]].node_id];
+        }
+        contracted.max_width = measure_width(contracted.var_ivs);
+
+        if (try_sample_box(contracted, out.model)) {
+            out.status = SolveOutcome::Sat;
+            return out;
+        }
+
+        if (contracted.max_width <= opts.epsilon || float_vars.empty()) {
+            has_unresolved = true;
+            continue;
+        }
+
+        // Split widest float dimension
+        size_t split_dim = 0;
+        double best_w = -1.0;
+        for (size_t fi = 0; fi < float_vars.size(); ++fi) {
+            double w_d = contracted.var_ivs[fi].hi - contracted.var_ivs[fi].lo;
+            if (w_d > best_w) {
+                best_w = w_d;
+                split_dim = fi;
+            }
+        }
+        double lo = contracted.var_ivs[split_dim].lo;
+        double hi = contracted.var_ivs[split_dim].hi;
+        double mid = lo + 0.5 * (hi - lo);
+        if (!(mid > lo && mid < hi)) {
+            has_unresolved = true;
+            continue;
+        }
+
+        Box left_b = contracted;
+        left_b.var_ivs[split_dim].hi = mid;
+        left_b.max_width = measure_width(left_b.var_ivs);
+        Box right_b = contracted;
+        right_b.var_ivs[split_dim].lo = mid;
+        right_b.max_width = measure_width(right_b.var_ivs);
+        pq.push(std::move(left_b));
+        pq.push(std::move(right_b));
+    }
+
+    if (!has_unresolved && all_finitely_bounded) {
+        out.status = SolveOutcome::Unsat;
+    } else {
+        out.status = SolveOutcome::Unknown;
+    }
+    return out;
+}
+
+} // namespace brass::verify

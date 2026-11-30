@@ -1,0 +1,173 @@
+#include "test_framework.hpp"
+#include <brass/verify/bv_icp_float.hpp>
+#include <brass/verify/bv_incremental.hpp>
+#include <brass/verify/bv_solver.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+using namespace brass::verify;
+
+namespace {
+
+BVNodeId make_f64_const(BVContext& ctx, double v) {
+    uint64_t b = 0;
+    std::memcpy(&b, &v, sizeof(b));
+    return ctx.make_const(b, 64);
+}
+
+double bits_f64(uint64_t b) {
+    double v = 0.0;
+    std::memcpy(&v, &b, sizeof(v));
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("Float ICP - Nonlinear Circle, Sqrt, Equality Secant, Bounded UNSAT, and Soundness") {
+    // 1. Circle + Half-plane: x*x + y*y <= 25.0 && x + y >= 6.0 on [-10, 10]
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 64, true);
+        BVNodeId y = ctx.make_var("y", 64, true);
+        BVNodeId c1 = ctx.make_binary(BVOp::FLe,
+            ctx.make_binary(BVOp::FAdd, ctx.make_binary(BVOp::FMul, x, x, 64),
+                            ctx.make_binary(BVOp::FMul, y, y, 64), 64),
+            make_f64_const(ctx, 25.0), 1);
+        BVNodeId c2 = ctx.make_binary(BVOp::FGe,
+            ctx.make_binary(BVOp::FAdd, x, y, 64), make_f64_const(ctx, 6.0), 1);
+        BVNodeId b1 = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::FGe, x, make_f64_const(ctx, -10.0), 1),
+            ctx.make_binary(BVOp::FLe, x, make_f64_const(ctx, 10.0), 1), 1);
+        BVNodeId b2 = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::FGe, y, make_f64_const(ctx, -10.0), 1),
+            ctx.make_binary(BVOp::FLe, y, make_f64_const(ctx, 10.0), 1), 1);
+        BVNodeId cond = ctx.make_binary(BVOp::And, ctx.make_binary(BVOp::And, c1, c2, 1),
+                                        ctx.make_binary(BVOp::And, b1, b2, 1), 1);
+        SolveOutcome r = solve_fp_icp(ctx, cond);
+        CHECK_EQ(r.status, SolveOutcome::Sat);
+        CHECK_EQ(ctx.eval_concrete(cond, r.model), 1ULL);
+        double vx = bits_f64(r.model[0]);
+        double vy = bits_f64(r.model[1]);
+        CHECK(vx * vx + vy * vy <= 25.0);
+        CHECK(vx + vy >= 6.0);
+    }
+
+    // 2. Sqrt constraint: sqrt(x) + y >= 4.0 && x >= 0.0 && x <= 4.0 && y <= 2.5
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 64, true);
+        BVNodeId y = ctx.make_var("y", 64, true);
+        BVNodeId sx = ctx.make_unary(BVOp::FSqrt, x, 64);
+        BVNodeId c1 = ctx.make_binary(BVOp::FGe, ctx.make_binary(BVOp::FAdd, sx, y, 64), make_f64_const(ctx, 4.0), 1);
+        BVNodeId bx = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::FGe, x, make_f64_const(ctx, 0.0), 1),
+            ctx.make_binary(BVOp::FLe, x, make_f64_const(ctx, 4.0), 1), 1);
+        BVNodeId by = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::FGe, y, make_f64_const(ctx, -10.0), 1),
+            ctx.make_binary(BVOp::FLe, y, make_f64_const(ctx, 2.5), 1), 1);
+        BVNodeId cond = ctx.make_binary(BVOp::And, c1, ctx.make_binary(BVOp::And, bx, by, 1), 1);
+        SolveOutcome r = solve_fp_icp(ctx, cond);
+        CHECK_EQ(r.status, SolveOutcome::Sat);
+        CHECK_EQ(ctx.eval_concrete(cond, r.model), 1ULL);
+    }
+
+    // 3. Equality solving via secant local search: x * x == 9.0 && x >= 0.0 && x <= 10.0
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 64, true);
+        BVNodeId cond = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::FEq, ctx.make_binary(BVOp::FMul, x, x, 64), make_f64_const(ctx, 9.0), 1),
+            ctx.make_binary(BVOp::And,
+                ctx.make_binary(BVOp::FGe, x, make_f64_const(ctx, 0.0), 1),
+                ctx.make_binary(BVOp::FLe, x, make_f64_const(ctx, 10.0), 1), 1), 1);
+        SolveOutcome r = solve_fp_icp(ctx, cond);
+        CHECK_EQ(r.status, SolveOutcome::Sat);
+        CHECK(std::fabs(bits_f64(r.model[0]) - 3.0) < 1e-12);
+    }
+
+    // 4. Bounded provably UNSAT: x*x + 1.0 < 0.0 && x >= -1e6 && x <= 1e6
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 64, true);
+        BVNodeId expr = ctx.make_binary(BVOp::FAdd, ctx.make_binary(BVOp::FMul, x, x, 64), make_f64_const(ctx, 1.0), 64);
+        BVNodeId cond = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::FLt, expr, make_f64_const(ctx, 0.0), 1),
+            ctx.make_binary(BVOp::And,
+                ctx.make_binary(BVOp::FGe, x, make_f64_const(ctx, -1e6), 1),
+                ctx.make_binary(BVOp::FLe, x, make_f64_const(ctx, 1e6), 1), 1), 1);
+        SolveOutcome r = solve_fp_icp(ctx, cond);
+        CHECK_EQ(r.status, SolveOutcome::Unsat);
+    }
+
+    // 5. Soundness: Unbounded satisfiable FAdd(x, y) == 3.0 never returns Unsat
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 64, true);
+        BVNodeId y = ctx.make_var("y", 64, true);
+        BVNodeId cond = ctx.make_binary(BVOp::FEq,
+            ctx.make_binary(BVOp::FAdd, x, y, 64), make_f64_const(ctx, 3.0), 1);
+        SolveOutcome r = solve_nonzero(ctx, cond, 10000);
+        CHECK(r.status != SolveOutcome::Unsat);
+    }
+}
+
+TEST_CASE("64-Bit Bitvector Boundaries & Signed/Unsigned Optimization") {
+    // 1. Signed 64-bit optimization including negative INT64_MIN-adjacent values
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 64);
+        BVNodeId lo = ctx.make_const(static_cast<uint64_t>(INT64_MIN + 10), 64);
+        BVNodeId hi = ctx.make_const(static_cast<uint64_t>(INT64_MAX - 10), 64);
+        BVIncrementalSolver inc(ctx);
+        inc.assert_true(ctx.make_binary(BVOp::Sge, x, lo, 1));
+        inc.assert_true(ctx.make_binary(BVOp::Sle, x, hi, 1));
+
+        int64_t min_v = 0, max_v = 0;
+        auto rmin = inc.optimize(x, true, true, 10000, 0, &min_v);
+        CHECK_EQ(rmin.status, SolveOutcome::Sat);
+        CHECK(rmin.optimal);
+        CHECK_EQ(min_v, INT64_MIN + 10);
+
+        auto rmax = inc.optimize(x, false, true, 10000, 0, &max_v);
+        CHECK_EQ(rmax.status, SolveOutcome::Sat);
+        CHECK(rmax.optimal);
+        CHECK_EQ(max_v, INT64_MAX - 10);
+    }
+
+    // 2. Unsigned 64-bit optimization near UINT64_MAX
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 64);
+        BVNodeId lo = ctx.make_const(1ULL << 60, 64);
+        BVNodeId hi = ctx.make_const(UINT64_MAX - 5ULL, 64);
+        BVIncrementalSolver inc(ctx);
+        inc.assert_true(ctx.make_binary(BVOp::Uge, x, lo, 1));
+        inc.assert_true(ctx.make_binary(BVOp::Ule, x, hi, 1));
+
+        int64_t max_u = 0;
+        auto rmax = inc.optimize(x, false, false, 10000, 0, &max_u);
+        CHECK_EQ(rmax.status, SolveOutcome::Sat);
+        CHECK(rmax.optimal);
+        CHECK_EQ(static_cast<uint64_t>(max_u), UINT64_MAX - 5ULL);
+    }
+
+    // 3. 48-bit SMulOvf concrete check
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 48);
+        BVNodeId y = ctx.make_var("y", 48);
+        BVNodeId ovf = ctx.make_binary(BVOp::SMulOvf, x, y, 1);
+        std::vector<uint64_t> m = {1ULL << 30, 1ULL << 20};
+        CHECK_EQ(ctx.eval_concrete(ovf, m), 1ULL);
+        std::vector<uint64_t> m_ok = {1ULL << 20, 1ULL << 20};
+        CHECK_EQ(ctx.eval_concrete(ovf, m_ok), 0ULL);
+    }
+}
+
+#ifdef BRASS_STANDALONE_TEST
+BRASS_TEST_MAIN()
+#endif

@@ -365,6 +365,16 @@ target_compile_definitions(test_smt_equiv PRIVATE BRASS_STANDALONE_TEST)
 target_link_libraries(test_smt_equiv PRIVATE brass)
 target_include_directories(test_smt_equiv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
 
+add_executable(test_bv_solver_upgrade unit/test_bv_solver_upgrade.cpp)
+target_compile_definitions(test_bv_solver_upgrade PRIVATE BRASS_STANDALONE_TEST)
+target_link_libraries(test_bv_solver_upgrade PRIVATE brass)
+target_include_directories(test_bv_solver_upgrade PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}" "${CMAKE_SOURCE_DIR}/src")
+
+add_executable(test_bv_fp_icp unit/test_bv_fp_icp.cpp)
+target_compile_definitions(test_bv_fp_icp PRIVATE BRASS_STANDALONE_TEST)
+target_link_libraries(test_bv_fp_icp PRIVATE brass)
+target_include_directories(test_bv_fp_icp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
+
 add_executable(test_x64_isel_equiv unit/test_x64_isel_equiv.cpp)
 target_compile_definitions(test_x64_isel_equiv PRIVATE BRASS_STANDALONE_TEST)
 target_link_libraries(test_x64_isel_equiv PRIVATE brass)

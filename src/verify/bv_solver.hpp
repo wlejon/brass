@@ -28,4 +28,11 @@ void debug_verify_unsat_samples(
     BVNodeId bad_cond
 );
 
+SolveOutcome solve_nonzero_internal(
+    const BVContext& ctx,
+    BVNodeId bad_cond,
+    uint32_t max_sat_conflicts,
+    bool allow_substitution
+);
+
 } // namespace brass::verify
