@@ -162,6 +162,7 @@ bool contract_buffer(Function& fn, const LoopInfo& loop, Instruction* alloc_inst
             }
         }
         if (!last_store || !same_location(last_store, a.inst, kind)) return false;
+        if (last_store->opcode() == Opcode::store_indexed && last_store->operand(2)->type() != a.inst->type()) return false;
         forwards.emplace_back(a.inst, last_store->operand(2));
     }
 

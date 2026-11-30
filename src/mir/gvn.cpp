@@ -382,6 +382,7 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                         if (def_inst && (def_inst->opcode() == Opcode::store || def_inst->opcode() == Opcode::vstore)) {
                             if (def_inst->parent() == cur->parent() || dom.dominates(def_inst->parent(), cur->parent())) {
                                 if (def_inst->memory_type() == mtype &&
+                                    def_inst->operand(1)->type() == cur->type() &&
                                     aa.alias(def_inst->operand(0), def_inst->offset(), def_inst->memory_type(),
                                              base, off, mtype) == AliasResult::MustAlias) {
                                     Value* stored_val = resolve(def_inst->operand(1));

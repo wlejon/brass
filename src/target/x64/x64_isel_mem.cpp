@@ -316,7 +316,8 @@ void X64ISel::lower_load(const Instruction& inst, LirBlock& lir_bb) {
 void X64ISel::lower_store(const Instruction& inst, LirBlock& lir_bb) {
     const Value* src_val = inst.operand(1);
     ImmIntInfo imm_src = get_imm_int_info(src_val);
-    uint8_t sz = static_cast<uint8_t>(src_val->type().size_in_bytes());
+    const Type mem_t = inst.memory_type().is_void() ? src_val->type() : inst.memory_type();
+    uint8_t sz = static_cast<uint8_t>(mem_t.size_in_bytes());
     if (sz == 0) sz = 8;
     const LirOperand mem_op = mem_operand(match_address(inst.operand(0), inst.offset(), inst.parent()), sz);
     if (lower_nan_canon_store(inst, mem_op, lir_bb)) return;
@@ -359,7 +360,8 @@ void X64ISel::lower_load_indexed(const Instruction& inst, LirBlock& lir_bb) {
 void X64ISel::lower_store_indexed(const Instruction& inst, LirBlock& lir_bb) {
     const Value* src_val = inst.operand(2);
     ImmIntInfo imm_src = get_imm_int_info(src_val);
-    uint8_t sz = static_cast<uint8_t>(src_val->type().size_in_bytes());
+    const Type mem_t = inst.memory_type().is_void() ? src_val->type() : inst.memory_type();
+    uint8_t sz = static_cast<uint8_t>(mem_t.size_in_bytes());
     if (sz == 0) sz = 8;
     const LirOperand mem_op = mem_operand(
         match_indexed_address(inst.operand(0), inst.operand(1), scale_from_int(inst.scale()), inst.offset()), sz);

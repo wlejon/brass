@@ -173,22 +173,29 @@ void AArch64ISel::analyze_function(const Function& mir_fn) {
                     count_direct(match_address(inst->operand(0), inst->offset(), access_size(inst->result()), bb),
                                  {inst->operand(0)});
                     break;
-                case Opcode::store:
-                    count_direct(match_address(inst->operand(0), inst->offset(), access_size(inst->operand(1)), bb),
+                case Opcode::store: {
+                    const uint8_t sz = inst->memory_type().is_void()
+                                           ? access_size(inst->operand(1))
+                                           : static_cast<uint8_t>(inst->memory_type().size_in_bytes());
+                    count_direct(match_address(inst->operand(0), inst->offset(), sz, bb),
                                  {inst->operand(0)});
                     break;
+                }
                 case Opcode::load_indexed:
                     count_direct(match_indexed_address(inst->operand(0), inst->operand(1),
                                                        x64::scale_from_int(inst->scale()), inst->offset(),
                                                        access_size(inst->result())),
                                  {inst->operand(0), inst->operand(1)});
                     break;
-                case Opcode::store_indexed:
+                case Opcode::store_indexed: {
+                    const uint8_t sz = inst->memory_type().is_void()
+                                           ? access_size(inst->operand(2))
+                                           : static_cast<uint8_t>(inst->memory_type().size_in_bytes());
                     count_direct(match_indexed_address(inst->operand(0), inst->operand(1),
-                                                       x64::scale_from_int(inst->scale()), inst->offset(),
-                                                       access_size(inst->operand(2))),
+                                                       x64::scale_from_int(inst->scale()), inst->offset(), sz),
                                  {inst->operand(0), inst->operand(1)});
                     break;
+                }
                 default:
                     break;
             }

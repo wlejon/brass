@@ -638,11 +638,13 @@ bool Verifier::verify_function(const Function& fn) {
                             report_error(inst_prefix + "Store base must be ptr or gcref, got " +
                                          std::string(base_t.name()) + ".");
                         }
-                        if (inst->memory_type().is_void()) {
+                        const Type mem_t = inst->memory_type();
+                        const bool narrow_ok = (mem_t == Type::i8() || mem_t == Type::i16()) && (val_t == Type::i32() || val_t == Type::i64());
+                        if (mem_t.is_void()) {
                             report_error(inst_prefix + "Store memory type cannot be void.");
-                        } else if (val_t != inst->memory_type()) {
+                        } else if (val_t != mem_t && !narrow_ok) {
                             report_error(inst_prefix + "Store value type (" + std::string(val_t.name()) +
-                                         ") must match memory type (" + std::string(inst->memory_type().name()) + ").");
+                                         ") must match memory type (" + std::string(mem_t.name()) + ").");
                         }
                     }
                     break;
@@ -688,7 +690,9 @@ bool Verifier::verify_function(const Function& fn) {
                         if (sc != 1 && sc != 2 && sc != 4 && sc != 8) {
                             report_error(inst_prefix + "Scale must be 1, 2, 4, or 8, got " + std::to_string(sc) + ".");
                         }
-                        if (inst->memory_type().is_void() || val_t != inst->memory_type()) {
+                        const Type mem_t = inst->memory_type();
+                        const bool narrow_ok = (mem_t == Type::i8() || mem_t == Type::i16()) && (val_t == Type::i32() || val_t == Type::i64());
+                        if (mem_t.is_void() || (val_t != mem_t && !narrow_ok)) {
                             report_error(inst_prefix + "Store indexed value type must match memory type.");
                         }
                     }

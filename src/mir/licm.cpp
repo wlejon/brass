@@ -354,10 +354,15 @@ bool Licm::base_proven_before_preheader(const Instruction* cur) const {
     // Case A: base unwraps to the same root as an already-executed non_trapping_load
     // with the same alias class in the preheader or along its dominator chain.
     auto strip_ptr_masks = [](const Value* v) {
-        for (int depth = 0; v && depth < 4; ++depth) {
+        for (int depth = 0; v && depth < 6; ++depth) {
             if (!v->is_instruction()) break;
             const Instruction* def = v->defining_instruction();
-            if (!def || def->operand_count() != 2) break;
+            if (!def) break;
+            if (def->opcode() == Opcode::bitcast_i64_tagged && def->operand_count() == 1) {
+                v = def->operand(0);
+                continue;
+            }
+            if (def->operand_count() != 2) break;
             if (def->opcode() != Opcode::and_ && def->opcode() != Opcode::xor_) break;
             auto is_const = [](const Value* op) {
                 const Instruction* d = op && op->is_instruction() ? op->defining_instruction() : nullptr;
