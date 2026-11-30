@@ -113,7 +113,13 @@ TEST_CASE("x64 tail call - direct tail call promotes frame-less wrapper to leaf 
     REQUIRE(wfn != nullptr);
     REQUIRE(sfn != nullptr);
     CHECK_EQ(wfn(31), int64_t{42});
+#if !defined(_WIN32)
+    // Only SysV code makes tail calls; the host JIT on Windows compiles for the
+    // Windows x64 convention, where 600,000 real frames overflow the stack.
     CHECK_EQ(sfn(600000, 0), int64_t{180000300000LL});
+#else
+    CHECK_EQ(sfn(1000, 0), int64_t{500500});
+#endif
 }
 
 TEST_CASE("x64 tail call - call_indirect in leaf and non-leaf callee-saved reg") {
