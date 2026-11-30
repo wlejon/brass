@@ -22,6 +22,7 @@ public:
     // is first written far from rsp faults. Stores of rax into memory not
     // yet in use: no register changes, and rsp still moves once.
     static void emit_stack_probes(X64Encoder& enc, size_t bytes);
+    static void emit_epilogue_body(X64Encoder& enc, const codegen::FrameInfo& frame, const CallingConvention& cc);
     static void emit_epilogue(X64Encoder& enc, const codegen::FrameInfo& frame, const CallingConvention& cc);
 
     static MemAddress spill_slot_address(int32_t slot_idx, const codegen::FrameInfo& frame);

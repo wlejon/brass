@@ -473,6 +473,21 @@ void X64Encoder::jmp(const MemAddress& target) {
     emit_mem_operand(4, target);
 }
 
+void X64Encoder::jmp_symbol(const std::string& symbol) {
+    buffer_.emit8(0xE9);
+    size_t patch_off = buffer_.size();
+    buffer_.emit32(0x00000000);
+    buffer_.add_relocation(patch_off, RelocationKind::PCRel32, symbol, -4);
+}
+
+void X64Encoder::jmp_through(const std::string& cell) {
+    buffer_.emit8(0xFF);
+    emit_modrm(0, 4, 5); // RIP-relative /4 (jmp r/m64)
+    size_t patch_off = buffer_.size();
+    buffer_.emit32(0x00000000);
+    buffer_.add_relocation(patch_off, RelocationKind::PCRel32, cell, -4);
+}
+
 void X64Encoder::j(Condition cond, int32_t rel32_disp) {
     buffer_.emit8(0x0F);
     buffer_.emit8(static_cast<uint8_t>(0x80 + static_cast<uint8_t>(cond)));

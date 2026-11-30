@@ -131,6 +131,7 @@ Function* clone_function(const Function& src, Module& dst_mod, std::string_view 
     }
 
     dst_fn->set_allow_fp_reassociation(src.allow_fp_reassociation());
+    dst_fn->set_allow_tail_calls(src.allow_tail_calls());
     dst_fn->set_requires_barrier_certs(src.requires_barrier_certs());
     dst_fn->set_resume_twin(src.is_resume_twin());
     dst_fn->set_cold(src.is_cold());

@@ -750,6 +750,7 @@ public:
     // set) is `vaddsd def, use0, use1`. Off, every such instruction is two-
     // address (def == use0) and legacy SSE.
     bool x64_avx = false;
+    bool allow_tail_calls = false;
 
     LirFunction() = default;
 

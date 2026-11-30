@@ -43,6 +43,10 @@ void X64ISel::lower_call(const Instruction& inst, LirBlock& lir_bb) {
     auto call_lir = std::make_unique<LirInst>(
         inst.opcode() == Opcode::call_indirect ? LirOpcode::CallIndirect : LirOpcode::Call
     );
+    if (const Function* mir_fn = inst.parent() ? inst.parent()->parent() : nullptr;
+        mir_fn && mir_fn->allow_tail_calls()) {
+        lir_fn_->allow_tail_calls = true;
+    }
 
     size_t gpr_idx = 0, xmm_idx = 0;
     for (size_t i = 0; i < num_args; ++i) {

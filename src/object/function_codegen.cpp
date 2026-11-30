@@ -336,7 +336,7 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         out.block_map = block_map_lines(fn.name(), *lir, res.block_offsets, res.inst_offsets);
         out.info.stack_adjust_regions = std::move(res.stack_adjust_regions);
         take_result(out, fn, *lir, res, res.code_buffer);
-        x64::X64FrameLayout::compute_layout(out.info.frame_info, cfg.cc);
+        out.info.frame_info = res.frame_info;
     }
     out.info.cc = cfg.cc;
     return out;

@@ -77,7 +77,131 @@ bool function_dirties_upper(const LirFunction& fn) {
     return false;
 }
 
+std::string resolve_call_symbol(const LirInst& inst) {
+    std::string callee = inst.callee_symbol;
+    if (callee.empty()) {
+        for (const auto& u : inst.uses) {
+            if (u.is_symbol()) {
+                callee = u.symbol_name;
+                break;
+            }
+        }
+    }
+    if (callee.empty() && !inst.uses.empty()) {
+        callee = inst.uses.back().symbol_name;
+    }
+    return callee;
+}
+
+bool is_identity_preg_move(const LirInst& mov, const LirInst& call) {
+    if (mov.defs.size() != 1 || mov.uses.size() != 1) return false;
+    const LirOperand& d = mov.defs[0];
+    const LirOperand& u = mov.uses[0];
+    if (!d.is_preg() || !u.is_preg() || !(d.preg_val == u.preg_val)) return false;
+    switch (mov.opcode) {
+        case LirOpcode::Mov:
+        case LirOpcode::Movsd:
+        case LirOpcode::Movss:
+        case LirOpcode::Movaps:
+            return d.size == u.size;
+        case LirOpcode::Mov32:
+            return call.defs.size() == 1 && call.defs[0].size == 4;
+        default:
+            return false;
+    }
+}
+
+bool ret_matches_call(const LirInst& ret, const LirInst& call) {
+    if (ret.uses.empty()) return true;
+    if (ret.uses.size() != 1 || call.defs.size() != 1) return false;
+    const LirOperand& ru = ret.uses[0];
+    const LirOperand& cd = call.defs[0];
+    return ru.is_preg() && cd.is_preg() && ru.preg_val == cd.preg_val && ru.size == cd.size;
+}
+
 } // namespace
+
+void EmitContext::analyze_tail_calls() {
+    tail_calls_.clear();
+    if (!fn_.allow_tail_calls ||
+        fn_.calling_conv.kind() != CallingConvKind::SysV ||
+        frame_.local_frame_bytes != 0 ||
+        !frame_.tagged_locals.empty() ||
+        frame_.outgoing_arg_space != 0 ||
+        fn_.forced_saved_gprs != 0 ||
+        fn_.return_type.is_v256() ||
+        !fn_.resume_entries.empty()) {
+        return;
+    }
+
+    bool has_non_tail = false;
+    bool has_landing_pad = false;
+    for (const auto& block : fn_.blocks) {
+        if (block->is_landing_pad) has_landing_pad = true;
+        const auto& ins = block->instructions;
+        for (size_t i = 0; i < ins.size(); ++i) {
+            const LirInst& inst = *ins[i];
+            if (inst.opcode == LirOpcode::Safepoint || inst.opcode == LirOpcode::GuardExit) {
+                has_non_tail = true;
+                continue;
+            }
+            if (inst.opcode != LirOpcode::Call && inst.opcode != LirOpcode::CallIndirect) {
+                continue;
+            }
+
+            bool ok = !inst.is_invoke && !inst.is_patchable &&
+                      inst.live_gcrefs.empty() && !has_256_operand(inst.uses);
+            if (ok && inst.opcode == LirOpcode::CallIndirect) {
+                ok = !inst.uses.empty() && inst.uses.back().is_preg() && inst.uses.back().preg_val.is_gpr();
+            }
+            if (ok) {
+                size_t j = i + 1;
+                while (j < ins.size() &&
+                       (ins[j]->opcode == LirOpcode::Nop || is_identity_preg_move(*ins[j], inst))) {
+                    ++j;
+                }
+                ok = (j + 1 == ins.size()) && ins[j]->opcode == LirOpcode::Ret &&
+                     ret_matches_call(*ins[j], inst);
+            }
+            if (ok) {
+                tail_calls_.insert(&inst);
+            } else {
+                has_non_tail = true;
+            }
+        }
+    }
+
+    if (!tail_calls_.empty() && !has_non_tail && !has_landing_pad) {
+        frame_.has_calls = false;
+    }
+}
+
+void EmitContext::emit_tail_call(const LirInst& inst) {
+    if (!has_256_operand(inst.uses)) clear_upper_state();
+    if (inst.opcode == LirOpcode::Call) {
+        const std::string callee = resolve_call_symbol(inst);
+        X64FrameLayout::emit_epilogue_body(enc_, frame_, fn_.calling_conv);
+        if (!inst.entry_cell.empty()) {
+            enc_.jmp_through(inst.entry_cell);
+        } else {
+            enc_.jmp_symbol(callee);
+        }
+        return;
+    }
+
+    GPR target = to_gpr(inst.uses.back());
+    if (!frame_.is_leaf &&
+        (target == GPR::RBP || (frame_.saved_callee_gprs & (1u << static_cast<uint8_t>(target))) != 0)) {
+        GPR scratch = GPR::R11;
+        if (fn_.reserved_gprs & (1u << static_cast<uint8_t>(GPR::R11))) {
+            scratch = (fn_.reserved_gprs & (1u << static_cast<uint8_t>(GPR::R10))) ? GPR::RAX : GPR::R10;
+        }
+        enc_.mov(scratch, target);
+        target = scratch;
+    }
+    X64FrameLayout::emit_epilogue_body(enc_, frame_, fn_.calling_conv);
+    enc_.jmp(target);
+}
 
 void EmitContext::clear_upper_state() {
     if (dirties_upper_) enc_.vzeroupper();
@@ -106,6 +230,7 @@ CompilationResult EmitContext::compile_once() {
     callee_gpr_to_slot_.clear();
     frame_ = fn_.frame;
     begin_constant_pool();
+    analyze_tail_calls();
 
     // 0. Allocate designated frame spill slots for unspilled callee-saved GPRs holding live GCRefs
     for (const auto& block : fn_.blocks) {
@@ -212,6 +337,10 @@ CompilationResult EmitContext::compile_once() {
                 result.debug_table.add_line_entry(static_cast<uint32_t>(cur_offset), loc);
             }
             if (record_offsets) result.inst_offsets.emplace_back(static_cast<uint32_t>(cur_offset), &inst);
+            if (tail_calls_.count(&inst)) {
+                emit_tail_call(inst);
+                break;
+            }
             emit_instruction(inst, b_idx == 0, i_idx == 0);
         }
 
@@ -285,6 +414,7 @@ CompilationResult EmitContext::compile_once() {
     }
     result.patch_sites = std::move(patch_sites_);
     result.stack_adjust_regions = std::move(stack_adjust_regions_);
+    result.frame_info = frame_;
 
     // 6. Build exception table
     result.exception_table.set_function_name(std::string(fn_.name));
@@ -409,18 +539,7 @@ void EmitContext::emit_control_instruction(const LirInst& inst) {
             spill_callee_saved_roots(inst);
 
             size_t call_start = buffer_.size();
-            std::string callee = inst.callee_symbol;
-            if (callee.empty()) {
-                for (const auto& u : inst.uses) {
-                    if (u.is_symbol()) {
-                        callee = u.symbol_name;
-                        break;
-                    }
-                }
-            }
-            if (callee.empty() && !inst.uses.empty()) {
-                callee = inst.uses.back().symbol_name;
-            }
+            const std::string callee = resolve_call_symbol(inst);
             if (inst.is_patchable) {
                 size_t imm_off = 1;
                 size_t pad = runtime::compute_cache_line_padding(buffer_.size(), imm_off, 4);

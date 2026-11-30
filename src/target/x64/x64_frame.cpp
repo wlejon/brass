@@ -143,14 +143,13 @@ void X64FrameLayout::emit_stack_probes(X64Encoder& enc, size_t bytes) {
     enc.mov(MemAddress::base_disp(GPR::RSP, -static_cast<int32_t>(bytes)), GPR::RAX);
 }
 
-void X64FrameLayout::emit_epilogue(
+void X64FrameLayout::emit_epilogue_body(
     X64Encoder& enc,
     const codegen::FrameInfo& frame,
     const CallingConvention& cc
 ) {
     (void)cc;
     if (frame.is_leaf) {
-        enc.ret();
         return;
     }
 
@@ -173,8 +172,14 @@ void X64FrameLayout::emit_epilogue(
 
     // 4. pop rbp
     enc.pop(GPR::RBP);
+}
 
-    // 5. ret
+void X64FrameLayout::emit_epilogue(
+    X64Encoder& enc,
+    const codegen::FrameInfo& frame,
+    const CallingConvention& cc
+) {
+    emit_epilogue_body(enc, frame, cc);
     enc.ret();
 }
 

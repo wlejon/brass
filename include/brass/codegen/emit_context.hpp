@@ -10,6 +10,7 @@
 #include <optional>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstddef>
 #include <cstdint>
 
@@ -51,6 +52,7 @@ struct CompilationResult {
     std::vector<StackAdjustRegion> stack_adjust_regions;
     // BRASS_BLOCK_MAP (shuffle_marks_wanted): each instruction's code offset.
     std::vector<std::pair<uint32_t, const LirInst*>> inst_offsets;
+    codegen::FrameInfo frame_info;
 };
 
 class EmitContext {
@@ -90,6 +92,9 @@ private:
     // clears them first (vzeroupper), as the x64 ABIs expect, or the
     // legacy-SSE code that runs next pays a merge on each instruction.
     bool dirties_upper_ = false;
+    std::unordered_set<const LirInst*> tail_calls_;
+    void analyze_tail_calls();
+    void emit_tail_call(const LirInst& inst);
     void clear_upper_state();
     CompilationResult compile_once();
 

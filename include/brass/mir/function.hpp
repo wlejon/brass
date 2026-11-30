@@ -190,6 +190,8 @@ public:
 
     bool allow_fp_reassociation() const noexcept { return allow_fp_reassociation_; }
     void set_allow_fp_reassociation(bool allow) noexcept { allow_fp_reassociation_ = allow; }
+    bool allow_tail_calls() const noexcept { return allow_tail_calls_; }
+    void set_allow_tail_calls(bool allow = true) noexcept { allow_tail_calls_ = allow; }
 
     // COLD: the front end expects the function to run seldom if ever (a
     // profile saw it never run, or run briefly), so it is compiled for size
@@ -280,6 +282,7 @@ private:
     uint32_t next_guard_id_ = 0;
     bool guard_id_known_ = false;
     bool allow_fp_reassociation_ = false;
+    bool allow_tail_calls_ = false;
     bool requires_barrier_certs_ = false;
     bool resume_twin_ = false;
     bool cold_ = false;

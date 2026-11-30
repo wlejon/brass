@@ -544,7 +544,7 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                         // trampoline in its place would be read as the
                         // address called.
                         if ((disp < INT32_MIN || disp > INT32_MAX) && r.offset >= 2 && patch_loc[-2] == 0xFF &&
-                            patch_loc[-1] == 0x15) {
+                            (patch_loc[-1] == 0x15 || patch_loc[-1] == 0x25)) {
                             std::cerr << "JIT Error: call through '" << r.symbol_name << "' is out of 32-bit range\n";
                             return false;
                         }
