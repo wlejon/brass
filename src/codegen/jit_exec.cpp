@@ -761,6 +761,9 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
     resume_tables_ = working_obj.resume_tables;
     patch_sites_ = working_obj.patch_sites;
     exception_tables_ = working_obj.exception_tables;
+    site_trampolines_.clear();
+    far_trampoline_next_ = trampoline_ptr ? trampoline_ptr + trampoline_used : nullptr;
+    far_trampoline_end_ = trampoline_ptr ? trampoline_ptr + trampoline_capacity : nullptr;
 
     if (regs_.text_base) {
         for (const auto& fn : working_obj.functions) {
@@ -959,10 +962,42 @@ bool JitExecutionEngine::patch_const64(std::string_view site_name, int64_t new_v
     return ok;
 }
 
+// A call site's own trampoline: jmp [rip+2], two pad bytes, then the 8-byte
+// target, aligned so that a retarget is one aligned 8-byte store.
+bool JitExecutionEngine::patch_call_far(std::string_view site_name, const void* new_target) {
+    const runtime::PatchSite* site = patch_sites_.find_site(site_name);
+    if (!site || site->kind != runtime::PatchKind::Call) return false;
+    if (auto it = site_trampolines_.find(std::string(site_name)); it != site_trampolines_.end()) {
+        return brass_patch_const64(it->second + 8, static_cast<int64_t>(reinterpret_cast<uintptr_t>(new_target)));
+    }
+    if (!far_trampoline_next_ || far_trampoline_next_ + 16 > far_trampoline_end_) return false;
+    uint8_t* t = far_trampoline_next_;
+    static constexpr uint8_t kJmpRipPlus2[8] = {0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0xCC, 0xCC};
+    int64_t jmp_word = 0;
+    std::memcpy(&jmp_word, kJmpRipPlus2, sizeof(jmp_word));
+    // The target first: nothing reaches the trampoline until the call is
+    // patched onto it below.
+    if (!brass_patch_const64(t + 8, static_cast<int64_t>(reinterpret_cast<uintptr_t>(new_target))) ||
+        !brass_patch_const64(t, jmp_word)) {
+        return false;
+    }
+    if (!patch_sites_.patch_call(runtime::CodeArch::X64, regs_.text_base, site_name, t)) return false;
+    far_trampoline_next_ += 16;
+    site_trampolines_.emplace(std::string(site_name), t);
+    return true;
+}
+
 bool JitExecutionEngine::patch_call(std::string_view site_name, const void* new_target) {
     if (!regs_.text_base) return false;
     const runtime::CodeArch arch = target_.is_aarch64() ? runtime::CodeArch::AArch64 : runtime::CodeArch::X64;
-    bool ok = patch_sites_.patch_call(arch, regs_.text_base, site_name, new_target);
+    // An x64 call's rel32 reaches +-2 GiB; a host function beyond that (a PIE
+    // executable's code seen from an mmap'd JIT region on Linux) is reached
+    // through the site's own trampoline. A site already sent through one
+    // keeps it.
+    bool ok = arch == runtime::CodeArch::X64 && site_trampolines_.count(std::string(site_name))
+                  ? patch_call_far(site_name, new_target)
+                  : patch_sites_.patch_call(arch, regs_.text_base, site_name, new_target);
+    if (!ok && arch == runtime::CodeArch::X64) ok = patch_call_far(site_name, new_target);
 #if defined(_WIN32)
     if (ok && code_mem_.data()) {
         FlushInstructionCache(GetCurrentProcess(), code_mem_.data(), code_mem_.size());

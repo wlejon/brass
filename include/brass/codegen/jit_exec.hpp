@@ -406,6 +406,14 @@ private:
     ModuleStackMap stack_maps_;
     runtime::ResumeTableRegistry resume_tables_;
     runtime::PatchRegistry patch_sites_;
+    // The trampoline area's free tail after load, and the x64 call sites
+    // patched onto a target out of rel32 reach: each such site calls a
+    // trampoline of its own (jmp [rip+2]; 8-byte target), and a later patch
+    // of the site rewrites only that target.
+    uint8_t* far_trampoline_next_ = nullptr;
+    uint8_t* far_trampoline_end_ = nullptr;
+    std::unordered_map<std::string, uint8_t*> site_trampolines_;
+    bool patch_call_far(std::string_view site_name, const void* new_target);
     runtime::ExceptionTableRegistry exception_tables_;
     std::vector<LoadedFunction> loaded_functions_;
     SchedOptions sched_opts_;
