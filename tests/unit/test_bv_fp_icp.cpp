@@ -139,6 +139,43 @@ TEST_CASE("Float ICP - Nonlinear Circle, Sqrt, Equality Secant, Bounded UNSAT, a
         CHECK(std::fabs(bits_f64(r.model[0]) - 1.5) < 1e-12);
         CHECK(std::fabs(bits_f64(r.model[1])) < 1e-12);
     }
+
+    // 7. Relational float UNSAT: FMin(x, x + w) > FMax(x, x + w) and (w >= 0 && x > x + w)
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 64, true);
+        BVNodeId w = ctx.make_var("w", 64, true);
+        BVNodeId xw = ctx.make_binary(BVOp::FAdd, x, w, 64);
+        BVNodeId mn = ctx.make_binary(BVOp::FMin, x, xw, 64);
+        BVNodeId mx = ctx.make_binary(BVOp::FMax, x, xw, 64);
+        CHECK_EQ(solve_fp_icp(ctx, ctx.make_binary(BVOp::FGt, mn, mx, 1)).status, SolveOutcome::Unsat);
+
+        BVNodeId wge0 = ctx.make_binary(BVOp::FGe, w, make_f64_const(ctx, 0.0), 1);
+        BVNodeId xgtxw = ctx.make_binary(BVOp::FGt, x, xw, 1);
+        FloatIcpOptions fopts;
+        fopts.default_lo = -100.0;
+        fopts.default_hi = 100.0;
+        CHECK_EQ(solve_fp_icp(ctx, ctx.make_binary(BVOp::And, wge0, xgtxw, 1), fopts).status,
+                 SolveOutcome::Unsat);
+    }
+
+    // 8. Transcendental Math.sin/Math.cos UF Pythagorean UNSAT: sin(t)^2 + cos(t)^2 - 1 > 1e-9
+    {
+        BVContext ctx;
+        BVNodeId t = ctx.make_var("t", 64, true);
+        BVNodeId s = ctx.make_uf("Math.sin", {t}, 64);
+        BVNodeId c = ctx.make_uf("Math.cos", {t}, 64);
+        BVNodeId pyth = ctx.make_binary(BVOp::FAdd, ctx.make_binary(BVOp::FMul, s, s, 64),
+                                        ctx.make_binary(BVOp::FMul, c, c, 64), 64);
+        BVNodeId err = ctx.make_binary(BVOp::FSub, pyth, make_f64_const(ctx, 1.0), 64);
+        BVNodeId bad = ctx.make_binary(BVOp::Or,
+            ctx.make_binary(BVOp::FLt, err, make_f64_const(ctx, -1e-9), 1),
+            ctx.make_binary(BVOp::FGt, err, make_f64_const(ctx, 1e-9), 1), 1);
+        BVNodeId bnds = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::FGe, t, make_f64_const(ctx, -1.0), 1),
+            ctx.make_binary(BVOp::FLe, t, make_f64_const(ctx, 1.0), 1), 1);
+        CHECK_EQ(solve_fp_icp(ctx, ctx.make_binary(BVOp::And, bad, bnds, 1)).status, SolveOutcome::Unsat);
+    }
 }
 
 TEST_CASE("64-Bit Bitvector Boundaries & Signed/Unsigned Optimization") {

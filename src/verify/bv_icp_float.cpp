@@ -14,14 +14,7 @@ namespace brass::verify {
 
 namespace {
 
-struct FInterval {
-    double lo = -INFINITY;
-    double hi = +INFINITY;
-    bool may_be_nan = true;
-
-    bool real_empty() const noexcept { return lo > hi; }
-    bool empty() const noexcept { return !may_be_nan && lo > hi; }
-};
+using FInterval = FpDerivInterval;
 
 struct BoolDom {
     bool can_true = true;
@@ -188,7 +181,13 @@ void forward_eval(
             case BVOp::Var:
                 // Already seeded in fiv[id] / bdom[id]
                 break;
-            case BVOp::FAdd: fiv[id] = iv_add(fiv[n.a], fiv[n.b], w); break;
+            case BVOp::FAdd:
+                fiv[id] = iv_add(fiv[n.a], fiv[n.b], w);
+                tighten_fp_pythagorean(ctx, id, fiv);
+                break;
+            case BVOp::UF:
+                fiv[id] = eval_fp_uf_interval(ctx, id, fiv);
+                break;
             case BVOp::FSub: fiv[id] = iv_sub(fiv[n.a], fiv[n.b], w); break;
             case BVOp::FMul: fiv[id] = iv_mul(fiv[n.a], fiv[n.b], w); break;
             case BVOp::FDiv: fiv[id] = iv_div(fiv[n.a], fiv[n.b], w); break;
@@ -566,24 +565,18 @@ bool apply_mvf_refinement(
         }
         var_ivs[fi] = {iv.lo, iv.hi, iv.may_be_nan};
     }
-    std::vector<FpDerivInterval> deriv_nodes(fiv.size());
     std::vector<uint8_t> c_true(bdom.size()), c_false(bdom.size());
-    for (size_t i = 0; i < fiv.size(); ++i) {
-        deriv_nodes[i] = {fiv[i].lo, fiv[i].hi, fiv[i].may_be_nan};
+    for (size_t i = 0; i < bdom.size(); ++i) {
         c_true[i] = bdom[i].can_true ? 1 : 0;
         c_false[i] = bdom[i].can_false ? 1 : 0;
     }
-    if (!tighten_fp_box_mvf(ctx, order, float_vars, var_ivs, deriv_nodes, &c_true, &c_false)) {
+    if (!tighten_fp_box_mvf(ctx, order, float_vars, var_ivs, fiv, &c_true, &c_false)) {
         return false;
     }
     const auto& nodes = ctx.nodes();
     for (BVNodeId id : order) {
         const BVNode& n = nodes[id];
-        if (!deriv_nodes[id].may_be_nan && std::isfinite(deriv_nodes[id].lo) &&
-            std::isfinite(deriv_nodes[id].hi)) {
-            fiv[id] = iv_intersect(fiv[id], {deriv_nodes[id].lo, deriv_nodes[id].hi, false});
-            if (fiv[id].empty()) return false;
-        }
+        if (fiv[id].empty()) return false;
         if (n.op == BVOp::FLt || n.op == BVOp::FLe || n.op == BVOp::FGt || n.op == BVOp::FGe) {
             bdom[id].can_true = bdom[id].can_true && (c_true[id] != 0);
             bdom[id].can_false = bdom[id].can_false && (c_false[id] != 0);
@@ -655,8 +648,14 @@ SolveOutcome solve_fp_icp(
         }
         vis[u] = 1;
         const BVNode& n = nodes[u];
-        for (BVNodeId ch : {n.a, n.b, n.c}) {
-            if (ch < nodes.size() && !vis[ch]) stack.push_back(ch);
+        if (n.op == BVOp::UF) {
+            for (BVNodeId ch : ctx.uf_args(u)) {
+                if (ch < nodes.size() && !vis[ch]) stack.push_back(ch);
+            }
+        } else {
+            for (BVNodeId ch : {n.a, n.b, n.c}) {
+                if (ch < nodes.size() && !vis[ch]) stack.push_back(ch);
+            }
         }
     }
 
@@ -673,7 +672,8 @@ SolveOutcome solve_fp_icp(
         root_fiv[vid] = iv_all();
     }
 
-    if (!contract_box(ctx, order, float_vars, bad_cond, root_fiv, root_bdom)) {
+    if (!contract_box(ctx, order, float_vars, bad_cond, root_fiv, root_bdom) ||
+        check_float_relational_unsat(ctx, bad_cond, false)) {
         // Soundly refuted over [-inf, +inf] + NaN!
         out.status = SolveOutcome::Unsat;
         return out;
@@ -724,6 +724,14 @@ SolveOutcome solve_fp_icp(
         root_box.var_ivs[fi] = fv;
     }
     root_box.max_width = measure_width(root_box.var_ivs);
+    bool finite_no_nan_box = !opts.allow_special_values && std::isfinite(opts.default_lo) && std::isfinite(opts.default_hi);
+    for (uint32_t vi = 0; vi < ctx.vars().size(); ++vi) {
+        if (!ctx.vars()[vi].is_float) finite_no_nan_box = false;
+    }
+    if (check_float_relational_unsat(ctx, bad_cond, finite_no_nan_box)) {
+        out.status = SolveOutcome::Unsat;
+        return out;
+    }
 
     // Collect top-level FEq nodes for residual-guided local search
     std::vector<std::pair<BVNodeId, BVNodeId>> eq_pairs;

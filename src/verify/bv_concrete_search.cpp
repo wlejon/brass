@@ -615,6 +615,34 @@ void BVContext::compute_cone(BVNodeId root, std::vector<BVNodeId>& out_nodes, st
     }
 }
 
+namespace {
+uint64_t eval_math_uf_node(const BVContext& ctx, BVNodeId id, const std::vector<uint64_t>& node_vals) {
+    const BVNode& n = ctx.nodes()[id];
+    if (n.width != 64) return 0;
+    std::string_view sym = ctx.uf_symbol_name(n.imm);
+    const auto& args = ctx.uf_args(id);
+    auto arg_d = [&](size_t i) -> double {
+        if (i >= args.size() || args[i] >= node_vals.size()) return 0.0;
+        double d = 0.0;
+        std::memcpy(&d, &node_vals[args[i]], sizeof(d));
+        return d;
+    };
+    auto d2b = [](double d) -> uint64_t {
+        uint64_t b = 0;
+        std::memcpy(&b, &d, sizeof(b));
+        return b;
+    };
+    if (sym == "Math.sin" && !args.empty()) return d2b(std::sin(arg_d(0)));
+    if (sym == "Math.cos" && !args.empty()) return d2b(std::cos(arg_d(0)));
+    if (sym == "Math.tan" && !args.empty()) return d2b(std::tan(arg_d(0)));
+    if (sym == "Math.exp" && !args.empty()) return d2b(std::exp(arg_d(0)));
+    if (sym == "Math.log" && !args.empty()) return d2b(std::log(arg_d(0)));
+    if (sym == "Math.hypot" && args.size() >= 2) return d2b(std::hypot(arg_d(0), arg_d(1)));
+    if (sym == "Math.atan2" && args.size() >= 2) return d2b(std::atan2(arg_d(0), arg_d(1)));
+    return 0;
+}
+} // namespace
+
 void BVContext::evaluate_cone(const std::vector<BVNodeId>& cone_nodes, const std::vector<uint64_t>& var_values, std::vector<uint64_t>& node_vals) const {
     if (node_vals.size() < nodes_.size()) node_vals.resize(nodes_.size(), 0);
     for (BVNodeId id : cone_nodes) {
@@ -623,6 +651,8 @@ void BVContext::evaluate_cone(const std::vector<BVNodeId>& cone_nodes, const std
             node_vals[id] = ((n.imm < var_values.size()) ? var_values[static_cast<size_t>(n.imm)] : 0) & width_mask(n.width);
         } else if (n.op == BVOp::Const) {
             node_vals[id] = n.imm & width_mask(n.width);
+        } else if (n.op == BVOp::UF) {
+            node_vals[id] = eval_math_uf_node(*this, id, node_vals);
         } else {
             node_vals[id] = eval_node_concrete(n, node_vals[n.a], node_vals[n.b], node_vals[n.c]);
         }
@@ -637,6 +667,8 @@ void BVContext::evaluate_all(const std::vector<uint64_t>& var_values, std::vecto
             node_vals[i] = ((n.imm < var_values.size()) ? var_values[static_cast<size_t>(n.imm)] : 0) & width_mask(n.width);
         } else if (n.op == BVOp::Const) {
             node_vals[i] = n.imm & width_mask(n.width);
+        } else if (n.op == BVOp::UF) {
+            node_vals[i] = eval_math_uf_node(*this, static_cast<BVNodeId>(i), node_vals);
         } else {
             node_vals[i] = eval_node_concrete(n, node_vals[n.a], node_vals[n.b], node_vals[n.c]);
         }
