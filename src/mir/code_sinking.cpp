@@ -400,11 +400,12 @@ size_t sink_code(Function& fn) {
     size_t moved = 0;
     // Dominator preorder: what a block receives is weighed again against its
     // own branch. Within a block last to first, so a chain follows its end.
-    // Then once more for the values whose readers the first walk moved out of
-    // the way: a value boxed for two exits is read, until its box has gone to
-    // each exit's edge, in the block the fast path runs through.
+    // Then once more in reverse dominator order so sinking a cold-only user
+    // frees its hot operands to sink right behind it in the same pass.
+    const auto& reachable = dom.reachable_blocks();
     for (const bool to_readers : {false, true})
-    for (const BasicBlock* cbb : dom.reachable_blocks()) {
+    for (size_t bi = 0; bi < reachable.size(); ++bi) {
+        const BasicBlock* cbb = to_readers ? reachable[reachable.size() - 1 - bi] : reachable[bi];
         BasicBlock* bb = const_cast<BasicBlock*>(cbb);
         Instruction* term = bb->terminator();
         if (!term) continue;
@@ -487,16 +488,36 @@ size_t sink_code(Function& fn) {
                     join->prepend_instruction(inst);
                     ++moved;
                 }
-            } else if (std::vector<const Value*> inputs;
-                       to_readers && sinkable(*inst, gc_after) && it != users.end() && !it->second.empty() &&
-                       inst->opcode() != Opcode::bitcast_tagged_i64 && inputs_within(*inst, users, 1, inputs)) {
-                {
-                    // Read only in blocks further down that a path through
-                    // `bb` can miss (the exits of a fast path, each past a
-                    // test of its own): a copy in each. Made of one value, so
-                    // that value is live to the exits where this one was.
-                    const std::vector<BasicBlock*> readers = blocks_that_read(bb, it->second, dom, loop_of, resumed);
-                    if (!readers.empty()) {
+            } else if (to_readers && sinkable(*inst, gc_after) && it != users.end() && !it->second.empty() &&
+                       inst->opcode() != Opcode::bitcast_tagged_i64) {
+                const std::vector<BasicBlock*> readers = blocks_that_read(bb, it->second, dom, loop_of, resumed);
+                if (!readers.empty()) {
+                    const bool all_cold = !bb->is_cold() &&
+                                          std::all_of(readers.begin(), readers.end(),
+                                                      [](const BasicBlock* r) { return r->is_cold(); });
+                    std::vector<const Value*> inputs;
+                    bool ok = inputs_within(*inst, users, 1, inputs);
+                    if (!ok && all_cold && readers.size() <= 8) {
+                        inputs.clear();
+                        if (inputs_within(*inst, users, 4, inputs)) {
+                            size_t cold_only_inputs = 0;
+                            for (const Value* v : inputs) {
+                                const auto uit = users.find(v);
+                                bool other_hot = false;
+                                if (uit != users.end()) {
+                                    for (const Instruction* u : uit->second) {
+                                        if (u != inst && u->parent() && !u->parent()->is_cold()) {
+                                            other_hot = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!other_hot) ++cold_only_inputs;
+                            }
+                            ok = cold_only_inputs <= 2;
+                        }
+                    }
+                    if (ok) {
                         std::vector<Instruction*> all_users = std::move(it->second);
                         for (size_t i = 0; i < readers.size(); ++i) {
                             Instruction* at = inst;
