@@ -346,28 +346,40 @@ void EmitContext::emit_sse_instruction(const LirInst& inst) {
         case LirOpcode::Minss: {
             XMM dst = to_xmm(inst.defs[0]);
             const auto& src = inst.uses.back();
-            if (src.is_preg()) enc_.minss(dst, to_xmm(src));
+            if (const auto src1 = three_operand_src1(inst)) {
+                if (src.is_preg()) enc_.vminss(dst, *src1, to_xmm(src));
+                else enc_.vminss(dst, *src1, to_mem_address(src));
+            } else if (src.is_preg()) enc_.minss(dst, to_xmm(src));
             else enc_.minss(dst, to_mem_address(src));
             break;
         }
         case LirOpcode::Minsd: {
             XMM dst = to_xmm(inst.defs[0]);
             const auto& src = inst.uses.back();
-            if (src.is_preg()) enc_.minsd(dst, to_xmm(src));
+            if (const auto src1 = three_operand_src1(inst)) {
+                if (src.is_preg()) enc_.vminsd(dst, *src1, to_xmm(src));
+                else enc_.vminsd(dst, *src1, to_mem_address(src));
+            } else if (src.is_preg()) enc_.minsd(dst, to_xmm(src));
             else enc_.minsd(dst, to_mem_address(src));
             break;
         }
         case LirOpcode::Maxss: {
             XMM dst = to_xmm(inst.defs[0]);
             const auto& src = inst.uses.back();
-            if (src.is_preg()) enc_.maxss(dst, to_xmm(src));
+            if (const auto src1 = three_operand_src1(inst)) {
+                if (src.is_preg()) enc_.vmaxss(dst, *src1, to_xmm(src));
+                else enc_.vmaxss(dst, *src1, to_mem_address(src));
+            } else if (src.is_preg()) enc_.maxss(dst, to_xmm(src));
             else enc_.maxss(dst, to_mem_address(src));
             break;
         }
         case LirOpcode::Maxsd: {
             XMM dst = to_xmm(inst.defs[0]);
             const auto& src = inst.uses.back();
-            if (src.is_preg()) enc_.maxsd(dst, to_xmm(src));
+            if (const auto src1 = three_operand_src1(inst)) {
+                if (src.is_preg()) enc_.vmaxsd(dst, *src1, to_xmm(src));
+                else enc_.vmaxsd(dst, *src1, to_mem_address(src));
+            } else if (src.is_preg()) enc_.maxsd(dst, to_xmm(src));
             else enc_.maxsd(dst, to_mem_address(src));
             break;
         }

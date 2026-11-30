@@ -117,7 +117,14 @@ void X64ISel::analyze_function(const Function& mir_fn) {
                 const Value* cond = inst->operand(0);
                 if (cond && cond->is_instruction()) {
                     const Instruction* def_inst = cond->defining_instruction();
-                    if (def_inst && def_inst->parent() == bb && comparison_fusible(*def_inst)) {
+                    const bool avx_float_select_eq =
+                        avx_ && inst->opcode() == Opcode::select && inst->type().is_float() &&
+                        !inst->type().is_vector() && def_inst &&
+                        (def_inst->opcode() == Opcode::eq || def_inst->opcode() == Opcode::ne) &&
+                        def_inst->operand_count() == 2 && def_inst->operand(0) &&
+                        def_inst->operand(0)->type() == inst->type();
+                    if (def_inst && def_inst->parent() == bb &&
+                        (comparison_fusible(*def_inst) || avx_float_select_eq)) {
                         if (use_count_[cond] == 1) {
                             skipped_insts_.insert(def_inst);
                             if (def_inst->opcode() == Opcode::eq || def_inst->opcode() == Opcode::ne) {

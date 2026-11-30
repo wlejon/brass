@@ -113,8 +113,10 @@ void X64ISel::append_fused_float_compare(const Instruction& cmp, LirBlock& lir_b
 //     the root and not a non-root copy of it. Only eq / ne of a root against
 //     an immediate is kept, which relocation cannot change (an object stays
 //     an object, its tag bits stay).
-// Integer comparisons only: a float compare's flags need parity handling
-// that the users do not all share.
+// Every fusible float comparison (slt/sle/sgt/sge and self-NaN eq/ne)
+// uses the same Ucomis + flag convention across br_if, select, guard, and
+// and-chain (and never swaps in lower_select), so float compares rematerialize
+// safely just like integer compares.
 void X64ISel::find_remat_compares(const Function& mir_fn) {
     remat_cmps_.clear();
     std::unordered_map<const Value*, uint32_t> consumer_uses;
@@ -138,7 +140,7 @@ void X64ISel::find_remat_compares(const Function& mir_fn) {
         if (!comparison_fusible(*def)) continue;
         const Value* lhs = def->operand(0);
         const Value* rhs = def->operand(1);
-        if (!lhs || !rhs || lhs->type().is_float() || rhs->type().is_float()) continue;
+        if (!lhs || !rhs) continue;
         const bool lhs_imm = get_imm_int_info(lhs).is_imm;
         const bool rhs_imm = get_imm_int_info(rhs).is_imm;
         // Two constants are the folder's to decide, and which one the users
@@ -173,8 +175,8 @@ void X64ISel::lower_comparison(
     if (op0.is_xmm()) {
         uint8_t sz = op0.size;
         LirOpcode ucomi_op = (sz == 4) ? LirOpcode::Ucomiss : LirOpcode::Ucomisd;
-        const bool fuse_op1_load =
-            op1_val && op1_val->is_instruction() && can_fuse_load(op1_val->defining_instruction(), &inst);
+        const bool fuse_op1_load = !is_self_nan_test(inst) && op1_val && op1_val->is_instruction() &&
+                                   can_fuse_load(op1_val->defining_instruction(), &inst);
         if (!fuse_op1_load && (float_cond == Condition::B || float_cond == Condition::BE)) {
             std::swap(op0, op1);
             std::swap(op0_val, op1_val);
@@ -190,7 +192,18 @@ void X64ISel::lower_comparison(
         }
         lir_bb.append_inst(std::move(ucomi));
 
-        if (float_cond == Condition::E) {
+        if (is_self_nan_test(inst)) {
+            auto setcc = std::make_unique<LirInst>(LirOpcode::Setcc);
+            setcc->condition = (inst.opcode() == Opcode::ne) ? Condition::P : Condition::NP;
+            setcc->add_def(LirOperand::vreg(dst, 1));
+            lir_bb.append_inst(std::move(setcc));
+
+            auto movzx = std::make_unique<LirInst>(LirOpcode::Movzx8);
+            movzx->add_def(LirOperand::vreg(dst, dst_sz));
+            movzx->add_use(LirOperand::vreg(dst, 1));
+            movzx->mir_origin = &inst;
+            lir_bb.append_inst(std::move(movzx));
+        } else if (float_cond == Condition::E) {
             auto setcc = std::make_unique<LirInst>(LirOpcode::Setcc);
             setcc->condition = Condition::E;
             setcc->add_def(LirOperand::vreg(dst, 1));

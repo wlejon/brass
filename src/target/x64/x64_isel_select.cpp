@@ -105,6 +105,88 @@ void X64ISel::lower_select(const Instruction& inst, LirBlock& lir_bb) {
     // GPR, the vectors themselves would keep their low eight bytes alone.
     const bool is_vector = is_float && sz > 8;
 
+    // Scalar float select in the FP domain:
+    //  1. `min`/`max` when strict slt/sgt compares the two selected operands:
+    //     on x86 minsd/maxsd return src2 on NaN and -0.0/+0.0, matching
+    //     `cmp(a, b) ? true_val : false_val` when true_val is src1 and
+    //     false_val is src2. Never match sle/sge (NaN returns false_val != min/max
+    //     unless sle/sge uses vcmppd+vblendvpd).
+    //  2. Any scalar float comparison under AVX: vcmppd/vcmpps + vblendvpd/vps,
+    //     avoiding XMM -> GPR -> cmov -> XMM roundtrips completely.
+    if (is_float && !is_vector && (sz == 4 || sz == 8)) {
+        const Instruction* cmp_inst = (cond_val && cond_val->is_instruction()) ? cond_val->defining_instruction() : nullptr;
+        auto is_skipped = [&](const Value* v) {
+            return v && v->is_instruction() && skipped_insts_.count(v->defining_instruction()) != 0;
+        };
+        if (cmp_inst && (cmp_inst->opcode() == Opcode::slt || cmp_inst->opcode() == Opcode::sgt) &&
+            cmp_inst->operand_count() == 2 && cmp_inst->operand(0)->type() == inst.type()) {
+            const Value* a = cmp_inst->operand(0);
+            const Value* b = cmp_inst->operand(1);
+            if (a != b && ((true_val == a && false_val == b) || (true_val == b && false_val == a))) {
+                const bool is_min = (cmp_inst->opcode() == Opcode::slt && true_val == a) ||
+                                    (cmp_inst->opcode() == Opcode::sgt && true_val == b);
+                const LirOpcode op = (sz == 4) ? (is_min ? LirOpcode::Minss : LirOpcode::Maxss)
+                                               : (is_min ? LirOpcode::Minsd : LirOpcode::Maxsd);
+                const VReg src1 = get_vreg(true_val);
+                const VReg src2 = get_vreg(false_val);
+                if (avx_) {
+                    auto mm = std::make_unique<LirInst>(op);
+                    mm->add_def(LirOperand::vreg(dst, sz));
+                    mm->add_use(LirOperand::vreg(src1, sz));
+                    mm->add_use(LirOperand::vreg(src2, sz));
+                    mm->mir_origin = &inst;
+                    lir_bb.append_inst(std::move(mm));
+                } else {
+                    if (dst != src1) {
+                        auto mov = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Movss : LirOpcode::Movsd);
+                        mov->add_def(LirOperand::vreg(dst, sz));
+                        mov->add_use(LirOperand::vreg(src1, sz));
+                        lir_bb.append_inst(std::move(mov));
+                    }
+                    auto mm = std::make_unique<LirInst>(op);
+                    mm->add_def(LirOperand::vreg(dst, sz));
+                    mm->add_use(LirOperand::vreg(dst, sz));
+                    mm->add_use(LirOperand::vreg(src2, sz));
+                    mm->mir_origin = &inst;
+                    lir_bb.append_inst(std::move(mm));
+                }
+                return;
+            }
+        }
+        if (avx_ && cmp_inst && is_comparison(cmp_inst->opcode()) && cmp_inst->operand_count() == 2 &&
+            cmp_inst->operand(0)->type() == inst.type() &&
+            !is_skipped(cmp_inst->operand(0)) && !is_skipped(cmp_inst->operand(1))) {
+            int pred = -1;
+            switch (cmp_inst->opcode()) {
+                case Opcode::eq:  pred = 0x00; break;  // EQ_OQ
+                case Opcode::ne:  pred = 0x04; break;  // NEQ_UQ
+                case Opcode::slt: pred = 0x11; break;  // LT_OQ
+                case Opcode::sle: pred = 0x12; break;  // LE_OQ
+                case Opcode::sgt: pred = 0x1E; break;  // GT_OQ
+                case Opcode::sge: pred = 0x1D; break;  // GE_OQ
+                default: break;
+            }
+            if (pred >= 0) {
+                const VReg mask = lir_fn_->allocate_vreg(RegClass::XMM, sz);
+                auto vcmp = std::make_unique<LirInst>(sz == 8 ? LirOpcode::Vcmppd : LirOpcode::Vcmpps);
+                vcmp->add_def(LirOperand::vreg(mask, sz));
+                vcmp->add_use(LirOperand::vreg(get_vreg(cmp_inst->operand(0)), sz));
+                vcmp->add_use(LirOperand::vreg(get_vreg(cmp_inst->operand(1)), sz));
+                vcmp->add_use(LirOperand::imm(pred, 1));
+                lir_bb.append_inst(std::move(vcmp));
+
+                auto blend = std::make_unique<LirInst>(sz == 8 ? LirOpcode::Vblendvpd : LirOpcode::Vblendvps);
+                blend->add_def(LirOperand::vreg(dst, sz));
+                blend->add_use(LirOperand::vreg(get_vreg(false_val), sz));  // mask clear
+                blend->add_use(LirOperand::vreg(get_vreg(true_val), sz));   // mask set
+                blend->add_use(LirOperand::vreg(mask, sz));
+                blend->mir_origin = &inst;
+                lir_bb.append_inst(std::move(blend));
+                return;
+            }
+        }
+    }
+
     // 1. Prepare false value into target register (or GPR for float)
     VReg target_reg = dst;
     VReg g_false{};

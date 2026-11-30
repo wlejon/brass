@@ -128,6 +128,8 @@ uint8_t slot_fold_width(LirOpcode op) {
         case LirOpcode::Subsd:
         case LirOpcode::Mulsd:
         case LirOpcode::Divsd:
+        case LirOpcode::Minsd:
+        case LirOpcode::Maxsd:
             return 8;
         case LirOpcode::Add32:
         case LirOpcode::Sub32:

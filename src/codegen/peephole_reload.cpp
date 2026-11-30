@@ -36,6 +36,7 @@
 // about what a predecessor left in a scratch register.
 
 #include <brass/codegen/peephole.hpp>
+#include <brass/codegen/lir_flags.hpp>
 #include <brass/target/x64/x64_operands.hpp>
 #include <array>
 #include <cstdlib>
@@ -558,6 +559,91 @@ bool PeepholeOptimizer::eliminate_dead_parallel_copy_defs(LirBlock& block) {
         if (any_dead) {
             changed = true;
             if (!erase_pcopy_entries(pc, dead)) block.instructions[i].reset();
+        }
+    }
+    if (changed) {
+        std::erase_if(block.instructions, [](const std::unique_ptr<LirInst>& p) { return !p; });
+    }
+    return changed;
+}
+
+bool PeepholeOptimizer::eliminate_redundant_compares(LirBlock& block) {
+    const Arch arch = lir_arch(fn_);
+    const bool a64 = arch == Arch::aarch64;
+    auto is_pure_compare = [this](const LirInst& inst) noexcept {
+        if (is_protected(inst) || inst.resume_id != 0 || inst.safepoint_id != 0 || inst.is_patchable ||
+            inst.clobbered_gprs != 0 || inst.clobbered_xmms != 0 || !inst.defs.empty() || inst.uses.size() != 2) {
+            return false;
+        }
+        switch (inst.opcode) {
+            case LirOpcode::Cmp:
+            case LirOpcode::Cmp32:
+            case LirOpcode::Test:
+            case LirOpcode::Test32:
+            case LirOpcode::Ucomisd:
+            case LirOpcode::Ucomiss:
+                return true;
+            default:
+                return false;
+        }
+    };
+    auto uses_implicit_scratch = [a64](const LirInst& inst) noexcept {
+        for (const LirOperand& u : inst.uses) {
+            if (u.is_preg() && is_implicit_scratch_reg(a64, u.preg_val)) return true;
+            if (u.is_mem()) {
+                if (u.mem_val.base_preg.is_valid() && is_implicit_scratch_reg(a64, u.mem_val.base_preg)) return true;
+                if (u.mem_val.index_preg.is_valid() && is_implicit_scratch_reg(a64, u.mem_val.index_preg)) return true;
+            }
+        }
+        return false;
+    };
+    auto reads_memory = [](const LirInst& inst) noexcept {
+        for (const LirOperand& u : inst.uses) {
+            if (u.is_mem() || u.is_spill_slot() || u.is_local_slot()) return true;
+        }
+        return false;
+    };
+    auto writes_memory = [](const LirInst& inst) noexcept {
+        if (inst.is_call() || inst.opcode == LirOpcode::WriteBarrier || inst.opcode == LirOpcode::Safepoint ||
+            inst.opcode == LirOpcode::Push) {
+            return true;
+        }
+        for (const LirOperand& d : inst.defs) {
+            if (d.is_mem() || d.is_spill_slot() || d.is_local_slot()) return true;
+        }
+        return false;
+    };
+    auto invalidates_compare = [&](const LirInst& cmp, const LirInst& cur) noexcept {
+        for (const LirOperand& u : cmp.uses) {
+            if (u.is_preg() && defines_register(cur, u.preg_val)) return true;
+            if (u.is_mem()) {
+                if (u.mem_val.base_preg.is_valid() && defines_register(cur, u.mem_val.base_preg)) return true;
+                if (u.mem_val.index_preg.is_valid() && defines_register(cur, u.mem_val.index_preg)) return true;
+            }
+        }
+        return reads_memory(cmp) && writes_memory(cur);
+    };
+
+    bool changed = false;
+    const LirInst* last_cmp = nullptr;
+    const size_t n = block.instructions.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (!block.instructions[i]) continue;
+        const LirInst& cur = *block.instructions[i];
+        if (last_cmp && is_pure_compare(cur) && cur.opcode == last_cmp->opcode &&
+            operands_equal(cur.uses[0], last_cmp->uses[0]) &&
+            operands_equal(cur.uses[1], last_cmp->uses[1])) {
+            block.instructions[i].reset();
+            stats_.arithmetic_simplified++;
+            changed = true;
+            continue;
+        }
+        if (ends_all(cur) || cur.is_branch() || cur.is_terminator() || is_protected(cur) ||
+            cur.opcode == LirOpcode::Push || cur.opcode == LirOpcode::Pop ||
+            lir_flag_effect(cur, arch) != FlagEffect::None) {
+            last_cmp = (is_pure_compare(cur) && !uses_implicit_scratch(cur)) ? &cur : nullptr;
+        } else if (last_cmp && invalidates_compare(*last_cmp, cur)) {
+            last_cmp = nullptr;
         }
     }
     if (changed) {
