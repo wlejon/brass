@@ -99,3 +99,99 @@ TEST_CASE("x64 and-chain - zero comparisons on a load answer through the JIT") {
         }
     }
 }
+
+TEST_CASE("x64 guard and-chain - is.i32 pattern and 3-way int chain drop setcc/and/test") {
+    const char* text = R"(module @guard_chain
+func @g_twin(%id: i32, %slots: ptr) -> i64 resume_twin {
+entry:
+  %r = iconst.i64 -1
+  ret %r
+}
+func @is_i32_guard(%f: f64) -> i64 {
+entry:
+  %w = fptosi.i64 %f
+  %t = trunc.i32 %w
+  %back = sitofp.f64.i32 %t
+  %eq = eq.f64 %back, %f
+  %bits = bitcast.i64.f64 %f
+  %nz_mask = iconst.i64 -9223372036854775808
+  %nz = ne.i64 %bits, %nz_mask
+  %ok = and.i32 %eq, %nz
+  guard %ok, @g_twin, [%f], id 1
+  %res = sext.i64 %t
+  ret %res
+}
+func @three_int_guard(%a: i64, %b: i64, %c: i64) -> i64 {
+entry:
+  %z = iconst.i64 0
+  %c0 = sgt.i64 %a, %z
+  %ten = iconst.i64 10
+  %c1 = slt.i64 %b, %ten
+  %c2 = ne.i64 %c, %a
+  %a0 = and.i32 %c0, %c1
+  %ok = and.i32 %a0, %c2
+  guard %ok, @g_twin, [%a], id 2
+  %sum = add.i64 %a, %b
+  ret %sum
+}
+)";
+    auto mod = parse_module(text);
+    REQUIRE(mod != nullptr);
+
+    auto count_ops = [](const LirFunction& lir, LirOpcode op) {
+        size_t n = 0;
+        for (const auto& b : lir.blocks) {
+            for (const auto& inst : b->instructions) n += inst->opcode == op;
+        }
+        return n;
+    };
+
+    {
+        Function* fn = mod->get_function("is_i32_guard");
+        REQUIRE(fn != nullptr);
+        fn->rebuild_cfg_predecessors();
+        X64ISel isel(Target::x64_linux(), CallingConvention::sysv64());
+        auto lir = isel.lower(*fn);
+        REQUIRE(lir != nullptr);
+        CHECK_EQ(count_ops(*lir, LirOpcode::Setcc), 0u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::And), 0u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::And32), 0u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::Test), 0u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::Test32), 0u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::Ucomisd), 1u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::Movabs), 0u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::Movq_gx), 1u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::Cmp), 1u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::Jcc), 3u);
+    }
+    {
+        Function* fn = mod->get_function("three_int_guard");
+        REQUIRE(fn != nullptr);
+        fn->rebuild_cfg_predecessors();
+        X64ISel isel(Target::x64_linux(), CallingConvention::sysv64());
+        auto lir = isel.lower(*fn);
+        REQUIRE(lir != nullptr);
+        CHECK_EQ(count_ops(*lir, LirOpcode::Setcc), 0u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::And), 0u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::And32), 0u);
+        CHECK_EQ(count_ops(*lir, LirOpcode::Jcc), 3u);
+    }
+
+    JitExecutionEngine jit;
+    REQUIRE(jit.compile_and_load(*mod));
+    auto is_i32_guard = jit.get_function_ptr<int64_t (*)(double)>("is_i32_guard");
+    auto three_int_guard = jit.get_function_ptr<int64_t (*)(int64_t, int64_t, int64_t)>("three_int_guard");
+    REQUIRE(is_i32_guard != nullptr);
+    REQUIRE(three_int_guard != nullptr);
+    CHECK_EQ(is_i32_guard(0.0), 0);
+    CHECK_EQ(is_i32_guard(42.0), 42);
+    CHECK_EQ(is_i32_guard(-2147483648.0), -2147483648LL);
+    CHECK_EQ(is_i32_guard(-0.0), -1);
+    CHECK_EQ(is_i32_guard(1.5), -1);
+    CHECK_EQ(is_i32_guard(1e20), -1);
+    CHECK_EQ(is_i32_guard(0.0 / 0.0), -1);
+    CHECK_EQ(three_int_guard(5, 3, 9), 8);
+    CHECK_EQ(three_int_guard(0, 3, 9), -1);
+    CHECK_EQ(three_int_guard(5, 10, 9), -1);
+    CHECK_EQ(three_int_guard(5, 3, 5), -1);
+}

@@ -76,13 +76,18 @@ void X64ISel::find_and_chains(const Function& mir_fn) {
     chain_nodes_.clear();
     for (const auto* bb : mir_fn.blocks()) {
         for (const auto* inst : *bb) {
-            if (inst->opcode() != Opcode::br_if) continue;
+            const bool is_guard = (inst->opcode() == Opcode::guard);
+            if (inst->opcode() != Opcode::br_if && !is_guard) continue;
             // Edge arguments need their copies on the edge; a chain has
             // several edges to the false target, so it takes none.
-            if (!inst->true_target().args.empty() || !inst->false_target().args.empty()) continue;
+            if (!is_guard && (!inst->true_target().args.empty() || !inst->false_target().args.empty())) continue;
             const Value* cond = inst->operand(0);
             const Instruction* root = cond && cond->is_instruction() ? cond->defining_instruction() : nullptr;
-            if (!root || (root->opcode() != Opcode::and_ && root->opcode() != Opcode::or_)) continue;
+            if (!root) continue;
+            if (is_guard ? (root->opcode() != Opcode::and_)
+                         : (root->opcode() != Opcode::and_ && root->opcode() != Opcode::or_)) {
+                continue;
+            }
             if (root->parent() != bb || use_count_[cond] != 1) continue;
 
             std::vector<const Value*> leaves;
@@ -94,9 +99,9 @@ void X64ISel::find_and_chains(const Function& mir_fn) {
             auto collect = [&](auto&& self, const Value* v) -> void {
                 if (!ok) return;
                 const Instruction* def = v && v->is_instruction() ? v->defining_instruction() : nullptr;
-                if (def && (def->opcode() == Opcode::and_ || def->opcode() == Opcode::or_) && def->parent() == bb &&
-                    use_count_[v] == 1 &&
-                    is_boolean(v)) {
+                const bool node_ok = def && (is_guard ? (def->opcode() == Opcode::and_)
+                                                      : (def->opcode() == Opcode::and_ || def->opcode() == Opcode::or_));
+                if (node_ok && def->parent() == bb && use_count_[v] == 1 && is_boolean(v)) {
                     nodes.push_back(def);
                     self(self, def->operand(0));
                     self(self, def->operand(1));
@@ -119,8 +124,9 @@ void X64ISel::find_and_chains(const Function& mir_fn) {
             // its Jcc; any other is a value in a register, tested.
             for (const Value* leaf : leaves) {
                 const Instruction* def = leaf->defining_instruction();
+                const bool leaf_parity_ok = is_parity_compare(*def) && (!is_guard || def->opcode() == Opcode::eq);
                 if (def->parent() == bb && use_count_[leaf] == 1 && is_compare_opcode(def->opcode()) &&
-                    (comparison_fusible(*def) || is_parity_compare(*def))) {
+                    (comparison_fusible(*def) || leaf_parity_ok)) {
                     skipped_insts_.insert(def);
                 }
             }
@@ -205,6 +211,44 @@ void X64ISel::lower_and_chain_branch(const Instruction& inst, LirBlock& lir_bb) 
         }
     };
     lower(lower, inst.operand(0), &lir_bb, t_target.block->id(), f_target.block->id(), f_target.block->id());
+}
+
+void X64ISel::lower_and_chain_guard(const Instruction& inst, LirBlock& lir_bb, LirBlock& deopt_block) {
+    const auto it = and_chains_.find(&inst);
+    if (it == and_chains_.end()) return;
+    auto emit_deopt_jcc = [&](Condition cond) {
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = cond;
+        jcc->add_use(LirOperand::label(deopt_block.id));
+        jcc->mir_origin = &inst;
+        lir_bb.append_inst(std::move(jcc));
+    };
+    for (const Value* leaf : it->second) {
+        const Instruction* def = leaf ? leaf->defining_instruction() : nullptr;
+        if (def && skipped_insts_.count(def) && is_parity_compare(*def)) {
+            uint8_t sz = static_cast<uint8_t>(def->operand(0)->type().size_in_bytes());
+            if (sz == 0) sz = 8;
+            auto ucomi = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Ucomiss : LirOpcode::Ucomisd);
+            ucomi->add_use(LirOperand::vreg(get_vreg(def->operand(0)), sz));
+            ucomi->add_use(LirOperand::vreg(get_vreg(def->operand(1)), sz));
+            ucomi->mir_origin = &inst;
+            lir_bb.append_inst(std::move(ucomi));
+            emit_deopt_jcc(Condition::P);
+            emit_deopt_jcc(Condition::NE);
+        } else if (def && skipped_insts_.count(def) && is_compare_opcode(def->opcode())) {
+            const Condition deopt_cond = invert(append_fused_compare(*def, inst, lir_bb));
+            emit_deopt_jcc(deopt_cond);
+        } else {
+            VReg v = get_vreg(leaf);
+            const uint8_t sz = v.size;
+            auto test = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Test32 : LirOpcode::Test);
+            test->add_use(LirOperand::vreg(v, sz));
+            test->add_use(LirOperand::vreg(v, sz));
+            test->mir_origin = &inst;
+            lir_bb.append_inst(std::move(test));
+            emit_deopt_jcc(Condition::E);
+        }
+    }
 }
 
 }  // namespace brass::x64

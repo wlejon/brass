@@ -241,6 +241,7 @@ private:
     // rematerialized one (remat_cmps_), from any block.
     bool fused_into(const Instruction* cmp, const Instruction& user) const;
     void lower_and_chain_branch(const Instruction& inst, codegen::LirBlock& lir_bb);
+    void lower_and_chain_guard(const Instruction& inst, codegen::LirBlock& lir_bb, codegen::LirBlock& deopt_block);
     void lower_switch(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_overflow_check(const Instruction& inst, codegen::LirBlock& lir_bb);
     // A peeled branch on an overflow check: the arithmetic into `sum`'s

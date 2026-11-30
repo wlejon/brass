@@ -17,38 +17,6 @@ void fold_reserved_register_copies(LirFunction& fn, uint32_t pinned_mask);
 // x64_isel_pinned_constants.cpp
 void fold_pinned_constants(LirFunction& fn);
 
-static std::pair<Condition, Condition> get_comparison_conditions(Opcode op) noexcept {
-    switch (op) {
-        case Opcode::eq:  return {Condition::E, Condition::E};
-        case Opcode::ne:  return {Condition::NE, Condition::NE};
-        case Opcode::slt: return {Condition::L, Condition::B};
-        case Opcode::ult: return {Condition::B, Condition::B};
-        case Opcode::sle: return {Condition::LE, Condition::BE};
-        case Opcode::ule: return {Condition::BE, Condition::BE};
-        case Opcode::sgt: return {Condition::G, Condition::A};
-        case Opcode::ugt: return {Condition::A, Condition::A};
-        case Opcode::sge: return {Condition::GE, Condition::AE};
-        case Opcode::uge: return {Condition::AE, Condition::AE};
-        default: return {Condition::None, Condition::None};
-    }
-}
-
-static constexpr Condition swap_relational_condition(Condition cond) noexcept {
-    switch (cond) {
-        case Condition::E:   return Condition::E;
-        case Condition::NE:  return Condition::NE;
-        case Condition::L:   return Condition::G;
-        case Condition::LE:  return Condition::GE;
-        case Condition::G:   return Condition::L;
-        case Condition::GE:  return Condition::LE;
-        case Condition::B:   return Condition::A;
-        case Condition::BE:  return Condition::AE;
-        case Condition::A:   return Condition::B;
-        case Condition::AE:  return Condition::BE;
-        default: return cond;
-    }
-}
-
 X64ISel::ImmIntInfo X64ISel::get_imm_int_info(const Value* val) const {
     if (!val) return {};
     if (val->is_instruction()) {
@@ -338,6 +306,16 @@ void X64ISel::analyze_function(const Function& mir_fn) {
             };
             if (inst->opcode() == Opcode::guard && parity_guards_.count(inst) != 0) continue;
             if (inst->opcode() == Opcode::guard) {
+                if (auto chain = and_chains_.find(inst); chain != and_chains_.end()) {
+                    for (const Value* leaf : chain->second) {
+                        const Instruction* def_inst = leaf->defining_instruction();
+                        if (def_inst && skipped_insts_.count(def_inst) && is_comparison(def_inst->opcode()) &&
+                            comparison_fusible(*def_inst)) {
+                            count_compare_folds(def_inst);
+                        }
+                    }
+                    continue;
+                }
                 const Value* cond = inst->operand(0);
                 const Instruction* def_inst = cond && cond->is_instruction() ? cond->defining_instruction() : nullptr;
                 if (fused_into(def_inst, *inst)) {
@@ -883,108 +861,7 @@ const Value* X64ISel::int64_min_equality_operand(const Instruction& cmp) const {
     return nullptr;
 }
 
-// The flags of a comparison analyze_function folded into its branch `user`
-// (a br_if, or one leaf of an and-chain, x64_isel_and_chain.cpp), emitted
-// into `lir_bb`, and the condition that holds exactly when it is true.
-Condition X64ISel::append_fused_compare(const Instruction& cmp, const Instruction& user, LirBlock& lir_bb) {
-    const Instruction* cmp_inst = &cmp;
-    const Instruction& inst = user;
-    Condition branch_cond = Condition::NE;
-    const Opcode cmp_op = cmp_inst->opcode();
-    const Condition gpr_c = get_comparison_conditions(cmp_op).first;
-    const Value* lhs = cmp_inst->operand(0);
-    const Value* rhs = cmp_inst->operand(1);
-
-    if (lhs->type().is_float()) {
-        append_fused_float_compare(*cmp_inst, lir_bb, branch_cond);
-    } else {
-        uint8_t sz = static_cast<uint8_t>(lhs->type().size_in_bytes());
-        if (sz == 0) sz = 8;
-        LirOpcode cmp_lir_op = (sz == 4) ? LirOpcode::Cmp32 : LirOpcode::Cmp;
-        LirOpcode test_lir_op = (sz == 4) ? LirOpcode::Test32 : LirOpcode::Test;
-
-        ImmIntInfo rhs_imm = get_imm_int_info(rhs);
-        ImmIntInfo lhs_imm = get_imm_int_info(lhs);
-
-        if ((cmp_op == Opcode::eq || cmp_op == Opcode::ne) && ((rhs_imm.is_imm && rhs_imm.val == 0) || (lhs_imm.is_imm && lhs_imm.val == 0))) {
-            const Value* non_zero = (rhs_imm.is_imm && rhs_imm.val == 0) ? lhs : rhs;
-            if (non_zero->is_instruction() && skipped_insts_.count(non_zero->defining_instruction()) && non_zero->defining_instruction()->opcode() == Opcode::and_) {
-                const Instruction* and_inst = non_zero->defining_instruction();
-                const Value* a = and_inst->operand(0);
-                const Value* b = and_inst->operand(1);
-                ImmIntInfo imm_b = get_imm_int_info(b);
-                ImmIntInfo imm_a = get_imm_int_info(a);
-
-                auto test_lir = std::make_unique<LirInst>(test_lir_op);
-                if (imm_b.is_imm && imm_b.fits_i32) {
-                    test_lir->add_use(LirOperand::vreg(get_vreg(a), sz));
-                    test_lir->add_use(LirOperand::imm(imm_b.val, sz));
-                } else if (imm_a.is_imm && imm_a.fits_i32) {
-                    test_lir->add_use(LirOperand::vreg(get_vreg(b), sz));
-                    test_lir->add_use(LirOperand::imm(imm_a.val, sz));
-                } else {
-                    test_lir->add_use(LirOperand::vreg(get_vreg(a), sz));
-                    test_lir->add_use(LirOperand::vreg(get_vreg(b), sz));
-                }
-                lir_bb.append_inst(std::move(test_lir));
-                branch_cond = (cmp_op == Opcode::eq) ? Condition::E : Condition::NE;
-            } else {
-                auto test_lir = std::make_unique<LirInst>(test_lir_op);
-                VReg reg = get_vreg(non_zero);
-                test_lir->add_use(LirOperand::vreg(reg, sz));
-                test_lir->add_use(LirOperand::vreg(reg, sz));
-                lir_bb.append_inst(std::move(test_lir));
-                branch_cond = (rhs_imm.is_imm && rhs_imm.val == 0) ? gpr_c : swap_relational_condition(gpr_c);
-            }
-        } else if (rhs_imm.is_imm && rhs_imm.val == 0) {
-            auto test_lir = std::make_unique<LirInst>(test_lir_op);
-            test_lir->add_use(LirOperand::vreg(get_vreg(lhs), sz));
-            test_lir->add_use(LirOperand::vreg(get_vreg(lhs), sz));
-            lir_bb.append_inst(std::move(test_lir));
-            branch_cond = gpr_c;
-        } else if (lhs_imm.is_imm && lhs_imm.val == 0) {
-            auto test_lir = std::make_unique<LirInst>(test_lir_op);
-            test_lir->add_use(LirOperand::vreg(get_vreg(rhs), sz));
-            test_lir->add_use(LirOperand::vreg(get_vreg(rhs), sz));
-            lir_bb.append_inst(std::move(test_lir));
-            branch_cond = swap_relational_condition(gpr_c);
-        } else if (const Value* x = int64_min_equality_operand(*cmp_inst)) {
-            // x == INT64_MIN exactly when x - 1 overflows: `cmp x, 1; jo`,
-            // no movabs (cvttsd2si's out-of-range answer is this value).
-            branch_cond = cmp_op == Opcode::eq ? Condition::O : Condition::NO;
-            auto cmp_lir = std::make_unique<LirInst>(LirOpcode::Cmp);
-            cmp_lir->add_use(LirOperand::vreg(get_vreg(x), 8));
-            cmp_lir->add_use(LirOperand::imm(1, 8));
-            lir_bb.append_inst(std::move(cmp_lir));
-        } else if (rhs_imm.is_imm && rhs_imm.fits_i32) {
-            branch_cond = gpr_c;
-            auto cmp_lir = std::make_unique<LirInst>(cmp_lir_op);
-            cmp_lir->add_use(compare_imm_side(lhs, sz));
-            cmp_lir->add_use(LirOperand::imm(rhs_imm.val, sz));
-            lir_bb.append_inst(std::move(cmp_lir));
-        } else if (lhs_imm.is_imm && lhs_imm.fits_i32) {
-            branch_cond = swap_relational_condition(gpr_c);
-            auto cmp_lir = std::make_unique<LirInst>(cmp_lir_op);
-            cmp_lir->add_use(compare_imm_side(rhs, sz));
-            cmp_lir->add_use(LirOperand::imm(lhs_imm.val, sz));
-            lir_bb.append_inst(std::move(cmp_lir));
-        } else if (!remat_cmps_.count(cmp_inst) && rhs && rhs->is_instruction() &&
-                   can_fuse_load(rhs->defining_instruction(), &inst)) {
-            branch_cond = gpr_c;
-            auto cmp_lir = std::make_unique<LirInst>(cmp_lir_op);
-            cmp_lir->add_use(LirOperand::vreg(get_vreg(lhs), sz));
-            cmp_lir->add_use(get_load_mem_operand(rhs->defining_instruction()));
-            lir_bb.append_inst(std::move(cmp_lir));
-        } else {
-            branch_cond = gpr_c;
-            auto cmp_lir = std::make_unique<LirInst>(cmp_lir_op);
-            cmp_lir->add_use(LirOperand::vreg(get_vreg(lhs), sz));
-            cmp_lir->add_use(LirOperand::vreg(get_vreg(rhs), sz));
-            lir_bb.append_inst(std::move(cmp_lir));
-        }
-    }
-    return branch_cond;
-}
+// X64ISel::append_fused_compare lives in x64_isel_cmp.cpp.
 
 void X64ISel::lower_return(const Instruction& inst, LirBlock& lir_bb) {
     if (inst.operand_count() > 0) {
