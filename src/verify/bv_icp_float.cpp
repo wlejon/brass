@@ -469,13 +469,27 @@ bool backward_contract(
                 if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
                 break;
             case BVOp::FMul:
-                if (fiv[n.b].lo > 0.0 || fiv[n.b].hi < 0.0) {
-                    fiv[n.a] = iv_intersect(fiv[n.a], iv_div(z, fiv[n.b], w));
+                if (n.a == n.b) {
+                    if (!z.may_be_nan && z.hi < 0.0) return false;
+                    if (!z.real_empty() && z.hi >= 0.0) {
+                        double r_hi = std::isinf(z.hi) ? +INFINITY : round_up(std::sqrt(z.hi), w);
+                        double r_lo = (z.lo <= 0.0) ? 0.0 : round_down(std::sqrt(z.lo), w);
+                        fiv[n.a] = iv_intersect(fiv[n.a], {-r_hi, r_hi, z.may_be_nan});
+                        if (!fiv[n.a].real_empty()) {
+                            if (fiv[n.a].lo > -r_lo) fiv[n.a].lo = std::max(fiv[n.a].lo, r_lo);
+                            if (fiv[n.a].hi < r_lo) fiv[n.a].hi = std::min(fiv[n.a].hi, -r_lo);
+                        }
+                        if (fiv[n.a].empty()) return false;
+                    }
+                } else {
+                    if (fiv[n.b].lo > 0.0 || fiv[n.b].hi < 0.0) {
+                        fiv[n.a] = iv_intersect(fiv[n.a], iv_div(z, fiv[n.b], w));
+                    }
+                    if (fiv[n.a].lo > 0.0 || fiv[n.a].hi < 0.0) {
+                        fiv[n.b] = iv_intersect(fiv[n.b], iv_div(z, fiv[n.a], w));
+                    }
+                    if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
                 }
-                if (fiv[n.a].lo > 0.0 || fiv[n.a].hi < 0.0) {
-                    fiv[n.b] = iv_intersect(fiv[n.b], iv_div(z, fiv[n.a], w));
-                }
-                if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
                 break;
             case BVOp::FDiv:
                 if (!fiv[n.b].may_be_nan && (fiv[n.b].lo > 0.0 || fiv[n.b].hi < 0.0) &&
@@ -699,16 +713,19 @@ SolveOutcome solve_fp_icp(
         for (size_t i = 0; i < k; ++i) pt[i] = bx.var_ivs[i].hi;
         if (test_point(pt, model_out)) return true;
 
-        // 4. Residual-guided coordinate secant if there are FEq constraints
+        // 4. Residual-guided signed secant + ULP neighborhood search if there are FEq constraints
         if (!eq_pairs.empty() && k > 0) {
             for (size_t i = 0; i < k; ++i) pt[i] = 0.5 * (bx.var_ivs[i].lo + bx.var_ivs[i].hi);
             std::vector<uint64_t> tmp_model(ctx.vars().size(), 0);
             std::vector<uint64_t> node_vals;
-            auto eval_residual = [&](const std::vector<double>& p) -> double {
+            auto eval_node_vals = [&](const std::vector<double>& p) {
                 for (size_t i = 0; i < k; ++i) {
                     tmp_model[float_vars[i]] = double_to_bits(p[i], ctx.vars()[float_vars[i]].width);
                 }
                 ctx.evaluate_all(tmp_model, node_vals);
+            };
+            auto eval_total_abs = [&](const std::vector<double>& p) -> double {
+                eval_node_vals(p);
                 double sum = 0.0;
                 for (auto [ea, eb] : eq_pairs) {
                     double da = bits_to_double(node_vals[ea], nodes[ea].width);
@@ -718,32 +735,66 @@ SolveOutcome solve_fp_icp(
                 }
                 return sum;
             };
-            double cur_res = eval_residual(pt);
-            for (int iter = 0; iter < 6 && cur_res > 0.0; ++iter) {
+            auto eval_signed_pair = [&](const std::vector<double>& p, size_t pair_idx, double& out_diff) -> bool {
+                eval_node_vals(p);
+                auto [ea, eb] = eq_pairs[pair_idx];
+                double da = bits_to_double(node_vals[ea], nodes[ea].width);
+                double db = bits_to_double(node_vals[eb], nodes[eb].width);
+                if (!std::isfinite(da) || !std::isfinite(db)) return false;
+                out_diff = da - db;
+                return true;
+            };
+            double cur_res = eval_total_abs(pt);
+            for (int iter = 0; iter < 10 && cur_res > 0.0; ++iter) {
+                bool improved = false;
                 for (size_t i = 0; i < k; ++i) {
                     double lo = bx.var_ivs[i].lo, hi = bx.var_ivs[i].hi;
-                    double h = std::max(1e-12, 1e-5 * (hi - lo));
-                    double orig = pt[i];
-                    pt[i] = std::clamp(orig + h, lo, hi);
-                    double r_p = eval_residual(pt);
-                    pt[i] = std::clamp(orig - h, lo, hi);
-                    double r_m = eval_residual(pt);
-                    pt[i] = orig;
-                    double best_x = orig, best_r = cur_res;
-                    if (r_p < best_r) { best_r = r_p; best_x = std::clamp(orig + h, lo, hi); }
-                    if (r_m < best_r) { best_r = r_m; best_x = std::clamp(orig - h, lo, hi); }
-                    // Secant step toward 0 along steepest coordinate
-                    double slope = (r_p - r_m) / (2.0 * h);
-                    if (std::fabs(slope) > 1e-15) {
-                        double step = std::clamp(orig - cur_res / slope, lo, hi);
-                        pt[i] = step;
-                        double r_s = eval_residual(pt);
-                        if (r_s < best_r) { best_r = r_s; best_x = step; }
+                    if (!(lo < hi)) continue;
+                    for (size_t pi = 0; pi < eq_pairs.size(); ++pi) {
+                        double f0 = 0.0;
+                        if (!eval_signed_pair(pt, pi, f0)) continue;
+                        if (std::fabs(f0) == 0.0) continue;
+                        double orig = pt[i];
+                        double h = std::max(std::max(1.0, std::fabs(orig)) * 1e-8, (hi - lo) * 1e-6);
+                        double x1 = std::clamp(orig + h, lo, hi);
+                        if (x1 == orig) x1 = std::clamp(orig - h, lo, hi);
+                        double dx = x1 - orig;
+                        if (dx == 0.0) continue;
+                        pt[i] = x1;
+                        double f1 = 0.0;
+                        bool ok1 = eval_signed_pair(pt, pi, f1);
+                        pt[i] = orig;
+                        if (!ok1) continue;
+                        double slope = (f1 - f0) / dx;
+                        if (std::fabs(slope) > 1e-30) {
+                            double step = std::clamp(orig - f0 / slope, lo, hi);
+                            pt[i] = step;
+                            double r_step = eval_total_abs(pt);
+                            if (r_step < cur_res) {
+                                cur_res = r_step;
+                                improved = true;
+                                if (test_point(pt, model_out)) return true;
+                                continue;
+                            }
+                            pt[i] = orig;
+                        }
                     }
-                    pt[i] = best_x;
-                    cur_res = best_r;
+                }
+                if (!improved) break;
+            }
+            for (size_t i = 0; i < k; ++i) {
+                double lo = bx.var_ivs[i].lo, hi = bx.var_ivs[i].hi;
+                if (!(lo < hi)) continue;
+                double orig = pt[i];
+                double up1 = std::min(hi, std::nextafter(orig, +INFINITY));
+                double up2 = std::min(hi, std::nextafter(up1, +INFINITY));
+                double dn1 = std::max(lo, std::nextafter(orig, -INFINITY));
+                double dn2 = std::max(lo, std::nextafter(dn1, -INFINITY));
+                for (double cand : {dn2, dn1, up1, up2}) {
+                    pt[i] = cand;
                     if (test_point(pt, model_out)) return true;
                 }
+                pt[i] = orig;
             }
         }
         return false;

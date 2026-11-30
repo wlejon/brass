@@ -113,6 +113,32 @@ TEST_CASE("Float ICP - Nonlinear Circle, Sqrt, Equality Secant, Bounded UNSAT, a
         SolveOutcome r = solve_nonzero(ctx, cond, 10000);
         CHECK(r.status != SolveOutcome::Unsat);
     }
+
+    // 6. Nonlinear equality regression: x*x + y*y == 2.25 && x > 0.5 && y == 0 on [0,4]x[-1,1]
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 64, true);
+        BVNodeId y = ctx.make_var("y", 64, true);
+        BVNodeId sqsum = ctx.make_binary(BVOp::FAdd,
+            ctx.make_binary(BVOp::FMul, x, x, 64),
+            ctx.make_binary(BVOp::FMul, y, y, 64), 64);
+        BVNodeId c1 = ctx.make_binary(BVOp::FEq, sqsum, make_f64_const(ctx, 2.25), 1);
+        BVNodeId c2 = ctx.make_binary(BVOp::FGt, x, make_f64_const(ctx, 0.5), 1);
+        BVNodeId c3 = ctx.make_binary(BVOp::FEq, y, make_f64_const(ctx, 0.0), 1);
+        BVNodeId bx = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::FGe, x, make_f64_const(ctx, 0.0), 1),
+            ctx.make_binary(BVOp::FLe, x, make_f64_const(ctx, 4.0), 1), 1);
+        BVNodeId by = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::FGe, y, make_f64_const(ctx, -1.0), 1),
+            ctx.make_binary(BVOp::FLe, y, make_f64_const(ctx, 1.0), 1), 1);
+        BVNodeId cond = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::And, c1, ctx.make_binary(BVOp::And, c2, c3, 1), 1),
+            ctx.make_binary(BVOp::And, bx, by, 1), 1);
+        SolveOutcome r = solve_fp_icp(ctx, cond);
+        CHECK_EQ(r.status, SolveOutcome::Sat);
+        CHECK(std::fabs(bits_f64(r.model[0]) - 1.5) < 1e-12);
+        CHECK(std::fabs(bits_f64(r.model[1])) < 1e-12);
+    }
 }
 
 TEST_CASE("64-Bit Bitvector Boundaries & Signed/Unsigned Optimization") {
