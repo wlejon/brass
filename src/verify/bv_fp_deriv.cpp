@@ -252,15 +252,43 @@ bool tighten_fp_box_mvf(
         }
     }
 
-    std::vector<int> var_to_idx(ctx.vars().size(), -1);
+    // Per-node state indexed by node id, reused across calls: a context has
+    // tens of thousands of nodes and `order` (a cone, closed under children)
+    // is a few hundred, so only its entries are reset.
+    thread_local std::vector<int> var_to_idx;
+    if (var_to_idx.size() < ctx.vars().size()) var_to_idx.resize(ctx.vars().size(), -1);
     for (size_t i = 0; i < k; ++i) var_to_idx[float_vars[i]] = static_cast<int>(i);
+    struct ClearVarIdx {
+        const std::vector<uint32_t>& vars;
+        ~ClearVarIdx() { for (uint32_t v : vars) var_to_idx[v] = -1; }
+    } clear_var_idx{float_vars};
 
-    std::vector<Iv> rval(n_nodes);    // real value over box (with rounding-free ideal ops expanded below)
-    std::vector<Iv> cval(n_nodes);    // real value at box midpoint c
-    std::vector<double> err(n_nodes, +INFINITY); // max |fp(x) - real(x)| on box
-    std::vector<std::vector<Iv>> grad(n_nodes, std::vector<Iv>(k, {0.0, 0.0}));
-    std::vector<Poly1D> poly(n_nodes);
-    std::vector<bool> valid_node(n_nodes, false);
+    thread_local std::vector<Iv> rval;    // real value over box (with rounding-free ideal ops expanded below)
+    thread_local std::vector<Iv> cval;    // real value at box midpoint c
+    thread_local std::vector<double> err; // max |fp(x) - real(x)| on box
+    thread_local std::vector<std::vector<Iv>> grad;
+    thread_local std::vector<Poly1D> poly;
+    thread_local std::vector<uint8_t> valid_node;
+    if (rval.size() < n_nodes) {
+        rval.resize(n_nodes);
+        cval.resize(n_nodes);
+        err.resize(n_nodes);
+        grad.resize(n_nodes);
+        poly.resize(n_nodes);
+        valid_node.resize(n_nodes);
+    }
+    auto reset_node = [&](BVNodeId u) {
+        rval[u] = Iv{};
+        cval[u] = Iv{};
+        err[u] = +INFINITY;
+        grad[u].assign(k, {0.0, 0.0});
+        poly[u] = Poly1D{};
+        valid_node[u] = 0;
+    };
+    reset_node(0);
+    for (BVNodeId u : order) {
+        if (u < n_nodes) reset_node(u);
+    }
 
     std::vector<double> center(k);
     std::vector<Iv> delta(k);

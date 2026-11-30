@@ -59,6 +59,8 @@ struct MirValueProverOptions {
     MirInputDomain default_i64{0.0, 1073741824.0};
     // Floats read from memory, descriptor buffers and textures.
     MirInputDomain loaded_float{-1e6, 1e6};
+    // A fragment's screen derivative (dpdx / dpdy; fwidth is |dpdx| + |dpdy|).
+    MirInputDomain derivative{-1e6, 1e6};
     uint32_t loop_unroll_bound = 4;
     uint32_t max_boxes = 256;          // interval boxes per query
     uint64_t query_timeout_ms = 200;
@@ -96,6 +98,7 @@ struct MirInputRef {
     int32_t set = -1;
     int32_t binding = -1;
     int64_t offset = -1;
+    bool length = false;   // the buffer's element count, not a value in it
 };
 
 struct MirInputValue {

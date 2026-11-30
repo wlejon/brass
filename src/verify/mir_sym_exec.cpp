@@ -214,6 +214,91 @@ SymExecOutput symbolically_execute_mir_region(
     std::unordered_map<const BasicBlock*, size_t> rpo_pos;
     for (size_t i = 0; i < rpo.size(); ++i) rpo_pos[rpo[i]] = i;
 
+    // The values live into each block (region_cfg.prune_dead_values): an edge
+    // carries only those, so a path's state is its live values, not every
+    // value computed before it. Liveness over the CFG holds for every
+    // unrolled level too (a value live around a back edge is live in it).
+    std::vector<std::vector<const Value*>> live_in(rpo.size());
+    if (region_cfg.prune_dead_values) {
+        std::unordered_map<const Value*, uint32_t> vidx;
+        std::vector<const Value*> by_idx;
+        auto define = [&](const Value* v) {
+            if (v && vidx.emplace(v, static_cast<uint32_t>(by_idx.size())).second) by_idx.push_back(v);
+        };
+        for (const BasicBlock* bb : rpo) {
+            for (size_t i = 0; i < bb->param_count(); ++i) define(bb->param(i));
+            for (const Instruction* inst = bb->head(); inst; inst = inst->next()) define(inst->result());
+        }
+        const size_t words = (by_idx.size() + 63) / 64;
+        std::vector<uint64_t> use(rpo.size() * words, 0), def(rpo.size() * words, 0), in(rpo.size() * words, 0);
+        auto bit = [&](std::vector<uint64_t>& s, size_t bi, uint32_t i) -> uint64_t& { return s[bi * words + i / 64]; };
+        for (size_t bi = 0; bi < rpo.size(); ++bi) {
+            const BasicBlock* bb = rpo[bi];
+            for (size_t i = 0; i < bb->param_count(); ++i) {
+                const uint32_t x = vidx[bb->param(i)];
+                bit(def, bi, x) |= 1ULL << (x % 64);
+            }
+            for (const Instruction* inst = bb->head(); inst; inst = inst->next()) {
+                auto used = [&](const Value* op) {
+                    auto it = vidx.find(op);
+                    if (it == vidx.end()) return;
+                    const uint32_t x = it->second;
+                    if (!(bit(def, bi, x) & (1ULL << (x % 64)))) bit(use, bi, x) |= 1ULL << (x % 64);
+                };
+                for (const Value* op : inst->operands()) used(op);
+                // A branch's arguments are its targets', not its operands.
+                switch (inst->opcode()) {
+                    case Opcode::br:
+                        for (const Value* a : inst->branch_target().args) used(a);
+                        break;
+                    case Opcode::br_if:
+                        for (const Value* a : inst->true_target().args) used(a);
+                        for (const Value* a : inst->false_target().args) used(a);
+                        break;
+                    case Opcode::switch_:
+                        for (const Value* a : inst->default_target().args) used(a);
+                        for (const auto& sc : inst->switch_cases()) {
+                            for (const Value* a : sc.target.args) used(a);
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                if (inst->result()) {
+                    const uint32_t x = vidx[inst->result()];
+                    bit(def, bi, x) |= 1ULL << (x % 64);
+                }
+            }
+        }
+        std::vector<uint64_t> live_out(words);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t r = rpo.size(); r > 0; --r) {
+                const size_t bi = r - 1;
+                std::fill(live_out.begin(), live_out.end(), 0);
+                for (const BasicBlock* s : rpo[bi]->successors()) {
+                    auto sit = rpo_pos.find(s);
+                    if (sit == rpo_pos.end()) continue;
+                    for (size_t w = 0; w < words; ++w) live_out[w] |= in[sit->second * words + w];
+                }
+                for (size_t w = 0; w < words; ++w) {
+                    const uint64_t v = use[bi * words + w] | (live_out[w] & ~def[bi * words + w]);
+                    if (v != in[bi * words + w]) {
+                        in[bi * words + w] = v;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for (size_t bi = 0; bi < rpo.size(); ++bi) {
+            for (size_t w = 0; w < words; ++w) {
+                for (uint64_t m = in[bi * words + w]; m; m &= m - 1) {
+                    live_in[bi].push_back(by_idx[w * 64 + static_cast<size_t>(std::countr_zero(m))]);
+                }
+            }
+        }
+    }
+
     struct IncomingEdge {
         BVNodeId cond = 0;
         std::unordered_map<const Value*, BVNodeId> vals;
@@ -291,8 +376,17 @@ SymExecOutput symbolically_execute_mir_region(
         size_t dst_bi = it->second;
         const BasicBlock* dst = target.block;
 
-        std::unordered_map<const Value*, BVNodeId> next_vals = cur_vals;
-        SymVecMap next_vecs = cur_vecs;
+        std::unordered_map<const Value*, BVNodeId> next_vals;
+        SymVecMap next_vecs;
+        if (region_cfg.prune_dead_values) {
+            for (const Value* v : live_in[dst_bi]) {
+                if (auto vit = cur_vals.find(v); vit != cur_vals.end()) next_vals.emplace(v, vit->second);
+                else if (auto vvit = cur_vecs.find(v); vvit != cur_vecs.end()) next_vecs.emplace(v, vvit->second);
+            }
+        } else {
+            next_vals = cur_vals;
+            next_vecs = cur_vecs;
+        }
         if (target.args.size() != dst->param_count()) {
             out.has_type_error = true;
             out.error_msg = "Branch argument count mismatch";

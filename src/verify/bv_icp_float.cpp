@@ -213,14 +213,26 @@ struct IntFacts {
     std::vector<uint8_t> boolish;
 };
 
-IntFacts integer_ranges(
+// The per-node state of a query lives in vectors indexed by node id, reused
+// across queries (a context grows to hundreds of thousands of nodes; a query
+// reads only its cone), so only the cone's entries are reset.
+template <class T>
+void reset_cone(std::vector<T>& v, size_t n, const std::vector<BVNodeId>& order, const T& value) {
+    if (v.size() < n) v.resize(n, value);
+    for (BVNodeId id : order) v[id] = value;
+    if (!v.empty()) v[0] = value;
+}
+
+// Fills `facts` (its entries for the cone of `order`).
+void integer_ranges(
     const BVContext& ctx,
     const std::vector<BVNodeId>& order,
-    const std::unordered_map<uint32_t, std::pair<int64_t, int64_t>>& var_bounds
+    const std::unordered_map<uint32_t, std::pair<int64_t, int64_t>>& var_bounds,
+    IntFacts& facts
 ) {
     const auto& nodes = ctx.nodes();
-    IntFacts facts;
-    facts.boolish.assign(nodes.size(), 0);
+    reset_cone(facts.boolish, nodes.size(), order, uint8_t{0});
+    reset_cone(facts.ranges, nodes.size(), order, IRange{});
     for (BVNodeId id : order) {
         const BVNode& n = nodes[id];
         if (n.width < 2 || n.width > 64) continue;
@@ -235,7 +247,6 @@ IntFacts integer_ranges(
         }
     }
     std::vector<IRange>& r = facts.ranges;
-    r.resize(nodes.size());
     for (BVNodeId id : order) {
         const BVNode& n = nodes[id];
         const uint32_t w = n.width;
@@ -343,7 +354,6 @@ IntFacts integer_ranges(
         }
         r[id] = out;
     }
-    return facts;
 }
 
 bool is_const_zero(const BVNode& n) noexcept { return n.op == BVOp::Const && n.imm == 0; }
@@ -907,10 +917,15 @@ bool apply_mvf_refinement(
         }
         var_ivs[fi] = {iv.lo, iv.hi, iv.may_be_nan};
     }
-    std::vector<uint8_t> c_true(bdom.size()), c_false(bdom.size());
-    for (size_t i = 0; i < bdom.size(); ++i) {
-        c_true[i] = bdom[i].can_true ? 1 : 0;
-        c_false[i] = bdom[i].can_false ? 1 : 0;
+    // Only the cone's entries are read (and written) by the refinement.
+    thread_local std::vector<uint8_t> c_true, c_false;
+    if (c_true.size() < bdom.size()) {
+        c_true.resize(bdom.size());
+        c_false.resize(bdom.size());
+    }
+    for (BVNodeId id : order) {
+        c_true[id] = bdom[id].can_true ? 1 : 0;
+        c_false[id] = bdom[id].can_false ? 1 : 0;
     }
     if (!tighten_fp_box_mvf(ctx, order, float_vars, var_ivs, fiv, &c_true, &c_false)) {
         return false;
@@ -923,18 +938,23 @@ bool apply_mvf_refinement(
             bdom[id].can_true = bdom[id].can_true && (c_true[id] != 0);
             bdom[id].can_false = bdom[id].can_false && (c_false[id] != 0);
             if (bdom[id].empty()) return false;
-        } else if (n.op == BVOp::Not && n.width == 1) {
-            bdom[id] = {bdom[n.a].can_false, bdom[n.a].can_true};
-        } else if (n.op == BVOp::And && n.width == 1) {
-            bdom[id].can_true = bdom[n.a].can_true && bdom[n.b].can_true;
-            bdom[id].can_false = bdom[n.a].can_false || bdom[n.b].can_false;
-        } else if (n.op == BVOp::Or && n.width == 1) {
-            bdom[id].can_true = bdom[n.a].can_true || bdom[n.b].can_true;
-            bdom[id].can_false = bdom[n.a].can_false && bdom[n.b].can_false;
-        } else if (n.op == BVOp::Ite && n.width == 1) {
-            const auto& cd = bdom[n.a];
-            bdom[id].can_true = (cd.can_true && bdom[n.b].can_true) || (cd.can_false && bdom[n.c].can_true);
-            bdom[id].can_false = (cd.can_true && bdom[n.b].can_false) || (cd.can_false && bdom[n.c].can_false);
+        } else if (n.width == 1 && (n.op == BVOp::Not || n.op == BVOp::And || n.op == BVOp::Or || n.op == BVOp::Ite)) {
+            // Recomputed from the refined comparisons, narrowing what is
+            // already known (a case split's assumption stays).
+            BoolDom d;
+            if (n.op == BVOp::Not) {
+                d = {bdom[n.a].can_false, bdom[n.a].can_true};
+            } else if (n.op == BVOp::And) {
+                d = {bdom[n.a].can_true && bdom[n.b].can_true, bdom[n.a].can_false || bdom[n.b].can_false};
+            } else if (n.op == BVOp::Or) {
+                d = {bdom[n.a].can_true || bdom[n.b].can_true, bdom[n.a].can_false && bdom[n.b].can_false};
+            } else {
+                const auto& cd = bdom[n.a];
+                d = {(cd.can_true && bdom[n.b].can_true) || (cd.can_false && bdom[n.c].can_true),
+                     (cd.can_true && bdom[n.b].can_false) || (cd.can_false && bdom[n.c].can_false)};
+            }
+            bdom[id] = {bdom[id].can_true && d.can_true, bdom[id].can_false && d.can_false};
+            if (bdom[id].empty()) return false;
         }
     }
     return true;
@@ -958,8 +978,8 @@ bool contract_box(
     forward_eval(ctx, order, ints, fiv, bdom);
     if (!apply_mvf_refinement(ctx, order, float_vars, fiv, bdom)) return false;
     if (ctx.nodes()[root].width == 1 && !bdom[root].can_true) return false;
-    for (const auto& v : ctx.vars()) {
-        if (v.is_float && fiv[v.node_id].empty()) return false;
+    for (uint32_t vi : float_vars) {
+        if (fiv[ctx.vars()[vi].node_id].empty()) return false;
     }
     return true;
 }
@@ -968,7 +988,10 @@ bool contract_box(
 void cone_of(const BVContext& ctx, const std::vector<BVNodeId>& roots,
              std::vector<BVNodeId>& order, std::vector<uint32_t>& float_vars) {
     const auto& nodes = ctx.nodes();
-    std::vector<uint8_t> vis(nodes.size(), 0);
+    // Visit marks reused across calls; every node marked is in `order` or
+    // on the way to it, and is cleared again below.
+    thread_local std::vector<uint8_t> vis;
+    if (vis.size() < nodes.size()) vis.resize(nodes.size(), 0);
     std::vector<BVNodeId> stack(roots.begin(), roots.end());
     while (!stack.empty()) {
         BVNodeId u = stack.back();
@@ -993,9 +1016,15 @@ void cone_of(const BVContext& ctx, const std::vector<BVNodeId>& roots,
             }
         }
     }
-    for (uint32_t vi = 0; vi < ctx.vars().size(); ++vi) {
-        if (ctx.vars()[vi].is_float && vis[ctx.vars()[vi].node_id] == 2) float_vars.push_back(vi);
+    for (BVNodeId id : order) {
+        const BVNode& n = nodes[id];
+        if (n.op == BVOp::Var && n.imm < ctx.vars().size() && ctx.vars()[n.imm].is_float &&
+            ctx.vars()[n.imm].node_id == id) {
+            float_vars.push_back(static_cast<uint32_t>(n.imm));
+        }
     }
+    std::sort(float_vars.begin(), float_vars.end());
+    for (BVNodeId id : order) vis[id] = 0;
 }
 
 } // namespace
@@ -1045,10 +1074,13 @@ std::vector<FpRange> enclose_fp(
     std::vector<BVNodeId> order;
     std::vector<uint32_t> float_vars;
     cone_of(ctx, roots, order, float_vars);
-    const IntFacts ints = integer_ranges(ctx, order, opts.int_var_bounds);
+    thread_local IntFacts ints;
+    integer_ranges(ctx, order, opts.int_var_bounds, ints);
 
-    std::vector<FInterval> fiv(nodes.size(), iv_all());
-    std::vector<BoolDom> bdom(nodes.size(), BoolDom{true, true});
+    thread_local std::vector<FInterval> fiv;
+    thread_local std::vector<BoolDom> bdom;
+    reset_cone(fiv, nodes.size(), order, iv_all());
+    reset_cone(bdom, nodes.size(), order, BoolDom{true, true});
     if (!contract_box(ctx, order, float_vars, ints, cond, fiv, bdom)) return set_unreachable();
 
     // Boxes over the float variables, split widest-first while the budget
@@ -1092,8 +1124,8 @@ std::vector<FpRange> enclose_fp(
         bool operator<(const Leaf& o) const noexcept { return score < o.score; }
     };
     auto eval = [&](std::vector<FInterval> box, std::vector<std::pair<BVNodeId, bool>> assumed, Leaf& leaf) {
-        std::fill(fiv.begin(), fiv.end(), iv_all());
-        std::fill(bdom.begin(), bdom.end(), BoolDom{true, true});
+        reset_cone(fiv, nodes.size(), order, iv_all());
+        reset_cone(bdom, nodes.size(), order, BoolDom{true, true});
         for (size_t fi = 0; fi < float_vars.size(); ++fi) fiv[ctx.vars()[float_vars[fi]].node_id] = box[fi];
         for (const auto& [c, v] : assumed) bdom[c] = {v, !v};
         ++processed;
@@ -1191,11 +1223,14 @@ SolveOutcome solve_fp_icp(
     cone_of(ctx, {bad_cond}, order, float_vars);
     // Integer nodes are over-approximated (their ranges, never split), so an
     // integer variable in the cone does not stand in the way of a refutation.
-    const IntFacts ints = integer_ranges(ctx, order, opts.int_var_bounds);
+    thread_local IntFacts ints;
+    integer_ranges(ctx, order, opts.int_var_bounds, ints);
 
     // Seed root box from full range and tighten with initial contraction
-    std::vector<FInterval> root_fiv(nodes.size(), iv_all());
-    std::vector<BoolDom> root_bdom(nodes.size(), BoolDom{true, true});
+    thread_local std::vector<FInterval> root_fiv;
+    thread_local std::vector<BoolDom> root_bdom;
+    reset_cone(root_fiv, nodes.size(), order, iv_all());
+    reset_cone(root_bdom, nodes.size(), order, BoolDom{true, true});
 
     if (!contract_box(ctx, order, float_vars, ints, bad_cond, root_fiv, root_bdom) ||
         check_float_relational_unsat(ctx, bad_cond, false)) {
@@ -1430,15 +1465,15 @@ SolveOutcome solve_fp_icp(
     uint32_t processed = 0;
     bool has_unresolved = false;
 
-    std::vector<FInterval> fiv(nodes.size());
-    std::vector<BoolDom> bdom(nodes.size());
+    thread_local std::vector<FInterval> fiv;
+    thread_local std::vector<BoolDom> bdom;
 
     while (!pq.empty()) {
         if (processed >= opts.max_boxes) {
             has_unresolved = true;
             break;
         }
-        if (opts.timeout_ms > 0 && (processed & 31u) == 0) {
+        if (opts.timeout_ms > 0) {
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t0).count();
             if (elapsed >= static_cast<int64_t>(opts.timeout_ms)) {
@@ -1451,8 +1486,8 @@ SolveOutcome solve_fp_icp(
         pq.pop();
         ++processed;
 
-        std::fill(fiv.begin(), fiv.end(), iv_all());
-        std::fill(bdom.begin(), bdom.end(), BoolDom{true, true});
+        reset_cone(fiv, nodes.size(), order, iv_all());
+        reset_cone(bdom, nodes.size(), order, BoolDom{true, true});
         for (size_t fi = 0; fi < float_vars.size(); ++fi) {
             fiv[ctx.vars()[float_vars[fi]].node_id] = cur.var_ivs[fi];
         }

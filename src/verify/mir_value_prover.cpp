@@ -173,6 +173,13 @@ private:
     InitMemEnv mem_;
     MirValueProofResult res_;
     const std::chrono::steady_clock::time_point t0_ = std::chrono::steady_clock::now();
+    // The first pass over the checks: small per-query budgets, so every site
+    // is tried before any gets the full one.
+    bool quick_ = false;
+    double prof_icp_ = 0.0, prof_nz_ = 0.0;   // BRASS_PROVE_TRACE: where the queries' time goes
+    double prof_hooks_ = 0.0;                 // ... and the executor's calls into this prover
+    uint32_t prof_queries_ = 0;
+    std::optional<MirHazardKind> only_kind_;   // the second pass: the one kind still unknown
     std::unordered_map<uint32_t, MirInputRef> refs_;          // ctx var index → where it came from
     std::unordered_map<uint32_t, BVNodeId> domain_;           // ctx var index → its domain term
     std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> int_bounds_;
@@ -407,10 +414,48 @@ bool Prover::model_call(const Instruction* call, const std::vector<BVNodeId>& ar
         return true;
     }
 
+    // Fragment-stage values: a screen derivative is the difference of a value
+    // between neighbouring pixels (bounded by the derivative domain), and the
+    // fragment's own coordinates.
+    if (rt.is_float() && (sym.rfind("spirv_dpdx", 0) == 0 || sym.rfind("spirv_dpdy", 0) == 0 ||
+                          sym.rfind("spirv_fwidth", 0) == 0)) {
+        const bool fwidth = sym.rfind("spirv_fwidth", 0) == 0;
+        MirInputDomain d = opts_.derivative;
+        if (fwidth) d = {0.0, 2.0 * std::max(std::fabs(d.lo), std::fabs(d.hi))};
+        MirInputRef r = result_ref(0);
+        r.label = std::string(fwidth ? "fwidth" : sym.rfind("spirv_dpdx", 0) == 0 ? "dpdx" : "dpdy") +
+                  (call->result() ? " %" + std::to_string(call->result()->id()) : std::string{});
+        if (opts_.describe_input) opts_.describe_input(r, d);
+        auto& v = cached(1, [&](uint32_t) { return new_float(r, d, type_bv_width(rt)); });
+        scalar = v[0];
+        return true;
+    }
+    if (rt.is_float() && sym.rfind("spirv_frag_coord_", 0) == 0) {
+        const char axis = sym.back();
+        MirInputDomain d = axis == 'z' ? MirInputDomain{0.0, 1.0}
+                         : axis == 'w' ? MirInputDomain{1e-6, 1e6}       // 1 / clip w: positive
+                                       : MirInputDomain{0.0, 16384.0};   // pixel centres on screen
+        MirInputRef r = result_ref(0);
+        r.label = std::string("frag_coord.") + axis;
+        if (opts_.describe_input) opts_.describe_input(r, d);
+        auto& v = cached(1, [&](uint32_t) { return new_float(r, d, type_bv_width(rt)); });
+        scalar = v[0];
+        return true;
+    }
+
     // Values read through descriptors: buffers and textures.
     if (sym == "spirv_buffer_length") {
         auto& v = cached(1, [&](uint32_t) {
-            return new_int(result_ref(0), {0.0, 1073741824.0}, std::max<uint32_t>(type_bv_width(rt), 8));
+            MirInputRef r = result_ref(0);
+            MirInputDomain d{0.0, 1073741824.0};
+            for (size_t i = 0; i < 2 && i < args.size(); ++i) {
+                const BVNode& n = ctx_.nodes()[args[i]];
+                const int32_t c = n.op == BVOp::Const ? static_cast<int32_t>(n.imm) : -1;
+                (i == 0 ? r.set : r.binding) = c;
+            }
+            r.length = true;
+            if (opts_.describe_input) opts_.describe_input(r, d);
+            return new_int(std::move(r), d, std::max<uint32_t>(type_bv_width(rt), 8));
         });
         scalar = v[0];
         return true;
@@ -797,9 +842,10 @@ MirProofStatus Prover::decide(BVNodeId bad, uint32_t sat_conflicts, MirHazard& h
                 if (it != refs_.end()) {
                     iv.ref = it->second;
                 } else {
+                    // The executor's own (thread coordinates): its name.
                     iv.ref.label = ctx_.vars()[vi].name;
                     iv.ref.is_float = ctx_.vars()[vi].is_float;
-                    iv.ref.kind = MirInputRef::Kind::Load;
+                    iv.ref.kind = MirInputRef::Kind::Call;
                 }
                 const uint32_t w = ctx_.vars()[vi].width;
                 iv.value = iv.ref.is_float ? fval(model[vi], w)
@@ -827,15 +873,21 @@ MirProofStatus Prover::decide(BVNodeId bad, uint32_t sat_conflicts, MirHazard& h
     };
 
     FloatIcpOptions io;
-    io.max_boxes = opts_.max_boxes;
-    io.timeout_ms = opts_.query_timeout_ms;
+    io.max_boxes = quick_ ? std::min<uint32_t>(opts_.max_boxes, 32) : opts_.max_boxes;
+    io.timeout_ms = quick_ ? std::min<uint64_t>(opts_.query_timeout_ms, 10) : opts_.query_timeout_ms;
     io.int_var_bounds = int_bounds_;
     io.default_lo = -3.4e38;
     io.default_hi = 3.4e38;
+    using clk = std::chrono::steady_clock;
+    const auto c0 = clk::now();
     SolveOutcome r = solve_fp_icp(ctx_, full, io);
+    const auto c1 = clk::now();
+    prof_icp_ += std::chrono::duration<double, std::milli>(c1 - c0).count();
+    ++prof_queries_;
     if (r.status == SolveOutcome::Unsat) return MirProofStatus::Proven;
     if (r.status == SolveOutcome::Sat && report(r.model)) return MirProofStatus::Counterexample;
     r = solve_nonzero(ctx_, full, sat_conflicts);
+    prof_nz_ += std::chrono::duration<double, std::milli>(clk::now() - c1).count();
     if (r.status == SolveOutcome::Unsat) return MirProofStatus::Proven;
     if (r.status == SolveOutcome::Sat && report(r.model)) return MirProofStatus::Counterexample;
     h.detail = "undecided within the budget";
@@ -877,6 +929,7 @@ void Prover::check(const Occ& o, const std::vector<FpRange>& global, const std::
         return r && (!r->reachable || (!r->may_be_nan && std::isfinite(r->lo) && std::isfinite(r->hi)));
     };
     auto run = [&](MirHazardKind kind, BVNodeId bad, uint32_t conflicts) {
+        if (only_kind_ && kind != *only_kind_) return;
         // A site another visit already has a counterexample for is settled.
         for (const auto& s : res_.sites) {
             if (s.inst == o.inst && s.lane == o.lane && s.kind == kind && s.status == MirProofStatus::Counterexample) return;
@@ -890,6 +943,10 @@ void Prover::check(const Occ& o, const std::vector<FpRange>& global, const std::
             return;
         }
         MirProofStatus st = decide(bad, conflicts, h, o);
+        if (st == MirProofStatus::Counterexample && kind == MirHazardKind::InvalidOperation &&
+            !math_base_name(o.op).empty()) {
+            h.detail = "GLSL leaves " + o.op + " undefined here (taken as NaN)";
+        }
         record(kind, o, st, std::move(h));
     };
     BVNodeId pre = o.cond;
@@ -1004,15 +1061,34 @@ MirValueProofResult Prover::run() {
             return res_;
         }
     }
-    cfg.on_instruction = [this](SymInstEvent& ev) { observe(ev); };
+    cfg.prune_dead_values = true;
+    cfg.on_instruction = [this](SymInstEvent& ev) {
+        const auto c0 = std::chrono::steady_clock::now();
+        observe(ev);
+        prof_hooks_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+    };
     cfg.model_call = [this](const Instruction* call, const std::vector<BVNodeId>& args, BVNodeId cond,
                             BVNodeId& scalar, std::vector<BVNodeId>& lanes) {
-        return model_call(call, args, cond, scalar, lanes);
+        const auto c0 = std::chrono::steady_clock::now();
+        const bool r = model_call(call, args, cond, scalar, lanes);
+        prof_hooks_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+        return r;
     };
 
     EquivOptions eo;
     eo.loop_unroll_bound = opts_.loop_unroll_bound;
+    const bool trace = !env_value("BRASS_PROVE_TRACE").empty();
+    auto stamp = [&](const char* what) {
+        if (trace) {
+            std::fprintf(stderr, "[prove] %s: %lld ms (%zu checks, %zu outputs; %u queries: icp %.0f ms, cdcl %.0f ms; hooks %.0f ms; %zu nodes)\n",
+                         what,
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0_).count()),
+                         occs_.size(), outs_.size(), prof_queries_, prof_icp_, prof_nz_, prof_hooks_, ctx_.nodes().size());
+        }
+    };
     SymExecOutput sx = symbolically_execute_mir_region(ctx_, fn_, param_vars, mem_, eo, cfg);
+    stamp("symbolically executed");
     if (!sx.supported || sx.has_type_error) {
         res_.supported = false;
         res_.diagnostic = sx.error_msg.empty() ? "symbolic execution failed" : sx.error_msg;
@@ -1043,20 +1119,32 @@ MirValueProofResult Prover::run() {
     FloatIcpOptions gopts;
     gopts.max_boxes = 1;
     gopts.int_var_bounds = int_bounds_;
+    stamp("executed");
     std::vector<FpRange> global = wanted.empty() ? std::vector<FpRange>{}
                                                  : enclose_fp(ctx_, wanted, all_domains, gopts);
-
-    const bool trace = !env_value("BRASS_PROVE_TRACE").empty();
-    auto stamp = [&](const char* what) {
-        if (trace) {
-            std::fprintf(stderr, "[prove] %s: %lld ms (%zu checks, %zu outputs)\n", what,
-                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - t0_).count()),
-                         occs_.size(), outs_.size());
-        }
-    };
-    stamp("executed + global pass");
+    stamp("global pass");
+    // Every site cheaply first, then what is still unknown with the full
+    // per-query budget while the function's lasts.
+    quick_ = true;
     for (const auto& o : occs_) check(o, global, gi);
+    quick_ = false;
+    {
+        std::vector<std::pair<const Occ*, MirHazardKind>> again;
+        for (const auto& o : occs_) {
+            for (const auto& s : res_.sites) {
+                if (s.inst == o.inst && s.lane == o.lane && s.status == MirProofStatus::Unknown) again.push_back({&o, s.kind});
+            }
+        }
+        // Their sites are decided afresh (record keeps the worst status).
+        res_.sites.erase(std::remove_if(res_.sites.begin(), res_.sites.end(),
+                                        [](const MirHazard& s) { return s.status == MirProofStatus::Unknown; }),
+                         res_.sites.end());
+        for (const auto& [o, kind] : again) {
+            only_kind_ = kind;
+            check(*o, global, gi);
+        }
+        only_kind_.reset();
+    }
     stamp("checks");
     for (const auto& s : res_.sites) {
         if (s.status == MirProofStatus::Proven) ++res_.proven;
