@@ -239,6 +239,17 @@ GpuExecTrace execute_gpu_ptx(
             }
             BVNodeId eff_cond = bv_bin(ctx, BVOp::And, 1, cur.cond, guard_v);
 
+            auto write_dst_reg = [&](ptx::Reg dreg, BVNodeId val) {
+                uint64_t k = ptx_reg_key(dreg);
+                BVNodeId cv = gpu_coerce_width(ctx, val, ptx_reg_width(dreg));
+                if (inst.has_guard) {
+                    BVNodeId old_v = get_reg(dreg);
+                    cur.regs[k] = bv_ite(ctx, ptx_reg_width(dreg), guard_v, cv, old_v);
+                } else {
+                    cur.regs[k] = cv;
+                }
+            };
+
             if (inst.op == ptx::Opcode::bra) {
                 const std::string& target_lbl = inst.srcs[0].name;
                 auto lit = label_to_idx.find(target_lbl);
@@ -287,9 +298,33 @@ GpuExecTrace execute_gpu_ptx(
             BVNodeId res = UINT32_MAX;
 
             switch (inst.op) {
-            case ptx::Opcode::mov:
+            case ptx::Opcode::mov: {
+                if (inst.dsts[0].is_vec()) {
+                    BVNodeId sv = eval_op(inst.srcs[0], dw, false);
+                    for (size_t i = 0; i < inst.dsts[0].elems.size(); ++i) {
+                        uint32_t lw = ptx_reg_width(inst.dsts[0].elems[i]);
+                        uint32_t lo = static_cast<uint32_t>(i) * lw;
+                        BVNodeId part = (lo + lw <= ctx.width(sv))
+                            ? ctx.make_extract(sv, lo + lw - 1, lo)
+                            : bv_const(ctx, lw, 0);
+                        write_dst_reg(inst.dsts[0].elems[i], part);
+                    }
+                    break;
+                }
+                if (inst.srcs[0].is_vec() && !inst.srcs[0].elems.empty()) {
+                    BVNodeId acc = bv_const(ctx, dw, 0);
+                    uint32_t off = 0;
+                    for (const auto& er : inst.srcs[0].elems) {
+                        BVNodeId ev = gpu_coerce_width(ctx, get_reg(er), dw, false);
+                        acc = bv_bin(ctx, BVOp::Or, dw, acc, bv_bin(ctx, BVOp::Shl, dw, ev, bv_const(ctx, dw, off)));
+                        off += ptx_reg_width(er);
+                    }
+                    res = acc;
+                    break;
+                }
                 res = eval_op(inst.srcs[0], dw, false);
                 break;
+            }
             case ptx::Opcode::ld: {
                 if (inst.state_space == ptx::StateSpace::param) {
                     std::string pname = inst.srcs[0].is_param() ? inst.srcs[0].name : inst.srcs[0].addr_symbol;
@@ -297,42 +332,59 @@ GpuExecTrace execute_gpu_ptx(
                     res = (pidx < env.param_vars.size())
                         ? gpu_coerce_width(ctx, env.param_vars[pidx], dw)
                         : bv_const(ctx, dw, 0);
-                } else if (inst.state_space == ptx::StateSpace::shared) {
-                    BVNodeId addr = eval_op(inst.srcs[0], 64);
-                    uint32_t nb = iw / 8;
-                    if (nb == 0) nb = 4;
-                    uint32_t arr_idx = 0;
-                    BVNodeId boff = 0, eidx = 0;
-                    resolve_shared_address(ctx, addr, trace.shared_allocs, arr_idx, boff, eidx);
-                    record_shared_access(ctx, trace, eff_cond, false, arr_idx, eidx, nb, boff);
-                    BVNodeId caddr = make_shared_canonical_addr(ctx, arr_idx, eidx, nb);
-                    BVNodeId raw = env.read_mem(ctx, true, trace.shared_stores, caddr, nb);
-                    res = gpu_coerce_width(ctx, raw, dw, ptx::is_signed(inst.type));
                 } else {
-                    BVNodeId addr = eval_op(inst.srcs[0], 64);
-                    uint32_t nb = iw / 8;
-                    if (nb == 0) nb = 4;
-                    record_global_access(ctx, trace, env, eff_cond, false, addr, nb);
-                    BVNodeId raw = env.read_mem(ctx, false, trace.global_stores, addr, nb);
-                    res = gpu_coerce_width(ctx, raw, dw, ptx::is_signed(inst.type));
+                    BVNodeId base_addr = eval_op(inst.srcs[0], 64);
+                    uint32_t lane_nb = iw / 8;
+                    if (lane_nb == 0) lane_nb = 4;
+                    size_t count = inst.dsts[0].is_vec() ? inst.dsts[0].elems.size() : 1u;
+                    for (size_t i = 0; i < count; ++i) {
+                        BVNodeId a = (i == 0) ? base_addr
+                            : gpu_add_addr64(ctx, base_addr, bv_const(ctx, 64, static_cast<uint64_t>(i * lane_nb)));
+                        BVNodeId raw = bv_const(ctx, dw, 0);
+                        if (inst.state_space == ptx::StateSpace::shared) {
+                            uint32_t arr_idx = 0;
+                            BVNodeId boff = 0, eidx = 0;
+                            if (resolve_shared_address(ctx, a, trace.shared_allocs, arr_idx, boff, eidx)) {
+                                record_shared_access(ctx, trace, eff_cond, false, arr_idx, eidx, lane_nb, boff);
+                                BVNodeId caddr = make_shared_canonical_addr(ctx, arr_idx, eidx, lane_nb);
+                                raw = env.read_mem(ctx, true, trace.shared_stores, caddr, lane_nb);
+                            }
+                        } else {
+                            record_global_access(ctx, trace, env, eff_cond, false, a, lane_nb);
+                            raw = env.read_mem(ctx, false, trace.global_stores, a, lane_nb);
+                        }
+                        if (inst.dsts[0].is_vec()) {
+                            write_dst_reg(inst.dsts[0].elems[i], gpu_coerce_width(ctx, raw, ptx_reg_width(inst.dsts[0].elems[i]), ptx::is_signed(inst.type)));
+                        } else {
+                            res = gpu_coerce_width(ctx, raw, dw, ptx::is_signed(inst.type));
+                        }
+                    }
                 }
                 break;
             }
             case ptx::Opcode::st: {
-                BVNodeId addr = eval_op(inst.srcs[0], 64);
-                uint32_t nb = iw / 8;
-                if (nb == 0) nb = 4;
-                BVNodeId val = gpu_coerce_width(ctx, eval_op(inst.srcs[1], nb * 8), nb * 8);
-                if (inst.state_space == ptx::StateSpace::shared) {
-                    uint32_t arr_idx = 0;
-                    BVNodeId boff = 0, eidx = 0;
-                    resolve_shared_address(ctx, addr, trace.shared_allocs, arr_idx, boff, eidx);
-                    record_shared_access(ctx, trace, eff_cond, true, arr_idx, eidx, nb, boff);
-                    BVNodeId caddr = make_shared_canonical_addr(ctx, arr_idx, eidx, nb);
-                    trace.shared_stores.push_back({eff_cond, caddr, nb, val});
-                } else {
-                    record_global_access(ctx, trace, env, eff_cond, true, addr, nb);
-                    trace.global_stores.push_back({eff_cond, addr, nb, val});
+                BVNodeId base_addr = eval_op(inst.srcs[0], 64);
+                uint32_t lane_nb = iw / 8;
+                if (lane_nb == 0) lane_nb = 4;
+                size_t count = inst.srcs[1].is_vec() ? inst.srcs[1].elems.size() : 1u;
+                for (size_t i = 0; i < count; ++i) {
+                    BVNodeId a = (i == 0) ? base_addr
+                        : gpu_add_addr64(ctx, base_addr, bv_const(ctx, 64, static_cast<uint64_t>(i * lane_nb)));
+                    BVNodeId val = inst.srcs[1].is_vec()
+                        ? gpu_coerce_width(ctx, get_reg(inst.srcs[1].elems[i]), lane_nb * 8)
+                        : gpu_coerce_width(ctx, eval_op(inst.srcs[1], lane_nb * 8), lane_nb * 8);
+                    if (inst.state_space == ptx::StateSpace::shared) {
+                        uint32_t arr_idx = 0;
+                        BVNodeId boff = 0, eidx = 0;
+                        if (resolve_shared_address(ctx, a, trace.shared_allocs, arr_idx, boff, eidx)) {
+                            record_shared_access(ctx, trace, eff_cond, true, arr_idx, eidx, lane_nb, boff);
+                            BVNodeId caddr = make_shared_canonical_addr(ctx, arr_idx, eidx, lane_nb);
+                            trace.shared_stores.push_back({eff_cond, caddr, lane_nb, val});
+                        }
+                    } else {
+                        record_global_access(ctx, trace, env, eff_cond, true, a, lane_nb);
+                        trace.global_stores.push_back({eff_cond, a, lane_nb, val});
+                    }
                 }
                 break;
             }
@@ -614,10 +666,11 @@ GpuExecTrace execute_gpu_ptx(
                 if (is_sh) {
                     uint32_t arr_idx = 0;
                     BVNodeId boff = 0, eidx = 0;
-                    resolve_shared_address(ctx, addr, trace.shared_allocs, arr_idx, boff, eidx);
-                    record_shared_access(ctx, trace, eff_cond, false, arr_idx, eidx, nb, boff);
-                    record_shared_access(ctx, trace, eff_cond, true, arr_idx, eidx, nb, boff);
-                    caddr = make_shared_canonical_addr(ctx, arr_idx, eidx, nb);
+                    if (resolve_shared_address(ctx, addr, trace.shared_allocs, arr_idx, boff, eidx)) {
+                        record_shared_access(ctx, trace, eff_cond, false, arr_idx, eidx, nb, boff);
+                        record_shared_access(ctx, trace, eff_cond, true, arr_idx, eidx, nb, boff);
+                        caddr = make_shared_canonical_addr(ctx, arr_idx, eidx, nb);
+                    }
                 } else {
                     record_global_access(ctx, trace, env, eff_cond, false, caddr, nb);
                     record_global_access(ctx, trace, env, eff_cond, true, caddr, nb);
@@ -640,6 +693,94 @@ GpuExecTrace execute_gpu_ptx(
                 res = old_v;
                 break;
             }
+            case ptx::Opcode::cvta:
+                res = eval_op(inst.srcs[0], dw, false);
+                break;
+            case ptx::Opcode::dp4a:
+                res = env.eval_uf(ctx, "ptx_dp4a",
+                                  {eval_op(inst.srcs[0], 32), eval_op(inst.srcs[1], 32), eval_op(inst.srcs[2], 32)},
+                                  32, false);
+                break;
+            case ptx::Opcode::vote:
+                trace.barriers.push_back({eff_cond, bv_const(ctx, 32, 4), true, barrier_seq++});
+                res = env.eval_uf(ctx, "ptx_vote", {eval_op(inst.srcs[0], 1)}, 32, false);
+                break;
+            case ptx::Opcode::cp_async: {
+                BVNodeId sh_addr = eval_op(inst.srcs[0], 64);
+                BVNodeId gl_addr = eval_op(inst.srcs[1], 64);
+                uint32_t nb = inst.cp_async_bytes ? inst.cp_async_bytes : 16u;
+                uint32_t arr_idx = 0;
+                BVNodeId boff = 0, eidx = 0;
+                if (resolve_shared_address(ctx, sh_addr, trace.shared_allocs, arr_idx, boff, eidx)) {
+                    record_shared_access(ctx, trace, eff_cond, true, arr_idx, eidx, nb, boff);
+                    BVNodeId caddr = make_shared_canonical_addr(ctx, arr_idx, eidx, nb);
+                    BVNodeId ufv = env.eval_uf(ctx, "ptx_cp_async", {gl_addr}, nb * 8, false);
+                    trace.shared_stores.push_back({eff_cond, caddr, nb, ufv});
+                }
+                record_global_access(ctx, trace, env, eff_cond, false, gl_addr, nb);
+                break;
+            }
+            case ptx::Opcode::cp_async_commit:
+            case ptx::Opcode::cp_async_wait_group:
+            case ptx::Opcode::cp_async_wait_all:
+            case ptx::Opcode::membar_gl:
+                break;
+            case ptx::Opcode::createpolicy_evict_first:
+                res = env.eval_uf(ctx, "ptx_policy", {}, 64, false);
+                break;
+            case ptx::Opcode::ldmatrix: {
+                trace.barriers.push_back({eff_cond, bv_const(ctx, 32, 5), true, barrier_seq++});
+                BVNodeId sh_addr = eval_op(inst.srcs[0], 64);
+                uint32_t arr_idx = 0;
+                BVNodeId boff = 0, eidx = 0;
+                if (resolve_shared_address(ctx, sh_addr, trace.shared_allocs, arr_idx, boff, eidx)) {
+                    record_shared_access(ctx, trace, eff_cond, false, arr_idx, eidx, 16u, boff);
+                }
+                if (!inst.dsts.empty()) {
+                    if (inst.dsts[0].is_vec()) {
+                        for (size_t i = 0; i < inst.dsts[0].elems.size(); ++i) {
+                            auto r = inst.dsts[0].elems[i];
+                            write_dst_reg(r, env.eval_uf(ctx, "ptx_ldmatrix_" + std::to_string(i), {sh_addr}, ptx_reg_width(r), false));
+                        }
+                    } else if (inst.dsts[0].is_reg()) {
+                        auto r = inst.dsts[0].reg_val;
+                        write_dst_reg(r, env.eval_uf(ctx, "ptx_ldmatrix_0", {sh_addr}, ptx_reg_width(r), false));
+                    }
+                }
+                break;
+            }
+            case ptx::Opcode::mma_sync: {
+                trace.barriers.push_back({eff_cond, bv_const(ctx, 32, 6), true, barrier_seq++});
+                std::vector<BVNodeId> mma_args;
+                for (const auto& s : inst.srcs) {
+                    if (s.is_vec()) {
+                        for (const auto& r : s.elems) mma_args.push_back(get_reg(r));
+                    } else {
+                        mma_args.push_back(eval_op(s, 32));
+                    }
+                }
+                if (!inst.dsts.empty() && inst.dsts[0].is_vec()) {
+                    for (size_t i = 0; i < inst.dsts[0].elems.size(); ++i) {
+                        auto r = inst.dsts[0].elems[i];
+                        write_dst_reg(r, env.eval_uf(ctx, "ptx_mma_" + std::to_string(i), mma_args, ptx_reg_width(r), false));
+                    }
+                }
+                break;
+            }
+            case ptx::Opcode::call: {
+                for (size_t di = 0; di < inst.dsts.size(); ++di) {
+                    if (inst.dsts[di].is_reg()) {
+                        auto r = inst.dsts[di].reg_val;
+                        write_dst_reg(r, env.eval_uf(ctx, "ptx_call_" + std::to_string(di), {}, ptx_reg_width(r), false));
+                    } else if (inst.dsts[di].is_vec()) {
+                        for (size_t ei = 0; ei < inst.dsts[di].elems.size(); ++ei) {
+                            auto r = inst.dsts[di].elems[ei];
+                            write_dst_reg(r, env.eval_uf(ctx, "ptx_call_" + std::to_string(di) + "_" + std::to_string(ei), {}, ptx_reg_width(r), false));
+                        }
+                    }
+                }
+                break;
+            }
             default:
                 trace.supported = false;
                 trace.error_msg = "Unsupported PTX opcode in GPU tracer: " + std::string(ptx::to_string(inst.op));
@@ -647,15 +788,7 @@ GpuExecTrace execute_gpu_ptx(
             }
 
             if (!inst.dsts.empty() && inst.dsts[0].is_reg() && res != UINT32_MAX) {
-                ptx::Reg dreg = inst.dsts[0].reg_val;
-                uint64_t k = ptx_reg_key(dreg);
-                res = gpu_coerce_width(ctx, res, ptx_reg_width(dreg));
-                if (inst.has_guard) {
-                    BVNodeId old_v = get_reg(dreg);
-                    cur.regs[k] = bv_ite(ctx, ptx_reg_width(dreg), guard_v, res, old_v);
-                } else {
-                    cur.regs[k] = res;
-                }
+                write_dst_reg(inst.dsts[0].reg_val, res);
             }
         }
 

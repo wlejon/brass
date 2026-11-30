@@ -111,6 +111,19 @@ GpuMemorySafetyResult check_trace_memory_safety(
         return nullptr;
     };
 
+    std::unordered_map<BVNodeId, SolveOutcome::Status> query_cache;
+    auto solve_cached = [&](BVNodeId q) -> SolveOutcome {
+        auto it = query_cache.find(q);
+        if (it != query_cache.end()) {
+            SolveOutcome o;
+            o.status = it->second;
+            return o;
+        }
+        SolveOutcome o = solve_nonzero(ctx, q, opts.max_sat_conflicts);
+        if (o.status != SolveOutcome::Sat) query_cache.emplace(q, o.status);
+        return o;
+    };
+
     for (const auto& acc : trace.accesses) {
         if (!acc.is_shared && !opts.check_global_bounds) {
             continue;
@@ -145,19 +158,19 @@ GpuMemorySafetyResult check_trace_memory_safety(
                     BVNodeId misalign = bv_bin(ctx, BVOp::Ne, 1,
                         bv_bin(ctx, BVOp::And, 64, off64, bv_const(ctx, 64, mask)),
                         bv_const(ctx, 64, 0));
-                    SolveOutcome out = solve_nonzero(
-                        ctx, bv_bin(ctx, BVOp::And, 1, light_domain, misalign), opts.max_sat_conflicts);
+                    SolveOutcome out = solve_cached(
+                        bv_bin(ctx, BVOp::And, 1, light_domain, misalign));
                     if (out.status != SolveOutcome::Unsat && guard_domain != light_domain) {
-                        out = solve_nonzero(
-                            ctx, bv_bin(ctx, BVOp::And, 1, guard_domain, misalign), opts.max_sat_conflicts);
+                        out = solve_cached(
+                            bv_bin(ctx, BVOp::And, 1, guard_domain, misalign));
                     }
                     if (out.status != SolveOutcome::Unsat && active != guard_domain) {
-                        out = solve_nonzero(
-                            ctx, bv_bin(ctx, BVOp::And, 1, active, misalign), opts.max_sat_conflicts);
+                        out = solve_cached(
+                            bv_bin(ctx, BVOp::And, 1, active, misalign));
                     }
                     if (out.status == SolveOutcome::Sat && !sym_div_guards.empty()) {
                         BVNodeId guarded_bad = bv_bin(ctx, BVOp::And, 1, with_div_guards(active), misalign);
-                        out = solve_nonzero(ctx, guarded_bad, opts.max_sat_conflicts);
+                        out = solve_cached(guarded_bad);
                     }
                     if (out.status == SolveOutcome::Unsat) {
                         ++res.alignments_proven;
@@ -198,15 +211,15 @@ GpuMemorySafetyResult check_trace_memory_safety(
         if (acc.is_shared) {
             uint32_t count = acc.shared_elem_count ? acc.shared_elem_count : 256u;
             BVNodeId oob = bv_bin(ctx, BVOp::Uge, 1, acc.elem_index_32, bv_const(ctx, 32, count));
-            SolveOutcome out = solve_nonzero(
-                ctx, bv_bin(ctx, BVOp::And, 1, light_domain, oob), opts.max_sat_conflicts);
+            SolveOutcome out = solve_cached(
+                bv_bin(ctx, BVOp::And, 1, light_domain, oob));
             if (out.status != SolveOutcome::Unsat && guard_domain != light_domain) {
-                out = solve_nonzero(
-                    ctx, bv_bin(ctx, BVOp::And, 1, guard_domain, oob), opts.max_sat_conflicts);
+                out = solve_cached(
+                    bv_bin(ctx, BVOp::And, 1, guard_domain, oob));
             }
             if (out.status != SolveOutcome::Unsat && active != guard_domain) {
-                out = solve_nonzero(
-                    ctx, bv_bin(ctx, BVOp::And, 1, active, oob), opts.max_sat_conflicts);
+                out = solve_cached(
+                    bv_bin(ctx, BVOp::And, 1, active, oob));
             }
             if (out.status == SolveOutcome::Unsat) {
                 ++res.shared_accesses_proven;

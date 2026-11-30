@@ -124,9 +124,16 @@ BarrierUniformityResult check_traces_barrier_uniformity(
             bv_bin(ctx, BVOp::And, 1, trace_a.domain_assumption, trace_b.domain_assumption)));
 
     size_t n = std::min(trace_a.barriers.size(), trace_b.barriers.size());
+    std::unordered_map<BVNodeId, SolveOutcome::Status> seen_bad;
     for (size_t i = 0; i < n; ++i) {
         const auto& ba = trace_a.barriers[i];
         const auto& bb = trace_b.barriers[i];
+        if (ba.reach_cond == bb.reach_cond &&
+            (!compare_barrier_id || ba.is_subgroup_collective || ba.barrier_id == bb.barrier_id)) {
+            if (ba.is_subgroup_collective) ++res.collectives_proven;
+            else ++res.barriers_proven;
+            continue;
+        }
         BVNodeId cond_diff = bv_bin(ctx, BVOp::Xor, 1, ba.reach_cond, bb.reach_cond);
         if (compare_barrier_id && !ba.is_subgroup_collective) {
             BVNodeId id_diff = bv_bin(ctx, BVOp::And, 1, ba.reach_cond,
@@ -138,7 +145,16 @@ BarrierUniformityResult check_traces_barrier_uniformity(
             : domain;
         BVNodeId bad = bv_bin(ctx, BVOp::And, 1, scope_guard, cond_diff);
 
-        SolveOutcome out = solve_nonzero(ctx, bad, opts.max_sat_conflicts);
+        SolveOutcome out;
+        auto cached = seen_bad.find(bad);
+        if (cached != seen_bad.end()) {
+            out.status = cached->second;
+        } else {
+            out = solve_nonzero(ctx, bad, opts.max_sat_conflicts);
+            if (out.status != SolveOutcome::Sat) {
+                seen_bad.emplace(bad, out.status);
+            }
+        }
         if (out.status == SolveOutcome::Unsat) {
             if (ba.is_subgroup_collective) ++res.collectives_proven;
             else ++res.barriers_proven;
