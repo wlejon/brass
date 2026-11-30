@@ -1,6 +1,7 @@
 #include "gpu_equiv_internal.hpp"
 #include <brass/target/ptx/ptx_cleanup.hpp>
 #include <brass/target/ptx/ptx_isel.hpp>
+#include <algorithm>
 #include <cstring>
 #include <unordered_map>
 
@@ -146,8 +147,11 @@ GpuExecTrace execute_gpu_ptx(
             trace.error_msg = "PTX symbolic execution exceeded block step budget";
             return trace;
         }
-        ActiveState cur = std::move(worklist.front());
-        worklist.erase(worklist.begin());
+        auto best_it = std::min_element(
+            worklist.begin(), worklist.end(),
+            [](const ActiveState& a, const ActiveState& b) { return a.block_idx < b.block_idx; });
+        ActiveState cur = std::move(*best_it);
+        worklist.erase(best_it);
         if (bv_node(ctx, cur.cond).op == BVOp::Const && bv_node(ctx, cur.cond).imm == 0) continue;
 
         if (++visits[cur.block_idx] > max_visits) {
