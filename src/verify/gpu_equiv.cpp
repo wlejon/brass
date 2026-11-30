@@ -57,21 +57,29 @@ BVNodeId GpuSymEnv::read_mem(
     uint32_t num_bytes) {
     addr = gpu_coerce_width(ctx, addr, 64, false);
     if (abstract_uf && stores.size() > 8) {
+        std::string sym_abs = (is_shared && shared_bar_epoch > 0)
+            ? ("gpu_smem_e" + std::to_string(shared_bar_epoch) + "_abs")
+            : (is_shared ? "gpu_smem_abs" : "gpu_gmem_abs");
         return eval_uf(
             ctx,
-            is_shared ? "gpu_smem_abs" : "gpu_gmem_abs",
+            sym_abs,
             {addr, bv_const(ctx, 32, static_cast<uint32_t>(stores.size()))},
             num_bytes * 8,
             false);
     }
     auto& init_table = is_shared ? shared_init_bytes : global_init_bytes;
     std::string_view prefix = is_shared ? "gpu_smem_b" : "gpu_gmem_b";
+    std::string epoch_sym = (is_shared && shared_bar_epoch > 0)
+        ? ("gpu_smem_e" + std::to_string(shared_bar_epoch))
+        : std::string{};
     BVNodeId result = 0;
     for (uint32_t b = 0; b < num_bytes; ++b) {
         BVNodeId b_addr = (b == 0)
             ? addr
             : gpu_add_addr64(ctx, addr, bv_const(ctx, 64, b));
-        BVNodeId byte_val = read_init_byte(ctx, init_table, prefix, b_addr);
+        BVNodeId byte_val = epoch_sym.empty()
+            ? read_init_byte(ctx, init_table, prefix, b_addr)
+            : eval_uf(ctx, epoch_sym, {b_addr}, 8, false);
         for (const auto& st : stores) {
             for (uint32_t sb = 0; sb < st.num_bytes; ++sb) {
                 BVNodeId sb_addr = (sb == 0)

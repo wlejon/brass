@@ -401,6 +401,8 @@ BarrierUniformityResult verify_ptx_barrier_uniformity(
     setup_two_thread_envs(ctx, env_a, env_b, {}, opts, same_sg);
     env_a.abstract_uf = true;
     env_b.abstract_uf = true;
+    env_a.reset_shared_at_barrier = true;
+    env_b.reset_shared_at_barrier = true;
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;

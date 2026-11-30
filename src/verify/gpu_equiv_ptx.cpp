@@ -102,6 +102,70 @@ GpuExecTrace execute_gpu_ptx(
         label_to_idx[fn.blocks[i]->label] = i;
     }
 
+    const size_t num_blocks = fn.blocks.size();
+    std::vector<std::vector<size_t>> cfg_succs(num_blocks);
+    std::vector<std::vector<size_t>> cfg_preds(num_blocks);
+    for (size_t u = 0; u < num_blocks; ++u) {
+        bool uncond_term = false;
+        for (const auto& inst : fn.blocks[u]->insts) {
+            if (inst.op == ptx::Opcode::bra && !inst.srcs.empty()) {
+                auto it = label_to_idx.find(inst.srcs[0].name);
+                if (it != label_to_idx.end()) cfg_succs[u].push_back(it->second);
+            }
+            if (!inst.has_guard &&
+                (inst.op == ptx::Opcode::bra || inst.op == ptx::Opcode::ret ||
+                 inst.op == ptx::Opcode::exit || inst.op == ptx::Opcode::trap)) {
+                uncond_term = true;
+                break;
+            }
+        }
+        if (!uncond_term && u + 1 < num_blocks) {
+            cfg_succs[u].push_back(u + 1);
+        }
+        for (size_t v : cfg_succs[u]) cfg_preds[v].push_back(u);
+    }
+    for (size_t u = 0; u < num_blocks; ++u) {
+        if (cfg_succs[u].size() <= 1) continue;
+        std::vector<uint8_t> can_reach_u(num_blocks, 0);
+        std::vector<size_t> rev_q{u};
+        can_reach_u[u] = 1;
+        for (size_t qi = 0; qi < rev_q.size(); ++qi) {
+            for (size_t p : cfg_preds[rev_q[qi]]) {
+                if (!can_reach_u[p]) { can_reach_u[p] = 1; rev_q.push_back(p); }
+            }
+        }
+        std::stable_partition(cfg_succs[u].begin(), cfg_succs[u].end(),
+                              [&](size_t v) { return can_reach_u[v] != 0; });
+    }
+    std::vector<size_t> postorder;
+    postorder.reserve(num_blocks);
+    std::vector<uint8_t> dfs_state(num_blocks, 0);
+    for (size_t root = 0; root < num_blocks; ++root) {
+        if (dfs_state[root] != 0) continue;
+        std::vector<std::pair<size_t, size_t>> stk{{root, 0}};
+        dfs_state[root] = 1;
+        while (!stk.empty()) {
+            auto& [u, si] = stk.back();
+            // Explore non-looping branches first so loop bodies get smaller RPO and drain before exits.
+            if (si < cfg_succs[u].size()) {
+                size_t v = cfg_succs[u][cfg_succs[u].size() - 1 - si];
+                ++si;
+                if (dfs_state[v] == 0) {
+                    dfs_state[v] = 1;
+                    stk.push_back({v, 0});
+                }
+            } else {
+                dfs_state[u] = 2;
+                postorder.push_back(u);
+                stk.pop_back();
+            }
+        }
+    }
+    std::vector<size_t> rpo_rank(num_blocks, 0);
+    for (size_t i = 0; i < postorder.size(); ++i) {
+        rpo_rank[postorder[postorder.size() - 1 - i]] = i;
+    }
+
     struct ActiveState {
         size_t block_idx = 0;
         BVNodeId cond = 0;
@@ -149,7 +213,11 @@ GpuExecTrace execute_gpu_ptx(
         }
         auto best_it = std::min_element(
             worklist.begin(), worklist.end(),
-            [](const ActiveState& a, const ActiveState& b) { return a.block_idx < b.block_idx; });
+            [&](const ActiveState& a, const ActiveState& b) {
+                return (rpo_rank[a.block_idx] != rpo_rank[b.block_idx])
+                    ? (rpo_rank[a.block_idx] < rpo_rank[b.block_idx])
+                    : (a.block_idx < b.block_idx);
+            });
         ActiveState cur = std::move(*best_it);
         worklist.erase(best_it);
         if (bv_node(ctx, cur.cond).op == BVOp::Const && bv_node(ctx, cur.cond).imm == 0) continue;
@@ -649,6 +717,10 @@ GpuExecTrace execute_gpu_ptx(
             case ptx::Opcode::bar: {
                 BVNodeId bid = inst.srcs.empty() ? bv_const(ctx, 32, 0) : eval_op(inst.srcs[0], 32);
                 trace.barriers.push_back({eff_cond, bid, false, barrier_seq++});
+                if (env.reset_shared_at_barrier) {
+                    ++env.shared_bar_epoch;
+                    trace.shared_stores.clear();
+                }
                 break;
             }
             case ptx::Opcode::shfl: {
