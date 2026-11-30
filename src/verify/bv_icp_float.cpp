@@ -394,6 +394,32 @@ bool backward_contract(
                         fiv[n.b] = inter;
                         break;
                     }
+                    case BVOp::FNe: {
+                        // When `Ite(c, t, f) != point` (e.g. `Ite(c, 1.0, 0.0) != 0.0` from JS bools),
+                        // prune any branch that can only equal `point`.
+                        auto check_ite_ne = [&](BVNodeId ite_id, const FInterval& pt_iv) {
+                            if (pt_iv.may_be_nan || pt_iv.real_empty() || pt_iv.lo != pt_iv.hi) return;
+                            const BVNode& iten = nodes[ite_id];
+                            if (iten.op != BVOp::Ite) return;
+                            const auto& tiv = fiv[iten.b];
+                            const auto& fiv_br = fiv[iten.c];
+                            if (!tiv.may_be_nan && !tiv.real_empty() && tiv.lo == pt_iv.lo && tiv.hi == pt_iv.hi) {
+                                bdom[iten.a].can_true = false;
+                            }
+                            if (!fiv_br.may_be_nan && !fiv_br.real_empty() && fiv_br.lo == pt_iv.lo && fiv_br.hi == pt_iv.hi) {
+                                bdom[iten.a].can_false = false;
+                            }
+                        };
+                        check_ite_ne(n.a, fiv[n.b]);
+                        check_ite_ne(n.b, fiv[n.a]);
+                        break;
+                    }
+                    case BVOp::Ite:
+                        if (!bdom[n.b].can_true) bdom[n.a].can_true = false;
+                        if (!bdom[n.c].can_true) bdom[n.a].can_false = false;
+                        if (bdom[n.a].can_true && !bdom[n.a].can_false) bdom[n.b].can_false = false;
+                        if (!bdom[n.a].can_true && bdom[n.a].can_false) bdom[n.c].can_false = false;
+                        break;
                     default: break;
                 }
             } else if (!bd.can_true && bd.can_false) {
@@ -484,6 +510,24 @@ bool backward_contract(
                 fiv[n.a] = iv_intersect(fiv[n.a], {-z.hi, -z.lo, z.may_be_nan});
                 if (fiv[n.a].empty()) return false;
                 break;
+            case BVOp::Ite: {
+                auto is_disjoint = [](const FInterval& x, const FInterval& y) noexcept {
+                    if (x.may_be_nan && y.may_be_nan) return false;
+                    if (x.real_empty() || y.real_empty()) return !x.may_be_nan && !y.may_be_nan;
+                    return x.hi < y.lo || y.hi < x.lo;
+                };
+                if (!z.may_be_nan && is_disjoint(z, fiv[n.c])) bdom[n.a].can_false = false;
+                if (!z.may_be_nan && is_disjoint(z, fiv[n.b])) bdom[n.a].can_true = false;
+                if (bdom[n.a].empty()) return false;
+                if (bdom[n.a].can_true && !bdom[n.a].can_false) {
+                    fiv[n.b] = iv_intersect(fiv[n.b], z);
+                    if (fiv[n.b].empty()) return false;
+                } else if (!bdom[n.a].can_true && bdom[n.a].can_false) {
+                    fiv[n.c] = iv_intersect(fiv[n.c], z);
+                    if (fiv[n.c].empty()) return false;
+                }
+                break;
+            }
             default:
                 break;
         }
