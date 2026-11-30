@@ -1,3 +1,4 @@
+#include <brass/verify/bv_fp_deriv.hpp>
 #include <brass/verify/bv_icp_float.hpp>
 #include <algorithm>
 #include <bit>
@@ -549,19 +550,77 @@ bool backward_contract(
     return true;
 }
 
+bool apply_mvf_refinement(
+    const BVContext& ctx,
+    const std::vector<BVNodeId>& order,
+    const std::vector<uint32_t>& float_vars,
+    std::vector<FInterval>& fiv,
+    std::vector<BoolDom>& bdom
+) {
+    if (float_vars.empty() || float_vars.size() > 8) return true;
+    std::vector<FpDerivInterval> var_ivs(float_vars.size());
+    for (size_t fi = 0; fi < float_vars.size(); ++fi) {
+        const auto& iv = fiv[ctx.vars()[float_vars[fi]].node_id];
+        if (!std::isfinite(iv.lo) || !std::isfinite(iv.hi) || iv.lo > iv.hi || iv.may_be_nan) {
+            return true;
+        }
+        var_ivs[fi] = {iv.lo, iv.hi, iv.may_be_nan};
+    }
+    std::vector<FpDerivInterval> deriv_nodes(fiv.size());
+    std::vector<uint8_t> c_true(bdom.size()), c_false(bdom.size());
+    for (size_t i = 0; i < fiv.size(); ++i) {
+        deriv_nodes[i] = {fiv[i].lo, fiv[i].hi, fiv[i].may_be_nan};
+        c_true[i] = bdom[i].can_true ? 1 : 0;
+        c_false[i] = bdom[i].can_false ? 1 : 0;
+    }
+    if (!tighten_fp_box_mvf(ctx, order, float_vars, var_ivs, deriv_nodes, &c_true, &c_false)) {
+        return false;
+    }
+    const auto& nodes = ctx.nodes();
+    for (BVNodeId id : order) {
+        const BVNode& n = nodes[id];
+        if (!deriv_nodes[id].may_be_nan && std::isfinite(deriv_nodes[id].lo) &&
+            std::isfinite(deriv_nodes[id].hi)) {
+            fiv[id] = iv_intersect(fiv[id], {deriv_nodes[id].lo, deriv_nodes[id].hi, false});
+            if (fiv[id].empty()) return false;
+        }
+        if (n.op == BVOp::FLt || n.op == BVOp::FLe || n.op == BVOp::FGt || n.op == BVOp::FGe) {
+            bdom[id].can_true = bdom[id].can_true && (c_true[id] != 0);
+            bdom[id].can_false = bdom[id].can_false && (c_false[id] != 0);
+            if (bdom[id].empty()) return false;
+        } else if (n.op == BVOp::Not && n.width == 1) {
+            bdom[id] = {bdom[n.a].can_false, bdom[n.a].can_true};
+        } else if (n.op == BVOp::And && n.width == 1) {
+            bdom[id].can_true = bdom[n.a].can_true && bdom[n.b].can_true;
+            bdom[id].can_false = bdom[n.a].can_false || bdom[n.b].can_false;
+        } else if (n.op == BVOp::Or && n.width == 1) {
+            bdom[id].can_true = bdom[n.a].can_true || bdom[n.b].can_true;
+            bdom[id].can_false = bdom[n.a].can_false && bdom[n.b].can_false;
+        } else if (n.op == BVOp::Ite && n.width == 1) {
+            const auto& cd = bdom[n.a];
+            bdom[id].can_true = (cd.can_true && bdom[n.b].can_true) || (cd.can_false && bdom[n.c].can_true);
+            bdom[id].can_false = (cd.can_true && bdom[n.b].can_false) || (cd.can_false && bdom[n.c].can_false);
+        }
+    }
+    return true;
+}
+
 bool contract_box(
     const BVContext& ctx,
     const std::vector<BVNodeId>& order,
+    const std::vector<uint32_t>& float_vars,
     BVNodeId root,
     std::vector<FInterval>& fiv,
     std::vector<BoolDom>& bdom
 ) {
     for (int sweep = 0; sweep < 4; ++sweep) {
         forward_eval(ctx, order, fiv, bdom);
+        if (!apply_mvf_refinement(ctx, order, float_vars, fiv, bdom)) return false;
         if (ctx.nodes()[root].width == 1 && !bdom[root].can_true) return false;
         if (!backward_contract(ctx, order, root, fiv, bdom)) return false;
     }
     forward_eval(ctx, order, fiv, bdom);
+    if (!apply_mvf_refinement(ctx, order, float_vars, fiv, bdom)) return false;
     if (ctx.nodes()[root].width == 1 && !bdom[root].can_true) return false;
     for (const auto& v : ctx.vars()) {
         if (v.is_float && fiv[v.node_id].empty()) return false;
@@ -614,7 +673,7 @@ SolveOutcome solve_fp_icp(
         root_fiv[vid] = iv_all();
     }
 
-    if (!contract_box(ctx, order, bad_cond, root_fiv, root_bdom)) {
+    if (!contract_box(ctx, order, float_vars, bad_cond, root_fiv, root_bdom)) {
         // Soundly refuted over [-inf, +inf] + NaN!
         out.status = SolveOutcome::Unsat;
         return out;
@@ -712,6 +771,35 @@ SolveOutcome solve_fp_icp(
         if (test_point(pt, model_out)) return true;
         for (size_t i = 0; i < k; ++i) pt[i] = bx.var_ivs[i].hi;
         if (test_point(pt, model_out)) return true;
+
+        // 3b. Single-ULP interior neighbors & NaN / IEEE-754 diagonal rounding probes
+        for (size_t i = 0; i < k; ++i) {
+            double orig = pt[i];
+            if (bx.var_ivs[i].lo < bx.var_ivs[i].hi) {
+                pt[i] = std::nextafter(bx.var_ivs[i].hi, bx.var_ivs[i].lo);
+                if (test_point(pt, model_out)) return true;
+                pt[i] = std::nextafter(bx.var_ivs[i].lo, bx.var_ivs[i].hi);
+                if (test_point(pt, model_out)) return true;
+            }
+            if (bx.var_ivs[i].may_be_nan) {
+                pt[i] = std::numeric_limits<double>::quiet_NaN();
+                if (test_point(pt, model_out)) return true;
+            }
+            pt[i] = orig;
+        }
+        if (k >= 2 && k <= 4) {
+            constexpr double kDiagVals[4] = {0.1, 0.3, 1.1, 3.0};
+            constexpr double kFracVals[4] = {0.01, 0.08, 0.18, 0.3};
+            for (double dval : kDiagVals) {
+                for (double tval : kFracVals) {
+                    for (size_t i = 0; i + 1 < k; ++i) {
+                        pt[i] = std::clamp(dval, bx.var_ivs[i].lo, bx.var_ivs[i].hi);
+                    }
+                    pt[k - 1] = std::clamp(tval, bx.var_ivs[k - 1].lo, bx.var_ivs[k - 1].hi);
+                    if (test_point(pt, model_out)) return true;
+                }
+            }
+        }
 
         // 4. Residual-guided signed secant + ULP neighborhood search if there are FEq constraints
         if (!eq_pairs.empty() && k > 0) {
@@ -835,7 +923,7 @@ SolveOutcome solve_fp_icp(
             fiv[ctx.vars()[float_vars[fi]].node_id] = cur.var_ivs[fi];
         }
 
-        if (!contract_box(ctx, order, bad_cond, fiv, bdom)) {
+        if (!contract_box(ctx, order, float_vars, bad_cond, fiv, bdom)) {
             continue;
         }
 

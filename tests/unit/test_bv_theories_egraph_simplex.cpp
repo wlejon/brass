@@ -1,9 +1,14 @@
 #include "test_framework.hpp"
+#include <brass/verify/bv_algebra.hpp>
 #include <brass/verify/bv_egraph.hpp>
+#include <brass/verify/bv_fp_deriv.hpp>
+#include <brass/verify/bv_icp_float.hpp>
 #include <brass/verify/bv_incremental.hpp>
 #include <brass/verify/bv_simplex.hpp>
 #include <brass/verify/bv_solver.hpp>
 #include <brass/verify/bv_theories.hpp>
+
+#include <cstring>
 
 #include <cstdint>
 #include <string>
@@ -222,6 +227,119 @@ TEST_CASE("Dual-Simplex LRA/LIA & Overflow-Guarded BV Linear Solver") {
             ctx.make_binary(BVOp::And, u1, u2, 1),
             ctx.make_binary(BVOp::And, u3, u4, 1), 1);
         CHECK_EQ(solve_linear_bv_simplex(ctx, unsat_cond).status, SolveOutcome::Unsat);
+    }
+}
+
+TEST_CASE("Algebraic Disjunctive Refuter, Const SRem LIA, Separable Sum & MVF Float ICP") {
+    // 1. Disjunctive Ring refutation: Or(Ne(a*b + c, c + b*a), Ne(x*y, y*x))
+    {
+        BVContext ctx;
+        BVNodeId a = ctx.make_var("a", 64);
+        BVNodeId b = ctx.make_var("b", 64);
+        BVNodeId c = ctx.make_var("c", 64);
+        BVNodeId l1 = ctx.make_binary(BVOp::Add, ctx.make_binary(BVOp::Mul, a, b, 64), c, 64);
+        BVNodeId r1 = ctx.make_binary(BVOp::Add, c, ctx.make_binary(BVOp::Mul, b, a, 64), 64);
+        BVNodeId d1 = ctx.make_binary(BVOp::Ne, l1, r1, 1);
+        BVNodeId d2 = ctx.make_binary(BVOp::Ne, ctx.make_binary(BVOp::Mul, a, c, 64),
+                                                ctx.make_binary(BVOp::Mul, c, a, 64), 1);
+        BVNodeId disj = ctx.make_binary(BVOp::Or, d1, d2, 1);
+        CHECK_EQ(solve_nonzero(ctx, disj, 0).status, SolveOutcome::Unsat);
+    }
+
+    // 2. Constant-divisor SRem shift invariance via LIA: ((n + 7) % 7 + 7) % 7 != ((n % 7) + 7) % 7
+    {
+        BVContext ctx;
+        BVNodeId n = ctx.make_var("n", 64);
+        BVNodeId c7 = ctx.make_const(7, 64);
+        BVNodeId c100 = ctx.make_const(100, 64);
+        BVNodeId cm100 = ctx.make_const(static_cast<uint64_t>(-100LL), 64);
+        auto euc = [&](BVNodeId v) {
+            BVNodeId r1 = ctx.make_binary(BVOp::SRem, v, c7, 64);
+            BVNodeId s1 = ctx.make_binary(BVOp::Add, r1, c7, 64);
+            return ctx.make_binary(BVOp::SRem, s1, c7, 64);
+        };
+        BVNodeId bnd = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::Sge, n, cm100, 1),
+            ctx.make_binary(BVOp::Sle, n, c100, 1), 1);
+        BVNodeId cond = ctx.make_binary(BVOp::And, bnd,
+            ctx.make_binary(BVOp::Ne, euc(ctx.make_binary(BVOp::Add, n, c7, 64)), euc(n), 1), 1);
+        CHECK_EQ(solve_nonzero(ctx, cond, 0).status, SolveOutcome::Unsat);
+    }
+
+    // 3. Separable Monotonic-Sum (Box3.clampPoint 2D/3D): (clamp(a,b,p)-p)^2 > (q-p)^2 for a<=q<=b
+    {
+        BVContext ctx;
+        auto mk_bnd = [&](BVNodeId v, int64_t lo, int64_t hi) {
+            return ctx.make_binary(BVOp::And,
+                ctx.make_binary(BVOp::Sge, v, ctx.make_const(static_cast<uint64_t>(lo), 64), 1),
+                ctx.make_binary(BVOp::Sle, v, ctx.make_const(static_cast<uint64_t>(hi), 64), 1), 1);
+        };
+        BVNodeId ax0 = ctx.make_var("ax0", 64), ax1 = ctx.make_var("ax1", 64);
+        BVNodeId ay0 = ctx.make_var("ay0", 64), ay1 = ctx.make_var("ay1", 64);
+        BVNodeId px = ctx.make_var("px", 64), py = ctx.make_var("py", 64);
+        BVNodeId qx = ctx.make_var("qx", 64), qy = ctx.make_var("qy", 64);
+        BVNodeId assump = mk_bnd(ax0, -20, 20);
+        for (BVNodeId v : {ax1, ay0, ay1, px, py, qx, qy}) {
+            assump = ctx.make_binary(BVOp::And, assump, mk_bnd(v, -20, 20), 1);
+        }
+        auto add_rel = [&](BVNodeId r) { assump = ctx.make_binary(BVOp::And, assump, r, 1); };
+        add_rel(ctx.make_binary(BVOp::Sle, ax0, ax1, 1));
+        add_rel(ctx.make_binary(BVOp::Sle, ay0, ay1, 1));
+        add_rel(ctx.make_binary(BVOp::Sge, qx, ax0, 1));
+        add_rel(ctx.make_binary(BVOp::Sle, qx, ax1, 1));
+        add_rel(ctx.make_binary(BVOp::Sge, qy, ay0, 1));
+        add_rel(ctx.make_binary(BVOp::Sle, qy, ay1, 1));
+        auto clamp_n = [&](BVNodeId a, BVNodeId b, BVNodeId p) {
+            BVNodeId mn = ctx.make_ite(ctx.make_binary(BVOp::Slt, b, p, 1), b, p);
+            return ctx.make_ite(ctx.make_binary(BVOp::Sgt, a, mn, 1), a, mn);
+        };
+        auto sq_diff = [&](BVNodeId u, BVNodeId v) {
+            BVNodeId d = ctx.make_binary(BVOp::Sub, u, v, 64);
+            return ctx.make_binary(BVOp::Mul, d, d, 64);
+        };
+        BVNodeId dC = ctx.make_binary(BVOp::Add, sq_diff(clamp_n(ax0, ax1, px), px),
+                                                 sq_diff(clamp_n(ay0, ay1, py), py), 64);
+        BVNodeId dQ = ctx.make_binary(BVOp::Add, sq_diff(qx, px), sq_diff(qy, py), 64);
+        BVNodeId bad = ctx.make_binary(BVOp::And, assump, ctx.make_binary(BVOp::Sgt, dC, dQ, 1), 1);
+        CHECK_EQ(solve_nonzero(ctx, bad, 0).status, SolveOutcome::Unsat);
+    }
+
+    // 4. MVF + Derivative FP-ICP: smootherstep on [0,1] catches > 1.0 (Sat) & proves <= 1 + 1e-11 (Unsat)
+    {
+        auto fconst = [&](BVContext& c, double d) {
+            uint64_t b = 0;
+            std::memcpy(&b, &d, sizeof(b));
+            return c.make_const(b, 64);
+        };
+        BVContext ctx;
+        BVNodeId t = ctx.make_var("t", 64, true);
+        BVNodeId z = fconst(ctx, 0.0), one = fconst(ctx, 1.0);
+        BVNodeId c6 = fconst(ctx, 6.0), c15 = fconst(ctx, 15.0), c10 = fconst(ctx, 10.0);
+        BVNodeId t3 = ctx.make_binary(BVOp::FMul, ctx.make_binary(BVOp::FMul, t, t, 64), t, 64);
+        BVNodeId poly = ctx.make_binary(BVOp::FMul, t3,
+            ctx.make_binary(BVOp::FAdd,
+                ctx.make_binary(BVOp::FMul, t,
+                    ctx.make_binary(BVOp::FSub, ctx.make_binary(BVOp::FMul, t, c6, 64), c15, 64), 64),
+                c10, 64), 64);
+        BVNodeId dom = ctx.make_binary(BVOp::And,
+            ctx.make_binary(BVOp::FGe, t, z, 1),
+            ctx.make_binary(BVOp::FLe, t, one, 1), 1);
+
+        // Exact > 1.0 finds real IEEE-754 overshoot near t = 0.9999999999999999!
+        BVNodeId bad_exact = ctx.make_binary(BVOp::And, dom,
+            ctx.make_binary(BVOp::FGt, poly, one, 1), 1);
+        FloatIcpOptions fopts;
+        fopts.allow_special_values = false;
+        SolveOutcome sat_ov = solve_fp_icp(ctx, bad_exact, fopts);
+        CHECK_EQ(sat_ov.status, SolveOutcome::Sat);
+        CHECK_EQ(ctx.eval_concrete(bad_exact, sat_ov.model), 1ULL);
+
+        // Tolerance bound [-1e-12, 1 + 1e-11] proves Unsat cleanly via derivative monotonicity!
+        BVNodeId bad_tol = ctx.make_binary(BVOp::And, dom,
+            ctx.make_binary(BVOp::Or,
+                ctx.make_binary(BVOp::FLt, poly, fconst(ctx, -1e-12), 1),
+                ctx.make_binary(BVOp::FGt, poly, fconst(ctx, 1.0 + 1e-11), 1), 1), 1);
+        CHECK_EQ(solve_fp_icp(ctx, bad_tol, fopts).status, SolveOutcome::Unsat);
     }
 }
 

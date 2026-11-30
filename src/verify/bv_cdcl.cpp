@@ -1,6 +1,7 @@
 #include "bv_solver.hpp"
 #include "bv_bitblast.hpp"
 #include "bv_blast_fp.hpp"
+#include <brass/verify/bv_algebra.hpp>
 #include <brass/verify/bv_egraph.hpp>
 #include <brass/verify/bv_icp_float.hpp>
 #include <brass/verify/bv_preprocess.hpp>
@@ -788,6 +789,12 @@ SolveOutcome solve_nonzero_impl(
     {
         SolveOutcome simp = solve_linear_bv_simplex(ctx, bad_cond);
         if (simp.status != SolveOutcome::Unknown) return simp;
+    }
+
+    // Stage 1.85: Disjunctive Ring/E-Graph, Constant-Divisor LIA, & Monotonic-Sum Refutation
+    {
+        SolveOutcome alg = try_algebraic_refute(ctx, bad_cond);
+        if (alg.status != SolveOutcome::Unknown) return alg;
     }
 
     // A zero conflict budget asks for the cheap tiers only.
