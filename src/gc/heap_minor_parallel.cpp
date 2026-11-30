@@ -632,6 +632,52 @@ void par_visit(Tracer& t, uint64_t* slot, uint64_t word) {
     if (t.owner_old() && w.is_young(a)) par_remember_slow(w, t.owner(), slot);
 }
 
+void par_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {
+    Worker& w = worker_of(t);
+    const uintptr_t lo = t.range_lo();
+    const uintptr_t span = t.range_span();
+    const bool owner_old = t.owner_old();
+    const uintptr_t owner = t.owner();
+    const uint64_t* const ref_tags = w.ref_tags;
+    const uintptr_t eden_lo = w.eden_lo;
+    const size_t eden_span = w.eden_span;
+    const uintptr_t from_lo = w.from_lo;
+    const size_t from_span = w.from_span;
+    const uintptr_t to_lo = w.to_lo;
+    const size_t to_res_span = w.to_res_span;
+    const uintptr_t young_lo = w.young_lo;
+    const size_t young_span = w.young_span;
+    const bool shade_on = w.shade;
+    const auto is_young = [young_lo, young_span](uintptr_t addr) noexcept {
+        return addr - young_lo < young_span;
+    };
+    visit_run_loop(slots, count, lo, span, [&](uint64_t* slot, uint64_t word, uintptr_t a) {
+        if (ref_tags && ((ref_tags[(word >> kTagShift) >> 6] >> ((word >> kTagShift) & 63)) & 1) == 0) return;
+        const bool from_hit = a - eden_lo < eden_span || a - from_lo < from_span ||
+                              (a - to_lo < to_res_span && (header_of(a)->gc_bits & kGcResident) != 0);
+        if (from_hit) {
+            const uint8_t b = AtomicRef<uint8_t>(header_of(a)->gc_bits).load(std::memory_order_acquire);
+            if (b & kGcForwarded) {
+                const uintptr_t now = *reinterpret_cast<const uintptr_t*>(a);
+                *slot = (word & ~kAddressMask) | now;
+                if (owner_old && is_young(now)) par_remember_slow(w, owner, slot);
+                return;
+            }
+            if (b & kGcPinned) {
+                if (owner_old && is_young(a)) par_remember_slow(w, owner, slot);
+                return;
+            }
+            par_evacuate_and_scan(t, w, slot, word, a, b);
+            return;
+        }
+        if (shade_on && !is_young(a)) {
+            if (owner_old) par_shade_old_slow(w, a);
+            return;
+        }
+        if (owner_old && is_young(a)) par_remember_slow(w, owner, slot);
+    });
+}
+
 void par_weak(Tracer& t, uint64_t* slot, uint64_t cleared) {
     Worker& w = worker_of(t);
     GcState& g = w.pm.g;
@@ -675,7 +721,7 @@ void par_ephemeron(Tracer& t, uint64_t* key, uint64_t* value, uint64_t cleared_k
 
 Worker::Worker(ParMinor& p, Heap& heap, uintptr_t lo, uintptr_t hi)
     : pm(p),
-      tracer(heap, Tracer::Purpose::Minor, lo, hi, &par_visit, &par_weak, &par_ephemeron, this),
+      tracer(heap, Tracer::Purpose::Minor, lo, hi, &par_visit, &par_weak, &par_ephemeron, this, &par_visit_run),
       ref_tags(Collector::ref_tags(heap)),
       eden_lo(p.s.eden_lo),
       eden_span(p.g.eden_top - p.s.eden_lo),

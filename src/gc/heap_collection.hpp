@@ -277,8 +277,44 @@ void note_parallel_evacuation(GcState& g, uint64_t ns);
 // thread, then the card work and the copying shared out, then the
 // ephemeron fixpoint, then weakness settled.
 void evacuate_parallel(GcState& g, PhaseClock& clock, unsigned threads);
+// Iterates `count` consecutive slots using the AVX2 filter on long runs and
+// calling `on_hit(slot, word, address)` for every word inside [lo, lo + span).
+template <typename VisitHit>
+inline void visit_run_loop(uint64_t* slots, size_t count, uintptr_t lo, uintptr_t span,
+                           VisitHit&& on_hit) noexcept {
+    if (count >= 32 && detail::run_filter_avx2) {
+        do {
+            const size_t clear = detail::run_groups_outside_avx2(slots, count / 4, lo, span);
+            slots += clear * 4;
+            count -= clear * 4;
+            if (count < 4) break;
+            for (int i = 0; i < 4; ++i) {
+                const uint64_t word = slots[i];
+                const uintptr_t a = static_cast<uintptr_t>(word & kAddressMask);
+                if (a - lo < span) on_hit(slots + i, word, a);
+            }
+            slots += 4;
+            count -= 4;
+        } while (count >= 16);
+    }
+    for (uint64_t* const end = slots + count; slots != end; ++slots) {
+        const uint64_t word = *slots;
+        const uintptr_t a = static_cast<uintptr_t>(word & kAddressMask);
+        if (a - lo < span) [[unlikely]] on_hit(slots, word, a);
+    }
+}
+
+void scan_object_non_custom(Tracer& tracer, uintptr_t object, const ObjectHeader* h, const LayoutDescriptor& d);
 // Visits the references of the object at `object` (old: it lives in the old generation).
-void scan_object(Tracer& tracer, uintptr_t object, bool old);
+inline void scan_object(Tracer& t, uintptr_t object, bool old) {
+    t.set_owner(object, old);
+    const ObjectHeader* h = header_of(object);
+    const LayoutDescriptor& d = layout_descriptor(h->layout);
+    // A host's objects first: the one kind a program's heap is made of.
+    if (d.kind == LayoutKind::Custom) [[likely]] return d.trace(object, h->size, t);
+    if (d.kind == LayoutKind::Leaf) return;
+    scan_object_non_custom(t, object, h, d);
+}
 // Visits the references of old object `object` stored in payload bytes
 // [begin, end) (more when its layout cannot trace a range).
 void scan_object_range(Tracer& tracer, uintptr_t object, size_t begin, size_t end);

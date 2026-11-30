@@ -115,6 +115,31 @@ void mark_visit(Tracer& t, uint64_t* slot, uint64_t word) {
     }
 }
 
+template <bool Parallel>
+void mark_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {
+    MarkWorker& w = worker_of(t);
+    HeapState& s = w.sh.s;
+    const Heap& heap = w.sh.heap;
+    const uintptr_t lo = t.range_lo();
+    const uintptr_t span = t.range_span();
+    const bool young_in_place = s.young_in_place;
+    visit_run_loop(slots, count, lo, span, [&](uint64_t*, uint64_t word, uintptr_t a) {
+        if (!heap.is_reference_tag(word)) return;
+        if (s.in_mature(a)) {
+            const uint32_t index = s.block_index(a);
+            if (index >= s.blocks.size() || !s.blocks[index]->in_use) bad_reference(a);
+            BlockMeta& meta = *s.blocks[index];
+            const size_t granule = (a - s.block_base(index)) / kGranuleBytes;
+            if (claim<Parallel>(meta.marks[granule >> 6], uint64_t{1} << (granule & 63))) w.stack.push_back(a);
+        } else if (s.in_large(a)) {
+            if (claim_large<Parallel>(header_of(a)->gc_bits)) w.stack.push_back(a);
+        } else if (young_in_place) {
+            const size_t bit = s.young_bit(a);
+            if (claim<Parallel>(s.young_marks[bit >> 6], uint64_t{1} << (bit & 63))) w.stack.push_back(a);
+        }
+    });
+}
+
 void mark_weak(Tracer& t, uint64_t* slot, uint64_t cleared) {
     MarkWorker& w = worker_of(t);
     if (!w.sh.heap.is_reference_tag(*slot)) return;
@@ -433,7 +458,8 @@ MarkWorkers make_mark_workers(MarkShared& sh, unsigned threads) {
     for (unsigned i = 0; i < threads; ++i) {
         workers.push_back(std::make_unique<MarkWorker>(sh, sh.heap, lo, hi,
                                                        parallel ? &mark_visit<true> : &mark_visit<false>,
-                                                       &mark_weak, &mark_ephemeron));
+                                                       &mark_weak, &mark_ephemeron,
+                                                       parallel ? &mark_visit_run<true> : &mark_visit_run<false>));
     }
     workers[0]->stack.reserve(4096);
     return workers;

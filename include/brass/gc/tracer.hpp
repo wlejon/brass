@@ -52,26 +52,8 @@ public:
     // is visited slot by slot; elsewhere the range stays in registers
     // across the run.
     void visit_run(uint64_t* slots, size_t count) noexcept {
-        const uintptr_t lo = range_lo_;
-        const uintptr_t span = range_span_;
-        if (count >= 8 && detail::run_filter_avx2) {
-            do {
-                const size_t clear = detail::run_groups_outside_avx2(slots, count / 4, lo, span);
-                slots += clear * 4;
-                count -= clear * 4;
-                if (count < 4) break;
-                for (int i = 0; i < 4; ++i) {
-                    const uint64_t word = slots[i];
-                    if (static_cast<uintptr_t>(word & kAddressMask) - lo < span) visit_slow_(*this, slots + i, word);
-                }
-                slots += 4;
-                count -= 4;
-            } while (count >= 4);
-        }
-        for (uint64_t* const end = slots + count; slots != end; ++slots) {
-            const uint64_t word = *slots;
-            if (static_cast<uintptr_t>(word & kAddressMask) - lo < span) [[unlikely]] visit_slow_(*this, slots, word);
-        }
+        if (visit_run_ != nullptr) [[likely]] return visit_run_(*this, slots, count);
+        visit_run_default(slots, count);
     }
 
     // visit() of each slot `base[i]` whose bit `i` is set in `mask`,
@@ -135,14 +117,15 @@ public:
 
     // Collector-internal from here on (heap_collect.cpp builds the tracers).
     using VisitFn = void (*)(Tracer&, uint64_t* slot, uint64_t word);
+    using VisitRunFn = void (*)(Tracer&, uint64_t* slots, size_t count);
     using WeakFn = void (*)(Tracer&, uint64_t* slot, uint64_t cleared);
     using EphemeronFn = void (*)(Tracer&, uint64_t* key_slot, uint64_t* value_slot,
                                  uint64_t cleared_key, uint64_t cleared_value);
 
     Tracer(Heap& heap, Purpose purpose, uintptr_t lo, uintptr_t hi, VisitFn visit,
-           WeakFn weak, EphemeronFn ephemeron, void* state) noexcept
-        : range_lo_(lo), range_span_(hi - lo), visit_slow_(visit), weak_(weak),
-          ephemeron_(ephemeron), heap_(&heap), state_(state), purpose_(purpose) {}
+           WeakFn weak, EphemeronFn ephemeron, void* state, VisitRunFn visit_run = nullptr) noexcept
+        : range_lo_(lo), range_span_(hi - lo), visit_slow_(visit), visit_run_(visit_run),
+          weak_(weak), ephemeron_(ephemeron), heap_(&heap), state_(state), purpose_(purpose) {}
 
     Tracer(const Tracer&) = delete;
     Tracer& operator=(const Tracer&) = delete;
@@ -179,9 +162,13 @@ public:
     }
     [[nodiscard]] uintptr_t owner() const noexcept { return owner_; }
     [[nodiscard]] bool owner_old() const noexcept { return owner_old_; }
+    [[nodiscard]] uintptr_t range_lo() const noexcept { return range_lo_; }
+    [[nodiscard]] uintptr_t range_span() const noexcept { return range_span_; }
     [[nodiscard]] void* state() const noexcept { return state_; }
 
 private:
+    void visit_run_default(uint64_t* slots, size_t count) noexcept;
+
     uintptr_t range_lo_;
     uintptr_t range_span_;
     uintptr_t young_lo_ = 0;
@@ -189,6 +176,7 @@ private:
     uintptr_t full_lo_ = 0;
     uintptr_t full_span_ = 0;
     VisitFn visit_slow_;
+    VisitRunFn visit_run_ = nullptr;
     WeakFn weak_;
     EphemeronFn ephemeron_;
     Heap* heap_;

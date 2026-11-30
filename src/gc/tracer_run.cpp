@@ -51,3 +51,30 @@ size_t run_groups_outside_avx2(const uint64_t*, size_t, uintptr_t, uintptr_t) no
 #endif
 
 } // namespace brass::gc::detail
+
+namespace brass::gc {
+
+void Tracer::visit_run_default(uint64_t* slots, size_t count) noexcept {
+    const uintptr_t lo = range_lo_;
+    const uintptr_t span = range_span_;
+    if (count >= 32 && detail::run_filter_avx2) {
+        do {
+            const size_t clear = detail::run_groups_outside_avx2(slots, count / 4, lo, span);
+            slots += clear * 4;
+            count -= clear * 4;
+            if (count < 4) break;
+            for (int i = 0; i < 4; ++i) {
+                const uint64_t word = slots[i];
+                if (static_cast<uintptr_t>(word & kAddressMask) - lo < span) visit_slow_(*this, slots + i, word);
+            }
+            slots += 4;
+            count -= 4;
+        } while (count >= 16);
+    }
+    for (uint64_t* const end = slots + count; slots != end; ++slots) {
+        const uint64_t word = *slots;
+        if (static_cast<uintptr_t>(word & kAddressMask) - lo < span) [[unlikely]] visit_slow_(*this, slots, word);
+    }
+}
+
+} // namespace brass::gc

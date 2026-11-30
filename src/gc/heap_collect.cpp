@@ -214,6 +214,39 @@ void minor_visit(Tracer& t, uint64_t* slot, uint64_t word) {
     if (t.owner_old() && g.heap.is_young(a)) g.s.remember_slot(t.owner(), slot);
 }
 
+void minor_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {
+    GcState& g = gc_state(t);
+    const uintptr_t lo = t.range_lo();
+    const uintptr_t span = t.range_span();
+    const bool owner_old = t.owner_old();
+    const uintptr_t owner = t.owner();
+    const bool shade_on = g.shade;
+    const Heap& heap = g.heap;
+    visit_run_loop(slots, count, lo, span, [&](uint64_t* slot, uint64_t word, uintptr_t a) {
+        if (!heap.is_reference_tag(word)) return;
+        if (g.in_from(a)) {
+            const ObjectHeader* h = header_of(a);
+            if (h->forwarded()) {
+                const uintptr_t now = *reinterpret_cast<const uintptr_t*>(a);
+                *slot = (word & ~kAddressMask) | now;
+                if (owner_old && heap.is_young(now)) g.s.remember_slot(owner, slot);
+                return;
+            }
+            if ((h->gc_bits & kGcPinned) == 0) {
+                minor_evacuate_and_scan(t, g, slot, word, a);
+                return;
+            }
+            if (owner_old && heap.is_young(a)) g.s.remember_slot(owner, slot);
+            return;
+        }
+        if (shade_on && !heap.is_young(a)) {
+            if (owner_old) shade(g.s, a);
+            return;
+        }
+        if (owner_old && heap.is_young(a)) g.s.remember_slot(owner, slot);
+    });
+}
+
 void drain(Tracer& t, GcState& g) {
     while (!g.gray.empty()) {
         const uintptr_t object = g.gray.back();
@@ -246,7 +279,7 @@ void promote_pretenured(GcState& young) {
     const uintptr_t lo = young.heap.young_base();
     const size_t span = young.heap.young_span();
     Tracer t(young.heap, Tracer::Purpose::Minor, lo, lo + span, &minor_visit, &weak_visit, &ephemeron_visit,
-             &young);
+             &young, &minor_visit_run);
     if (young.shade) {
         t.enable_shade_split(lo, lo + span, young.heap.reservation_base(),
                              young.heap.reservation_base() + young.heap.reservation_bytes());
@@ -284,7 +317,7 @@ void evacuate(GcState& young, PhaseClock& clock) {
     const uintptr_t lo = young.heap.young_base();
     const size_t span = young.heap.young_span();
     Tracer t(young.heap, Tracer::Purpose::Minor, lo, lo + span, &minor_visit, &weak_visit, &ephemeron_visit,
-             &young);
+             &young, &minor_visit_run);
     if (young.shade) {
         t.enable_shade_split(lo, lo + span, young.heap.reservation_base(),
                              young.heap.reservation_base() + young.heap.reservation_bytes());
@@ -653,13 +686,7 @@ void visit_roots(HeapState& s, Tracer& t) {
     }
 }
 
-void scan_object(Tracer& t, uintptr_t object, bool old) {
-    t.set_owner(object, old);
-    const ObjectHeader* h = header_of(object);
-    const LayoutDescriptor& d = layout_descriptor(h->layout);
-    // A host's objects first: the one kind a program's heap is made of.
-    if (d.kind == LayoutKind::Custom) [[likely]] return d.trace(object, h->size, t);
-    if (d.kind == LayoutKind::Leaf) return;
+void scan_object_non_custom(Tracer& t, uintptr_t object, const ObjectHeader* h, const LayoutDescriptor& d) {
     auto* words = reinterpret_cast<uint64_t*>(object);
     const size_t count = h->size / kGranuleBytes;
     if (d.kind == LayoutKind::Words) return t.visit_run(words, count);

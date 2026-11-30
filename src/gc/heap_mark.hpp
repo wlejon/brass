@@ -32,8 +32,9 @@ struct MarkWorker {
     uint64_t marked_objects = 0;
 
     MarkWorker(MarkShared& shared, Heap& heap, uintptr_t lo, uintptr_t hi, Tracer::VisitFn visit,
-               Tracer::WeakFn weak_fn, Tracer::EphemeronFn ephemeron_fn)
-        : sh(shared), tracer(heap, Tracer::Purpose::Full, lo, hi, visit, weak_fn, ephemeron_fn, this) {}
+               Tracer::WeakFn weak_fn, Tracer::EphemeronFn ephemeron_fn,
+               Tracer::VisitRunFn visit_run = nullptr)
+        : sh(shared), tracer(heap, Tracer::Purpose::Full, lo, hi, visit, weak_fn, ephemeron_fn, this, visit_run) {}
 };
 
 struct MarkShared {
