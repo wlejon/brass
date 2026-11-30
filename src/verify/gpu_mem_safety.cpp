@@ -77,10 +77,12 @@ GpuMemorySafetyResult check_trace_memory_safety(
         return full;
     };
 
-    // Constrain dynamic length parameters so their product * elem_scale fits in 30 bits (no multipliers in domain)
+    // Constrain dynamic length parameters so their product * elem_scale + elem_offset fits in 30 bits (no multipliers in domain)
     for (const auto& bspec : opts.buffers) {
         std::vector<uint32_t> dims = collect_buffer_dim_params(bspec, env);
         uint32_t scale = std::max(1u, bspec.elem_scale);
+        uint64_t off = std::min<uint64_t>(bspec.elem_offset, kMaxProverDim1D);
+        uint64_t avail = kMaxProverDim1D - off;
         auto bound_dim = [&](uint32_t idx, uint64_t hi) {
             BVNodeId lvar = env.param_vars[idx];
             uint32_t lw = ctx.width(lvar);
@@ -88,14 +90,15 @@ GpuMemorySafetyResult check_trace_memory_safety(
                 bv_bin(ctx, BVOp::Ule, 1, lvar, bv_const(ctx, lw, hi)));
         };
         if (dims.size() == 1) {
-            bound_dim(dims[0], kMaxProverDim1D / scale);
+            bound_dim(dims[0], avail / scale);
         } else if (dims.size() == 2) {
             bound_dim(dims[0], kMaxProverDim2D);
-            bound_dim(dims[1], kMaxProverDim2D / scale);
+            bound_dim(dims[1], std::min<uint64_t>(kMaxProverDim2D / scale, avail / (kMaxProverDim2D * scale)));
         } else if (dims.size() >= 3) {
             bound_dim(dims[0], kMaxProverDim3D);
             bound_dim(dims[1], kMaxProverDim3D);
-            bound_dim(dims[2], kMaxProverDim3D / scale);
+            bound_dim(dims[2], std::min<uint64_t>(kMaxProverDim3D / scale,
+                                                  avail / (kMaxProverDim3D * kMaxProverDim3D * scale)));
         }
     }
 

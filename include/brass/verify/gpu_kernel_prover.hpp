@@ -7,6 +7,7 @@
 #include <brass/target/spirv/spirv_ir.hpp>
 #include <brass/verify/smt_equiv.hpp>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,7 @@ struct GpuBufferSpec {
     int32_t length_param_index2 = -1;   // >= 0 for 2D product: dim0 * dim1
     int32_t length_param_index3 = -1;   // >= 0 for 3D product: dim0 * dim1 * dim2
     uint32_t elem_scale = 1;            // constant multiplier on element count
+    uint32_t elem_offset = 0;           // additive constant elements: (dim_prod * elem_scale + elem_offset) * elem_bytes
 };
 
 struct GpuParamConstraint {
@@ -55,6 +57,37 @@ struct GpuProverOptions {
     std::vector<GpuBufferSpec> buffers;
     std::vector<GpuParamConstraint> param_constraints;
 };
+
+struct GpuDispatchArg {
+    bool is_buffer = false;
+    uint64_t value = 0;       // byte_size when is_buffer, scalar value otherwise
+    uint64_t device_addr = 0; // optional device virtual address for alignment check (0 = skip)
+
+    static constexpr GpuDispatchArg buffer(uint64_t byte_size, uint64_t addr = 0) noexcept {
+        return {true, byte_size, addr};
+    }
+    static constexpr GpuDispatchArg scalar(uint64_t v) noexcept {
+        return {false, v, 0};
+    }
+};
+
+struct GpuKernelContract {
+    uint32_t local_size_x = 256;
+    uint32_t local_size_y = 1;
+    uint32_t local_size_z = 1;
+    std::vector<GpuBufferSpec> buffers;
+    std::vector<GpuParamConstraint> param_constraints;
+
+    GpuProverOptions to_prover_options(
+        uint32_t loop_unroll_bound = 2,
+        uint32_t max_sat_conflicts = 4000) const;
+};
+
+bool validate_gpu_dispatch_contract(
+    const GpuKernelContract& contract,
+    std::span<const GpuDispatchArg> args,
+    std::string* err_out = nullptr,
+    bool enforce_per_axis_prover_caps = false);
 
 struct GpuAccessViolation {
     bool is_shared = false;             // true = workgroup shared memory, false = global buffer
@@ -201,6 +234,8 @@ using verify::BarrierDivergence;
 using verify::BarrierUniformityResult;
 using verify::GpuAccessViolation;
 using verify::GpuBufferSpec;
+using verify::GpuDispatchArg;
+using verify::GpuKernelContract;
 using verify::GpuMemorySafetyResult;
 using verify::GpuParamConstraint;
 using verify::GpuProverOptions;
@@ -208,6 +243,7 @@ using verify::TileBoundsProofResult;
 using verify::eliminate_interior_tile_bounds;
 using verify::prove_spirv_shader_safety;
 using verify::prove_tile_interior_bounds;
+using verify::validate_gpu_dispatch_contract;
 using verify::verify_gpu_barrier_uniformity;
 using verify::verify_gpu_memory_safety;
 using verify::verify_ptx_barrier_uniformity;

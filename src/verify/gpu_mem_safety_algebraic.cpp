@@ -1,8 +1,6 @@
 #include "gpu_mem_safety_internal.hpp"
 #include <algorithm>
-#include <bit>
 #include <cstdint>
-#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -10,225 +8,6 @@
 namespace brass::verify {
 
 namespace {
-
-bool is_disjoint_add_like_bv(const BVContext& ctx, const BVNode& n) noexcept {
-    if (n.op == BVOp::Add) return true;
-    if (n.op == BVOp::Or) {
-        const uint64_t m = width_mask(n.width);
-        return ((ctx.interval(n.a).known_zeros | ctx.interval(n.b).known_zeros) & m) == m;
-    }
-    return false;
-}
-
-
-struct Monomial {
-    uint64_t const_mul = 1;
-    std::vector<BVNodeId> sym_factors;
-};
-
-void flatten_monomial(const BVContext& ctx, BVNodeId node, Monomial& out, int depth = 0) {
-    if (depth > 16) {
-        out.sym_factors.push_back(node);
-        return;
-    }
-    const BVNode& n = bv_node(ctx, node);
-    if (n.op == BVOp::Const) {
-        out.const_mul *= n.imm;
-        return;
-    }
-    if (n.op == BVOp::Mul) {
-        flatten_monomial(ctx, n.a, out, depth + 1);
-        flatten_monomial(ctx, n.b, out, depth + 1);
-        return;
-    }
-    if (n.op == BVOp::Shl && bv_node(ctx, n.b).op == BVOp::Const && bv_node(ctx, n.b).imm < 30) {
-        flatten_monomial(ctx, n.a, out, depth + 1);
-        out.const_mul <<= bv_node(ctx, n.b).imm;
-        return;
-    }
-    out.sym_factors.push_back(node);
-}
-
-BVNodeId build_product_32(BVContext& ctx, const Monomial& m) {
-    if (m.sym_factors.empty()) {
-        return bv_const(ctx, 32, m.const_mul);
-    }
-    BVNodeId acc = m.sym_factors[0];
-    for (size_t i = 1; i < m.sym_factors.size(); ++i) {
-        acc = bv_bin(ctx, BVOp::Mul, 32, acc, m.sym_factors[i]);
-    }
-    if (m.const_mul != 1) {
-        acc = bv_bin(ctx, BVOp::Mul, 32, acc, bv_const(ctx, 32, m.const_mul));
-    }
-    return acc;
-}
-
-bool match_monomial_div(
-    BVContext& ctx,
-    BVNodeId term,
-    const std::vector<BVNodeId>& div_factors,
-    BVNodeId& out_q) {
-    if (div_factors.empty()) return false;
-    Monomial tm;
-    flatten_monomial(ctx, term, tm);
-    if (tm.const_mul == 0) return false;
-
-    uint64_t need_const = 1;
-    std::vector<BVNodeId> need_syms;
-    for (BVNodeId f : div_factors) {
-        Monomial fm;
-        flatten_monomial(ctx, f, fm);
-        if (fm.const_mul == 0) return false;
-        if (need_const > 0x100000000ULL / std::max<uint64_t>(1, fm.const_mul)) return false;
-        need_const *= fm.const_mul;
-        need_syms.insert(need_syms.end(), fm.sym_factors.begin(), fm.sym_factors.end());
-    }
-    if (need_const == 0 || (tm.const_mul % need_const) != 0) return false;
-
-    std::vector<BVNodeId> rem_syms = tm.sym_factors;
-    for (BVNodeId nf : need_syms) {
-        auto it = std::find(rem_syms.begin(), rem_syms.end(), nf);
-        if (it == rem_syms.end()) return false;
-        rem_syms.erase(it);
-    }
-    Monomial rem;
-    rem.const_mul = tm.const_mul / need_const;
-    rem.sym_factors = std::move(rem_syms);
-    out_q = build_product_32(ctx, rem);
-    return true;
-}
-
-void flatten_add32_into(const BVContext& ctx, BVNodeId expr32, std::vector<BVNodeId>& out) {
-    const BVNode& n = bv_node(ctx, expr32);
-    if (is_disjoint_add_like_bv(ctx, n)) {
-        flatten_add32_into(ctx, n.a, out);
-        flatten_add32_into(ctx, n.b, out);
-        return;
-    }
-    if (n.op == BVOp::Const && n.imm == 0) {
-        return;
-    }
-    out.push_back(expr32);
-}
-
-BVNodeId sum_terms_32(BVContext& ctx, const std::vector<BVNodeId>& terms) {
-    if (terms.empty()) return bv_const(ctx, 32, 0);
-    BVNodeId acc = terms[0];
-    for (size_t i = 1; i < terms.size(); ++i) {
-        acc = bv_bin(ctx, BVOp::Add, 32, acc, terms[i]);
-    }
-    return acc;
-}
-
-BVNodeId sum_terms_64(BVContext& ctx, const std::vector<BVNodeId>& terms) {
-    if (terms.empty()) return bv_const(ctx, 64, 0);
-    BVNodeId acc = bv_ext(ctx, false, 64, terms[0]);
-    for (size_t i = 1; i < terms.size(); ++i) {
-        acc = bv_bin(ctx, BVOp::Add, 64, acc, bv_ext(ctx, false, 64, terms[i]));
-    }
-    return acc;
-}
-
-bool peel_single_64_to_32(
-    BVContext& ctx,
-    BVNodeId node64,
-    uint32_t elem_bytes,
-    BVNodeId& out_e32,
-    bool& out_saw_sext) {
-    const BVNode& n = bv_node(ctx, node64);
-    if (n.op == BVOp::Const) {
-        if (n.imm == 0) {
-            out_e32 = bv_const(ctx, 32, 0);
-            return true;
-        }
-        if (elem_bytes > 0 && n.imm % elem_bytes == 0 && (n.imm / elem_bytes) < 0x40000000ULL) {
-            out_e32 = bv_const(ctx, 32, n.imm / elem_bytes);
-            return true;
-        }
-        return false;
-    }
-
-    auto unwrap_ext32 = [&](BVNodeId id, BVNodeId& out_id) -> bool {
-        const BVNode& z = bv_node(ctx, id);
-        if ((z.op == BVOp::ZExt || z.op == BVOp::SExt) && ctx.width(z.a) == 32) {
-            out_id = z.a;
-            if (z.op == BVOp::SExt) out_saw_sext = true;
-            return true;
-        }
-        return false;
-    };
-
-    if (elem_bytes == 1 && unwrap_ext32(node64, out_e32)) {
-        return true;
-    }
-
-    if (n.op == BVOp::Shl && bv_node(ctx, n.b).op == BVOp::Const) {
-        uint64_t sh = bv_node(ctx, n.b).imm;
-        if (sh < 31 && (1ULL << sh) == elem_bytes && unwrap_ext32(n.a, out_e32)) {
-            return true;
-        }
-    }
-
-    if (n.op == BVOp::Mul) {
-        const BVNode& na = bv_node(ctx, n.a);
-        const BVNode& nb = bv_node(ctx, n.b);
-        if (nb.op == BVOp::Const && nb.imm == elem_bytes && unwrap_ext32(n.a, out_e32)) {
-            return true;
-        }
-        if (na.op == BVOp::Const && na.imm == elem_bytes && unwrap_ext32(n.b, out_e32)) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-bool peel_byte_offset_64(
-    BVContext& ctx,
-    BVNodeId node64,
-    uint32_t elem_bytes,
-    std::vector<BVNodeId>& out_terms32,
-    BVNodeId& out_single32,
-    bool& out_from_add64,
-    bool& out_saw_sext,
-    int depth = 0) {
-    if (depth > 12) return false;
-    BVNodeId e32 = 0;
-    if (peel_single_64_to_32(ctx, node64, elem_bytes, e32, out_saw_sext)) {
-        flatten_add32_into(ctx, e32, out_terms32);
-        if (out_single32 == 0) {
-            out_single32 = e32;
-        } else {
-            out_from_add64 = true;
-            out_single32 = 0;
-        }
-        return true;
-    }
-    const BVNode& n = bv_node(ctx, node64);
-    if (is_disjoint_add_like_bv(ctx, n)) {
-        std::vector<BVNodeId> lhs_terms, rhs_terms;
-        BVNodeId lhs_single = 0, rhs_single = 0;
-        bool lhs_add64 = false, rhs_add64 = false;
-        if (!peel_byte_offset_64(ctx, n.a, elem_bytes, lhs_terms, lhs_single, lhs_add64, out_saw_sext, depth + 1) ||
-            !peel_byte_offset_64(ctx, n.b, elem_bytes, rhs_terms, rhs_single, rhs_add64, out_saw_sext, depth + 1)) {
-            return false;
-        }
-        out_terms32.insert(out_terms32.end(), lhs_terms.begin(), lhs_terms.end());
-        out_terms32.insert(out_terms32.end(), rhs_terms.begin(), rhs_terms.end());
-        if (lhs_terms.empty() && !rhs_add64 && rhs_single != 0) {
-            out_single32 = rhs_single;
-            return true;
-        }
-        if (rhs_terms.empty() && !lhs_add64 && lhs_single != 0) {
-            out_single32 = lhs_single;
-            return true;
-        }
-        out_from_add64 = true;
-        out_single32 = 0;
-        return true;
-    }
-    return false;
-}
 
 struct AlgebraicCtx {
     BVNodeId light_domain = 0;
@@ -263,168 +42,19 @@ bool solve_unsat_staged(
     return false;
 }
 
-void collect_active_bounds(
-    const BVContext& ctx,
-    BVNodeId root,
-    std::unordered_map<BVNodeId, uint64_t>& umin_map,
-    std::unordered_map<BVNodeId, uint64_t>& umax_map) {
-    auto record_ub = [&](BVNodeId v, uint64_t ub) {
-        auto it = umax_map.find(v);
-        if (it == umax_map.end() || ub < it->second) umax_map[v] = ub;
-    };
-    auto record_lb = [&](BVNodeId v, uint64_t lb) {
-        auto it = umin_map.find(v);
-        if (it == umin_map.end() || lb > it->second) umin_map[v] = lb;
-    };
-
-    std::vector<BVNodeId> work = {root};
-    std::unordered_set<BVNodeId> seen;
-    while (!work.empty() && seen.size() < 2048) {
-        BVNodeId node = work.back();
-        work.pop_back();
-        if (node >= ctx.nodes().size() || !seen.insert(node).second) continue;
-        const BVNode& n = bv_node(ctx, node);
-        if (n.op == BVOp::And) {
-            work.push_back(n.a);
-            work.push_back(n.b);
-            continue;
-        }
-        if (n.op == BVOp::Ult) {
-            if (n.b < ctx.nodes().size() && bv_node(ctx, n.b).op == BVOp::Const &&
-                bv_node(ctx, n.b).imm > 0) {
-                record_ub(n.a, bv_node(ctx, n.b).imm - 1);
-            }
-            if (n.a < ctx.nodes().size() && bv_node(ctx, n.a).op == BVOp::Const) {
-                uint64_t c = bv_node(ctx, n.a).imm;
-                if (c < UINT64_MAX) record_lb(n.b, c + 1);
-            }
-        } else if (n.op == BVOp::Ule && n.b < ctx.nodes().size() &&
-                   bv_node(ctx, n.b).op == BVOp::Const) {
-            record_ub(n.a, bv_node(ctx, n.b).imm);
-        } else if (n.op == BVOp::Uge && n.b < ctx.nodes().size() &&
-                   bv_node(ctx, n.b).op == BVOp::Const) {
-            record_lb(n.a, bv_node(ctx, n.b).imm);
-        } else if (n.op == BVOp::Ugt && n.b < ctx.nodes().size() &&
-                   bv_node(ctx, n.b).op == BVOp::Const) {
-            uint64_t c = bv_node(ctx, n.b).imm;
-            if (c < UINT64_MAX) record_lb(n.a, c + 1);
-        } else if (n.op == BVOp::Eq) {
-            if (n.b < ctx.nodes().size() && bv_node(ctx, n.b).op == BVOp::Const) {
-                uint64_t c = bv_node(ctx, n.b).imm;
-                record_ub(n.a, c);
-                record_lb(n.a, c);
-            } else if (n.a < ctx.nodes().size() && bv_node(ctx, n.a).op == BVOp::Const) {
-                uint64_t c = bv_node(ctx, n.a).imm;
-                record_ub(n.b, c);
-                record_lb(n.b, c);
-            }
-        } else if (n.op == BVOp::Not && n.a < ctx.nodes().size()) {
-            const BVNode& in = bv_node(ctx, n.a);
-            if (in.op == BVOp::Ult) {
-                // Canonical Ule(v, C) is Not(Ult(C, v)); canonical Uge(v, C) is Not(Ult(v, C))
-                if (in.a < ctx.nodes().size() && bv_node(ctx, in.a).op == BVOp::Const) {
-                    record_ub(in.b, bv_node(ctx, in.a).imm);
-                }
-                if (in.b < ctx.nodes().size() && bv_node(ctx, in.b).op == BVOp::Const) {
-                    record_lb(in.a, bv_node(ctx, in.b).imm);
-                }
-            } else if (in.op == BVOp::Eq) {
-                if (in.b < ctx.nodes().size() && bv_node(ctx, in.b).op == BVOp::Const &&
-                    bv_node(ctx, in.b).imm == 0) {
-                    record_lb(in.a, 1);
-                } else if (in.a < ctx.nodes().size() && bv_node(ctx, in.a).op == BVOp::Const &&
-                           bv_node(ctx, in.a).imm == 0) {
-                    record_lb(in.b, 1);
-                }
-            }
-        }
-    }
-}
-
-uint64_t eval_umax_32(
-    const BVContext& ctx,
-    BVNodeId node,
-    const std::unordered_map<BVNodeId, uint64_t>& umax_map,
-    int depth = 0) {
-    if (depth > 8 || node >= ctx.nodes().size()) return 0xFFFFFFFFULL;
-    uint64_t ub = ctx.interval(node).umax & 0xFFFFFFFFULL;
-    if (auto it = umax_map.find(node); it != umax_map.end()) {
-        ub = std::min<uint64_t>(ub, it->second & 0xFFFFFFFFULL);
-    }
+bool contains_div_or_rem(const BVContext& ctx, BVNodeId node, int depth = 0) {
+    if (depth > 8 || node >= ctx.nodes().size()) return false;
     const BVNode& n = bv_node(ctx, node);
-    if (n.op == BVOp::Const) return n.imm & 0xFFFFFFFFULL;
-    if ((n.op == BVOp::ZExt || n.op == BVOp::Extract) && ctx.width(n.a) >= 32) {
-        uint64_t sub = eval_umax_32(ctx, n.a, umax_map, depth + 1);
-        if (n.op == BVOp::Extract && n.imm >= n.extra && (n.imm - n.extra + 1) < 32) {
-            uint64_t wbits = n.imm - n.extra + 1;
-            uint64_t mask = (1ULL << wbits) - 1ULL;
-            if (n.extra == 0) return std::min<uint64_t>({ub, sub, mask});
-            if (ctx.width(n.a) <= 32) return std::min<uint64_t>({ub, sub >> n.extra, mask});
-            return std::min<uint64_t>(ub, mask);
-        }
-        return std::min<uint64_t>(ub, sub);
+    if (n.op == BVOp::UDiv || n.op == BVOp::URem || n.op == BVOp::SDiv || n.op == BVOp::SRem) {
+        return true;
     }
-    if (n.op == BVOp::LShr && n.b < ctx.nodes().size() &&
-        bv_node(ctx, n.b).op == BVOp::Const && bv_node(ctx, n.b).imm < 32) {
-        return std::min<uint64_t>(ub, eval_umax_32(ctx, n.a, umax_map, depth + 1) >> bv_node(ctx, n.b).imm);
+    if (contains_div_or_rem(ctx, n.a, depth + 1)) return true;
+    if (n.op == BVOp::ZExt || n.op == BVOp::SExt || n.op == BVOp::Extract ||
+        n.op == BVOp::Not || n.op == BVOp::Neg) {
+        return false;
     }
-    if (n.op == BVOp::UDiv && n.b < ctx.nodes().size() && bv_node(ctx, n.b).op == BVOp::Const &&
-        bv_node(ctx, n.b).imm > 0) {
-        return std::min<uint64_t>(ub, eval_umax_32(ctx, n.a, umax_map, depth + 1) / bv_node(ctx, n.b).imm);
-    }
-    if (n.op == BVOp::And && n.b < ctx.nodes().size() && bv_node(ctx, n.b).op == BVOp::Const) {
-        return std::min<uint64_t>({ub, eval_umax_32(ctx, n.a, umax_map, depth + 1), bv_node(ctx, n.b).imm});
-    }
-    if (n.op == BVOp::Mul) {
-        uint64_t a = eval_umax_32(ctx, n.a, umax_map, depth + 1);
-        uint64_t b = eval_umax_32(ctx, n.b, umax_map, depth + 1);
-        if (b == 0) return 0ULL;
-        if (a <= 0xFFFFFFFFULL / b) return std::min<uint64_t>(ub, a * b);
-    }
-    return ub;
-}
-
-uint64_t eval_umin_32(
-    const BVContext& ctx,
-    BVNodeId node,
-    const std::unordered_map<BVNodeId, uint64_t>& umin_map,
-    const std::unordered_map<BVNodeId, uint64_t>& umax_map,
-    int depth = 0) {
-    if (depth > 8 || node >= ctx.nodes().size()) return 0ULL;
-    uint64_t lb = ctx.interval(node).umin & 0xFFFFFFFFULL;
-    if (auto it = umin_map.find(node); it != umin_map.end()) {
-        lb = std::max<uint64_t>(lb, it->second & 0xFFFFFFFFULL);
-    }
-    const BVNode& n = bv_node(ctx, node);
-    if (n.op == BVOp::Const) return n.imm & 0xFFFFFFFFULL;
-    if (n.op == BVOp::ZExt && ctx.width(n.a) <= 32) {
-        lb = std::max(lb, eval_umin_32(ctx, n.a, umin_map, umax_map, depth + 1));
-    } else if (n.op == BVOp::LShr && n.b < ctx.nodes().size() &&
-               bv_node(ctx, n.b).op == BVOp::Const && bv_node(ctx, n.b).imm < 32) {
-        uint64_t sub = eval_umin_32(ctx, n.a, umin_map, umax_map, depth + 1);
-        lb = std::max(lb, sub >> bv_node(ctx, n.b).imm);
-    } else if (n.op == BVOp::UDiv && n.b < ctx.nodes().size() &&
-               bv_node(ctx, n.b).op == BVOp::Const && bv_node(ctx, n.b).imm > 0) {
-        uint64_t sub = eval_umin_32(ctx, n.a, umin_map, umax_map, depth + 1);
-        lb = std::max(lb, sub / bv_node(ctx, n.b).imm);
-    } else if (n.op == BVOp::Add && ctx.width(node) <= 32) {
-        uint64_t ua = eval_umax_32(ctx, n.a, umax_map, depth + 1);
-        uint64_t ub = eval_umax_32(ctx, n.b, umax_map, depth + 1);
-        if (ua + ub <= 0xFFFFFFFFULL) {
-            uint64_t la = eval_umin_32(ctx, n.a, umin_map, umax_map, depth + 1);
-            uint64_t lb2 = eval_umin_32(ctx, n.b, umin_map, umax_map, depth + 1);
-            lb = std::max(lb, la + lb2);
-        }
-    } else if (n.op == BVOp::Mul && ctx.width(node) <= 32) {
-        uint64_t ua = eval_umax_32(ctx, n.a, umax_map, depth + 1);
-        uint64_t ub = eval_umax_32(ctx, n.b, umax_map, depth + 1);
-        if (ua == 0 || ub <= 0xFFFFFFFFULL / ua) {
-            uint64_t la = eval_umin_32(ctx, n.a, umin_map, umax_map, depth + 1);
-            uint64_t lb2 = eval_umin_32(ctx, n.b, umin_map, umax_map, depth + 1);
-            lb = std::max(lb, la * lb2);
-        }
-    }
-    return lb;
+    if (contains_div_or_rem(ctx, n.b, depth + 1)) return true;
+    return n.op == BVOp::Ite && contains_div_or_rem(ctx, n.c, depth + 1);
 }
 
 bool is_proven_nonzero_32(BVContext& ctx, const AlgebraicCtx& ac, BVNodeId f) {
@@ -436,6 +66,17 @@ bool is_proven_nonzero_32(BVContext& ctx, const AlgebraicCtx& ac, BVNodeId f) {
     return solve_unsat_staged(ctx, ac, eq0);
 }
 
+bool is_proven_nonneg_32(BVContext& ctx, const AlgebraicCtx& ac, BVNodeId v) {
+    if (ac.umax_map && eval_umax_32(ctx, v, *ac.umax_map) < 0x80000000ULL) {
+        return true;
+    }
+    if (!contains_div_or_rem(ctx, v)) {
+        BVNodeId neg = bv_bin(ctx, BVOp::Slt, 1, v, bv_const(ctx, 32, 0));
+        return solve_unsat_staged(ctx, ac, neg);
+    }
+    return false;
+}
+
 bool prove_all_nonzero(BVContext& ctx, const AlgebraicCtx& ac, const std::vector<BVNodeId>& factors) {
     for (BVNodeId f : factors) {
         if (!is_proven_nonzero_32(ctx, ac, f)) return false;
@@ -443,37 +84,57 @@ bool prove_all_nonzero(BVContext& ctx, const AlgebraicCtx& ac, const std::vector
     return true;
 }
 
-bool match_factors_multiset(
-    BVContext& ctx,
-    BVNodeId rhs,
-    const std::vector<BVNodeId>& factors) {
-    Monomial rm;
-    flatten_monomial(ctx, rhs, rm);
-    Monomial fm;
-    for (BVNodeId f : factors) flatten_monomial(ctx, f, fm);
-    if (rm.const_mul != fm.const_mul || rm.sym_factors.size() != fm.sym_factors.size()) return false;
-    std::vector<BVNodeId> rem = rm.sym_factors;
-    for (BVNodeId f : fm.sym_factors) {
-        auto it = std::find(rem.begin(), rem.end(), f);
+bool match_add_terms_multiset(
+    const BVContext& ctx,
+    BVNodeId lhs,
+    const std::vector<BVNodeId>& terms) {
+    if (terms.size() == 1 && lhs == terms[0]) return true;
+    std::vector<BVNodeId> lhs_terms;
+    flatten_add32_into(ctx, lhs, lhs_terms);
+    if (lhs_terms.size() != terms.size()) return false;
+    std::vector<BVNodeId> rem = lhs_terms;
+    for (BVNodeId t : terms) {
+        auto it = std::find(rem.begin(), rem.end(), t);
         if (it == rem.end()) return false;
         rem.erase(it);
     }
     return true;
 }
 
-bool guard_implies_expr_lt_factors(
+bool guard_implies_terms_lt_factors(
     BVContext& ctx,
     const AlgebraicCtx& ac,
-    BVNodeId expr32,
+    const std::vector<BVNodeId>& terms,
+    bool from_add64,
     const std::vector<BVNodeId>& factors) {
+    if (terms.empty()) return false;
     std::unordered_map<BVNodeId, uint64_t> local_ub;
     const auto& umax_map = ac.umax_map ? *ac.umax_map : local_ub;
+
+    uint64_t terms_sum_ub = 0;
+    bool terms_ub_known = true;
+    for (BVNodeId t : terms) {
+        uint64_t tub = eval_umax_32(ctx, t, umax_map);
+        if (terms_sum_ub > 0xFFFFFFFFULL - tub) {
+            terms_ub_known = false;
+            break;
+        }
+        terms_sum_ub += tub;
+    }
+    if (from_add64 && terms.size() > 1 && !terms_ub_known) {
+        return false;
+    }
+
     uint64_t prod_ub = 1;
     for (BVNodeId f : factors) {
         uint64_t fub = eval_umax_32(ctx, f, umax_map);
         if (fub > 0 && prod_ub > 0xFFFFFFFFULL / fub) return false;
         prod_ub *= std::max<uint64_t>(1, fub);
     }
+    BVNodeId sum32 = (terms.size() == 1) ? terms[0] : sum_terms_32(ctx, terms);
+    const bool terms_nonneg = (terms_ub_known && terms_sum_ub < 0x80000000ULL) ||
+        is_proven_nonneg_32(ctx, ac, sum32);
+    const bool allow_signed = (prod_ub < 0x80000000ULL) && terms_nonneg;
 
     std::vector<BVNodeId> work = {ac.guard_domain};
     std::unordered_set<BVNodeId> seen;
@@ -485,13 +146,22 @@ bool guard_implies_expr_lt_factors(
         if (n.op == BVOp::And) {
             work.push_back(n.a);
             work.push_back(n.b);
-        } else if ((n.op == BVOp::Ult && n.a == expr32 && match_factors_multiset(ctx, n.b, factors)) ||
-                   (n.op == BVOp::Ugt && n.b == expr32 && match_factors_multiset(ctx, n.a, factors))) {
+        } else if ((n.op == BVOp::Ult && match_add_terms_multiset(ctx, n.a, terms) && match_factors_multiset(ctx, n.b, factors)) ||
+                   (n.op == BVOp::Ugt && match_add_terms_multiset(ctx, n.b, terms) && match_factors_multiset(ctx, n.a, factors))) {
+            return true;
+        } else if (allow_signed &&
+                   ((n.op == BVOp::Slt && match_add_terms_multiset(ctx, n.a, terms) && match_factors_multiset(ctx, n.b, factors)) ||
+                    (n.op == BVOp::Sgt && match_add_terms_multiset(ctx, n.b, terms) && match_factors_multiset(ctx, n.a, factors)))) {
             return true;
         } else if (n.op == BVOp::Not && n.a < ctx.nodes().size()) {
             const BVNode& in = bv_node(ctx, n.a);
-            if ((in.op == BVOp::Uge && in.a == expr32 && match_factors_multiset(ctx, in.b, factors)) ||
-                (in.op == BVOp::Ule && in.b == expr32 && match_factors_multiset(ctx, in.a, factors))) {
+            if ((in.op == BVOp::Uge && match_add_terms_multiset(ctx, in.a, terms) && match_factors_multiset(ctx, in.b, factors)) ||
+                (in.op == BVOp::Ule && match_add_terms_multiset(ctx, in.b, terms) && match_factors_multiset(ctx, in.a, factors))) {
+                return true;
+            }
+            if (allow_signed &&
+                ((in.op == BVOp::Sge && match_add_terms_multiset(ctx, in.a, terms) && match_factors_multiset(ctx, in.b, factors)) ||
+                 (in.op == BVOp::Sle && match_add_terms_multiset(ctx, in.b, terms) && match_factors_multiset(ctx, in.a, factors)))) {
                 return true;
             }
         }
@@ -508,19 +178,209 @@ BVNodeId build_factors_prod_64(BVContext& ctx, const std::vector<BVNodeId>& fact
     return acc;
 }
 
-bool contains_div_or_rem(const BVContext& ctx, BVNodeId node, int depth = 0) {
-    if (depth > 8 || node >= ctx.nodes().size()) return false;
-    const BVNode& n = bv_node(ctx, node);
-    if (n.op == BVOp::UDiv || n.op == BVOp::URem || n.op == BVOp::SDiv || n.op == BVOp::SRem) {
+bool match_euclid_rem_32(BVContext& ctx, const AlgebraicCtx& ac, BVNodeId expr, BVNodeId& out_denom) {
+    if (expr >= ctx.nodes().size()) return false;
+    const BVNode& en = bv_node(ctx, expr);
+    if (en.op == BVOp::URem) {
+        out_denom = en.b;
         return true;
     }
-    if (contains_div_or_rem(ctx, n.a, depth + 1)) return true;
-    if (n.op == BVOp::ZExt || n.op == BVOp::SExt || n.op == BVOp::Extract ||
-        n.op == BVOp::Not || n.op == BVOp::Neg) {
+    if (en.op == BVOp::SRem) {
+        out_denom = en.b;
+        return is_proven_nonneg_32(ctx, ac, en.a) && is_proven_nonneg_32(ctx, ac, en.b);
+    }
+    if (en.op == BVOp::Ite && en.a < ctx.nodes().size() && en.c < ctx.nodes().size() &&
+        bv_node(ctx, en.a).op == BVOp::Eq) {
+        const BVNode& eqn = bv_node(ctx, en.a);
+        BVNodeId inner_d = 0;
+        if (match_euclid_rem_32(ctx, ac, en.c, inner_d)) {
+            const bool zero_g =
+                (eqn.a == inner_d && bv_node(ctx, eqn.b).op == BVOp::Const && bv_node(ctx, eqn.b).imm == 0) ||
+                (eqn.b == inner_d && bv_node(ctx, eqn.a).op == BVOp::Const && bv_node(ctx, eqn.a).imm == 0);
+            if (zero_g) {
+                out_denom = inner_d;
+                return true;
+            }
+        }
+    }
+
+    BVNodeId a = 0;
+    BVNodeId p = 0;
+    if (en.op == BVOp::Sub) {
+        a = en.a;
+        p = en.b;
+    } else if (en.op == BVOp::Add) {
+        if (bv_node(ctx, en.b).op == BVOp::Neg) {
+            a = en.a;
+            p = bv_node(ctx, en.b).a;
+        } else if (bv_node(ctx, en.a).op == BVOp::Neg) {
+            a = en.b;
+            p = bv_node(ctx, en.a).a;
+        } else {
+            return false;
+        }
+    } else {
         return false;
     }
-    if (contains_div_or_rem(ctx, n.b, depth + 1)) return true;
-    return n.op == BVOp::Ite && contains_div_or_rem(ctx, n.c, depth + 1);
+
+    const BVNode& pn = bv_node(ctx, p);
+    BVNodeId q = 0;
+    BVNodeId d = 0;
+    auto check_qd = [&](BVNodeId cand_q, BVNodeId cand_d) -> bool {
+        if (cand_q >= ctx.nodes().size()) return false;
+        const BVNode& qn = bv_node(ctx, cand_q);
+        if (qn.op == BVOp::UDiv && qn.a == a && qn.b == cand_d) {
+            q = cand_q;
+            d = cand_d;
+            return true;
+        }
+        if (qn.op == BVOp::SDiv && qn.a == a && qn.b == cand_d &&
+            is_proven_nonneg_32(ctx, ac, a) && is_proven_nonneg_32(ctx, ac, cand_d)) {
+            q = cand_q;
+            d = cand_d;
+            return true;
+        }
+        if (qn.op == BVOp::LShr && qn.a == a && qn.b < ctx.nodes().size() &&
+            bv_node(ctx, qn.b).op == BVOp::Const && bv_node(ctx, qn.b).imm > 0 &&
+            bv_node(ctx, qn.b).imm < 31 && bv_node(ctx, cand_d).op == BVOp::Const &&
+            bv_node(ctx, cand_d).imm == (1ULL << bv_node(ctx, qn.b).imm)) {
+            q = cand_q;
+            d = cand_d;
+            return true;
+        }
+        return false;
+    };
+
+    if (pn.op == BVOp::Mul) {
+        if (check_qd(pn.a, pn.b) || check_qd(pn.b, pn.a)) {
+            out_denom = d;
+            return true;
+        }
+    } else if (pn.op == BVOp::Shl && pn.b < ctx.nodes().size() &&
+               bv_node(ctx, pn.b).op == BVOp::Const && bv_node(ctx, pn.b).imm > 0 &&
+               bv_node(ctx, pn.b).imm < 31) {
+        uint64_t sh = bv_node(ctx, pn.b).imm;
+        BVNodeId qn_id = pn.a;
+        const BVNode& qn = bv_node(ctx, qn_id);
+        if (qn.op == BVOp::LShr && qn.a == a && qn.b < ctx.nodes().size() &&
+            bv_node(ctx, qn.b).op == BVOp::Const && bv_node(ctx, qn.b).imm == sh) {
+            out_denom = bv_const(ctx, 32, 1ULL << sh);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool unpack_signed_cmp(const BVContext& ctx, BVNodeId cond, BVOp& out_op, BVNodeId& out_a, BVNodeId& out_b) {
+    if (cond >= ctx.nodes().size()) return false;
+    const BVNode& cn = bv_node(ctx, cond);
+    auto flip_op = [](BVOp op) -> BVOp {
+        switch (op) {
+        case BVOp::Slt: return BVOp::Sge;
+        case BVOp::Sle: return BVOp::Sgt;
+        case BVOp::Sgt: return BVOp::Sle;
+        case BVOp::Sge: return BVOp::Slt;
+        default: return op;
+        }
+    };
+    if (cn.op == BVOp::Slt || cn.op == BVOp::Sle || cn.op == BVOp::Sgt || cn.op == BVOp::Sge) {
+        out_op = cn.op;
+        out_a = cn.a;
+        out_b = cn.b;
+        return true;
+    }
+    if (cn.op == BVOp::Not && cn.a < ctx.nodes().size()) {
+        const BVNode& in = bv_node(ctx, cn.a);
+        if (in.op == BVOp::Slt || in.op == BVOp::Sle || in.op == BVOp::Sgt || in.op == BVOp::Sge) {
+            out_op = flip_op(in.op);
+            out_a = in.a;
+            out_b = in.b;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool match_smin_pair(const BVContext& ctx, BVNodeId node, BVNodeId& out_x, BVNodeId& out_y) {
+    if (node >= ctx.nodes().size()) return false;
+    const BVNode& n = bv_node(ctx, node);
+    if (n.op != BVOp::Ite) return false;
+    BVOp op{};
+    BVNodeId a = 0, b = 0;
+    if (!unpack_signed_cmp(ctx, n.a, op, a, b)) return false;
+    const BVNodeId t = n.b;
+    const BVNodeId f = n.c;
+    if ((op == BVOp::Slt || op == BVOp::Sle) &&
+        ((a == t && b == f) || false)) {
+        out_x = t;
+        out_y = f;
+        return true;
+    }
+    if ((op == BVOp::Sgt || op == BVOp::Sge) && (a == f && b == t)) {
+        out_x = t;
+        out_y = f;
+        return true;
+    }
+    return false;
+}
+
+bool match_smax_pair(const BVContext& ctx, BVNodeId node, BVNodeId& out_x, BVNodeId& out_y) {
+    if (node >= ctx.nodes().size()) return false;
+    const BVNode& n = bv_node(ctx, node);
+    if (n.op != BVOp::Ite) return false;
+    BVOp op{};
+    BVNodeId a = 0, b = 0;
+    if (!unpack_signed_cmp(ctx, n.a, op, a, b)) return false;
+    const BVNodeId t = n.b;
+    const BVNodeId f = n.c;
+    if ((op == BVOp::Slt || op == BVOp::Sle) && (a == f && b == t)) {
+        out_x = t;
+        out_y = f;
+        return true;
+    }
+    if ((op == BVOp::Sgt || op == BVOp::Sge) && (a == t && b == f)) {
+        out_x = t;
+        out_y = f;
+        return true;
+    }
+    return false;
+}
+
+bool is_nonneg_const_32(const BVContext& ctx, BVNodeId id) {
+    if (id >= ctx.nodes().size()) return false;
+    const BVNode& n = bv_node(ctx, id);
+    return n.op == BVOp::Const && static_cast<int32_t>(static_cast<uint32_t>(n.imm)) >= 0;
+}
+
+bool is_smax_nonneg_32(BVContext& ctx, const AlgebraicCtx& ac, BVNodeId expr) {
+    if (is_proven_nonneg_32(ctx, ac, expr)) return true;
+    BVNodeId a = 0, b = 0;
+    return match_smax_pair(ctx, expr, a, b) && (is_nonneg_const_32(ctx, a) || is_nonneg_const_32(ctx, b));
+}
+
+bool try_prove_signed_clamp_lt(BVContext& ctx, const AlgebraicCtx& ac, BVNodeId expr, BVNodeId D) {
+    auto check_hi = [&](BVNodeId hi) -> bool {
+        if (contains_div_or_rem(ctx, hi)) return false;
+        BVNodeId neg_hi = bv_bin(ctx, BVOp::Slt, 1, hi, bv_const(ctx, 32, 0));
+        if (!solve_unsat_staged(ctx, ac, neg_hi)) return false;
+        return solve_unsat_staged(ctx, ac, bv_bin(ctx, BVOp::Uge, 1, hi, D));
+    };
+
+    BVNodeId x = 0, y = 0;
+    if (match_smin_pair(ctx, expr, x, y)) {
+        if (is_smax_nonneg_32(ctx, ac, x) && check_hi(y)) return true;
+        if (is_smax_nonneg_32(ctx, ac, y) && check_hi(x)) return true;
+    }
+    if (match_smax_pair(ctx, expr, x, y)) {
+        auto check_smax_smin = [&](BVNodeId inner, BVNodeId lo) -> bool {
+            if (!is_nonneg_const_32(ctx, lo)) return false;
+            BVNodeId sx = 0, sy = 0;
+            if (!match_smin_pair(ctx, inner, sx, sy)) return false;
+            return check_hi(sy) || check_hi(sx);
+        };
+        if (check_smax_smin(x, y) || check_smax_smin(y, x)) return true;
+    }
+    return false;
 }
 
 bool prove_via_rem_ub(
@@ -538,23 +398,10 @@ bool prove_via_rem_ub(
         std::vector<BVNodeId> other_syms;
         bool bad_mult_rem = false;
         for (BVNodeId sf : tm.sym_factors) {
-            const BVNode& sn = bv_node(ctx, sf);
-            if (sn.op == BVOp::URem) {
+            BVNodeId matched_d = 0;
+            if (match_euclid_rem_32(ctx, ac, sf, matched_d)) {
                 if (rem_denom != 0) { bad_mult_rem = true; break; }
-                rem_denom = sn.b;
-            } else if (sn.op == BVOp::Ite && sn.a < ctx.nodes().size() && sn.c < ctx.nodes().size() &&
-                       bv_node(ctx, sn.a).op == BVOp::Eq && bv_node(ctx, sn.c).op == BVOp::URem) {
-                const BVNode& eqn = bv_node(ctx, sn.a);
-                const BVNode& rn = bv_node(ctx, sn.c);
-                const bool zero_g =
-                    (eqn.a == rn.b && bv_node(ctx, eqn.b).op == BVOp::Const && bv_node(ctx, eqn.b).imm == 0) ||
-                    (eqn.b == rn.b && bv_node(ctx, eqn.a).op == BVOp::Const && bv_node(ctx, eqn.a).imm == 0);
-                if (!zero_g) {
-                    other_syms.push_back(sf);
-                } else {
-                    if (rem_denom != 0) { bad_mult_rem = true; break; }
-                    rem_denom = rn.b;
-                }
+                rem_denom = matched_d;
             } else {
                 other_syms.push_back(sf);
             }
@@ -584,7 +431,7 @@ bool prove_via_rem_ub(
 bool try_prove_terms_lt_product(
     BVContext& ctx,
     const AlgebraicCtx& ac,
-    const std::vector<BVNodeId>& terms,
+    const std::vector<BVNodeId>& in_terms,
     BVNodeId single_e32,
     bool from_add64,
     bool saw_sext,
@@ -592,8 +439,52 @@ bool try_prove_terms_lt_product(
     int depth) {
     if (depth > 7 || factors.empty()) return false;
 
+    const std::vector<BVNodeId> norm_terms =
+        (!from_add64 && !saw_sext && in_terms.size() >= 2)
+            ? cancel_add_sub_terms_32(ctx, in_terms)
+            : in_terms;
+    const std::vector<BVNodeId>& terms = norm_terms;
+
     if (terms.empty()) {
         return prove_all_nonzero(ctx, ac, factors);
+    }
+
+    if (factors.size() == 1) {
+        BVNodeId D = factors[0];
+        if (from_add64 && terms.size() > 1) {
+            if (saw_sext) return false;
+            BVNodeId sum64 = sum_terms_64(ctx, terms);
+            BVNodeId d64 = bv_ext(ctx, false, 64, D);
+            if (!contains_div_or_rem(ctx, sum64) &&
+                solve_unsat_staged(ctx, ac, bv_bin(ctx, BVOp::Uge, 1, sum64, d64))) {
+                return true;
+            }
+        }
+        BVNodeId expr = (terms.size() == 1) ? terms[0]
+            : ((single_e32 && terms.size() == in_terms.size()) ? single_e32 : sum_terms_32(ctx, terms));
+        if (terms.size() == 1 && try_prove_signed_clamp_lt(ctx, ac, expr, D)) {
+            return true;
+        }
+        BVNodeId rem_denom = 0;
+        if (match_euclid_rem_32(ctx, ac, expr, rem_denom)) {
+            if (rem_denom == D && is_proven_nonzero_32(ctx, ac, rem_denom)) {
+                return true;
+            }
+            BVNodeId bad_mod = bv_bin(ctx, BVOp::Or, 1,
+                bv_bin(ctx, BVOp::Eq, 1, rem_denom, bv_const(ctx, 32, 0)),
+                bv_bin(ctx, BVOp::Ugt, 1, rem_denom, D));
+            if (solve_unsat_staged(ctx, ac, bad_mod)) {
+                return true;
+            }
+        }
+        if (prove_via_rem_ub(ctx, ac, terms, factors)) return true;
+        if (!contains_div_or_rem(ctx, expr)) {
+            if (ac.umax_map && ac.umin_map &&
+                eval_umax_32(ctx, expr, *ac.umax_map) < eval_umin_32(ctx, D, *ac.umin_map, *ac.umax_map)) {
+                return true;
+            }
+            if (solve_unsat_staged(ctx, ac, bv_bin(ctx, BVOp::Uge, 1, expr, D))) return true;
+        }
     }
 
     if (terms.size() == 1 && bv_node(ctx, terms[0]).op == BVOp::Ite) {
@@ -620,57 +511,27 @@ bool try_prove_terms_lt_product(
         }
     }
 
-    if (factors.size() == 1) {
-        BVNodeId D = factors[0];
-        if (from_add64 && terms.size() > 1) {
-            if (saw_sext) return false;
-            BVNodeId sum64 = sum_terms_64(ctx, terms);
-            BVNodeId d64 = bv_ext(ctx, false, 64, D);
-            return solve_unsat_staged(ctx, ac, bv_bin(ctx, BVOp::Uge, 1, sum64, d64));
-        }
-        BVNodeId expr = (terms.size() == 1) ? terms[0] : (single_e32 ? single_e32 : sum_terms_32(ctx, terms));
-        const BVNode& en = bv_node(ctx, expr);
-        if (en.op == BVOp::URem) {
-            BVNodeId denom = en.b;
-            if (denom == D && is_proven_nonzero_32(ctx, ac, denom)) {
-                return true;
-            }
-            BVNodeId bad_mod = bv_bin(ctx, BVOp::Or, 1,
-                bv_bin(ctx, BVOp::Eq, 1, denom, bv_const(ctx, 32, 0)),
-                bv_bin(ctx, BVOp::Ugt, 1, denom, D));
-            if (solve_unsat_staged(ctx, ac, bad_mod)) {
-                return true;
-            }
-        }
-        if (prove_via_rem_ub(ctx, ac, terms, factors)) return true;
-        if (en.op != BVOp::UDiv && en.op != BVOp::URem && !contains_div_or_rem(ctx, expr)) {
-            if (ac.umax_map && ac.umin_map &&
-                eval_umax_32(ctx, expr, *ac.umax_map) < eval_umin_32(ctx, D, *ac.umin_map, *ac.umax_map)) {
-                return true;
-            }
-            if (solve_unsat_staged(ctx, ac, bv_bin(ctx, BVOp::Uge, 1, expr, D))) return true;
-        }
-    }
-
-    // Fast Euclidean UDiv reduction: (x / denom) < prod(F) <==> x < denom * prod(F) (for denom > 0)
+    // Fast Euclidean UDiv/SDiv(nonneg) reduction: (x / denom) < prod(F) <==> x < denom * prod(F)
     if (terms.size() == 1) {
         const BVNode& dn = bv_node(ctx, terms[0]);
         const bool is_udiv = (dn.op == BVOp::UDiv);
+        const bool is_sdiv_nn = (dn.op == BVOp::SDiv) &&
+            is_proven_nonneg_32(ctx, ac, dn.a) && is_proven_nonneg_32(ctx, ac, dn.b);
         const bool is_lshr_const = (dn.op == BVOp::LShr && dn.b < ctx.nodes().size() &&
             bv_node(ctx, dn.b).op == BVOp::Const && bv_node(ctx, dn.b).imm > 0 && bv_node(ctx, dn.b).imm < 31);
-        if (is_udiv || is_lshr_const) {
+        if (is_udiv || is_sdiv_nn || is_lshr_const) {
             BVNodeId x = dn.a;
             uint32_t sh = is_lshr_const ? static_cast<uint32_t>(bv_node(ctx, dn.b).imm) : 0u;
-            BVNodeId denom = is_udiv ? dn.b : bv_const(ctx, 32, 1ULL << sh);
+            BVNodeId denom = is_lshr_const ? bv_const(ctx, 32, 1ULL << sh) : dn.b;
             if (is_lshr_const || is_proven_nonzero_32(ctx, ac, denom)) {
                 std::vector<BVNodeId> next_factors = factors;
                 bool combined = false;
                 for (size_t i = 0; i < next_factors.size(); ++i) {
                     const BVNode& fn = bv_node(ctx, next_factors[i]);
-                    const bool match_udiv = (fn.op == BVOp::UDiv && fn.b == denom);
+                    const bool match_div = ((fn.op == BVOp::UDiv || fn.op == BVOp::SDiv) && fn.b == denom);
                     const bool match_lshr = (is_lshr_const && fn.op == BVOp::LShr && fn.b < ctx.nodes().size() &&
                         bv_node(ctx, fn.b).op == BVOp::Const && bv_node(ctx, fn.b).imm == sh);
-                    if ((match_udiv || match_lshr) && ac.div_pairs) {
+                    if ((match_div || match_lshr) && ac.div_pairs) {
                         for (const auto& dc : *ac.div_pairs) {
                             if (dc.dividend == fn.a && dc.divisor == denom) {
                                 next_factors[i] = dc.dividend;
@@ -692,9 +553,9 @@ bool try_prove_terms_lt_product(
         }
     }
 
-    BVNodeId check_expr = (terms.size() == 1) ? terms[0] : single_e32;
-    if (factors.size() >= 2 && check_expr != 0 &&
-        guard_implies_expr_lt_factors(ctx, ac, check_expr, factors)) {
+    BVNodeId check_expr = (terms.size() == 1) ? terms[0]
+        : ((single_e32 && terms.size() == in_terms.size()) ? single_e32 : 0);
+    if (factors.size() >= 2 && guard_implies_terms_lt_factors(ctx, ac, terms, from_add64, factors)) {
         return true;
     }
 
@@ -712,9 +573,10 @@ bool try_prove_terms_lt_product(
             }
         }
         if (q_parts.empty()) return false;
-        if (from_add64 && q_parts.size() > 1) return false;
+        if (from_add64 && saw_sext) return false;
+        const bool q_add64 = from_add64 || (q_parts.size() > 1);
         if (!try_prove_terms_lt_product(
-                ctx, ac, q_parts, 0, false, false, F_hi, depth + 1)) {
+                ctx, ac, q_parts, 0, q_add64, false, F_hi, depth + 1)) {
             return false;
         }
         return try_prove_terms_lt_product(
@@ -757,7 +619,7 @@ bool try_prove_terms_lt_product(
             if (k != i) F_lo.push_back(factors[k]);
         }
         if (try_prove_terms_lt_product(
-                ctx, ac, terms, single_e32, from_add64, saw_sext, F_lo, depth + 1)) {
+                ctx, ac, terms, check_expr, from_add64, saw_sext, F_lo, depth + 1)) {
             return true;
         }
     }
@@ -778,7 +640,7 @@ bool try_prove_terms_lt_product(
                         }
                     }
                     if (try_prove_terms_lt_product(
-                            ctx, ac, terms, single_e32, from_add64, saw_sext, split_factors, depth + 1)) {
+                            ctx, ac, terms, check_expr, from_add64, saw_sext, split_factors, depth + 1)) {
                         return true;
                     }
                 }
@@ -813,8 +675,8 @@ bool try_prove_global_access_algebraic(
     const GpuSymEnv& env,
     const std::vector<DivConstraint>& div_pairs,
     uint32_t max_conflicts) {
-    if (!bspec || bspec->static_byte_size > 0 || bspec->elem_bytes == 0 ||
-        access_bytes == 0 || (access_bytes % bspec->elem_bytes) != 0) {
+    if (!bspec || bspec->static_byte_size > 0 || bspec->elem_offset > 0 ||
+        bspec->elem_bytes == 0 || access_bytes == 0 || (access_bytes % bspec->elem_bytes) != 0) {
         return false;
     }
     std::vector<uint32_t> dims = collect_buffer_dim_params(*bspec, env);
@@ -854,17 +716,18 @@ bool try_prove_global_access_algebraic(
         if (!scaled_down) return false;
     }
 
+    std::unordered_map<BVNodeId, uint64_t> umin_map;
+    std::unordered_map<BVNodeId, uint64_t> umax_map;
+    collect_active_bounds(ctx, guard_domain, umin_map, umax_map);
+
     std::vector<BVNodeId> terms32;
     BVNodeId single32 = 0;
     bool from_add64 = false;
     bool saw_sext = false;
-    if (!peel_byte_offset_64(ctx, byte_off, access_bytes, terms32, single32, from_add64, saw_sext)) {
+    if (!peel_byte_offset_64(ctx, byte_off, access_bytes, umax_map, terms32, single32, from_add64, saw_sext)) {
         return false;
     }
 
-    std::unordered_map<BVNodeId, uint64_t> umin_map;
-    std::unordered_map<BVNodeId, uint64_t> umax_map;
-    collect_active_bounds(ctx, guard_domain, umin_map, umax_map);
     AlgebraicCtx ac{light_domain, guard_domain, active, &umin_map, &umax_map, &div_pairs, max_conflicts};
     return try_prove_terms_lt_product(
         ctx, ac, terms32, single32, from_add64, saw_sext, cap_factors, 0);
@@ -884,8 +747,10 @@ BVNodeId build_buffer_capacity_64(BVContext& ctx, const GpuBufferSpec& bspec, co
             ? l64
             : bv_bin(ctx, BVOp::Mul, 64, cap, l64);
     }
+    if (bspec.elem_offset > 0) {
+        cap = bv_bin(ctx, BVOp::Add, 64, cap, bv_const(ctx, 64, bspec.elem_offset));
+    }
     return gpu_mul_or_shl(ctx, 64, cap, bv_const(ctx, 64, std::max(1u, bspec.elem_bytes)));
 }
-
 
 } // namespace brass::verify
