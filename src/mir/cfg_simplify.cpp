@@ -1,6 +1,8 @@
 #include <brass/mir/cfg_simplify.hpp>
 #include <brass/mir/builder.hpp>
+#include <brass/mir/dominators.hpp>
 #include <brass/mir/uses.hpp>
+#include <memory>
 #include <vector>
 #include <unordered_set>
 #include <algorithm>
@@ -329,6 +331,7 @@ private:
                     for_each_target_pointing_to(term, bb, [&](BranchTarget& bt) {
                         if (i < bt.args.size()) {
                             Value* arg = resolve(bt.args[i]);
+                            if (arg == param) return;
                             if (!common_val) {
                                 common_val = arg;
                             } else if (common_val != arg) {
@@ -382,6 +385,91 @@ private:
                     });
                 }
                 changed = true;
+            }
+        }
+
+        // Multi-block loop-invariant block parameter cycles: e.g. header(p) <-> latch(q)
+        // fed by a single dominating external value ext.
+        if (fn_.blocks().size() > 1) {
+            std::unique_ptr<DominatorTree> dom;
+            for (BasicBlock* bb : fn_.blocks()) {
+                if (!bb || bb == fn_.entry_block() || resume_targets_.count(bb) || bb->predecessors().empty()) {
+                    continue;
+                }
+                for (Value* param : bb->params()) {
+                    if (!param || forward_.count(param) || use_counts_.value_or(param, 0) == 0) continue;
+                    std::unordered_set<Value*> visited;
+                    std::vector<Value*> order;
+                    visited.insert(param);
+                    order.push_back(param);
+                    Value* ext = nullptr;
+                    bool ok = true;
+                    for (size_t q = 0; q < order.size() && ok; ++q) {
+                        Value* cur_p = order[q];
+                        BasicBlock* cur_bb = cur_p->defining_block();
+                        const uint32_t cur_idx = cur_p->param_index();
+                        if (!cur_bb || cur_bb == fn_.entry_block() || resume_targets_.count(cur_bb) ||
+                            cur_bb->predecessors().empty()) {
+                            ok = false;
+                            break;
+                        }
+                        for (BasicBlock* pred : cur_bb->predecessors()) {
+                            Instruction* term = pred ? pred->terminator() : nullptr;
+                            if (!term) {
+                                ok = false;
+                                break;
+                            }
+                            for_each_target_pointing_to(term, cur_bb, [&](BranchTarget& bt) {
+                                if (!ok) return;
+                                if (cur_idx >= bt.args.size()) {
+                                    ok = false;
+                                    return;
+                                }
+                                Value* arg = resolve(bt.args[cur_idx]);
+                                if (!arg) {
+                                    ok = false;
+                                    return;
+                                }
+                                if (arg == cur_p || visited.count(arg)) return;
+                                BasicBlock* arg_bb = arg->is_block_param() ? arg->defining_block() : nullptr;
+                                if (arg_bb && arg_bb != fn_.entry_block() && !resume_targets_.count(arg_bb) &&
+                                    !arg_bb->predecessors().empty()) {
+                                    if (visited.size() >= 64) {
+                                        ok = false;
+                                        return;
+                                    }
+                                    visited.insert(arg);
+                                    order.push_back(arg);
+                                } else if (!ext) {
+                                    ext = arg;
+                                } else if (ext != arg) {
+                                    ok = false;
+                                }
+                            });
+                            if (!ok) break;
+                        }
+                    }
+                    if (!ok || !ext || order.size() <= 1) continue;
+                    BasicBlock* ext_bb = ext->is_instruction() ? ext->defining_instruction()->parent()
+                                         : ext->is_block_param() ? ext->defining_block()
+                                                                 : nullptr;
+                    if (!dom) {
+                        fn_.rebuild_cfg_predecessors();
+                        dom = std::make_unique<DominatorTree>(fn_);
+                    }
+                    bool dom_ok = true;
+                    for (Value* p : order) {
+                        BasicBlock* p_bb = p->defining_block();
+                        if (!p_bb || !dom->is_reachable(p_bb) ||
+                            (ext_bb && (!dom->is_reachable(ext_bb) || !dom->dominates(ext_bb, p_bb)))) {
+                            dom_ok = false;
+                            break;
+                        }
+                    }
+                    if (!dom_ok) continue;
+                    for (Value* p : order) forward(p, ext);
+                    changed = true;
+                }
             }
         }
 
