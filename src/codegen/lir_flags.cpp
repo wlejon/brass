@@ -40,6 +40,8 @@ FlagEffect x64_flag_effect(LirOpcode op) noexcept {
         case LirOpcode::Shl: case LirOpcode::Shl32:
         case LirOpcode::Shr: case LirOpcode::Shr32:
         case LirOpcode::Sar: case LirOpcode::Sar32:
+        case LirOpcode::Ror: case LirOpcode::Ror32:
+        case LirOpcode::Shrd: case LirOpcode::Shrd32:
         case LirOpcode::Popcnt: case LirOpcode::Popcnt32:
         case LirOpcode::Lzcnt: case LirOpcode::Lzcnt32:
         case LirOpcode::Tzcnt: case LirOpcode::Tzcnt32:
@@ -213,6 +215,8 @@ FlagEffect aarch64_flag_effect(LirOpcode op) noexcept {
         case LirOpcode::Shl: case LirOpcode::Shl32:
         case LirOpcode::Shr: case LirOpcode::Shr32:
         case LirOpcode::Sar: case LirOpcode::Sar32:
+        case LirOpcode::Ror: case LirOpcode::Ror32:
+        case LirOpcode::Shrd: case LirOpcode::Shrd32:
         case LirOpcode::Popcnt: case LirOpcode::Popcnt32:
         case LirOpcode::Lzcnt: case LirOpcode::Lzcnt32:
         case LirOpcode::Tzcnt: case LirOpcode::Tzcnt32:

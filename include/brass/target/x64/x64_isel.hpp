@@ -198,6 +198,15 @@ private:
     void lower_unsigned_div_magic32(const Instruction& inst, codegen::LirBlock& lir_bb, bool is_mod, const ImmIntInfo& divisor);
     void lower_unsigned_div_magic64(const Instruction& inst, codegen::LirBlock& lir_bb, bool is_mod, const ImmIntInfo& divisor);
     void lower_shift(const Instruction& inst, codegen::LirBlock& lir_bb, codegen::LirOpcode op32, codegen::LirOpcode op64);
+    struct FunnelShiftMatch {
+        const Instruction* shr_inst = nullptr;
+        const Instruction* shl_inst = nullptr;
+        const Value* lo_val = nullptr;
+        const Value* hi_val = nullptr;
+        uint8_t count = 0;
+    };
+    FunnelShiftMatch match_funnel_shift(const Instruction& or_inst) const;
+    bool lower_funnel_shift(const Instruction& or_inst, codegen::LirBlock& lir_bb);
     void lower_comparison(const Instruction& inst, codegen::LirBlock& lir_bb, Condition cond, Condition float_cond);
     void lower_select(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_call(const Instruction& inst, codegen::LirBlock& lir_bb);

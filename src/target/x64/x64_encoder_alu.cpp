@@ -715,4 +715,20 @@ void X64Encoder::ror32(GPR dst) {
     emit_modrm(3, 1, reg_code(dst));
 }
 
+void X64Encoder::shrd(GPR dst, GPR src, uint8_t imm) {
+    emit_rex(true, is_extended(src), false, is_extended(dst));
+    buffer_.emit8(0x0F);
+    buffer_.emit8(0xAC);
+    emit_modrm(3, reg_code(src), reg_code(dst));
+    buffer_.emit8(imm);
+}
+
+void X64Encoder::shrd32(GPR dst, GPR src, uint8_t imm) {
+    emit_rex(false, is_extended(src), false, is_extended(dst));
+    buffer_.emit8(0x0F);
+    buffer_.emit8(0xAC);
+    emit_modrm(3, reg_code(src), reg_code(dst));
+    buffer_.emit8(imm);
+}
+
 } // namespace brass::x64

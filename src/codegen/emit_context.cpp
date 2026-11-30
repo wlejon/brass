@@ -553,6 +553,10 @@ void EmitContext::emit_instruction(const LirInst& inst, bool is_entry_block, boo
         case LirOpcode::Shr32:
         case LirOpcode::Sar:
         case LirOpcode::Sar32:
+        case LirOpcode::Ror:
+        case LirOpcode::Ror32:
+        case LirOpcode::Shrd:
+        case LirOpcode::Shrd32:
         case LirOpcode::Popcnt:
         case LirOpcode::Popcnt32:
         case LirOpcode::Lzcnt:

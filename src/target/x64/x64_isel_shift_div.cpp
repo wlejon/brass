@@ -811,4 +811,79 @@ void X64ISel::lower_shift(
     lir_bb.append_inst(std::move(shift_inst));
 }
 
+X64ISel::FunnelShiftMatch X64ISel::match_funnel_shift(const Instruction& or_inst) const {
+    if (or_inst.opcode() != Opcode::or_ || or_inst.operand_count() != 2) return {};
+    if (or_inst.type() != Type::i32() && or_inst.type() != Type::i64()) return {};
+    const int64_t width = (or_inst.type() == Type::i32()) ? 32 : 64;
+
+    const Value* op0 = or_inst.operand(0);
+    const Value* op1 = or_inst.operand(1);
+    if (!op0 || !op1 || op0 == op1 || !op0->is_instruction() || !op1->is_instruction()) return {};
+    const Instruction* d0 = op0->defining_instruction();
+    const Instruction* d1 = op1->defining_instruction();
+    if (!d0 || !d1 || d0->parent() != or_inst.parent() || d1->parent() != or_inst.parent()) return {};
+
+    auto u0 = use_count_.find(op0);
+    auto u1 = use_count_.find(op1);
+    if (u0 == use_count_.end() || u1 == use_count_.end() || u0->second != 1 || u1->second != 1) return {};
+
+    const Instruction* shr_inst = nullptr;
+    const Instruction* shl_inst = nullptr;
+    if (d0->opcode() == Opcode::lshr && d1->opcode() == Opcode::shl) {
+        shr_inst = d0;
+        shl_inst = d1;
+    } else if (d0->opcode() == Opcode::shl && d1->opcode() == Opcode::lshr) {
+        shr_inst = d1;
+        shl_inst = d0;
+    } else {
+        return {};
+    }
+    if (shr_inst->type() != or_inst.type() || shl_inst->type() != or_inst.type()) return {};
+
+    const ImmIntInfo k_shr = get_imm_int_info(shr_inst->operand(1));
+    const ImmIntInfo k_shl = get_imm_int_info(shl_inst->operand(1));
+    if (!k_shr.is_imm || !k_shl.is_imm) return {};
+    if (k_shr.val < 1 || k_shr.val >= width || k_shl.val < 1 || k_shl.val >= width) return {};
+    if (k_shr.val + k_shl.val != width) return {};
+
+    if (get_imm_int_info(shr_inst->operand(0)).is_imm || get_imm_int_info(shl_inst->operand(0)).is_imm) {
+        return {};
+    }
+    return {shr_inst, shl_inst, shr_inst->operand(0), shl_inst->operand(0), static_cast<uint8_t>(k_shr.val)};
+}
+
+bool X64ISel::lower_funnel_shift(const Instruction& or_inst, LirBlock& lir_bb) {
+    const FunnelShiftMatch m = match_funnel_shift(or_inst);
+    if (!m.shr_inst || !skipped_insts_.count(m.shr_inst) || !skipped_insts_.count(m.shl_inst)) {
+        return false;
+    }
+    const VReg dst = get_vreg(or_inst.result());
+    const uint8_t sz = dst.size;
+    const VReg lo = get_vreg(m.lo_val);
+
+    auto mov_dst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Mov32 : LirOpcode::Mov);
+    mov_dst->add_def(LirOperand::vreg(dst, sz));
+    mov_dst->add_use(LirOperand::vreg(lo, sz));
+    lir_bb.append_inst(std::move(mov_dst));
+
+    if (m.lo_val == m.hi_val) {
+        auto ror_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Ror32 : LirOpcode::Ror);
+        ror_inst->add_def(LirOperand::vreg(dst, sz));
+        ror_inst->add_use(LirOperand::vreg(dst, sz));
+        ror_inst->add_use(LirOperand::imm(m.count, 1));
+        ror_inst->mir_origin = &or_inst;
+        lir_bb.append_inst(std::move(ror_inst));
+    } else {
+        const VReg hi = get_vreg(m.hi_val);
+        auto shrd_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Shrd32 : LirOpcode::Shrd);
+        shrd_inst->add_def(LirOperand::vreg(dst, sz));
+        shrd_inst->add_use(LirOperand::vreg(dst, sz));
+        shrd_inst->add_use(LirOperand::vreg(hi, sz));
+        shrd_inst->add_use(LirOperand::imm(m.count, 1));
+        shrd_inst->mir_origin = &or_inst;
+        lir_bb.append_inst(std::move(shrd_inst));
+    }
+    return true;
+}
+
 } // namespace brass::x64

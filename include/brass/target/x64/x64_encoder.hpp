@@ -187,6 +187,9 @@ public:
     void ror32(GPR dst, uint8_t imm);
     void ror32(GPR dst);
 
+    void shrd(GPR dst, GPR src, uint8_t imm);
+    void shrd32(GPR dst, GPR src, uint8_t imm);
+
     // =========================================================================
     // MOVES & EXTENSIONS
     // =========================================================================

@@ -645,6 +645,22 @@ LirExecResult symbolically_execute_lir(
                         write_op(inst.defs[0], ctx.make_binary(sop, bin_lhs(w), bin_rhs(w), w), true);
                         break;
                     }
+                    case LirOpcode::Ror: case LirOpcode::Ror32:
+                    case LirOpcode::Shrd: case LirOpcode::Shrd32: {
+                        const bool is_shrd = (op == LirOpcode::Shrd || op == LirOpcode::Shrd32);
+                        const uint32_t w = (op == LirOpcode::Ror32 || op == LirOpcode::Shrd32) ? 32 : 64;
+                        BVNodeId lo = bin_lhs(w);
+                        BVNodeId hi = is_shrd ? read_op(inst.uses[1], w) : lo;
+                        BVNodeId raw_cnt = read_op(inst.uses.back(), w);
+                        BVNodeId cnt = ctx.make_binary(BVOp::And, raw_cnt, ctx.make_const(w - 1, w), w);
+                        BVNodeId r_part = ctx.make_binary(BVOp::LShr, lo, cnt, w);
+                        BVNodeId inv_cnt = ctx.make_binary(BVOp::Sub, ctx.make_const(w, w), cnt, w);
+                        BVNodeId l_part = ctx.make_binary(BVOp::Shl, hi, inv_cnt, w);
+                        BVNodeId rot = ctx.make_binary(BVOp::Or, r_part, l_part, w);
+                        BVNodeId nz = ctx.make_binary(BVOp::Ne, cnt, ctx.make_const(0, w), 1);
+                        write_op(inst.defs[0], ctx.make_ite(nz, rot, lo), true);
+                        break;
+                    }
                     case LirOpcode::Popcnt: case LirOpcode::Popcnt32:
                     case LirOpcode::Lzcnt:  case LirOpcode::Lzcnt32:
                     case LirOpcode::Tzcnt:  case LirOpcode::Tzcnt32: {

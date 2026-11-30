@@ -364,7 +364,9 @@ void X64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
             lower_binary_alu(inst, lir_bb, LirOpcode::And32, LirOpcode::And, LirOpcode::Nop, LirOpcode::Nop);
             break;
         case Opcode::or_:
-            lower_binary_alu(inst, lir_bb, LirOpcode::Or32, LirOpcode::Or, LirOpcode::Nop, LirOpcode::Nop);
+            if (!lower_funnel_shift(inst, lir_bb)) {
+                lower_binary_alu(inst, lir_bb, LirOpcode::Or32, LirOpcode::Or, LirOpcode::Nop, LirOpcode::Nop);
+            }
             break;
         case Opcode::xor_:
             lower_binary_alu(inst, lir_bb, LirOpcode::Xor32, LirOpcode::Xor, LirOpcode::Xorpd, LirOpcode::Xorps);

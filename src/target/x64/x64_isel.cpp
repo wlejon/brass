@@ -209,6 +209,15 @@ void X64ISel::analyze_function(const Function& mir_fn) {
                         skip_operand_if_dead(sh->operand(1));
                     }
                 }
+            } else if (inst->opcode() == Opcode::or_) {
+                if (FunnelShiftMatch m = match_funnel_shift(*inst); m.shr_inst) {
+                    skipped_insts_.insert(m.shr_inst);
+                    skipped_insts_.insert(m.shl_inst);
+                    lea_fusions.emplace_back(inst, m.shr_inst);
+                    lea_fusions.emplace_back(inst, m.shl_inst);
+                    skip_operand_if_dead(m.shr_inst->operand(1));
+                    skip_operand_if_dead(m.shl_inst->operand(1));
+                }
             }
         }
     }
@@ -411,6 +420,10 @@ void X64ISel::analyze_function(const Function& mir_fn) {
             if (inst->opcode() == Opcode::add) {
                 const Instruction* sh = scaled_lea_shift(*inst);
                 if (sh && skipped_insts_.count(sh)) continue;
+            }
+            if (inst->opcode() == Opcode::or_) {
+                const FunnelShiftMatch m = match_funnel_shift(*inst);
+                if (m.shr_inst && skipped_insts_.count(m.shr_inst) && skipped_insts_.count(m.shl_inst)) continue;
             }
             bool is_alu = false;
             switch (inst->opcode()) {

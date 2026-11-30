@@ -94,6 +94,10 @@ std::string_view to_string(LirOpcode op) noexcept {
         case LirOpcode::Shr32: return "shr32";
         case LirOpcode::Sar: return "sar";
         case LirOpcode::Sar32: return "sar32";
+        case LirOpcode::Ror: return "ror";
+        case LirOpcode::Ror32: return "ror32";
+        case LirOpcode::Shrd: return "shrd";
+        case LirOpcode::Shrd32: return "shrd32";
         case LirOpcode::Popcnt: return "popcnt";
         case LirOpcode::Popcnt32: return "popcnt32";
         case LirOpcode::Lzcnt: return "lzcnt";

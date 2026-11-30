@@ -385,6 +385,26 @@ void EmitContext::emit_alu_instruction(const LirInst& inst) {
             else enc_.sar32(dst);
             break;
         }
+        case LirOpcode::Ror: {
+            GPR dst = to_gpr(inst.defs[0]);
+            const auto& src = inst.uses.back();
+            if (src.is_imm_int()) enc_.ror(dst, static_cast<uint8_t>(src.imm_int));
+            else enc_.ror(dst);
+            break;
+        }
+        case LirOpcode::Ror32: {
+            GPR dst = to_gpr(inst.defs[0]);
+            const auto& src = inst.uses.back();
+            if (src.is_imm_int()) enc_.ror32(dst, static_cast<uint8_t>(src.imm_int));
+            else enc_.ror32(dst);
+            break;
+        }
+        case LirOpcode::Shrd:
+            enc_.shrd(to_gpr(inst.defs[0]), to_gpr(inst.uses[1]), static_cast<uint8_t>(inst.uses[2].imm_int));
+            break;
+        case LirOpcode::Shrd32:
+            enc_.shrd32(to_gpr(inst.defs[0]), to_gpr(inst.uses[1]), static_cast<uint8_t>(inst.uses[2].imm_int));
+            break;
         case LirOpcode::Popcnt: enc_.popcnt(to_gpr(inst.defs[0]), to_gpr(inst.uses[0])); break;
         case LirOpcode::Popcnt32: enc_.popcnt32(to_gpr(inst.defs[0]), to_gpr(inst.uses[0])); break;
         case LirOpcode::Lzcnt: enc_.lzcnt(to_gpr(inst.defs[0]), to_gpr(inst.uses[0])); break;

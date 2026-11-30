@@ -99,6 +99,10 @@ uint32_t get_instruction_latency(const LirInst& inst) {
         case LirOpcode::Shr32:
         case LirOpcode::Sar:
         case LirOpcode::Sar32:
+        case LirOpcode::Ror:
+        case LirOpcode::Ror32:
+        case LirOpcode::Shrd:
+        case LirOpcode::Shrd32:
         case LirOpcode::Popcnt:
         case LirOpcode::Popcnt32:
         case LirOpcode::Lzcnt:
