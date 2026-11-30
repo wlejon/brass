@@ -418,13 +418,16 @@ void LivenessAnalysis::build_intervals() {
         for (auto inst_it = block->instructions.rbegin(); inst_it != block->instructions.rend(); ++inst_it) {
             const auto& inst = *inst_it;
             uint32_t inst_id = inst->id;
+            const bool no_reg_needed_op =
+                inst->opcode == LirOpcode::ParallelCopy || inst->opcode == LirOpcode::KeepAlive;
 
             // Defs shorten the live range start to inst_id
             for (size_t i = 0; i < inst->defs.size(); ++i) {
                 const auto& d = inst->defs[i];
                 if (d.is_vreg() && d.vreg_val.is_valid() && d.vreg_val.id < intervals_.size()) {
                     FixedConstraint fc = (i < inst->def_constraints.size()) ? inst->def_constraints[i] : FixedConstraint::none();
-                    intervals_[d.vreg_val.id].add_use_pos(inst_id, true, true, fc.fixed_preg);
+                    const bool req_reg = !no_reg_needed_op || fc.fixed_preg.is_valid();
+                    intervals_[d.vreg_val.id].add_use_pos(inst_id, true, req_reg, fc.fixed_preg);
                     intervals_[d.vreg_val.id].shorten_start(inst_id);
                 } else if (d.is_mem()) {
                     if (d.mem_val.base_vreg.is_valid() && d.mem_val.base_vreg.id < intervals_.size()) {
@@ -457,7 +460,8 @@ void LivenessAnalysis::build_intervals() {
                     FixedConstraint fc = (i < inst->use_constraints.size()) ? inst->use_constraints[i] : FixedConstraint::none();
 
                     if (u.is_vreg() && u.vreg_val.is_valid() && u.vreg_val.id < intervals_.size()) {
-                        intervals_[u.vreg_val.id].add_use_pos(inst_id, false, true, fc.fixed_preg);
+                        const bool req_reg = !no_reg_needed_op || fc.fixed_preg.is_valid();
+                        intervals_[u.vreg_val.id].add_use_pos(inst_id, false, req_reg, fc.fixed_preg);
                         intervals_[u.vreg_val.id].add_range(live_from,inst_id);
                     } else if (u.is_mem()) {
                         if (u.mem_val.base_vreg.is_valid() && u.mem_val.base_vreg.id < intervals_.size()) {

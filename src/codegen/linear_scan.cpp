@@ -822,6 +822,9 @@ void LinearScanAllocator::allocate() {
         auto same = [](const LirOperand& d, const LirOperand& s) {
             return d.is_preg() && s.is_preg() && d.preg_val == s.preg_val;
         };
+        auto same_pcopy = [&](const LirOperand& d, const LirOperand& s) {
+            return same(d, s) || (d.is_spill_slot() && s.is_spill_slot() && d.spill_slot == s.spill_slot);
+        };
         for (auto& block : fn_.blocks) {
             auto& ins = block->instructions;
             ins.erase(std::remove_if(ins.begin(), ins.end(), [&](const std::unique_ptr<LirInst>& p) {
@@ -830,7 +833,11 @@ void LinearScanAllocator::allocate() {
                     if (i.defs.size() != i.uses.size()) return false;
                     size_t kept = 0;
                     for (size_t k = 0; k < i.defs.size(); ++k) {
-                        if (same(i.defs[k], i.uses[k])) continue;
+                        bool shadowed = false;
+                        for (size_t j = k + 1; j < i.defs.size(); ++j) {
+                            if (same_pcopy(i.defs[k], i.defs[j])) { shadowed = true; break; }
+                        }
+                        if (!shadowed && same_pcopy(i.defs[k], i.uses[k])) continue;
                         i.defs[kept] = i.defs[k];
                         i.uses[kept] = i.uses[k];
                         if (k < i.def_constraints.size() && kept < i.def_constraints.size()) {
