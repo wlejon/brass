@@ -852,4 +852,91 @@ BVNodeId BVContext::make_ite(BVNodeId cond, BVNodeId t_val, BVNodeId f_val) {
     return intern(n);
 }
 
+BVNodeId BVContext::make_array_var(std::string name, uint32_t idx_width, uint32_t elem_width) {
+    uint32_t idx = static_cast<uint32_t>(array_vars_.size());
+    BVNode n;
+    n.op = BVOp::ArrayVar;
+    n.width = elem_width;
+    n.imm = idx;
+    n.extra = idx_width;
+    BVNodeId id = intern(n);
+    array_vars_.push_back(BVArrayVarInfo{std::move(name), idx_width, elem_width, id});
+    return id;
+}
+
+BVNodeId BVContext::make_select(BVNodeId arr, BVNodeId idx) {
+    while (arr < nodes_.size() && nodes_[arr].op == BVOp::Store) {
+        const BVNode& st = nodes_[arr];
+        if (st.b == idx) return st.c;
+        if (nodes_[st.b].op == BVOp::Const && nodes_[idx].op == BVOp::Const &&
+            nodes_[st.b].imm != nodes_[idx].imm) {
+            arr = st.a;
+            continue;
+        }
+        break;
+    }
+    BVNode n;
+    n.op = BVOp::Select;
+    n.width = (arr < nodes_.size()) ? nodes_[arr].width : 64u;
+    n.a = arr;
+    n.b = idx;
+    return intern(n);
+}
+
+BVNodeId BVContext::make_store(BVNodeId arr, BVNodeId idx, BVNodeId val) {
+    if (arr < nodes_.size() && nodes_[arr].op == BVOp::Store && nodes_[arr].b == idx) {
+        arr = nodes_[arr].a;
+    }
+    BVNode n;
+    n.op = BVOp::Store;
+    n.width = (arr < nodes_.size()) ? nodes_[arr].width : nodes_[val].width;
+    n.extra = (arr < nodes_.size()) ? nodes_[arr].extra : nodes_[idx].width;
+    n.a = arr;
+    n.b = idx;
+    n.c = val;
+    return intern(n);
+}
+
+BVNodeId BVContext::make_uf(std::string_view sym, const std::vector<BVNodeId>& args, uint32_t res_width) {
+    uint64_t sym_id = 0;
+    std::string key(sym);
+    auto it = uf_symbol_ids_.find(key);
+    if (it != uf_symbol_ids_.end()) {
+        sym_id = it->second;
+    } else {
+        sym_id = static_cast<uint64_t>(uf_symbols_.size());
+        uf_symbol_ids_.emplace(key, sym_id);
+        uf_symbols_.push_back(std::move(key));
+    }
+    uint32_t call_id = static_cast<uint32_t>(uf_arg_lists_.size());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(uf_arg_lists_.size()); ++i) {
+        if (uf_arg_lists_[i] == args) {
+            call_id = i;
+            break;
+        }
+    }
+    if (call_id == uf_arg_lists_.size()) {
+        uf_arg_lists_.push_back(args);
+    }
+    BVNode n;
+    n.op = BVOp::UF;
+    n.width = res_width;
+    n.imm = sym_id;
+    n.extra = call_id;
+    return intern(n);
+}
+
+std::string_view BVContext::uf_symbol_name(uint64_t sym_id) const noexcept {
+    if (sym_id < uf_symbols_.size()) return uf_symbols_[static_cast<size_t>(sym_id)];
+    return {};
+}
+
+const std::vector<BVNodeId>& BVContext::uf_args(BVNodeId id) const noexcept {
+    static const std::vector<BVNodeId> kEmpty;
+    if (id >= nodes_.size() || nodes_[id].op != BVOp::UF) return kEmpty;
+    uint32_t idx = nodes_[id].extra;
+    if (idx < uf_arg_lists_.size()) return uf_arg_lists_[idx];
+    return kEmpty;
+}
+
 } // namespace brass::verify

@@ -1,4 +1,5 @@
 #include <brass/verify/bv_incremental.hpp>
+#include <brass/verify/bv_theories.hpp>
 #include "bv_bitblast.hpp"
 #include "bv_solver.hpp"
 #include <algorithm>
@@ -73,6 +74,75 @@ struct BVIncrementalSolver::Impl {
         IncrementalSolveResult res;
         if (root_unsat || !blaster.sat.is_ok()) {
             res.status = SolveOutcome::Unsat;
+            return res;
+        }
+
+        // If any active assertion involves arrays or uninterpreted functions, run
+        // Ackermann/McCarthy elimination on the active slice and map models back.
+        bool any_theory = false;
+        auto check_th = [&](BVNodeId c) {
+            if (!any_theory && cone_has_arrays_or_uf(ctx, c)) any_theory = true;
+        };
+        for (BVNodeId c : permanent_conds) check_th(c);
+        for (const auto& sc : scopes) for (BVNodeId c : sc.conds) check_th(c);
+        for (BVNodeId c : extra_conds) check_th(c);
+        if (any_theory) {
+            auto make_bool = [&](BVNodeId c) {
+                uint32_t cw = ctx.width(c);
+                return (cw == 1) ? c : ctx.make_binary(BVOp::Ne, c, ctx.make_const(0, cw), 1);
+            };
+            auto build_conj = [&](const std::vector<BVNodeId>& sub_extras) {
+                BVNodeId conj = ctx.make_const(1, 1);
+                for (BVNodeId c : permanent_conds) conj = ctx.make_binary(BVOp::And, conj, make_bool(c), 1);
+                for (const auto& sc : scopes) {
+                    for (BVNodeId c : sc.conds) conj = ctx.make_binary(BVOp::And, conj, make_bool(c), 1);
+                }
+                for (BVNodeId c : sub_extras) conj = ctx.make_binary(BVOp::And, conj, make_bool(c), 1);
+                return conj;
+            };
+            BVNodeId conj = build_conj(extra_conds);
+            BVContext lowered;
+            BVNodeId lroot = 0;
+            std::vector<uint32_t> orig_to_out;
+            if (!eliminate_arrays_and_uf(ctx, conj, lowered, lroot, orig_to_out)) {
+                res.status = SolveOutcome::Unknown;
+                return res;
+            }
+            SolveOutcome sub = solve_nonzero_internal(lowered, lroot, max_conflicts, true);
+            res.status = sub.status;
+            if (sub.status == SolveOutcome::Sat) {
+                res.model.assign(ctx.vars().size(), 0);
+                for (size_t vi = 0; vi < ctx.vars().size(); ++vi) {
+                    uint32_t ov = orig_to_out[vi];
+                    if (ov < sub.model.size()) res.model[vi] = sub.model[ov];
+                }
+            } else if (sub.status == SolveOutcome::Unsat && map_core_tags &&
+                       extra_assumps.size() == extra_conds.size()) {
+                // Quick deletion-based core minimization for tracked array/UF assertions
+                std::vector<size_t> keep(extra_conds.size());
+                for (size_t k = 0; k < extra_conds.size(); ++k) keep[k] = k;
+                for (size_t pos = 0; pos < keep.size(); ) {
+                    std::vector<BVNodeId> trial;
+                    trial.reserve(keep.size() - 1);
+                    for (size_t k = 0; k < keep.size(); ++k) {
+                        if (k != pos) trial.push_back(extra_conds[keep[k]]);
+                    }
+                    BVContext tlow;
+                    BVNodeId troot = 0;
+                    std::vector<uint32_t> tmap;
+                    BVNodeId tc = build_conj(trial);
+                    if (eliminate_arrays_and_uf(ctx, tc, tlow, troot, tmap) &&
+                        solve_nonzero_internal(tlow, troot, max_conflicts, true).status == SolveOutcome::Unsat) {
+                        keep.erase(keep.begin() + static_cast<ptrdiff_t>(pos));
+                    } else {
+                        ++pos;
+                    }
+                }
+                for (size_t k : keep) {
+                    auto it = lit_to_tag.find(extra_assumps[k]);
+                    if (it != lit_to_tag.end()) res.unsat_core_tags.push_back(it->second);
+                }
+            }
             return res;
         }
 

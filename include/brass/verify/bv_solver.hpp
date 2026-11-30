@@ -77,7 +77,19 @@ enum class BVOp : uint8_t {
     FpTrunc,
     FFma,
     FTrunc,
-    FNearbyInt
+    FNearbyInt,
+    // Theory of Arrays (McCarthy read-over-write) & Uninterpreted Functions (EUF)
+    ArrayVar,
+    Select,
+    Store,
+    UF
+};
+
+struct BVArrayVarInfo {
+    std::string name;
+    uint32_t idx_width = 64;
+    uint32_t elem_width = 64;
+    BVNodeId node_id = 0;
 };
 
 struct BVNode {
@@ -177,9 +189,16 @@ public:
     BVNodeId make_binary(BVOp op, BVNodeId a, BVNodeId b, uint32_t res_width = 0);
     BVNodeId make_ternary(BVOp op, BVNodeId a, BVNodeId b, BVNodeId c, uint32_t res_width = 0);
     BVNodeId make_ite(BVNodeId cond, BVNodeId t_val, BVNodeId f_val);
+    BVNodeId make_array_var(std::string name, uint32_t idx_width, uint32_t elem_width);
+    BVNodeId make_select(BVNodeId arr, BVNodeId idx);
+    BVNodeId make_store(BVNodeId arr, BVNodeId idx, BVNodeId val);
+    BVNodeId make_uf(std::string_view sym, const std::vector<BVNodeId>& args, uint32_t res_width);
 
     const std::vector<BVNode>& nodes() const noexcept { return nodes_; }
     const std::vector<BVVarInfo>& vars() const noexcept { return vars_; }
+    const std::vector<BVArrayVarInfo>& array_vars() const noexcept { return array_vars_; }
+    std::string_view uf_symbol_name(uint64_t sym_id) const noexcept;
+    const std::vector<BVNodeId>& uf_args(BVNodeId id) const noexcept;
     const BVInterval& interval(BVNodeId id) const noexcept { return intervals_[id]; }
     uint32_t width(BVNodeId id) const noexcept { return nodes_[id].width; }
 
@@ -203,6 +222,10 @@ private:
     std::vector<BVNode> nodes_;
     std::vector<BVInterval> intervals_;
     std::vector<BVVarInfo> vars_;
+    std::vector<BVArrayVarInfo> array_vars_;
+    std::vector<std::string> uf_symbols_;
+    std::unordered_map<std::string, uint64_t> uf_symbol_ids_;
+    std::vector<std::vector<BVNodeId>> uf_arg_lists_;
     std::unordered_map<BVNode, BVNodeId, BVNodeHasher> memo_;
     std::unordered_map<uint64_t, BVNodeId> extract_memo_;
     mutable BVCone scratch_cone_;

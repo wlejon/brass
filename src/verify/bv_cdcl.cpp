@@ -1,8 +1,11 @@
 #include "bv_solver.hpp"
 #include "bv_bitblast.hpp"
 #include "bv_blast_fp.hpp"
+#include <brass/verify/bv_egraph.hpp>
 #include <brass/verify/bv_icp_float.hpp>
 #include <brass/verify/bv_preprocess.hpp>
+#include <brass/verify/bv_simplex.hpp>
+#include <brass/verify/bv_theories.hpp>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -686,6 +689,27 @@ SolveOutcome solve_nonzero_impl(
         return out;
     }
 
+    // Theory lowering for Arrays (Select/Store) & Uninterpreted Functions (EUF)
+    if (cone_has_arrays_or_uf(ctx, bad_cond)) {
+        BVContext lowered_ctx;
+        BVNodeId lowered_root = 0;
+        std::vector<uint32_t> orig_to_out;
+        if (!eliminate_arrays_and_uf(ctx, bad_cond, lowered_ctx, lowered_root, orig_to_out)) {
+            out.status = SolveOutcome::Unknown;
+            return out;
+        }
+        SolveOutcome sub = solve_nonzero_impl(lowered_ctx, lowered_root, max_sat_conflicts, allow_substitution);
+        out.status = sub.status;
+        if (sub.status == SolveOutcome::Sat) {
+            out.model.assign(ctx.vars().size(), 0);
+            for (size_t vi = 0; vi < ctx.vars().size(); ++vi) {
+                uint32_t ov = orig_to_out[vi];
+                if (ov < sub.model.size()) out.model[vi] = sub.model[ov];
+            }
+        }
+        return out;
+    }
+
     // Fast level-0 structural contradiction check on top-level 1-bit And conjuncts
     if (root.width == 1 && root.op == BVOp::And) {
         std::vector<BVNodeId> stack = {bad_cond};
@@ -736,7 +760,8 @@ SolveOutcome solve_nonzero_impl(
                 x = nodes[n.a].a;
                 y = nodes[n.a].b;
             }
-            if (x != UINT32_MAX && ring_proves_equal(ctx, x, y)) {
+            if (x != UINT32_MAX &&
+                (ring_proves_equal(ctx, x, y) || egraph_prove_equiv(ctx, x, y))) {
                 out.status = SolveOutcome::Unsat;
                 return out;
             }
@@ -762,6 +787,12 @@ SolveOutcome solve_nonzero_impl(
             out.status = SolveOutcome::Unsat;
             return out;
         }
+    }
+
+    // Stage 1.75: Exact Dual-Simplex Linear Integer Arithmetic
+    {
+        SolveOutcome simp = solve_linear_bv_simplex(ctx, bad_cond);
+        if (simp.status != SolveOutcome::Unknown) return simp;
     }
 
     // A zero conflict budget asks for the cheap tiers only.
@@ -931,7 +962,9 @@ SolveOutcome solve_nonzero(
 ) {
     SolveOutcome out = solve_nonzero_impl(ctx, bad_cond, max_sat_conflicts, true);
     if (out.status == SolveOutcome::Unsat) {
-        debug_verify_unsat_samples(ctx, bad_cond);
+        if (!cone_has_arrays_or_uf(ctx, bad_cond)) {
+            debug_verify_unsat_samples(ctx, bad_cond);
+        }
     } else if (out.status == SolveOutcome::Sat && !out.model.empty()) {
         auto& recent = ctx.scratch_cone().recent_models;
         constexpr size_t kRecentModels = 4;

@@ -577,6 +577,11 @@ uint64_t BVContext::eval_node_concrete(const BVNode& n, uint64_t va, uint64_t vb
         }
         case BVOp::FpExt:   return f64_to_bits(static_cast<double>(bits_to_f32(va)));
         case BVOp::FpTrunc: return f32_to_bits(static_cast<float>(bits_to_f64(va)));
+        case BVOp::ArrayVar:
+        case BVOp::Select:
+        case BVOp::Store:
+        case BVOp::UF:
+            return 0;
     }
     return 0;
 }
@@ -592,8 +597,14 @@ void BVContext::compute_cone(BVNodeId root, std::vector<BVNodeId>& out_nodes, st
     reachable[root] = 1;
     for (size_t idx = 0; idx < stack.size(); ++idx) {
         const BVNode& n = nodes_[stack[idx]];
-        for (BVNodeId ch : {n.a, n.b, n.c}) {
-            if (ch < nodes_.size() && !reachable[ch]) { reachable[ch] = 1; stack.push_back(ch); }
+        if (n.op == BVOp::UF) {
+            for (BVNodeId ch : uf_args(stack[idx])) {
+                if (ch < nodes_.size() && !reachable[ch]) { reachable[ch] = 1; stack.push_back(ch); }
+            }
+        } else {
+            for (BVNodeId ch : {n.a, n.b, n.c}) {
+                if (ch < nodes_.size() && !reachable[ch]) { reachable[ch] = 1; stack.push_back(ch); }
+            }
         }
     }
     std::sort(stack.begin(), stack.end());
@@ -642,8 +653,19 @@ std::string BVContext::export_smt2(BVNodeId bad_cond, std::string_view comment) 
     std::ostringstream os;
     os << "; Brass Symbolic Bitvector Equivalence Query\n";
     if (!comment.empty()) os << "; " << comment << "\n";
-    os << "(set-logic QF_BV)\n";
+    bool has_arrays_or_uf = !array_vars_.empty();
+    for (const auto& nd : nodes_) {
+        if (nd.op == BVOp::ArrayVar || nd.op == BVOp::Select || nd.op == BVOp::Store || nd.op == BVOp::UF) {
+            has_arrays_or_uf = true;
+            break;
+        }
+    }
+    os << (has_arrays_or_uf ? "(set-logic QF_AUFBV)\n" : "(set-logic QF_BV)\n");
     for (const auto& v : vars_) os << "(declare-fun " << v.name << " () (_ BitVec " << v.width << "))\n";
+    for (const auto& av : array_vars_) {
+        os << "(declare-fun " << av.name << " () (Array (_ BitVec " << av.idx_width
+           << ") (_ BitVec " << av.elem_width << ")))\n";
+    }
     auto is_smt2_supported = [](BVOp op) noexcept {
         switch (op) {
             case BVOp::Const: case BVOp::Var: case BVOp::Extract: case BVOp::Concat:
@@ -657,6 +679,7 @@ std::string BVContext::export_smt2(BVNodeId bad_cond, std::string_view comment) 
             case BVOp::Clz: case BVOp::Ctz: case BVOp::Popcnt:
             case BVOp::SAddOvf: case BVOp::SSubOvf: case BVOp::SMulOvf:
             case BVOp::UAddOvf: case BVOp::USubOvf: case BVOp::UMulOvf:
+            case BVOp::ArrayVar: case BVOp::Select: case BVOp::Store:
                 return true;
             default:
                 return false;
@@ -669,8 +692,26 @@ std::string BVContext::export_smt2(BVNodeId bad_cond, std::string_view comment) 
     }
     for (size_t i = 0; i < nodes_.size(); ++i) {
         const BVNode& n = nodes_[i];
+        if (n.op == BVOp::ArrayVar || n.op == BVOp::Store) {
+            continue;
+        }
         os << "(define-fun t" << i << " () (_ BitVec " << n.width << ") ";
-        auto r = [](BVNodeId id) { return "t" + std::to_string(id); };
+        auto r = [&](BVNodeId id) {
+            if (id < nodes_.size() && (nodes_[id].op == BVOp::ArrayVar || nodes_[id].op == BVOp::Store)) {
+                auto fmt = [&](auto& self, BVNodeId sid) -> std::string {
+                    if (sid >= nodes_.size()) return "t" + std::to_string(sid);
+                    const auto& sn = nodes_[sid];
+                    if (sn.op == BVOp::ArrayVar) return array_vars_[static_cast<size_t>(sn.imm)].name;
+                    if (sn.op == BVOp::Store) {
+                        return "(store " + self(self, sn.a) + " t" + std::to_string(sn.b) +
+                               " t" + std::to_string(sn.c) + ")";
+                    }
+                    return "t" + std::to_string(sid);
+                };
+                return fmt(fmt, id);
+            }
+            return "t" + std::to_string(id);
+        };
         switch (n.op) {
             case BVOp::Const:   os << "(_ bv" << (n.imm & width_mask(n.width)) << " " << n.width << ")"; break;
             case BVOp::Var:     os << vars_[static_cast<size_t>(n.imm)].name; break;
@@ -795,7 +836,9 @@ std::string BVContext::export_smt2(BVNodeId bad_cond, std::string_view comment) 
                 }
                 break;
             }
-            default:        os << "uninterp_t" << i; break;
+            case BVOp::Select: os << "(select " << r(n.a) << " " << r(n.b) << ")"; break;
+            case BVOp::UF:     os << "uninterp_t" << i; break;
+            default:           os << "uninterp_t" << i; break;
         }
         os << ")\n";
     }

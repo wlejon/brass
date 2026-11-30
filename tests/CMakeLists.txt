@@ -375,6 +375,11 @@ target_compile_definitions(test_bv_fp_icp PRIVATE BRASS_STANDALONE_TEST)
 target_link_libraries(test_bv_fp_icp PRIVATE brass)
 target_include_directories(test_bv_fp_icp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
 
+add_executable(test_bv_theories_egraph_simplex unit/test_bv_theories_egraph_simplex.cpp)
+target_compile_definitions(test_bv_theories_egraph_simplex PRIVATE BRASS_STANDALONE_TEST)
+target_link_libraries(test_bv_theories_egraph_simplex PRIVATE brass)
+target_include_directories(test_bv_theories_egraph_simplex PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
+
 add_executable(test_x64_isel_equiv unit/test_x64_isel_equiv.cpp)
 target_compile_definitions(test_x64_isel_equiv PRIVATE BRASS_STANDALONE_TEST)
 target_link_libraries(test_x64_isel_equiv PRIVATE brass)
