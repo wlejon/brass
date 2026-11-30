@@ -1,4 +1,6 @@
+#include <brass/verify/bv_algebra.hpp>
 #include <brass/verify/bv_incremental.hpp>
+#include <brass/verify/bv_simplex.hpp>
 #include <brass/verify/bv_theories.hpp>
 #include "bv_bitblast.hpp"
 #include "bv_solver.hpp"
@@ -154,6 +156,18 @@ struct BVIncrementalSolver::Impl {
             if (try_concrete_search(ctx, permanent_conds[0], fast_model)) {
                 res.status = SolveOutcome::Sat;
                 res.model = std::move(fast_model);
+                return res;
+            }
+            SolveOutcome simp = solve_linear_bv_simplex(ctx, permanent_conds[0]);
+            if (simp.status != SolveOutcome::Unknown) {
+                res.status = simp.status;
+                res.model = std::move(simp.model);
+                return res;
+            }
+            SolveOutcome alg = try_algebraic_refute(ctx, permanent_conds[0]);
+            if (alg.status != SolveOutcome::Unknown) {
+                res.status = alg.status;
+                res.model = std::move(alg.model);
                 return res;
             }
         }

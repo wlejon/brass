@@ -494,18 +494,32 @@ bool is_min_max_node(const BVContext& ctx, BVNodeId id, bool& is_max, BVNodeId& 
     if (id >= nodes.size()) return false;
     const BVNode& n = nodes[id];
     if (n.op != BVOp::Ite) return false;
-    const BVNode& c = nodes[unwrap_bool_id(ctx, n.a)];
+    BVNodeId cond_id = unwrap_bool_id(ctx, n.a);
+    BVOp cmp_op = nodes[cond_id].op;
+    BVNodeId ca = nodes[cond_id].a, cb = nodes[cond_id].b;
+    if (cmp_op == BVOp::Not && nodes[cond_id].width == 1) {
+        BVNodeId inner_id = unwrap_bool_id(ctx, ca);
+        const BVNode& in = nodes[inner_id];
+        ca = in.a; cb = in.b;
+        switch (in.op) {
+            case BVOp::Slt: cmp_op = BVOp::Sge; break;
+            case BVOp::Sle: cmp_op = BVOp::Sgt; break;
+            case BVOp::Sgt: cmp_op = BVOp::Sle; break;
+            case BVOp::Sge: cmp_op = BVOp::Slt; break;
+            default: return false;
+        }
+    }
     // max(x, y): (x > y) ? x : y  OR (x >= y) ? x : y OR (x < y) ? y : x OR (x <= y) ? y : x
-    if ((c.op == BVOp::Sgt || c.op == BVOp::Sge) && c.a == n.b && c.b == n.c) {
+    if ((cmp_op == BVOp::Sgt || cmp_op == BVOp::Sge) && ca == n.b && cb == n.c) {
         is_max = true; a = n.b; b = n.c; return true;
     }
-    if ((c.op == BVOp::Slt || c.op == BVOp::Sle) && c.a == n.b && c.b == n.c) {
+    if ((cmp_op == BVOp::Slt || cmp_op == BVOp::Sle) && ca == n.b && cb == n.c) {
         is_max = false; a = n.b; b = n.c; return true;
     }
-    if ((c.op == BVOp::Sgt || c.op == BVOp::Sge) && c.a == n.c && c.b == n.b) {
+    if ((cmp_op == BVOp::Sgt || cmp_op == BVOp::Sge) && ca == n.c && cb == n.b) {
         is_max = false; a = n.b; b = n.c; return true;
     }
-    if ((c.op == BVOp::Slt || c.op == BVOp::Sle) && c.a == n.c && c.b == n.b) {
+    if ((cmp_op == BVOp::Slt || cmp_op == BVOp::Sle) && ca == n.c && cb == n.b) {
         is_max = true; a = n.b; b = n.c; return true;
     }
     return false;
@@ -595,6 +609,7 @@ bool check_branch_separable_unsat(const BVContext& ctx, const std::vector<Signed
 
         auto upd = [&](BVNodeId vid, BVNodeId cid, BVOp op) {
             if (vid >= nodes.size() || cid >= nodes.size()) return;
+            if (nodes[vid].op == BVOp::SExt) vid = nodes[vid].a;
             if (nodes[vid].op != BVOp::Var || nodes[cid].op != BVOp::Const) return;
             uint32_t vi = static_cast<uint32_t>(nodes[vid].imm);
             int64_t c = sign_extend_bits(nodes[cid].imm, nodes[cid].width);
