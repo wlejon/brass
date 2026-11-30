@@ -301,6 +301,20 @@ bool collect_dnf_branches(
                 case BVOp::Sge: flipped = BVOp::Slt; break;
                 default: return -1;
             }
+            if (flipped == BVOp::Ne &&
+                ((nodes[sn.b].op == BVOp::Const && nodes[sn.b].imm == 0) ||
+                 (nodes[sn.a].op == BVOp::Const && nodes[sn.a].imm == 0))) {
+                BVNodeId val = (nodes[sn.b].op == BVOp::Const && nodes[sn.b].imm == 0) ? sn.a : sn.b;
+                if ((nodes[val].op == BVOp::ZExt || nodes[val].op == BVOp::SExt) &&
+                    nodes[nodes[val].a].width == 1) {
+                    work.push_back(nodes[val].a);
+                    return 1;
+                }
+                if (nodes[val].op == BVOp::Ite) {
+                    disj.push_back(id);
+                    return 2;
+                }
+            }
             atoms.push_back({flipped, sn.a, sn.b});
             return 1;
         }
@@ -320,6 +334,23 @@ bool collect_dnf_branches(
         }
         if (n.op == BVOp::Eq || n.op == BVOp::Ne || n.op == BVOp::Slt ||
             n.op == BVOp::Sle || n.op == BVOp::Sgt || n.op == BVOp::Sge) {
+            // Unwrap value-level ITE / ZExt compared against 0 (common in early-return JS predicates)
+            bool is_ne0 = (n.op == BVOp::Ne) &&
+                          ((nodes[n.b].op == BVOp::Const && nodes[n.b].imm == 0) ||
+                           (nodes[n.a].op == BVOp::Const && nodes[n.a].imm == 0));
+            if (is_ne0 && !neg) {
+                BVNodeId val = (nodes[n.b].op == BVOp::Const && nodes[n.b].imm == 0) ? n.a : n.b;
+                if (nodes[val].op == BVOp::ZExt || nodes[val].op == BVOp::SExt) {
+                    if (nodes[nodes[val].a].width == 1) {
+                        work.push_back(nodes[val].a);
+                        return 1;
+                    }
+                }
+                if (nodes[val].op == BVOp::Ite) {
+                    disj.push_back(id);
+                    return 2;
+                }
+            }
             atoms.push_back({n.op, n.a, n.b});
             return 1;
         }
@@ -384,6 +415,100 @@ bool collect_dnf_branches(
         if (r2 == 0) return true;
         if (r1 < 0 || r2 < 0) return false;
         return collect_dnf_branches(ctx, nw, atoms, out_branches, max_branches, depth + 1);
+    }
+    if ((dn.op == BVOp::Ne && (nodes[dn.a].op == BVOp::Ite || nodes[dn.b].op == BVOp::Ite)) ||
+        (dn.op == BVOp::Not && nodes[unwrap_bool_id(ctx, dn.a)].op == BVOp::Eq)) {
+        const BVNode& inner_eq = (dn.op == BVOp::Ne) ? dn : nodes[unwrap_bool_id(ctx, dn.a)];
+        BVNodeId val = (nodes[inner_eq.b].op == BVOp::Const && nodes[inner_eq.b].imm == 0)
+                           ? inner_eq.a : inner_eq.b;
+        const BVNode& iten = nodes[val];
+        if (iten.op == BVOp::Ite) {
+            auto branch_ite_val = [&](BVNodeId v, bool take_then) -> bool {
+                auto a_br = atoms;
+                std::vector<BVNodeId> w_br = disj;
+                if (take_then) {
+                    w_br.push_back(iten.a);
+                } else {
+                    const BVNode& cn = nodes[unwrap_bool_id(ctx, iten.a)];
+                    if (cn.op == BVOp::Not && cn.width == 1) {
+                        w_br.push_back(cn.a);
+                    } else {
+                        BVOp neg_op = BVOp::Const;
+                        switch (cn.op) {
+                            case BVOp::Eq: neg_op = BVOp::Ne; break;
+                            case BVOp::Ne: neg_op = BVOp::Eq; break;
+                            case BVOp::Slt: neg_op = BVOp::Sge; break;
+                            case BVOp::Sle: neg_op = BVOp::Sgt; break;
+                            case BVOp::Sgt: neg_op = BVOp::Sle; break;
+                            case BVOp::Sge: neg_op = BVOp::Slt; break;
+                            default: return false;
+                        }
+                        a_br.push_back({neg_op, cn.a, cn.b});
+                    }
+                }
+                if (nodes[v].op == BVOp::Const) {
+                    if (nodes[v].imm == 0) return true; // dead (returns false)
+                } else if ((nodes[v].op == BVOp::ZExt || nodes[v].op == BVOp::SExt) &&
+                           nodes[nodes[v].a].width == 1) {
+                    w_br.push_back(nodes[v].a);
+                } else if (nodes[v].op == BVOp::Ite) {
+                    // Wrap as synthetic Ne(v, 0) isn't needed if handled by recursion:
+                    // wait — check 1-level child ITE directly if non-zero!
+                    return false;
+                } else {
+                    return false;
+                }
+                return collect_dnf_branches(ctx, w_br, a_br, out_branches, max_branches, depth + 1);
+            };
+            // Quick recursive helper for nested Ite(cond, 0, Ite(...)) chains without depth limit issues
+            auto expand_val_nonzero = [&](auto& self, BVNodeId v, std::vector<SignedAtom>& br_atoms,
+                                          std::vector<BVNodeId>& br_work, uint32_t d) -> bool {
+                if (d > 24 || out_branches.size() >= max_branches) return false;
+                if (nodes[v].op == BVOp::Const) return (nodes[v].imm == 0); // 0 => dead branch (unsat), !=0 needs collect
+                if ((nodes[v].op == BVOp::ZExt || nodes[v].op == BVOp::SExt) &&
+                    nodes[nodes[v].a].width == 1) {
+                    br_work.push_back(nodes[v].a);
+                    return collect_dnf_branches(ctx, br_work, br_atoms, out_branches, max_branches, depth + 1);
+                }
+                if (nodes[v].op != BVOp::Ite) return false;
+                const BVNode& iv = nodes[v];
+                // Branch 1: iv.a && iv.b != 0
+                if (!(nodes[iv.b].op == BVOp::Const && nodes[iv.b].imm == 0)) {
+                    auto a1 = br_atoms;
+                    auto w1 = br_work;
+                    w1.push_back(iv.a);
+                    if (nodes[iv.b].op == BVOp::Const) {
+                        if (!collect_dnf_branches(ctx, w1, a1, out_branches, max_branches, depth + 1)) return false;
+                    } else if (!self(self, iv.b, a1, w1, d + 1)) {
+                        return false;
+                    }
+                }
+                // Branch 2: !iv.a && iv.c != 0
+                if (nodes[iv.c].op == BVOp::Const && nodes[iv.c].imm == 0) return true;
+                const BVNode& cn = nodes[unwrap_bool_id(ctx, iv.a)];
+                if (cn.op == BVOp::Not && cn.width == 1) {
+                    br_work.push_back(cn.a);
+                } else {
+                    BVOp neg_op = BVOp::Const;
+                    switch (cn.op) {
+                        case BVOp::Eq: neg_op = BVOp::Ne; break;
+                        case BVOp::Ne: neg_op = BVOp::Eq; break;
+                        case BVOp::Slt: neg_op = BVOp::Sge; break;
+                        case BVOp::Sle: neg_op = BVOp::Sgt; break;
+                        case BVOp::Sgt: neg_op = BVOp::Sle; break;
+                        case BVOp::Sge: neg_op = BVOp::Slt; break;
+                        default: return false;
+                    }
+                    br_atoms.push_back({neg_op, cn.a, cn.b});
+                }
+                if (nodes[iv.c].op == BVOp::Const) {
+                    return collect_dnf_branches(ctx, br_work, br_atoms, out_branches, max_branches, depth + 1);
+                }
+                return self(self, iv.c, br_atoms, br_work, d + 1);
+            };
+            (void)branch_ite_val;
+            return expand_val_nonzero(expand_val_nonzero, val, atoms, disj, depth);
+        }
     }
     if (dn.op == BVOp::Ite && dn.width == 1) {
         // Branch 1: cond && then
@@ -599,13 +724,18 @@ bool check_branch_separable_unsat(const BVContext& ctx, const std::vector<Signed
     for (size_t i = 0; i < ctx.vars().size(); ++i) {
         if (!width_signed_range(ctx.vars()[i].width, v_lo[i], v_hi[i])) return false;
     }
+    auto canon_rel = [&](BVNodeId id) -> BVNodeId {
+        while (id < nodes.size() && nodes[id].op == BVOp::SExt) id = nodes[id].a;
+        return id;
+    };
     DiffRelGraph rel;
     for (const auto& at : atoms) {
-        if (at.cmp == BVOp::Sle) rel.add_edge(at.a, at.b, 0);
-        else if (at.cmp == BVOp::Slt) rel.add_edge(at.a, at.b, -1);
-        else if (at.cmp == BVOp::Sge) rel.add_edge(at.b, at.a, 0);
-        else if (at.cmp == BVOp::Sgt) rel.add_edge(at.b, at.a, -1);
-        else if (at.cmp == BVOp::Eq) { rel.add_edge(at.a, at.b, 0); rel.add_edge(at.b, at.a, 0); }
+        BVNodeId ca = canon_rel(at.a), cb = canon_rel(at.b);
+        if (at.cmp == BVOp::Sle) rel.add_edge(ca, cb, 0);
+        else if (at.cmp == BVOp::Slt) rel.add_edge(ca, cb, -1);
+        else if (at.cmp == BVOp::Sge) rel.add_edge(cb, ca, 0);
+        else if (at.cmp == BVOp::Sgt) rel.add_edge(cb, ca, -1);
+        else if (at.cmp == BVOp::Eq) { rel.add_edge(ca, cb, 0); rel.add_edge(cb, ca, 0); }
 
         auto upd = [&](BVNodeId vid, BVNodeId cid, BVOp op) {
             if (vid >= nodes.size() || cid >= nodes.size()) return;
@@ -665,9 +795,13 @@ bool check_branch_separable_unsat(const BVContext& ctx, const std::vector<Signed
                     if (!match_clamp_node(ctx, c_node, clo, chi, cx)) return false;
                     // inner pair (chi, cx) might be swapped if min(x, hi)
                     bool matched_outer = false;
-                    if (cx == p1 && rel.le(clo, chi) && rel.le(clo, q_node) && rel.le(q_node, chi)) {
+                    if (rel.le(canon_rel(cx), canon_rel(p1)) && rel.le(canon_rel(p1), canon_rel(cx)) &&
+                        rel.le(canon_rel(clo), canon_rel(chi)) &&
+                        rel.le(canon_rel(clo), canon_rel(q_node)) && rel.le(canon_rel(q_node), canon_rel(chi))) {
                         matched_outer = true;
-                    } else if (chi == p1 && rel.le(clo, cx) && rel.le(clo, q_node) && rel.le(q_node, cx)) {
+                    } else if (rel.le(canon_rel(chi), canon_rel(p1)) && rel.le(canon_rel(p1), canon_rel(chi)) &&
+                               rel.le(canon_rel(clo), canon_rel(cx)) &&
+                               rel.le(canon_rel(clo), canon_rel(q_node)) && rel.le(canon_rel(q_node), canon_rel(cx))) {
                         matched_outer = true;
                     }
                     return matched_outer;
@@ -725,8 +859,13 @@ bool check_branch_separable_unsat(const BVContext& ctx, const std::vector<Signed
             } else {
                 continue;
             }
-            // Also check rhs_neg_c == -c_term
-            if (nodes[rhs_neg_c].op != BVOp::Neg || nodes[rhs_neg_c].a != c_term) continue;
+            // Also check rhs_neg_c == -c_term  OR  rhs_neg_c == (0 - c_term)
+            bool is_neg_c = (nodes[rhs_neg_c].op == BVOp::Neg && nodes[rhs_neg_c].a == c_term) ||
+                            (nodes[rhs_neg_c].op == BVOp::Sub &&
+                             nodes[nodes[rhs_neg_c].a].op == BVOp::Const &&
+                             nodes[nodes[rhs_neg_c].a].imm == 0 &&
+                             nodes[rhs_neg_c].b == c_term);
+            if (!is_neg_c) continue;
 
             std::vector<BVNodeId> d_terms;
             flatten_add(ctx, d_node, d_terms);
@@ -756,8 +895,8 @@ bool check_branch_separable_unsat(const BVContext& ctx, const std::vector<Signed
                     else if (v1 == n_cand && u2 == n_cand) { ak = u1; bk = v2; }
                     else return false;
                     // For both ak <= pk <= bk OR bk <= pk <= ak: min(n*ak, n*bk) <= n*pk <= max(n*ak, n*bk)
-                    return (rel.le(ak, p_cand) && rel.le(p_cand, bk)) ||
-                           (rel.le(bk, p_cand) && rel.le(p_cand, ak));
+                    return (rel.le(canon_rel(ak), canon_rel(p_cand)) && rel.le(canon_rel(p_cand), canon_rel(bk))) ||
+                           (rel.le(canon_rel(bk), canon_rel(p_cand)) && rel.le(canon_rel(p_cand), canon_rel(ak)));
                 };
                 if (!match_axis(nk, pk) && !match_axis(pk, nk)) {
                     matched_all = false;

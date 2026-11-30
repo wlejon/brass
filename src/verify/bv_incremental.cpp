@@ -148,27 +148,38 @@ struct BVIncrementalSolver::Impl {
             return res;
         }
 
-        // Fast concrete seed on the very first trivial/unconstrained check when applicable
+        // Fast concrete seed & cheap algebraic/Simplex tiers when query is un-scoped
         if (!concrete_checked_once && scopes.empty() && extra_conds.empty() &&
-            permanent_conds.size() == 1 && tracked.empty()) {
+            !permanent_conds.empty() && tracked.empty()) {
             concrete_checked_once = true;
-            std::vector<uint64_t> fast_model;
-            if (try_concrete_search(ctx, permanent_conds[0], fast_model)) {
-                res.status = SolveOutcome::Sat;
-                res.model = std::move(fast_model);
-                return res;
+            BVNodeId combined = permanent_conds[0];
+            for (size_t pi = 1; pi < permanent_conds.size(); ++pi) {
+                if (ctx.width(combined) == 1 && ctx.width(permanent_conds[pi]) == 1) {
+                    combined = ctx.make_binary(BVOp::And, combined, permanent_conds[pi], 1);
+                } else {
+                    combined = UINT32_MAX;
+                    break;
+                }
             }
-            SolveOutcome simp = solve_linear_bv_simplex(ctx, permanent_conds[0]);
-            if (simp.status != SolveOutcome::Unknown) {
-                res.status = simp.status;
-                res.model = std::move(simp.model);
-                return res;
-            }
-            SolveOutcome alg = try_algebraic_refute(ctx, permanent_conds[0]);
-            if (alg.status != SolveOutcome::Unknown) {
-                res.status = alg.status;
-                res.model = std::move(alg.model);
-                return res;
+            if (combined != UINT32_MAX) {
+                std::vector<uint64_t> fast_model;
+                if (try_concrete_search(ctx, combined, fast_model)) {
+                    res.status = SolveOutcome::Sat;
+                    res.model = std::move(fast_model);
+                    return res;
+                }
+                SolveOutcome simp = solve_linear_bv_simplex(ctx, combined);
+                if (simp.status != SolveOutcome::Unknown) {
+                    res.status = simp.status;
+                    res.model = std::move(simp.model);
+                    return res;
+                }
+                SolveOutcome alg = try_algebraic_refute(ctx, combined);
+                if (alg.status != SolveOutcome::Unknown) {
+                    res.status = alg.status;
+                    res.model = std::move(alg.model);
+                    return res;
+                }
             }
         }
 
