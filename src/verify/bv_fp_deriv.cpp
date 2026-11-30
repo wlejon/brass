@@ -491,6 +491,30 @@ bool is_fzero_const(const BVContext& ctx, BVNodeId id) noexcept {
     return dv == 0.0;
 }
 
+bool is_fconst_val(const BVContext& ctx, BVNodeId id, double& out) noexcept {
+    const auto& nodes = ctx.nodes();
+    if (id >= nodes.size() || nodes[id].op != BVOp::Const) return false;
+    out = bits_to_double(nodes[id].imm, nodes[id].width == 32 ? 32u : 64u);
+    return !std::isnan(out);
+}
+
+bool is_definitely_not_nan(const BVContext& ctx, BVNodeId id, bool finite_vars_no_nan, int d = 0) noexcept {
+    const auto& nodes = ctx.nodes();
+    if (d > 16 || id >= nodes.size()) return false;
+    const BVNode& n = nodes[id];
+    double dv = 0.0;
+    if (n.op == BVOp::Const) return is_fconst_val(ctx, id, dv);
+    if (n.op == BVOp::Var) return finite_vars_no_nan;
+    if (n.op == BVOp::FNeg || n.op == BVOp::FAbs) {
+        return is_definitely_not_nan(ctx, n.a, finite_vars_no_nan, d + 1);
+    }
+    if (n.op == BVOp::Ite) {
+        return is_definitely_not_nan(ctx, n.b, finite_vars_no_nan, d + 1) &&
+               is_definitely_not_nan(ctx, n.c, finite_vars_no_nan, d + 1);
+    }
+    return false;
+}
+
 bool match_sin_cos_sq(const BVContext& ctx, BVNodeId mul_id, bool want_sin, BVNodeId& out_arg) noexcept {
     const auto& nodes = ctx.nodes();
     if (mul_id >= nodes.size() || nodes[mul_id].op != BVOp::FMul) return false;
@@ -509,6 +533,7 @@ enum class SignReq : uint8_t { NonNeg, Neg, NonPos, Pos };
 struct PredConstraint {
     BVNodeId id = 0;
     bool truth = true;
+    bool fnonzero = false;
 };
 
 bool is_conjunction_rel_unsat(
@@ -518,46 +543,40 @@ bool is_conjunction_rel_unsat(
     int depth
 );
 
-bool is_branch_rel_unsat(
-    const BVContext& ctx,
-    BVNodeId cond_root,
-    std::vector<PredConstraint> facts,
-    bool truth,
-    bool finite_vars_no_nan,
-    int depth
-) {
-    facts.push_back({cond_root, truth});
-    return is_conjunction_rel_unsat(ctx, facts, finite_vars_no_nan, depth + 1);
-}
-
-bool is_cmp_false_with_facts(
+bool normalize_rel_cmp(
     const BVContext& ctx,
     BVNodeId cmp_id,
     bool truth,
-    const std::vector<PredConstraint>& facts,
-    bool finite_vars_no_nan
+    bool finite_vars_no_nan,
+    BVNodeId& lhs,
+    BVNodeId& rhs,
+    bool& strict
 ) {
     const auto& nodes = ctx.nodes();
     if (cmp_id >= nodes.size()) return false;
     const BVNode& n = nodes[cmp_id];
-
-    // Normalize desired condition into lt(lhs, rhs) / le(lhs, rhs) when checking falsity
-    bool strict = false;
-    BVNodeId lhs = 0, rhs = 0;
-    if (n.op == BVOp::FLt && truth)       { lhs = n.a; rhs = n.b; strict = true; }
-    else if (n.op == BVOp::FGt && truth)  { lhs = n.b; rhs = n.a; strict = true; }
-    else if (n.op == BVOp::FLe && truth)  { lhs = n.a; rhs = n.b; strict = false; }
-    else if (n.op == BVOp::FGe && truth)  { lhs = n.b; rhs = n.a; strict = false; }
-    else if (finite_vars_no_nan && !truth) {
-        if (n.op == BVOp::FLt)      { lhs = n.b; rhs = n.a; strict = false; }
-        else if (n.op == BVOp::FGt) { lhs = n.a; rhs = n.b; strict = false; }
-        else if (n.op == BVOp::FLe) { lhs = n.b; rhs = n.a; strict = true; }
-        else if (n.op == BVOp::FGe) { lhs = n.a; rhs = n.b; strict = true; }
-        else return false;
-    } else {
-        return false;
+    if (n.op == BVOp::FLt && truth)       { lhs = n.a; rhs = n.b; strict = true; return true; }
+    if (n.op == BVOp::FGt && truth)       { lhs = n.b; rhs = n.a; strict = true; return true; }
+    if (n.op == BVOp::FLe && truth)       { lhs = n.a; rhs = n.b; strict = false; return true; }
+    if (n.op == BVOp::FGe && truth)       { lhs = n.b; rhs = n.a; strict = false; return true; }
+    if (finite_vars_no_nan && !truth) {
+        if (n.op == BVOp::FLt)            { lhs = n.b; rhs = n.a; strict = false; return true; }
+        if (n.op == BVOp::FGt)            { lhs = n.a; rhs = n.b; strict = false; return true; }
+        if (n.op == BVOp::FLe)            { lhs = n.b; rhs = n.a; strict = true; return true; }
+        if (n.op == BVOp::FGe)            { lhs = n.a; rhs = n.b; strict = true; return true; }
     }
+    return false;
+}
 
+bool is_rel_pair_false(
+    const BVContext& ctx,
+    BVNodeId lhs,
+    BVNodeId rhs,
+    bool strict,
+    const std::vector<PredConstraint>& facts,
+    bool finite_vars_no_nan
+) {
+    const auto& nodes = ctx.nodes();
     if (strict && lhs == rhs) return true; // x < x is universally false (even NaN)
 
     // FMax(u, v) < FMin(u, v) or same pair is universally false (even with NaN)
@@ -573,35 +592,19 @@ bool is_cmp_false_with_facts(
 
     auto var_has_sign = [&](BVNodeId v, bool want_nonneg) -> bool {
         for (const auto& fc : facts) {
-            if (fc.id >= nodes.size()) continue;
+            if (fc.fnonzero || fc.id >= nodes.size()) continue;
             const BVNode& fn = nodes[fc.id];
             if (fc.truth) {
-                if ((fn.op == BVOp::FGe || fn.op == BVOp::FGt) && fn.a == v && is_fzero_const(ctx, fn.b)) {
-                    if (want_nonneg) return true;
-                }
-                if ((fn.op == BVOp::FLe || fn.op == BVOp::FLt) && fn.b == v && is_fzero_const(ctx, fn.a)) {
-                    if (want_nonneg) return true;
-                }
-                if ((fn.op == BVOp::FLe || fn.op == BVOp::FLt) && fn.a == v && is_fzero_const(ctx, fn.b)) {
-                    if (!want_nonneg) return true;
-                }
-                if ((fn.op == BVOp::FGe || fn.op == BVOp::FGt) && fn.b == v && is_fzero_const(ctx, fn.a)) {
-                    if (!want_nonneg) return true;
-                }
+                if ((fn.op == BVOp::FGe || fn.op == BVOp::FGt) && fn.a == v && is_fzero_const(ctx, fn.b) && want_nonneg) return true;
+                if ((fn.op == BVOp::FLe || fn.op == BVOp::FLt) && fn.b == v && is_fzero_const(ctx, fn.a) && want_nonneg) return true;
+                if ((fn.op == BVOp::FLe || fn.op == BVOp::FLt) && fn.a == v && is_fzero_const(ctx, fn.b) && !want_nonneg) return true;
+                if ((fn.op == BVOp::FGe || fn.op == BVOp::FGt) && fn.b == v && is_fzero_const(ctx, fn.a) && !want_nonneg) return true;
             } else {
                 // Negated finite comparisons: !(w < 0) => w >= 0; !(w >= 0) => w < 0
-                if ((fn.op == BVOp::FLt || fn.op == BVOp::FLe) && fn.a == v && is_fzero_const(ctx, fn.b)) {
-                    if (want_nonneg) return true;
-                }
-                if ((fn.op == BVOp::FGe || fn.op == BVOp::FGt) && fn.a == v && is_fzero_const(ctx, fn.b)) {
-                    if (!want_nonneg) return true;
-                }
-                if ((fn.op == BVOp::FGt || fn.op == BVOp::FGe) && fn.b == v && is_fzero_const(ctx, fn.a)) {
-                    if (want_nonneg) return true;
-                }
-                if ((fn.op == BVOp::FLt || fn.op == BVOp::FLe) && fn.b == v && is_fzero_const(ctx, fn.a)) {
-                    if (!want_nonneg) return true;
-                }
+                if ((fn.op == BVOp::FLt || fn.op == BVOp::FLe) && fn.a == v && is_fzero_const(ctx, fn.b) && want_nonneg) return true;
+                if ((fn.op == BVOp::FGe || fn.op == BVOp::FGt) && fn.a == v && is_fzero_const(ctx, fn.b) && want_nonneg) return true;
+                if ((fn.op == BVOp::FGt || fn.op == BVOp::FGe) && fn.b == v && is_fzero_const(ctx, fn.a) && want_nonneg) return true;
+                if ((fn.op == BVOp::FLt || fn.op == BVOp::FLe) && fn.b == v && is_fzero_const(ctx, fn.a) && want_nonneg) return true;
             }
         }
         return false;
@@ -625,64 +628,140 @@ bool is_cmp_false_with_facts(
     return false;
 }
 
+bool facts_have_rel_contradiction(
+    const BVContext& ctx,
+    const std::vector<PredConstraint>& facts,
+    bool finite_vars_no_nan
+) {
+    struct NormRel { BVNodeId lhs, rhs; bool strict; };
+    std::vector<NormRel> rels;
+    for (size_t i = 0; i < facts.size(); ++i) {
+        if (facts[i].fnonzero) continue;
+        for (size_t j = i + 1; j < facts.size(); ++j) {
+            if (!facts[j].fnonzero && facts[i].id == facts[j].id && facts[i].truth != facts[j].truth) {
+                return true;
+            }
+        }
+        BVNodeId lhs = 0, rhs = 0;
+        bool strict = false;
+        if (normalize_rel_cmp(ctx, facts[i].id, facts[i].truth, finite_vars_no_nan, lhs, rhs, strict)) {
+            if (is_rel_pair_false(ctx, lhs, rhs, strict, facts, finite_vars_no_nan)) return true;
+            for (const auto& prev : rels) {
+                if (prev.lhs == rhs && prev.rhs == lhs && (strict || prev.strict)) return true;
+            }
+            rels.push_back({lhs, rhs, strict});
+        }
+    }
+    return false;
+}
+
 bool is_conjunction_rel_unsat(
     const BVContext& ctx,
     const std::vector<PredConstraint>& init_facts,
     bool finite_vars_no_nan,
     int depth
 ) {
-    if (depth > 8) return false;
+    if (depth > 12) return false;
     const auto& nodes = ctx.nodes();
     std::vector<PredConstraint> facts;
     std::vector<PredConstraint> work = init_facts;
 
+    auto split_with_work = [&](PredConstraint b1_a, PredConstraint b1_b, PredConstraint b2_a, PredConstraint b2_b) {
+        std::vector<PredConstraint> f1 = facts, f2 = facts;
+        f1.push_back(b1_a);
+        if (b1_b.id != UINT32_MAX) f1.push_back(b1_b);
+        f2.push_back(b2_a);
+        if (b2_b.id != UINT32_MAX) f2.push_back(b2_b);
+        for (const auto& w : work) { f1.push_back(w); f2.push_back(w); }
+        return is_conjunction_rel_unsat(ctx, f1, finite_vars_no_nan, depth + 1) &&
+               is_conjunction_rel_unsat(ctx, f2, finite_vars_no_nan, depth + 1);
+    };
+
     while (!work.empty()) {
-        auto [u, tv] = work.back();
+        auto [u, tv, fnz] = work.back();
         work.pop_back();
         if (u >= nodes.size()) continue;
         const BVNode& n = nodes[u];
+        if (fnz) {
+            double dv = 0.0;
+            if (n.op == BVOp::Const && is_fconst_val(ctx, u, dv)) {
+                if ((dv != 0.0) != tv) return true;
+                continue;
+            }
+            if (n.op == BVOp::Ite) {
+                double db = 0.0, dc = 0.0;
+                bool bConst = is_fconst_val(ctx, n.b, db);
+                bool cConst = is_fconst_val(ctx, n.c, dc);
+                if (bConst && cConst && (db != 0.0) != (dc != 0.0)) {
+                    work.push_back({n.a, (db != 0.0) ? tv : !tv, false});
+                    continue;
+                }
+                return split_with_work({n.a, true, false}, {n.b, tv, true},
+                                       {n.a, false, false}, {n.c, tv, true});
+            }
+            facts.push_back({u, tv, true});
+            continue;
+        }
         if (n.op == BVOp::Const && n.width == 1) {
             if ((n.imm & 1ULL) != (tv ? 1ULL : 0ULL)) return true;
             continue;
         }
         if (n.op == BVOp::Not && n.width == 1) {
-            work.push_back({n.a, !tv});
+            work.push_back({n.a, !tv, false});
             continue;
         }
+        if (n.op == BVOp::FEq) {
+            if (n.a == n.b && is_definitely_not_nan(ctx, n.a, finite_vars_no_nan)) {
+                if (!tv) return true;
+                continue;
+            }
+            if (is_fzero_const(ctx, n.b) && is_definitely_not_nan(ctx, n.a, finite_vars_no_nan)) {
+                work.push_back({n.a, !tv, true});
+                continue;
+            }
+            if (is_fzero_const(ctx, n.a) && is_definitely_not_nan(ctx, n.b, finite_vars_no_nan)) {
+                work.push_back({n.b, !tv, true});
+                continue;
+            }
+        }
+        if (n.op == BVOp::FNe) {
+            if (n.a == n.b && is_definitely_not_nan(ctx, n.a, finite_vars_no_nan)) {
+                if (tv) return true;
+                continue;
+            }
+            if (is_fzero_const(ctx, n.b)) { work.push_back({n.a, tv, true}); continue; }
+            if (is_fzero_const(ctx, n.a)) { work.push_back({n.b, tv, true}); continue; }
+        }
         if (n.op == BVOp::And && n.width == 1 && tv) {
-            work.push_back({n.a, true});
-            work.push_back({n.b, true});
+            work.push_back({n.a, true, false});
+            work.push_back({n.b, true, false});
             continue;
         }
         if (n.op == BVOp::Or && n.width == 1 && !tv) {
-            work.push_back({n.a, false});
-            work.push_back({n.b, false});
+            work.push_back({n.a, false, false});
+            work.push_back({n.b, false, false});
             continue;
         }
         if (n.op == BVOp::Or && n.width == 1 && tv) {
-            return is_branch_rel_unsat(ctx, n.a, facts, true, finite_vars_no_nan, depth) &&
-                   is_branch_rel_unsat(ctx, n.b, facts, true, finite_vars_no_nan, depth);
+            return split_with_work({n.a, true, false}, {UINT32_MAX, false, false},
+                                   {n.b, true, false}, {UINT32_MAX, false, false});
         }
         if (n.op == BVOp::And && n.width == 1 && !tv) {
-            return is_branch_rel_unsat(ctx, n.a, facts, false, finite_vars_no_nan, depth) &&
-                   is_branch_rel_unsat(ctx, n.b, facts, false, finite_vars_no_nan, depth);
+            return split_with_work({n.a, false, false}, {UINT32_MAX, false, false},
+                                   {n.b, false, false}, {UINT32_MAX, false, false});
         }
         if (n.op == BVOp::Ite && n.width == 1) {
-            std::vector<PredConstraint> b1 = facts, b2 = facts;
-            b1.push_back({n.a, true});
-            b1.push_back({n.b, tv});
-            b2.push_back({n.a, false});
-            b2.push_back({n.c, tv});
-            for (const auto& w : work) { b1.push_back(w); b2.push_back(w); }
-            return is_conjunction_rel_unsat(ctx, b1, finite_vars_no_nan, depth + 1) &&
-                   is_conjunction_rel_unsat(ctx, b2, finite_vars_no_nan, depth + 1);
+            return split_with_work({n.a, true, false}, {n.b, tv, false},
+                                   {n.a, false, false}, {n.c, tv, false});
         }
-        facts.push_back({u, tv});
+        facts.push_back({u, tv, false});
     }
 
+    if (facts_have_rel_contradiction(ctx, facts, finite_vars_no_nan)) return true;
+
     for (const auto& fc : facts) {
-        if (is_cmp_false_with_facts(ctx, fc.id, fc.truth, facts, finite_vars_no_nan)) return true;
-        // Split Ite inside FLt/FGt with matching guard: (Ite(g, a1, a2) op Ite(g, b1, b2))
+        if (fc.fnonzero) continue;
+        // Split Ite inside FLt/FLe/FGt/FGe with matching guard: (Ite(g, a1, a2) op Ite(g, b1, b2))
         if (fc.id < nodes.size()) {
             const BVNode& n = nodes[fc.id];
             if ((n.op == BVOp::FLt || n.op == BVOp::FLe || n.op == BVOp::FGt || n.op == BVOp::FGe) &&
@@ -697,36 +776,16 @@ bool is_conjunction_rel_unsat(
                     BVNodeId bT = (nodes[n.b].op == BVOp::Ite) ? nodes[n.b].b : n.b;
                     BVNodeId bF = (nodes[n.b].op == BVOp::Ite) ? nodes[n.b].c : n.b;
                     std::vector<PredConstraint> fT = facts, fF = facts;
-                    fT.push_back({g, true});
-                    fF.push_back({g, false});
+                    fT.push_back({g, true, false});
+                    fF.push_back({g, false, false});
                     auto check_arm = [&](BVNodeId la, BVNodeId lb, const std::vector<PredConstraint>& arm) {
+                        if (facts_have_rel_contradiction(ctx, arm, finite_vars_no_nan)) return true;
                         BVNodeId al = (n.op == BVOp::FLt || n.op == BVOp::FLe) ? la : lb;
                         BVNodeId ar = (n.op == BVOp::FLt || n.op == BVOp::FLe) ? lb : la;
                         bool strict = (n.op == BVOp::FLt || n.op == BVOp::FGt);
                         if (!fc.truth) strict = !strict;
-                        if (strict && al == ar) return true;
                         if (finite_vars_no_nan && !fc.truth) std::swap(al, ar);
-                        if (al < nodes.size() && nodes[al].op == BVOp::FAdd && strict && finite_vars_no_nan) {
-                            for (const auto& x : arm) {
-                                if (x.id == g && x.truth && nodes[g].op == BVOp::FGe &&
-                                    is_fzero_const(ctx, nodes[g].b) &&
-                                    (nodes[al].a == ar || nodes[al].b == ar) &&
-                                    (nodes[al].a == nodes[g].a || nodes[al].b == nodes[g].a)) {
-                                    return true;
-                                }
-                            }
-                        }
-                        if (ar < nodes.size() && nodes[ar].op == BVOp::FAdd && strict && finite_vars_no_nan) {
-                            for (const auto& x : arm) {
-                                if (x.id == g && !x.truth && nodes[g].op == BVOp::FGe &&
-                                    is_fzero_const(ctx, nodes[g].b) &&
-                                    (nodes[ar].a == al || nodes[ar].b == al) &&
-                                    (nodes[ar].a == nodes[g].a || nodes[ar].b == nodes[g].a)) {
-                                    return true;
-                                }
-                            }
-                        }
-                        return false;
+                        return is_rel_pair_false(ctx, al, ar, strict, arm, finite_vars_no_nan);
                     };
                     if (check_arm(aT, bT, fT) && check_arm(aF, bF, fF)) return true;
                 }

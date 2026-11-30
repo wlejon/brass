@@ -1,4 +1,5 @@
 #include "test_framework.hpp"
+#include <brass/verify/bv_fp_deriv.hpp>
 #include <brass/verify/bv_icp_float.hpp>
 #include <brass/verify/bv_incremental.hpp>
 #include <brass/verify/bv_solver.hpp>
@@ -228,6 +229,36 @@ TEST_CASE("64-Bit Bitvector Boundaries & Signed/Unsigned Optimization") {
         CHECK_EQ(ctx.eval_concrete(ovf, m), 1ULL);
         std::vector<uint64_t> m_ok = {1ULL << 20, 1ULL << 20};
         CHECK_EQ(ctx.eval_concrete(ovf, m_ok), 0ULL);
+    }
+
+    // 4. Diamond-encoded DOMRectReadOnly (w>=0 ? x : x+w) <= (w>=0 ? x+w : x)
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 64, true);
+        BVNodeId w = ctx.make_var("w", 64, true);
+        BVNodeId z = make_f64_const(ctx, 0.0);
+        BVNodeId one = make_f64_const(ctx, 1.0);
+        BVNodeId y = ctx.make_binary(BVOp::FAdd, x, w);
+        BVNodeId g1 = ctx.make_binary(BVOp::FLe, z, w, 1);
+        BVNodeId g2 = ctx.make_binary(BVOp::FLt, w, z, 1);
+        BVNodeId left = ctx.make_ite(g1, x, y);
+        BVNodeId right = ctx.make_ite(g1, y, x);
+        BVNodeId ok = ctx.make_binary(BVOp::FLe, left, right, 1);
+        BVNodeId r1 = ctx.make_ite(g1, ctx.make_ite(ok, one, z), ctx.make_ite(g1, one, z));
+        BVNodeId r2 = ctx.make_ite(g2, ctx.make_ite(ok, one, z), ctx.make_ite(g2, one, z));
+        auto toBool = [&](BVNodeId r) {
+            return ctx.make_binary(BVOp::And, ctx.make_binary(BVOp::FEq, r, r, 1),
+                                   ctx.make_binary(BVOp::FNe, r, z, 1), 1);
+        };
+        BVNodeId bad = ctx.make_binary(BVOp::And,
+                                       ctx.make_unary(BVOp::Not, toBool(r1), 1),
+                                       ctx.make_unary(BVOp::Not, toBool(r2), 1), 1);
+        CHECK(check_float_relational_unsat(ctx, bad, true));
+        BVNodeId lo = make_f64_const(ctx, -100.0);
+        BVNodeId hi = make_f64_const(ctx, 100.0);
+        BVNodeId bx = ctx.make_binary(BVOp::And, ctx.make_binary(BVOp::FGe, x, lo, 1), ctx.make_binary(BVOp::FLe, x, hi, 1), 1);
+        BVNodeId bw = ctx.make_binary(BVOp::And, ctx.make_binary(BVOp::FGe, w, lo, 1), ctx.make_binary(BVOp::FLe, w, hi, 1), 1);
+        CHECK_EQ(solve_fp_icp(ctx, ctx.make_binary(BVOp::And, bad, ctx.make_binary(BVOp::And, bx, bw, 1), 1)).status, SolveOutcome::Unsat);
     }
 }
 
