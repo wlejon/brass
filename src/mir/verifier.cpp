@@ -313,6 +313,9 @@ bool Verifier::verify_function(const Function& fn) {
                     for (const auto& s : kCvtSigs) {
                         if (s.op == inst->opcode()) { ok = (in_t == s.in && out_t == s.out); break; }
                     }
+                    if (!ok && inst->opcode() == Opcode::trunc_i32 && in_t == Type::ptr() && out_t == Type::i32()) {
+                        ok = true;
+                    }
                     if (!ok) report_error(inst_prefix + "Invalid operand or result type for conversion.");
                     break;
                 }

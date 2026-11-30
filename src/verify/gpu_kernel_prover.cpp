@@ -237,6 +237,7 @@ GpuMemorySafetyResult verify_gpu_memory_safety(
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
+    eq_opts.max_paths = opts.max_paths;
     eq_opts.max_sat_conflicts = opts.max_sat_conflicts;
     GpuExecTrace trace = execute_gpu_mir(ctx, mir_fn, env, eq_opts);
     return check_trace_memory_safety(ctx, env, trace, opts);
@@ -260,6 +261,7 @@ GpuMemorySafetyResult verify_spirv_memory_safety(
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
+    eq_opts.max_paths = opts.max_paths;
     eq_opts.max_sat_conflicts = opts.max_sat_conflicts;
     GpuExecTrace trace = execute_gpu_spirv(ctx, spv_mod, env, eq_opts);
     if (!trace.supported) {
@@ -310,6 +312,7 @@ GpuMemorySafetyResult verify_ptx_memory_safety(
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
+    eq_opts.max_paths = opts.max_paths;
     eq_opts.max_sat_conflicts = opts.max_sat_conflicts;
     GpuExecTrace trace = execute_gpu_ptx(ctx, ptx_fn, env, eq_opts);
     return check_trace_memory_safety(ctx, env, trace, opts);
@@ -325,6 +328,7 @@ BarrierUniformityResult verify_gpu_barrier_uniformity(
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
+    eq_opts.max_paths = opts.max_paths;
     eq_opts.max_sat_conflicts = opts.max_sat_conflicts;
     GpuExecTrace trace_a = execute_gpu_mir(ctx, mir_fn, env_a, eq_opts);
     env_b.uf_calls = env_a.uf_calls;
@@ -344,6 +348,7 @@ BarrierUniformityResult verify_spirv_barrier_uniformity(
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
+    eq_opts.max_paths = opts.max_paths;
     eq_opts.max_sat_conflicts = opts.max_sat_conflicts;
     GpuExecTrace trace_a = execute_gpu_spirv(ctx, spv_mod, env_a, eq_opts);
     if (!trace_a.supported) {
@@ -399,6 +404,7 @@ BarrierUniformityResult verify_ptx_barrier_uniformity(
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
+    eq_opts.max_paths = opts.max_paths;
     eq_opts.max_sat_conflicts = opts.max_sat_conflicts;
     GpuExecTrace trace_a = execute_gpu_ptx(ctx, ptx_fn, env_a, eq_opts);
     env_b.param_vars = env_a.param_vars;
