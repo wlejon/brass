@@ -51,6 +51,34 @@ using Held = PeepholeOptimizer::ScratchHeld;
 
 bool in_memory(const LirOperand& op) { return op.is_mem() || op.is_spill_slot(); }
 
+// A 32-bit instruction whose single register result zero-extends bits 32..63
+// on both x86-64 (writing a 32-bit GPR) and AArch64 (writing a W register):
+// when spilled by an 8-byte Mov, the whole 64-bit spill slot holds that
+// zero-extended 32-bit value, so a later Mov32 reload into the same scratch
+// is already satisfied.
+bool is_zero_ext32_def(const LirInst& inst, PReg reg) noexcept {
+    if (inst.defs.size() != 1 || !inst.defs[0].is_preg() || inst.defs[0].preg_val != reg) return false;
+    switch (inst.opcode) {
+        case LirOpcode::Mov32:
+        case LirOpcode::Add32:
+        case LirOpcode::Sub32:
+        case LirOpcode::Imul32:
+        case LirOpcode::And32:
+        case LirOpcode::Or32:
+        case LirOpcode::Xor32:
+        case LirOpcode::Shl32:
+        case LirOpcode::Shr32:
+        case LirOpcode::Sar32:
+        case LirOpcode::Ror32:
+        case LirOpcode::Shrd32:
+        case LirOpcode::Movzx8:
+        case LirOpcode::Movzx16:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // The instructions after which no scratch register is assumed to hold
 // anything: they run code the LIR does not describe (a call, the runtime, an
 // exit record built in R11) or are reached from elsewhere.
@@ -145,7 +173,10 @@ bool PeepholeOptimizer::reuse_scratch_reloads() {
     const PReg fp = a64 ? PReg::aarch64_gpr(aarch64::GPR::X29) : PReg::gpr(x64::GPR::RBP);
     const PReg sp = a64 ? PReg::aarch64_gpr(aarch64::GPR::SP) : PReg::gpr(x64::GPR::RSP);
     auto forget_all = [&] {
-        for (Held& h : held) h.slot = -1;
+        for (Held& h : held) {
+            h.slot = -1;
+            h.zero_ext32 = false;
+        }
     };
 
     const std::vector<char> inherits = fallthrough_only(fn_);
@@ -160,8 +191,13 @@ bool PeepholeOptimizer::reuse_scratch_reloads() {
 
 bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<ScratchHeld, 5>& held, PReg r11,
                                                      PReg fp, PReg sp) {
+    std::array<bool, 5> last_zero_ext32{};
     auto forget_all = [&] {
-        for (Held& h : held) h.slot = -1;
+        for (size_t k = 0; k < held.size(); ++k) {
+            held[k].slot = -1;
+            held[k].zero_ext32 = false;
+            last_zero_ext32[k] = false;
+        }
     };
     bool changed = false;
     const size_t n = block.instructions.size();
@@ -169,20 +205,30 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
         if (!block.instructions[i]) continue;
         const LirInst& inst = *block.instructions[i];
 
-        // A full-width plain reload of a slot into a tracked scratch.
+        // A plain 8-byte (Mov / Movsd) or 4-byte (Mov32) reload of a slot into a tracked scratch.
         Held* reload = nullptr;
-        const bool plain_load = (inst.opcode == LirOpcode::Mov || inst.opcode == LirOpcode::Movsd) &&
-                                inst.defs.size() == 1 && inst.uses.size() == 1 && inst.defs[0].is_preg() &&
-                                inst.uses[0].is_spill_slot() && inst.defs[0].size == 8 &&
-                                inst.uses[0].size == 8 && inst.safepoint_id == 0 && inst.resume_id == 0 &&
-                                !inst.is_patchable && inst.clobbered_gprs == 0 && inst.clobbered_xmms == 0;
+        const bool is_one_slot_load =
+            inst.defs.size() == 1 && inst.uses.size() == 1 && inst.defs[0].is_preg() &&
+            inst.uses[0].is_spill_slot() && inst.safepoint_id == 0 && inst.resume_id == 0 &&
+            !inst.is_patchable && inst.clobbered_gprs == 0 && inst.clobbered_xmms == 0;
+        const bool is_64_load =
+            is_one_slot_load &&
+            (inst.opcode == LirOpcode::Mov || inst.opcode == LirOpcode::Movsd) &&
+            inst.defs[0].size == 8 && inst.uses[0].size == 8;
+        const bool is_32_load =
+            is_one_slot_load &&
+            inst.opcode == LirOpcode::Mov32 && inst.defs[0].size == 4 && inst.uses[0].size == 4;
+        const bool plain_load = is_64_load || is_32_load;
         if (plain_load) {
             for (Held& h : held) {
                 if (h.reg.is_valid() && h.reg == inst.defs[0].preg_val) reload = &h;
             }
         }
-        if (reload && reload->slot == inst.uses[0].spill_slot && reload->opcode == inst.opcode &&
-            reload->size == inst.defs[0].size) {
+        const bool reload_hit =
+            reload && reload->slot == inst.uses[0].spill_slot &&
+            ((reload->opcode == inst.opcode && reload->size == inst.defs[0].size) ||
+             (inst.opcode == LirOpcode::Mov32 && reload->opcode == LirOpcode::Mov && reload->zero_ext32));
+        if (reload_hit) {
             block.instructions[i].reset();
             stats_.reloads_reused++;
             changed = true;
@@ -193,8 +239,13 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
             forget_all();
             continue;
         }
-        for (Held& h : held) {
-            if (h.slot >= 0 && defines_register(inst, h.reg)) h.slot = -1;
+        for (size_t k = 0; k < held.size(); ++k) {
+            Held& h = held[k];
+            if (defines_register(inst, h.reg)) {
+                h.slot = -1;
+                h.zero_ext32 = false;
+                last_zero_ext32[k] = is_zero_ext32_def(inst, h.reg);
+            }
         }
         // R11 and XMM15/XMM14 behind the LIR's back (see the audit above); the
         // rewriter notes most of these as clobbers, but not the resolution moves.
@@ -204,8 +255,13 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
             const bool is_fabs = inst.opcode == LirOpcode::Fabs32 || inst.opcode == LirOpcode::Fabs64;
             const PReg xmm15 = PReg::xmm(x64::XMM::XMM15);
             const PReg xmm14 = PReg::xmm(x64::XMM::XMM14);
-            for (Held& h : held) {
-                if (h.reg == r11 || h.reg == xmm15 || (is_fabs && h.reg == xmm14)) h.slot = -1;
+            for (size_t k = 0; k < held.size(); ++k) {
+                Held& h = held[k];
+                if (h.reg == r11 || h.reg == xmm15 || (is_fabs && h.reg == xmm14)) {
+                    h.slot = -1;
+                    h.zero_ext32 = false;
+                    last_zero_ext32[k] = false;
+                }
             }
         }
         for (const LirOperand& d : inst.defs) {
@@ -216,7 +272,10 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
                     forget_all();
                 } else {
                     for (Held& h : held) {
-                        if (h.slot == d.spill_slot) h.slot = -1;
+                        if (h.slot == d.spill_slot) {
+                            h.slot = -1;
+                            h.zero_ext32 = false;
+                        }
                     }
                 }
             } else if (d.is_mem()) {
@@ -231,6 +290,7 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
             reload->slot = inst.uses[0].spill_slot;
             reload->opcode = inst.opcode;
             reload->size = inst.defs[0].size;
+            reload->zero_ext32 = (inst.opcode == LirOpcode::Mov32);
         }
         // A full-width plain spill of a tracked scratch: the register holds
         // what the slot now does, so the reload that follows a spilled
@@ -238,11 +298,13 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
         if ((inst.opcode == LirOpcode::Mov || inst.opcode == LirOpcode::Movsd) && inst.defs.size() == 1 &&
             inst.uses.size() == 1 && inst.defs[0].is_spill_slot() && inst.uses[0].is_preg() &&
             inst.defs[0].size == 8 && inst.uses[0].size == 8 && !inst.is_patchable) {
-            for (Held& h : held) {
+            for (size_t k = 0; k < held.size(); ++k) {
+                Held& h = held[k];
                 if (!h.reg.is_valid() || h.reg != inst.uses[0].preg_val) continue;
                 h.slot = inst.defs[0].spill_slot;
                 h.opcode = inst.opcode;
                 h.size = 8;
+                h.zero_ext32 = (inst.opcode == LirOpcode::Mov) && last_zero_ext32[k];
             }
         }
     }

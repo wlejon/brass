@@ -36,6 +36,7 @@ public:
         int32_t slot = -1;  // -1: nothing known
         LirOpcode opcode = LirOpcode::Nop;
         uint8_t size = 0;
+        bool zero_ext32 = false;
     };
 
 private:
