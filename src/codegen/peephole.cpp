@@ -902,6 +902,7 @@ bool PeepholeOptimizer::optimize_block(LirBlock& block, size_t block_index) {
     changed |= eliminate_redundant_moves(block);
     changed |= propagate_copies(block);
     changed |= eliminate_load_after_store(block);
+    changed |= eliminate_store_after_load(block);
     changed |= eliminate_dead_moves(block);
     changed |= bitcast_through_slots(block);
     changed |= simplify_arithmetic(block);

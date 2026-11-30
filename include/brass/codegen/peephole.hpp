@@ -48,6 +48,7 @@ private:
     bool eliminate_redundant_moves(LirBlock& block);
     bool propagate_copies(LirBlock& block);
     bool eliminate_load_after_store(LirBlock& block);
+    bool eliminate_store_after_load(LirBlock& block);
     bool eliminate_dead_moves(LirBlock& block);
     bool bitcast_through_slots(LirBlock& block);
     // A spill reload into a scratch register that already holds that slot

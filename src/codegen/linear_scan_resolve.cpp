@@ -266,6 +266,65 @@ void LinearScanAllocator::collect_resolution_moves() {
         }
         return false;
     };
+    auto exit_pos_for = [](const LirBlock* from, const LirBlock* to) -> uint32_t {
+        uint32_t pos = from->instructions.back()->id;
+        for (const auto& inst : from->instructions) {
+            if (inst->opcode == LirOpcode::Jcc && names_label(*inst, to->id)) {
+                return inst->id;
+            }
+        }
+        return pos;
+    };
+    auto has_gc_point_in = [](const LirBlock* blk, uint32_t lo_id, uint32_t hi_id) -> bool {
+        if (lo_id > hi_id) return false;
+        for (const auto& inst : blk->instructions) {
+            if (!inst || inst->id < lo_id || inst->id > hi_id) continue;
+            if (inst->is_call() || inst->opcode == LirOpcode::Safepoint || inst->safepoint_id != 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto edge_slot_still_holds = [&](VReg v, const LirBlock* pred, uint32_t pred_end,
+                                     int32_t slot, uint8_t sz) -> bool {
+        if (v.id >= vreg_pieces_.size() || vreg_slot_[v.id] != slot) return false;
+        const auto& list = vreg_pieces_[v.id];
+        if (list.empty() || pred->instructions.empty()) return false;
+        const LiveInterval* base = pieces_[list.front()].base;
+        const uint32_t pred_start = pred->instructions.front()->id;
+        const bool gc_val = v.is_gcref || v.is_tagged;
+
+        // (a) Spilled in an earlier piece inside `pred`.
+        for (size_t j = list.size(); j-- > 0;) {
+            const AllocPiece& p = pieces_[list[j]];
+            if (!p.spilled || p.to < pred_start || p.to >= pred_end) continue;
+            bool defined_after = false;
+            for (const UsePosition& u : base->use_positions) {
+                if (u.is_def && u.inst_id > p.to && u.inst_id <= pred_end) {
+                    defined_after = true;
+                    break;
+                }
+            }
+            if (!defined_after && !(gc_val && has_gc_point_in(pred, p.to + 1, pred_end))) {
+                return true;
+            }
+            break;
+        }
+
+        // (b) Spilled on entry to `pred` along every predecessor edge and unmodified in `pred`.
+        if (is_entered_implicitly(pred) || pred->predecessors.empty()) return false;
+        for (const UsePosition& u : base->use_positions) {
+            if (u.is_def && u.inst_id >= pred_start && u.inst_id <= pred_end) return false;
+        }
+        if (gc_val && has_gc_point_in(pred, pred_start, pred_end)) return false;
+        for (const LirBlock* pp : pred->predecessors) {
+            if (!pp || pp->instructions.empty() || is_guard_exit(pp)) return false;
+            const uint32_t pp_end = exit_pos_for(pp, pred);
+            const LirOperand loc = location_at(v, pp_end, sz);
+            if (!loc.is_spill_slot() || loc.spill_slot != slot) return false;
+        }
+        return true;
+    };
 
     // 1. Inside blocks.
     for (size_t id = 0; id < vreg_pieces_.size(); ++id) {
@@ -304,13 +363,7 @@ void LinearScanAllocator::collect_resolution_moves() {
             if (!succ || succ->instructions.empty() || is_guard_exit(succ) || is_entered_implicitly(succ)) continue;
             const uint32_t succ_start = succ->instructions.front()->id;
             // Where control leaves for succ: its Jcc, or the block's end.
-            uint32_t pred_end = pred->instructions.back()->id;
-            for (const auto& inst : pred->instructions) {
-                if (inst->opcode == LirOpcode::Jcc && names_label(*inst, succ->id)) {
-                    pred_end = inst->id;
-                    break;
-                }
-            }
+            const uint32_t pred_end = exit_pos_for(pred, succ);
             const size_t first = candidates.size();
             for (VReg v : liveness_.block_liveness(succ).live_in) {
                 if (!v.is_valid() || v.id >= vreg_pieces_.size() || vreg_pieces_[v.id].size() < 2) continue;
@@ -319,6 +372,10 @@ void LinearScanAllocator::collect_resolution_moves() {
                 LirOperand src = location_at(v, pred_end, sz);
                 LirOperand dst = location_at(v, succ_start, sz);
                 if (src.is_none() || dst.is_none() || same_location(src, dst)) continue;
+                if (src.is_preg() && dst.is_spill_slot() &&
+                    edge_slot_still_holds(full, pred, pred_end, dst.spill_slot, sz)) {
+                    continue;
+                }
                 const ShuffleCause why = pred_end >= succ_start ? ShuffleCause::BackEdgeMove : ShuffleCause::EdgeMove;
                 candidates.push_back(Candidate{PendingMove{dst, src, full.is_xmm(), sz, shuffle_tag(why, full)}, v.id,
                                                std::min(depth_of(pred), depth_of(succ)), Place::OnEdge, 0});

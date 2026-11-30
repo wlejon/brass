@@ -314,4 +314,81 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
     return changed;
 }
 
+bool PeepholeOptimizer::eliminate_store_after_load(LirBlock& block) {
+    const bool a64 = fn_.calling_conv.target().is_aarch64();
+    const PReg fp = a64 ? PReg::aarch64_gpr(aarch64::GPR::X29) : PReg::gpr(x64::GPR::RBP);
+    const PReg sp = a64 ? PReg::aarch64_gpr(aarch64::GPR::SP) : PReg::gpr(x64::GPR::RSP);
+    auto is_implicit_scratch = [a64](PReg r) noexcept {
+        if (!r.is_valid()) return true;
+        if (a64) {
+            return r.is_gpr() ? (r.code == 15 || r.code == 16 || r.code == 17)
+                              : (r.code == 27 || r.code == 30 || r.code == 31);
+        }
+        return r.is_gpr() ? (r.code == 10 || r.code == 11) : (r.code == 14 || r.code == 15);
+    };
+    auto is_plain_slot_op = [](LirOpcode op) noexcept {
+        return op == LirOpcode::Mov || op == LirOpcode::Mov32 || op == LirOpcode::Movsd ||
+               op == LirOpcode::Movss || op == LirOpcode::Movaps || op == LirOpcode::Vmovaps ||
+               op == LirOpcode::Vmovups;
+    };
+
+    bool changed = false;
+    const size_t n = block.instructions.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (!block.instructions[i]) continue;
+        const LirInst& load_inst = *block.instructions[i];
+        if (!is_plain_slot_op(load_inst.opcode) || is_protected(load_inst) ||
+            load_inst.clobbered_gprs != 0 || load_inst.clobbered_xmms != 0 ||
+            load_inst.defs.size() != 1 || load_inst.uses.size() != 1 ||
+            !load_inst.defs[0].is_preg() || !load_inst.uses[0].is_spill_slot()) {
+            continue;
+        }
+        const PReg dst_reg = load_inst.defs[0].preg_val;
+        if (is_implicit_scratch(dst_reg)) continue;
+        const int32_t slot = load_inst.uses[0].spill_slot;
+        const uint8_t def_sz = load_inst.defs[0].size;
+        const uint8_t slot_sz = load_inst.uses[0].size;
+
+        size_t scanned = 0;
+        for (size_t j = i + 1; j < n && scanned < 128; ++j) {
+            if (!block.instructions[j]) continue;
+            ++scanned;
+            const LirInst& cand = *block.instructions[j];
+            if (ends_all(cand) || is_protected(cand) || cand.is_branch() || cand.is_terminator()) {
+                break;
+            }
+            if (cand.opcode == load_inst.opcode && cand.defs.size() == 1 && cand.uses.size() == 1 &&
+                cand.defs[0].is_spill_slot() && cand.defs[0].spill_slot == slot &&
+                cand.defs[0].size == def_sz && cand.uses[0].is_preg() &&
+                cand.uses[0].preg_val == dst_reg && cand.uses[0].size == slot_sz) {
+                block.instructions[j].reset();
+                stats_.redundant_moves_eliminated++;
+                changed = true;
+                continue;
+            }
+            if (defines_register(cand, dst_reg)) break;
+            bool aliases_slot = false;
+            for (const LirOperand& d : cand.defs) {
+                if (d.is_spill_slot() && (d.spill_slot == slot || d.size > 8)) {
+                    aliases_slot = true;
+                    break;
+                }
+                if (d.is_mem()) {
+                    const auto& m = d.mem_val;
+                    if (m.base_preg == fp || m.base_preg == sp || m.index_preg == fp || m.index_preg == sp ||
+                        (!m.base_preg.is_valid() && !m.index_preg.is_valid())) {
+                        aliases_slot = true;
+                        break;
+                    }
+                }
+            }
+            if (aliases_slot) break;
+        }
+    }
+    if (changed) {
+        std::erase_if(block.instructions, [](const std::unique_ptr<LirInst>& p) { return !p; });
+    }
+    return changed;
+}
+
 }  // namespace brass::codegen
