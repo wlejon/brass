@@ -836,6 +836,67 @@ bool PeepholeOptimizer::propagate_copies(LirBlock& block) {
     return changed;
 }
 
+bool PeepholeOptimizer::fold_setcc_test_jcc(LirBlock& block) {
+    bool changed = false;
+    bool removed = false;
+    const size_t n = block.instructions.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (!block.instructions[i]) continue;
+        const auto& test_inst = *block.instructions[i];
+        if (test_inst.opcode != LirOpcode::Test32 || is_protected(test_inst)) continue;
+        if (test_inst.uses.size() != 2 || !test_inst.uses[0].is_preg() || !test_inst.uses[1].is_preg()) continue;
+        if (test_inst.uses[0].preg_val != test_inst.uses[1].preg_val || !test_inst.uses[0].preg_val.is_gpr()) {
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < n && !block.instructions[j]) ++j;
+        if (j >= n) break;
+        auto& jcc_inst = *block.instructions[j];
+        if (is_protected(jcc_inst) || jcc_inst.opcode != LirOpcode::Jcc) continue;
+        if (jcc_inst.condition != x64::Condition::E && jcc_inst.condition != x64::Condition::NE) continue;
+        if (are_flags_live_after(block, block.instructions.begin() + static_cast<ptrdiff_t>(j), Arch::x64)) {
+            continue;
+        }
+
+        PReg cur_reg = test_inst.uses[0].preg_val;
+        bool seen_movzx8 = false;
+        size_t steps = 0;
+        for (size_t k = i; k > 0 && steps < 16;) {
+            --k;
+            if (!block.instructions[k]) continue;
+            ++steps;
+            const auto& prev = *block.instructions[k];
+            if (is_protected(prev)) break;
+            if (seen_movzx8 && prev.opcode == LirOpcode::Setcc && prev.defs.size() == 1 &&
+                prev.defs[0].is_preg() && prev.defs[0].preg_val == cur_reg) {
+                jcc_inst.condition =
+                    (jcc_inst.condition == x64::Condition::E) ? x64::invert(prev.condition) : prev.condition;
+                block.instructions[i].reset();
+                stats_.branches_simplified++;
+                removed = changed = true;
+                break;
+            }
+            if (lir_flag_effect(prev, Arch::x64) != FlagEffect::None) break;
+            if (prev.opcode == LirOpcode::Movzx8 && prev.defs.size() == 1 && prev.defs[0].is_preg() &&
+                prev.defs[0].preg_val == cur_reg && prev.uses.size() == 1 && prev.uses[0].is_preg() &&
+                prev.uses[0].preg_val.is_gpr()) {
+                seen_movzx8 = true;
+                cur_reg = prev.uses[0].preg_val;
+                continue;
+            }
+            if ((prev.opcode == LirOpcode::Mov32 || prev.opcode == LirOpcode::Mov) &&
+                prev.defs.size() == 1 && prev.defs[0].is_preg() && prev.defs[0].preg_val == cur_reg &&
+                prev.uses.size() == 1 && prev.uses[0].is_preg() && prev.uses[0].preg_val.is_gpr()) {
+                cur_reg = prev.uses[0].preg_val;
+                continue;
+            }
+            if (defines_register(prev, cur_reg)) break;
+        }
+    }
+    if (removed) compact_block(block);
+    return changed;
+}
+
 bool PeepholeOptimizer::optimize_block(LirBlock& block, size_t block_index) {
     bool changed = false;
     changed |= eliminate_redundant_moves(block);
@@ -844,6 +905,7 @@ bool PeepholeOptimizer::optimize_block(LirBlock& block, size_t block_index) {
     changed |= eliminate_dead_moves(block);
     changed |= bitcast_through_slots(block);
     changed |= simplify_arithmetic(block);
+    if (lir_arch(fn_) == Arch::x64) changed |= fold_setcc_test_jcc(block);
     changed |= simplify_branches(block, block_index);
     return changed;
 }
