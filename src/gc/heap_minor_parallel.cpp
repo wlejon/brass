@@ -104,6 +104,14 @@ constexpr size_t kChunk = 128;          // grey entries handed between threads a
 constexpr unsigned kShareEvery = 32;    // objects scanned between looks at whether a thread idles
 constexpr size_t kCardsAtOnce = 16;     // card work pieces a thread takes at once
 
+#if defined(_MSC_VER)
+#define BRASS_PAR_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define BRASS_PAR_NOINLINE __attribute__((noinline))
+#else
+#define BRASS_PAR_NOINLINE
+#endif
+
 
 inline void copy_small_aligned(void* dst, const void* src, size_t bytes) noexcept {
     if (bytes <= 128 &&
@@ -140,6 +148,18 @@ constexpr size_t kApart = 128;
 struct alignas(kApart) Worker {
     ParMinor& pm;
     Tracer tracer;
+    // Cached read-only per-collection bounds/tags so par_visit's fast path
+    // avoids chasing worker -> pm -> g -> heap -> ref_tags on every slot.
+    const uint64_t* ref_tags = nullptr;
+    uintptr_t eden_lo = 0;
+    size_t eden_span = 0;
+    uintptr_t from_lo = 0;
+    size_t from_span = 0;
+    uintptr_t to_lo = 0;
+    size_t to_res_span = 0;
+    uintptr_t young_lo = 0;
+    size_t young_span = 0;
+    bool shade = false;
     std::vector<uintptr_t> stack;
     // Copies being scanned as they are made, and the bytes the object taken
     // from the stack may still copy so (kCopyBudget; heap_collect.cpp's
@@ -166,6 +186,18 @@ struct alignas(kApart) Worker {
     uint64_t cards_done_ns = 0;  // when it found the card work all taken (logging only)
 
     Worker(ParMinor& p, Heap& heap, uintptr_t lo, uintptr_t hi);
+
+    [[nodiscard]] bool is_ref_tag(uint64_t word) const noexcept {
+        if (!ref_tags) return true;
+        const uint64_t tag = word >> kTagShift;
+        return ((ref_tags[tag >> 6] >> (tag & 63)) & 1) != 0;
+    }
+    [[nodiscard]] bool in_from(uintptr_t a) const noexcept {
+        return a - eden_lo < eden_span ||
+               a - from_lo < from_span ||
+               (a - to_lo < to_res_span && (header_of(a)->gc_bits & kGcResident) != 0);
+    }
+    [[nodiscard]] bool is_young(uintptr_t a) const noexcept { return a - young_lo < young_span; }
 };
 
 struct ParMinor {
@@ -508,9 +540,8 @@ uintptr_t copy(Worker& w, uintptr_t object, uint8_t bits) {
 }
 
 // Where from-space object `object` is now, copying it if no thread has.
-uintptr_t forward(Worker& w, uintptr_t object) {
+uintptr_t forward(Worker& w, uintptr_t object, uint8_t b) {
     AtomicRef<uint8_t> bits(header_of(object)->gc_bits);
-    uint8_t b = bits.load(std::memory_order_acquire);
     unsigned spins = 0;
     for (;;) {
         if (b & kGcForwarded) return *reinterpret_cast<const uintptr_t*>(object);
@@ -539,37 +570,66 @@ uintptr_t live_now(const GcState& g, uintptr_t a) noexcept {
 
 // ---- the tracer's slow paths: minor_visit, weak_visit, ephemeron_visit ----
 
-void par_visit(Tracer& t, uint64_t* slot, uint64_t word) {
-    Worker& w = worker_of(t);
-    GcState& g = w.pm.g;
-    if (!g.heap.is_reference_tag(word)) return;
-    const uintptr_t a = static_cast<uintptr_t>(word & kAddressMask);
-    uintptr_t now = a;
-    if (g.in_from(a)) {
-        const size_t grey = w.stack.size();
-        now = forward(w, a);
-        *slot = (word & ~kAddressMask) | now;
-        // Copied by this thread just now: scanned at once, as the serial
-        // evacuation does (minor_visit), so its parts follow it in this
-        // thread's buffers. Never while the roots or a card are visited
-        // (no budget then): the threads share what those copy.
+BRASS_PAR_NOINLINE void par_remember_slow(Worker& w, uintptr_t owner, const void* slot) noexcept {
+    remember(w.pm.s, owner, slot);
+}
+
+BRASS_PAR_NOINLINE void par_shade_old_slow(Worker& w, uintptr_t a) {
+    shade_old(w, a);
+}
+
+// Evacuation and bounded depth-first scan outlined from par_visit so the
+// common already-forwarded / non-reference / pinned paths stay leaf-like.
+BRASS_PAR_NOINLINE void par_evacuate_and_scan(Tracer& t, Worker& w, uint64_t* slot, uint64_t word,
+                                              uintptr_t a, uint8_t b) {
+    const size_t grey = w.stack.size();
+    const uintptr_t now = forward(w, a, b);
+    *slot = (word & ~kAddressMask) | now;
+    // Copied by this thread just now: scanned at once, as the serial
+    // evacuation does (minor_visit), so its parts follow it in this
+    // thread's buffers. Never while the roots or a card are visited
+    // (no budget then): the threads share what those copy.
+    if (w.stack.size() > grey) {
         const size_t total = kHeaderBytes + header_of(now)->size;
-        if (w.stack.size() > grey && total <= w.copy_budget && w.copy_depth < kCopyDepth) {
+        if (total <= w.copy_budget && w.copy_depth < kCopyDepth) {
             const uintptr_t owner = t.owner();
             const bool owner_old = t.owner_old();
             w.copy_budget -= total;
             w.stack.pop_back();
             ++w.copy_depth;
-            scan_object(t, now, g.heap.is_old(now));
+            scan_object(t, now, w.pm.g.heap.is_old(now));
             --w.copy_depth;
             t.set_owner(owner, owner_old);
         }
-    } else if (g.shade && !g.heap.is_young(a)) {
-        // minor_visit: an old object an old one names is shaded.
-        if (t.owner_old()) shade_old(w, a);
+    }
+    if (t.owner_old() && w.is_young(now)) remember(w.pm.s, t.owner(), slot);
+}
+
+void par_visit(Tracer& t, uint64_t* slot, uint64_t word) {
+    Worker& w = worker_of(t);
+    if (!w.is_ref_tag(word)) return;
+    const uintptr_t a = static_cast<uintptr_t>(word & kAddressMask);
+    if (w.in_from(a)) {
+        const uint8_t b = AtomicRef<uint8_t>(header_of(a)->gc_bits).load(std::memory_order_acquire);
+        if (b & kGcForwarded) {
+            const uintptr_t now = *reinterpret_cast<const uintptr_t*>(a);
+            *slot = (word & ~kAddressMask) | now;
+            if (t.owner_old() && w.is_young(now)) par_remember_slow(w, t.owner(), slot);
+            return;
+        }
+        if (b & kGcPinned) {
+            if (t.owner_old() && w.is_young(a)) par_remember_slow(w, t.owner(), slot);
+            return;
+        }
+        par_evacuate_and_scan(t, w, slot, word, a, b);
         return;
     }
-    if (t.owner_old() && g.heap.is_young(now)) remember(g.s, t.owner(), slot);
+    if (w.shade && !w.is_young(a)) {
+        // minor_visit: an old object an old one names is shaded.
+        if (t.owner_old()) par_shade_old_slow(w, a);
+        return;
+    }
+    if (t.owner_old() && w.is_young(a)) par_remember_slow(w, t.owner(), slot);
 }
 
 void par_weak(Tracer& t, uint64_t* slot, uint64_t cleared) {
@@ -614,7 +674,18 @@ void par_ephemeron(Tracer& t, uint64_t* key, uint64_t* value, uint64_t cleared_k
 }
 
 Worker::Worker(ParMinor& p, Heap& heap, uintptr_t lo, uintptr_t hi)
-    : pm(p), tracer(heap, Tracer::Purpose::Minor, lo, hi, &par_visit, &par_weak, &par_ephemeron, this) {}
+    : pm(p),
+      tracer(heap, Tracer::Purpose::Minor, lo, hi, &par_visit, &par_weak, &par_ephemeron, this),
+      ref_tags(Collector::ref_tags(heap)),
+      eden_lo(p.s.eden_lo),
+      eden_span(p.g.eden_top - p.s.eden_lo),
+      from_lo(p.s.survivor_lo[p.g.from]),
+      from_span(p.g.from_top - p.s.survivor_lo[p.g.from]),
+      to_lo(p.s.survivor_lo[p.g.to]),
+      to_res_span(p.s.gc_to_resident_span),
+      young_lo(heap.young_base()),
+      young_span(heap.young_span()),
+      shade(p.g.shade) {}
 
 // ---- sharing the work and ending it (heap_mark.cpp's protocol) ----
 
@@ -756,137 +827,7 @@ void ephemeron_fixpoint(ParMinor& pm, MarkThreads& helpers, unsigned helper_coun
     }
 }
 
-// Reserves the block table and the large pages' table so that what this
-// collection can promote never moves them: at most every young byte, in
-// blocks at least a quarter full (a medium object wastes at most 8 KB of
-// one) and in pages one each at most beyond its bytes, plus each thread's
-// two regions. False when the frontiers lack that room.
-bool reserve_room(HeapState& s, uint64_t young, unsigned threads) {
-    const size_t blocks = 2 * young / kBlockBytes + 2 * threads + 4;
-    const size_t blocks_left = s.mature_reserve / kBlockBytes - s.blocks.size();
-    const size_t pages = 2 * young / kPageBytes + 4;
-    const size_t pages_left = s.large_reserve / kPageBytes - s.large_frontier;
-    if (blocks_left < blocks || pages_left < pages) return false;
-    s.blocks.reserve(s.blocks.size() + blocks);
-    s.large_page_head.reserve(s.large_frontier + pages);
-    s.large_page_committed.reserve(s.large_frontier + pages);
-    return true;
-}
-
-// Whether a 32 KB region of the old generation has a dirty card, counted.
-size_t dirty_regions(const HeapState& s) {
-    const size_t mature = s.blocks.size();
-    const size_t large = (static_cast<size_t>(s.large_frontier) * kPageBytes + (size_t{1} << kCardRegionShift) - 1) >>
-                         kCardRegionShift;
-    const uint8_t* large_regions = s.regions + ((s.large_lo - s.mature_lo) >> kCardRegionShift);
-    size_t n = 0;
-    for (size_t i = 0; i < mature; ++i) n += s.regions[i] != 0;
-    for (size_t i = 0; i < large; ++i) n += large_regions[i] != 0;
-    return n;
-}
-
-// A dirty region's card work, counted as this much copying: scanning the
-// objects on a dirty card costs about what copying a few KB does.
-constexpr uint64_t kDirtyRegionBytes = 4 * 1024;
-// The pause goal: a minor collection expected to take at least this long on
-// one thread copies on several.
-constexpr double kParallelMinorMs = 1.0;
-// A copy expected to be this large goes on large_minor_thread_count threads:
-// long enough (a 16 MB eden two thirds of which survives) that the threads
-// past minor_threads shorten it more than waking them costs.
-constexpr double kLargeMinorCopyBytes = 4.0 * 1024 * 1024;
-// How often a heap whose parallel collections have run slower per byte than
-// its serial ones tries one again.
-constexpr uint32_t kParallelMinorRetry = 16;
-// ...and how much slower: the two rates are near each other on a few threads
-// over small flat data, where a parallel collection is still the shorter
-// pause on a loaded machine.
-constexpr double kParallelMinorLoss = 2.0;
-
 } // namespace
-
-unsigned parallel_minor_threads(GcState& g) {
-    HeapState& s = g.s;
-    const HeapConfig& c = s.config;
-    unsigned most = configured_threads(c.minor_threads);
-    if (most <= 1) return 1;
-    const uint64_t young = g.eden_used + (g.from_top - s.survivor_lo[g.from]);
-    // A long copy on every core (large_minor_thread_count): a thread's
-    // copying is bound by the misses on the objects it claims (eden was
-    // written on the program's core), not by the others, so more threads cut
-    // it about in proportion (bigheap 1 GB, 16 MB eden copying 6.7 MB: p50
-    // 1.02 ms on 8 threads, 0.90 on 16). Judged by the copying alone: the
-    // card work of a shrunk eden's small minor collections, thousands of
-    // cards, is shared well by the usual threads.
-    if (static_cast<double>(young) * s.minor_survival >= kLargeMinorCopyBytes) {
-        most = std::max(most, large_minor_thread_count(c));
-    }
-    if (c.parallel_minor == ParallelMinor::Auto) {
-        // Parallel only when one thread would pass the pause goal. Shorter
-        // collections gain less than parallel copying costs the program
-        // after it (measured, the cause not pinned down: probably the
-        // helpers' writes, forwarding words in eden and the copies, leave
-        // the lines the program touches next in other cores' caches; and
-        // their wake-up). bro's gc_pause probe ran 7-12% slower with its
-        // 0.4-0.8 ms minors halved on 8 threads. The estimate: the copying
-        // expected (the last minor collection's survival rate times what
-        // this one collects) and the card work, at what serial collections
-        // have cost per byte of that (note_serial_evacuation).
-        const uint64_t expected = static_cast<uint64_t>(s.minor_survival * static_cast<double>(young));
-        const uint64_t work = expected + kDirtyRegionBytes * dirty_regions(s);
-        const double ms = static_cast<double>(work) * s.minor_ns_per_byte / 1e6;
-        g.serial_card_bytes = work - expected;
-        if (ms < kParallelMinorMs) return 1;
-        // And not while the parallel ones have been clearly the slower per
-        // byte.
-        // Young data that is one long chain (a cache's linked list, a pool's
-        // free list) gives the helpers nothing to take: one thread walks it
-        // at the parallel path's cost while the rest look for work. pixi's
-        // text scene copied 4.8 MB of a 16 MB eden in 3-7 ms on 16 threads,
-        // 0.88 ms per MB against 0.36 on one, and its helpers ran as many
-        // cycles as the program did. Both rates are measurements of this
-        // heap; every kParallelMinorRetry'th such collection is parallel
-        // again, to measure what the heap holds now.
-        if (s.minor_ns_measured && s.parallel_minor_ns_per_byte > kParallelMinorLoss * s.minor_ns_per_byte &&
-            ++s.parallel_minor_passed_over % kParallelMinorRetry != 0) {
-            return 1;
-        }
-    }
-    // All of them: a thread of the parallel path is ~25% slower than the
-    // serial one (the claims, the gathering, the buffers) and misses more
-    // besides, so two threads measured barely faster than one (synth 200 p50
-    // 0.54 against 0.55 ms; four 0.37, eight 0.24).
-    // The room is for everything this collection can promote: eden's
-    // residents too (the objects an earlier evacuation pinned are promoted by
-    // the first that does not find them named again), which eden_used leaves
-    // out. eden_top covers them.
-    const uint64_t promotable = (g.eden_top - s.eden_lo) + (g.from_top - s.survivor_lo[g.from]);
-    if (!reserve_room(s, std::max(young, promotable), most)) return 1;
-    return most;
-}
-
-void note_serial_evacuation(GcState& g, uint64_t ns) {
-    // What it did, not what was expected: a misjudged survival rate is not
-    // a cost. Small ones are mostly the roots, whatever their bytes.
-    const uint64_t work = g.copied_bytes + g.serial_card_bytes;
-    if (!g.learns_cost || work < (uint64_t{256} << 10)) return;
-    const double sample = static_cast<double>(ns) / static_cast<double>(work);
-    g.s.minor_ns_per_byte = 0.75 * g.s.minor_ns_per_byte + 0.25 * sample;
-    g.s.minor_ns_measured = true;
-}
-
-void note_parallel_evacuation(GcState& g, uint64_t ns) {
-    const uint64_t work = g.copied_bytes + g.serial_card_bytes;
-    if (!g.learns_cost || work < (uint64_t{256} << 10)) return;
-    const double sample = static_cast<double>(ns) / static_cast<double>(work);
-    // The better of the last two: one collection the machine interrupted
-    // does not send the next sixteen to one thread, and one good retry
-    // brings the parallel ones back.
-    HeapState& s = g.s;
-    s.parallel_minor_ns_per_byte =
-        s.parallel_minor_last_ns_per_byte == 0.0 ? 0.0 : std::min(s.parallel_minor_last_ns_per_byte, sample);
-    s.parallel_minor_last_ns_per_byte = sample;
-}
 
 void evacuate_parallel(GcState& g, PhaseClock& clock, unsigned threads) {
     HeapState& s = g.s;

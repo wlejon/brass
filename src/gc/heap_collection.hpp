@@ -365,6 +365,7 @@ struct Collector {
     static HeapState& state(const Heap& heap) noexcept { return *heap.s_; }
     static Heap::AllocationBuffer& buffer(Heap& heap) noexcept { return *heap.alloc_; }
     static size_t max_young_total(const Heap& heap) noexcept { return heap.max_young_total_; }
+    static const uint64_t* ref_tags(const Heap& heap) noexcept { return heap.ref_tags_; }
 };
 
 } // namespace brass::gc::detail
