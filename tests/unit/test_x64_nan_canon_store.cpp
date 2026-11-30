@@ -143,3 +143,83 @@ TEST_CASE("x64 NaN-canonicalizing store - a pinned K is loaded into its xmm from
     }
     CHECK_EQ(loads, 1u);
 }
+
+TEST_CASE("x64 NaN-canonicalizing store - cross-block raw bitcast and guard-shared bitcast drop movq") {
+    const char* text = R"(module @m2
+
+func @cross(%p: i64, %x: f64, %cond: i32) -> i64 {
+entry:
+  %s = mul.f64 %x, %x
+  %b = bitcast.i64.f64 %s
+  %zero = iconst.i32 0
+  %c = ne.i32 %cond, %zero
+  br_if %c, arm1, arm2
+arm1:
+  store.i64 %p, 8, %b
+  %r1 = iconst.i64 1
+  ret %r1
+arm2:
+  store.i64 %p, 16, %b
+  %r2 = iconst.i64 2
+  ret %r2
+}
+
+func @g_stub(%v: i64) -> i64 {
+entry:
+  ret %v
+}
+
+func @shared_guard(%p: i64, %x: f64, %cond: i32) -> i64 {
+entry:
+  %s = mul.f64 %x, %x
+  %b = bitcast.i64.f64 %s
+  %zero = iconst.i32 0
+  %c = ne.i32 %cond, %zero
+  guard %c, @g_stub, [%b]
+  store.i64 %p, 8, %b
+  %r = iconst.i64 7
+  ret %r
+}
+
+func @shared_sitofp_guard(%p: i64, %n: i32, %cond: i32) -> i64 {
+entry:
+  %f = sitofp.f64.i32 %n
+  %b = bitcast.i64.f64 %f
+  %zero = iconst.i32 0
+  %c = ne.i32 %cond, %zero
+  guard %c, @g_stub, [%b]
+  store.i64 %p, 8, %b
+  %r = iconst.i64 9
+  ret %r
+}
+)";
+    auto mod = parse_module(text);
+    REQUIRE(mod != nullptr);
+    auto cross_lir = lower(*mod, "cross", true);
+    CHECK_EQ(count(*cross_lir, LirOpcode::Movq_gx), 0u);
+    CHECK_EQ(count(*cross_lir, LirOpcode::Movsd), 2u);
+    auto guard_lir = lower(*mod, "shared_guard", true);
+    CHECK_EQ(count(*guard_lir, LirOpcode::Movq_gx), 0u);
+    CHECK_EQ(count(*guard_lir, LirOpcode::Movsd), 1u);
+    auto sitofp_lir = lower(*mod, "shared_sitofp_guard", true);
+    CHECK_EQ(count(*sitofp_lir, LirOpcode::Movq_gx), 0u);
+    CHECK_EQ(count(*sitofp_lir, LirOpcode::Movsd), 1u);
+
+    JitExecutionEngine jit;
+    REQUIRE(jit.compile_and_load(*mod));
+    auto cross = jit.get_function_ptr<int64_t (*)(uint64_t*, double, int32_t)>("cross");
+    auto shared_guard = jit.get_function_ptr<int64_t (*)(uint64_t*, double, int32_t)>("shared_guard");
+    auto shared_sitofp = jit.get_function_ptr<int64_t (*)(uint64_t*, int32_t, int32_t)>("shared_sitofp_guard");
+    REQUIRE(cross != nullptr);
+    REQUIRE(shared_guard != nullptr);
+    REQUIRE(shared_sitofp != nullptr);
+    uint64_t mem[3] = {0, 0, 0};
+    CHECK_EQ(cross(mem, 3.5, 1), 1);
+    CHECK_EQ(mem[1], std::bit_cast<uint64_t>(12.25));
+    CHECK_EQ(cross(mem, -2.5, 0), 2);
+    CHECK_EQ(mem[2], std::bit_cast<uint64_t>(6.25));
+    CHECK_EQ(shared_guard(mem, 4.5, 1), 7);
+    CHECK_EQ(mem[1], std::bit_cast<uint64_t>(20.25));
+    CHECK_EQ(shared_sitofp(mem, -42, 1), 9);
+    CHECK_EQ(mem[1], std::bit_cast<uint64_t>(-42.0));
+}

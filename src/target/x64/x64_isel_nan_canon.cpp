@@ -44,9 +44,7 @@ void X64ISel::find_nan_canon_stores(const Function& mir_fn, std::unordered_map<c
                 bc && bc->opcode() == Opcode::bitcast_i64_f64 && bc->operand_count() == 1 &&
                 bc->operand(0)->type() == Type::f64() && !skipped_insts_.count(bc)) {
                 nan_canon_stores_[inst] = NanCanonStore{bc->operand(0), 0, /*raw=*/true};
-                if (bc->parent() == bb && use_count_[src] == 1) {
-                    skipped_insts_.insert(bc);
-                }
+                folded_uses[src]++;
                 continue;
             }
             if (!avx_) continue;
@@ -67,7 +65,7 @@ void X64ISel::find_nan_canon_stores(const Function& mir_fn, std::unordered_map<c
             if (!bc || bc->opcode() != Opcode::bitcast_i64_f64 || bc->operand(0) != f) continue;
             nan_canon_stores_[inst] = NanCanonStore{f, ki.val, /*raw=*/false};
             skipped_insts_.insert(sel);
-            if (use_count_[bits] == 1) skipped_insts_.insert(bc);
+            folded_uses[bits]++;
             folded_uses[k]++;
         }
     }

@@ -62,7 +62,7 @@ void AArch64ISel::find_nan_canon_stores(const Function& mir_fn, std::unordered_m
             nan_canon_stores_[inst] = NanCanonStore{f, ki.val};
             if (wrap) skipped_insts_.insert(wrap);
             skipped_insts_.insert(sel);
-            if (use_count_[bits] == 1) skipped_insts_.insert(bc);
+            folded_uses[bits]++;
             folded_uses[k]++;
         }
     }

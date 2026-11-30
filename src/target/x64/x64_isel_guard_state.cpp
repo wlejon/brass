@@ -48,8 +48,14 @@ void X64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_map<
         const auto it = use_count_.find(v);
         return it == use_count_.end() ? 0u : it->second;
     };
+    auto rem_uses = [&](const Value* val) -> uint32_t {
+        const uint32_t total = uses(val);
+        const auto fi = folded_uses.find(val);
+        const uint32_t folded = fi == folded_uses.end() ? 0u : fi->second;
+        return total > folded ? total - folded : 0u;
+    };
     for (const auto& [top, n] : state_uses) {
-        if (uses(top) != n) continue;
+        if (rem_uses(top) != n) continue;
         // Down through tagged bitcasts: the exit reads the bits they name.
         // Past one whose operand something else reads too, that operand is
         // the value the exit reads, as it is.
@@ -61,7 +67,7 @@ void X64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_map<
             chain.push_back(d);
             v = d->operand(0);
             d = def_of(v);
-            if (uses(v) != 1) {
+            if (rem_uses(v) != 1) {
                 shared = true;
                 break;
             }
@@ -74,7 +80,7 @@ void X64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_map<
             if (d->opcode() == Opcode::select && v->type().size_in_bytes() == 8 && !v->type().is_float()) {
                 const Instruction* cmp = def_of(d->operand(0));
                 if (!cmp || !is_self_nan_test(*cmp) || cmp->operand(0)->type() != Type::f64()) return false;
-                if (uses(d->operand(0)) != 1) return false;
+                if (rem_uses(d->operand(0)) != 1) return false;
                 const Value* f = cmp->operand(0);
                 const bool nan_selects_first = cmp->opcode() == Opcode::ne;
                 const Value* k = d->operand(nan_selects_first ? 1 : 2);
@@ -89,17 +95,26 @@ void X64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_map<
                 if (!bits_of_f && !f_of_bits) return false;
                 fold = GuardStateFold{f, GuardStateConv::CanonF64Bits, ki.val};
                 conv_chain = {d, cmp};
-                if (bits_of_f && uses(bits) == 1) conv_chain.push_back(bc);
+                if (bits_of_f) folded_uses[bits]++;
                 folded_uses[k]++;
                 return true;
             }
             if (d->opcode() == Opcode::bitcast_i64_f64) {
                 const Value* conv = d->operand(0);
                 const Instruction* cv = def_of(conv);
-                if (!cv || cv->opcode() != Opcode::sitofp_f64_i32 || uses(conv) != 1) return false;
-                fold = GuardStateFold{cv->operand(0), GuardStateConv::I32ToF64Bits, 0};
-                conv_chain = {d, cv};
-                return true;
+                const auto fi = folded_uses.find(v);
+                const bool d_has_folded_uses = fi != folded_uses.end() && fi->second != 0;
+                if (!d_has_folded_uses && cv && cv->opcode() == Opcode::sitofp_f64_i32 && rem_uses(conv) == 1) {
+                    fold = GuardStateFold{cv->operand(0), GuardStateConv::I32ToF64Bits, 0};
+                    conv_chain = {d, cv};
+                    return true;
+                }
+                if (conv && conv->type() == Type::f64()) {
+                    fold = GuardStateFold{conv, GuardStateConv::None, 0};
+                    conv_chain = {d};
+                    return true;
+                }
+                return false;
             }
             // `or (zext_i64 b), K` with b `and x, 1` or a 0/1 compare: a
             // Boolean's box.
@@ -108,13 +123,13 @@ void X64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_map<
                     const ImmIntInfo ki = get_imm_int_info(d->operand(1 - side));
                     const Value* z = d->operand(side);
                     const Instruction* zx = def_of(z);
-                    if (!ki.is_imm || !zx || zx->opcode() != Opcode::zext_i64 || uses(z) != 1) continue;
+                    if (!ki.is_imm || !zx || zx->opcode() != Opcode::zext_i64 || rem_uses(z) != 1) continue;
                     const Value* b = zx->operand(0);
                     const Instruction* bd = def_of(b);
                     if (b->type() != Type::i32() || !bd) continue;
                     const Value* src = b;
                     conv_chain = {d, zx};
-                    if (bd->opcode() == Opcode::and_ && uses(b) == 1 &&
+                    if (bd->opcode() == Opcode::and_ && rem_uses(b) == 1 &&
                         (get_imm_int_info(bd->operand(1)).val == 1 && get_imm_int_info(bd->operand(1)).is_imm)) {
                         src = bd->operand(0);
                         conv_chain.push_back(bd);
