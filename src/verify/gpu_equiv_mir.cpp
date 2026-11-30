@@ -453,7 +453,7 @@ GpuExecTrace execute_gpu_mir(
                     addr = gpu_add_addr64(ctx, addr, bv_const(ctx, 64, static_cast<uint64_t>(inst->offset())));
                 }
                 uint32_t nbytes = rw / 8;
-                record_global_access(ctx, trace, env, cur.cond, false, addr, nbytes);
+                record_global_access(ctx, trace, env, cur.cond, false, addr, nbytes, 0, inst);
                 res = env.read_mem(ctx, false, trace.global_stores, addr, nbytes);
                 break;
             }
@@ -476,7 +476,7 @@ GpuExecTrace execute_gpu_mir(
                 if (vw == 0) vw = 32;
                 BVNodeId val = gpu_coerce_width(ctx, get_v(val_op), vw, false);
                 uint32_t nbytes = vw / 8;
-                record_global_access(ctx, trace, env, cur.cond, true, addr, nbytes);
+                record_global_access(ctx, trace, env, cur.cond, true, addr, nbytes, 0, inst);
                 trace.global_stores.push_back({cur.cond, addr, nbytes, val});
                 break;
             }
@@ -595,7 +595,7 @@ GpuExecTrace execute_gpu_mir(
                     if (inst->operand_count() > 1 && inst->operand(1)) {
                         addr = gpu_add_addr64(ctx, addr, gpu_coerce_width(ctx, get_v(inst->operand(1)), 64, true));
                     }
-                    record_global_access(ctx, trace, env, cur.cond, false, addr, nb);
+                    record_global_access(ctx, trace, env, cur.cond, false, addr, nb, 0, inst);
                     BVNodeId raw = env.read_mem(ctx, false, trace.global_stores, addr, nb);
                     res = bv_ext(ctx, is_s, 32, raw);
                 } else if (sym == "ptx_store_u8" || sym == "ptx_store_u16") {
@@ -605,7 +605,7 @@ GpuExecTrace execute_gpu_mir(
                         addr = gpu_add_addr64(ctx, addr, gpu_coerce_width(ctx, get_v(inst->operand(2)), 64, true));
                     }
                     BVNodeId val = gpu_coerce_width(ctx, get_v(inst->operand(1)), nb * 8);
-                    record_global_access(ctx, trace, env, cur.cond, true, addr, nb);
+                    record_global_access(ctx, trace, env, cur.cond, true, addr, nb, 0, inst);
                     trace.global_stores.push_back({cur.cond, addr, nb, val});
                 } else if (sym.starts_with("ptx_atom_")) {
                     bool is_sh = sym.find("_shared_") != std::string_view::npos;
@@ -621,8 +621,8 @@ GpuExecTrace execute_gpu_mir(
                         record_shared_access(ctx, trace, cur.cond, true, arr_idx, eidx, nb, boff);
                         caddr = make_shared_canonical_addr(ctx, arr_idx, eidx, nb);
                     } else {
-                        record_global_access(ctx, trace, env, cur.cond, false, caddr, nb);
-                        record_global_access(ctx, trace, env, cur.cond, true, caddr, nb);
+                        record_global_access(ctx, trace, env, cur.cond, false, caddr, nb, 0, inst);
+                        record_global_access(ctx, trace, env, cur.cond, true, caddr, nb, 0, inst);
                     }
                     auto& st_vec = is_sh ? trace.shared_stores : trace.global_stores;
                     BVNodeId old_v = env.read_mem(ctx, is_sh, st_vec, caddr, nb);

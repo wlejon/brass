@@ -8,6 +8,7 @@
 #include <brass/mir/opcodes.hpp>
 #include <brass/mir/uses.hpp>
 #include <brass/mir/verifier.hpp>
+#include <brass/verify/gpu_kernel_prover.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -35,10 +36,64 @@ bool get_const_i64(const Value* v, int64_t& out) noexcept {
     return false;
 }
 
-bool is_multiple_of_4_index(const Value* v) noexcept {
-    if (!v) return false;
+bool is_multiple_of_4_index_with_contract(
+    const Function& fn,
+    const Value* v,
+    const verify::GpuKernelContract* contract,
+    int depth = 0) noexcept {
+    if (!v || depth > 8) return false;
     int64_t c = 0;
     if (get_const_i64(v, c)) return (c & 3) == 0;
+    if (v->is_block_param()) {
+        const BasicBlock* bb = v->defining_block();
+        if (!bb) return false;
+        const size_t pidx = v->param_index();
+        if (bb == fn.entry_block()) {
+            if (!contract) return false;
+            for (const auto& pc : contract->param_constraints) {
+                if (pc.param_index == pidx && pc.divisor_const >= 4 && (pc.divisor_const & 3u) == 0u) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (bb->predecessors().empty()) return false;
+        for (const BasicBlock* pred : bb->predecessors()) {
+            if (!pred || !pred->terminator()) return false;
+            bool ok_pred = true;
+            for_each_edge(*pred->terminator(), [&](const BranchTarget& bt) {
+                if (bt.block != bb) return;
+                if (pidx >= bt.args.size()) {
+                    ok_pred = false;
+                    return;
+                }
+                const Value* arg = bt.args[pidx];
+                if (arg == v) return;
+                if (arg && arg->is_instruction() && arg->defining_instruction() &&
+                    arg->defining_instruction()->opcode() == Opcode::add &&
+                    arg->defining_instruction()->operand_count() == 2) {
+                    const Instruction* add_i = arg->defining_instruction();
+                    if (add_i->operand(0) == v) {
+                        if (!is_multiple_of_4_index_with_contract(fn, add_i->operand(1), contract, depth + 1)) {
+                            ok_pred = false;
+                        }
+                        return;
+                    }
+                    if (add_i->operand(1) == v) {
+                        if (!is_multiple_of_4_index_with_contract(fn, add_i->operand(0), contract, depth + 1)) {
+                            ok_pred = false;
+                        }
+                        return;
+                    }
+                }
+                if (!is_multiple_of_4_index_with_contract(fn, arg, contract, depth + 1)) {
+                    ok_pred = false;
+                }
+            });
+            if (!ok_pred) return false;
+        }
+        return true;
+    }
     if (!v->is_instruction()) return false;
     const Instruction* inst = v->defining_instruction();
     if (!inst || inst->operand_count() != 2) return false;
@@ -50,12 +105,30 @@ bool is_multiple_of_4_index(const Value* v) noexcept {
         int64_t m = 0;
         if (get_const_i64(inst->operand(1), m) && (m & 3) == 0) return true;
         if (get_const_i64(inst->operand(0), m) && (m & 3) == 0) return true;
+        return is_multiple_of_4_index_with_contract(fn, inst->operand(0), contract, depth + 1) ||
+               is_multiple_of_4_index_with_contract(fn, inst->operand(1), contract, depth + 1);
     }
     if (inst->opcode() == Opcode::sext_i64 || inst->opcode() == Opcode::zext_i64) {
-        return is_multiple_of_4_index(inst->operand(0));
+        return is_multiple_of_4_index_with_contract(fn, inst->operand(0), contract, depth + 1);
     }
-    if (inst->opcode() == Opcode::add) {
-        return is_multiple_of_4_index(inst->operand(0)) && is_multiple_of_4_index(inst->operand(1));
+    if (inst->opcode() == Opcode::add || inst->opcode() == Opcode::sub) {
+        return is_multiple_of_4_index_with_contract(fn, inst->operand(0), contract, depth + 1) &&
+               is_multiple_of_4_index_with_contract(fn, inst->operand(1), contract, depth + 1);
+    }
+    return false;
+}
+
+bool base_allows_v4_coalesce(
+    const Function& fn,
+    const Value* base_ptr,
+    const verify::GpuKernelContract* contract) noexcept {
+    if (!contract) return true;
+    if (!base_ptr || !base_ptr->is_block_param() || base_ptr->defining_block() != fn.entry_block()) {
+        return false;
+    }
+    const size_t pidx = base_ptr->param_index();
+    for (const auto& b : contract->buffers) {
+        if (b.param_index == pidx) return b.base_alignment >= 16;
     }
     return false;
 }
@@ -384,7 +457,15 @@ bool unroll_small_gpu_loops(Function& fn, uint32_t max_trip_count) {
 }
 
 bool coalesce_gpu_v4_accesses(Function& fn, bool assume_disjoint_buffers) {
+    return coalesce_gpu_v4_accesses(fn, assume_disjoint_buffers, nullptr);
+}
+
+bool coalesce_gpu_v4_accesses(
+    Function& fn,
+    bool assume_disjoint_buffers,
+    const verify::GpuKernelContract* contract) {
     if (!fn.parent() || fn.blocks().empty()) return false;
+    fn.rebuild_cfg_predecessors();
     Module& mod = *fn.parent();
     Builder b(mod);
     b.set_function(&fn);
@@ -406,29 +487,33 @@ bool coalesce_gpu_v4_accesses(Function& fn, bool assume_disjoint_buffers) {
             for (size_t pos = 0; pos < insts.size(); ++pos) {
                 Instruction* inst = insts[pos];
                 const Opcode op = inst->opcode();
-                if (op == Opcode::load && (inst->type() == Type::f32() || inst->type() == Type::i32())) {
+                if (op == Opcode::load && (inst->type() == Type::f32() || inst->type() == Type::i32()) &&
+                    base_allows_v4_coalesce(fn, inst->operand(0), contract)) {
                     slots.push_back({inst, pos, {inst->operand(0), nullptr, inst->type()},
                                      inst->offset(), true, false, nullptr});
                 } else if (op == Opcode::store && inst->operand_count() >= 2 && inst->operand(1) &&
-                           (inst->operand(1)->type() == Type::f32() || inst->operand(1)->type() == Type::i32())) {
+                           (inst->operand(1)->type() == Type::f32() || inst->operand(1)->type() == Type::i32()) &&
+                           base_allows_v4_coalesce(fn, inst->operand(0), contract)) {
                     slots.push_back({inst, pos, {inst->operand(0), nullptr, inst->operand(1)->type()},
                                      inst->offset(), false, false, inst->operand(1)});
                 } else if (op == Opcode::load_indexed && inst->scale() == 4 &&
-                           (inst->type() == Type::f32() || inst->type() == Type::i32())) {
+                           (inst->type() == Type::f32() || inst->type() == Type::i32()) &&
+                           base_allows_v4_coalesce(fn, inst->operand(0), contract)) {
                     Value* root_idx = nullptr;
                     int64_t elem_off = 0;
                     unwrap_indexed_addr(inst->operand(1), root_idx, elem_off);
-                    if (!root_idx || is_multiple_of_4_index(root_idx)) {
+                    if (!root_idx || is_multiple_of_4_index_with_contract(fn, root_idx, contract)) {
                         slots.push_back({inst, pos, {inst->operand(0), root_idx, inst->type()},
                                          static_cast<int64_t>(inst->offset()) + elem_off * 4, true, true, nullptr});
                     }
                 } else if (op == Opcode::store_indexed && inst->scale() == 4 && inst->operand_count() >= 3 &&
                            inst->operand(2) &&
-                           (inst->operand(2)->type() == Type::f32() || inst->operand(2)->type() == Type::i32())) {
+                           (inst->operand(2)->type() == Type::f32() || inst->operand(2)->type() == Type::i32()) &&
+                           base_allows_v4_coalesce(fn, inst->operand(0), contract)) {
                     Value* root_idx = nullptr;
                     int64_t elem_off = 0;
                     unwrap_indexed_addr(inst->operand(1), root_idx, elem_off);
-                    if (!root_idx || is_multiple_of_4_index(root_idx)) {
+                    if (!root_idx || is_multiple_of_4_index_with_contract(fn, root_idx, contract)) {
                         slots.push_back({inst, pos, {inst->operand(0), root_idx, inst->operand(2)->type()},
                                          static_cast<int64_t>(inst->offset()) + elem_off * 4, false, true, inst->operand(2)});
                     }

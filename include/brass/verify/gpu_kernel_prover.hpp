@@ -110,6 +110,8 @@ struct GpuMemorySafetyResult {
     uint32_t global_accesses_proven = 0;
     uint32_t alignments_proven = 0;
     std::vector<GpuAccessViolation> violations;
+    std::vector<const Instruction*> proven_mir_accesses;
+    std::vector<const Instruction*> unproven_mir_accesses;
     std::string diagnostic;
 
     constexpr bool is_safe() const noexcept {

@@ -428,7 +428,8 @@ void record_global_access(
     bool is_store,
     BVNodeId full_addr,
     uint32_t access_bytes,
-    uint32_t required_align) {
+    uint32_t required_align,
+    const Instruction* source_inst) {
     GpuSymAccess acc;
     acc.guard = guard;
     acc.is_shared = false;
@@ -437,6 +438,7 @@ void record_global_access(
     acc.access_bytes = access_bytes;
     acc.required_align = required_align ? required_align : access_bytes;
     acc.addr_resolved = resolve_global_address(ctx, full_addr, env, acc.region_index, acc.byte_offset_64);
+    acc.source_inst = source_inst;
     trace.accesses.push_back(acc);
 }
 

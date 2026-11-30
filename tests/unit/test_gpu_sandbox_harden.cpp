@@ -127,8 +127,9 @@ TEST_CASE("GpuSandboxHarden - Indirect Gather/Scatter Clamping + Runtime OOB Che
     const GpuHardenResult hr = harden_and_verify_gpu_sandbox(*fn, hopts);
     CHECK(hr.passed());
     CHECK(hr.tier == HardeningTier::HybridSmtClamped);
-    CHECK(hr.clamp.clamped_global_loads >= 2);
-    CHECK(hr.clamp.clamped_global_stores >= 1);
+    CHECK(hr.clamp.skipped_proven_accesses == 1);
+    CHECK(hr.clamp.clamped_global_loads == 1);
+    CHECK(hr.clamp.clamped_global_stores == 1);
     CHECK(hr.final_sandbox.portability_ok);
 #if BRASS_WITH_SPIRV
     CHECK(hr.final_sandbox.spirv_compiled);

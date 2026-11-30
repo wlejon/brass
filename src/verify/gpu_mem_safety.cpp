@@ -128,19 +128,35 @@ GpuMemorySafetyResult check_trace_memory_safety(
         return o;
     };
 
+    std::unordered_map<const Instruction*, bool> inst_all_ok;
+    std::vector<const Instruction*> inst_order;
+    auto record_inst_outcome = [&](const GpuSymAccess& acc, bool ok) {
+        if (!acc.source_inst) return;
+        auto it = inst_all_ok.find(acc.source_inst);
+        if (it == inst_all_ok.end()) {
+            inst_order.push_back(acc.source_inst);
+            inst_all_ok.emplace(acc.source_inst, ok);
+        } else {
+            it->second = it->second && ok;
+        }
+    };
+
     for (const auto& acc : trace.accesses) {
         if (!acc.is_shared && !opts.check_global_bounds) {
             continue;
         }
         BVNodeId guard_domain = bv_bin(ctx, BVOp::And, 1, light_domain, acc.guard);
         if (bv_node(ctx, guard_domain).op == BVOp::Const && bv_node(ctx, guard_domain).imm == 0) {
+            if (!acc.is_shared) record_inst_outcome(acc, true);
             continue;
         }
         BVNodeId active = bv_bin(ctx, BVOp::And, 1, full_domain, acc.guard);
         if (bv_node(ctx, active).op == BVOp::Const && bv_node(ctx, active).imm == 0) {
+            if (!acc.is_shared) record_inst_outcome(acc, true);
             continue;
         }
 
+        bool align_ok = false;
         // 1. Check natural alignment if required_align > 1
         if (acc.required_align > 1) {
             if (!acc.is_shared && !acc.addr_resolved) {
@@ -178,6 +194,7 @@ GpuMemorySafetyResult check_trace_memory_safety(
                     }
                     if (out.status == SolveOutcome::Unsat) {
                         ++res.alignments_proven;
+                        align_ok = true;
                     } else if (out.status == SolveOutcome::Sat) {
                         std::vector<uint64_t> nvals;
                         ctx.evaluate_all(out.model, nvals);
@@ -209,6 +226,7 @@ GpuMemorySafetyResult check_trace_memory_safety(
             }
         } else {
             ++res.alignments_proven;
+            align_ok = true;
         }
 
         // 2. Check bounds
@@ -259,6 +277,7 @@ GpuMemorySafetyResult check_trace_memory_safety(
                     res.status = EquivStatus::Unknown;
                     if (res.diagnostic.empty()) res.diagnostic = "Unresolved global pointer base in bounds check";
                 }
+                record_inst_outcome(acc, false);
                 continue;
             }
             const GpuBufferSpec* bspec = find_buffer_spec(acc.region_index);
@@ -266,6 +285,7 @@ GpuMemorySafetyResult check_trace_memory_safety(
             if (try_prove_global_access_algebraic(
                     ctx, light_domain, guard_domain, active, byte_off, acc.access_bytes, bspec, env, div_pairs, opts.max_sat_conflicts)) {
                 ++res.global_accesses_proven;
+                record_inst_outcome(acc, align_ok);
                 continue;
             }
 
@@ -289,6 +309,7 @@ GpuMemorySafetyResult check_trace_memory_safety(
                 out = solve_nonzero(
                     ctx, bv_bin(ctx, BVOp::And, 1, with_div_guards(active), oob), opts.max_sat_conflicts);
             }
+            bool bounds_ok = false;
             if (out.status == SolveOutcome::Unsat) {
                 if (cap_node == 0 && opts.check_global_bounds) {
                     if (res.status == EquivStatus::ProvenEquivalent) {
@@ -300,6 +321,7 @@ GpuMemorySafetyResult check_trace_memory_safety(
                     }
                 } else {
                     ++res.global_accesses_proven;
+                    bounds_ok = true;
                 }
             } else if (out.status == SolveOutcome::Sat) {
                 std::vector<uint64_t> nvals;
@@ -329,9 +351,11 @@ GpuMemorySafetyResult check_trace_memory_safety(
             } else if (res.status == EquivStatus::ProvenEquivalent) {
                 res.status = EquivStatus::Unknown;
             }
+            record_inst_outcome(acc, align_ok && bounds_ok);
         }
     }
 
+    bool trace_complete_and_loops_ok = true;
     if (!trace.loop_obligations.empty() && res.status == EquivStatus::ProvenEquivalent) {
         std::string ob_diag;
         BVNodeId ob_domain = with_div_guards(
@@ -339,6 +363,7 @@ GpuMemorySafetyResult check_trace_memory_safety(
         if (!verify_loop_obligations(ctx, ob_domain, trace.loop_obligations, opts.max_sat_conflicts, ob_diag)) {
             res.status = EquivStatus::Unknown;
             if (res.diagnostic.empty()) res.diagnostic = std::move(ob_diag);
+            trace_complete_and_loops_ok = false;
         }
     }
 
@@ -351,6 +376,15 @@ GpuMemorySafetyResult check_trace_memory_safety(
         if (solve_nonzero(ctx, trunc, opts.max_sat_conflicts).status != SolveOutcome::Unsat) {
             res.status = EquivStatus::Unknown;
             res.diagnostic = "GPU memory safety proof truncated at loop_unroll_bound";
+            trace_complete_and_loops_ok = false;
+        }
+    }
+
+    for (const Instruction* inst : inst_order) {
+        if (trace_complete_and_loops_ok && inst_all_ok[inst]) {
+            res.proven_mir_accesses.push_back(inst);
+        } else {
+            res.unproven_mir_accesses.push_back(inst);
         }
     }
 

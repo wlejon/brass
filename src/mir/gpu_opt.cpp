@@ -258,6 +258,9 @@ bool optimize_gpu_function(Function& fn, Module& mod, const GpuOptOptions& opts)
     if (opts.enable_fdiv_pow2) {
         changed |= pt.run("fdiv", [&] { return rewrite_fdiv_pow2(fn) > 0; });
     }
+    if (opts.opt_level >= 2 && opts.enable_proof_guided_opt) {
+        changed |= pt.run("proof_opt", [&] { return run_proof_guided_gpu_opt(fn, mod, opts.contract, opts); });
+    }
     if (opts.enable_small_loop_unroll) {
         if (pt.run("unroll", [&] { return unroll_small_gpu_loops(fn, opts.max_unroll_trip_count); })) {
             changed = true;
@@ -265,7 +268,9 @@ bool optimize_gpu_function(Function& fn, Module& mod, const GpuOptOptions& opts)
         }
     }
     if (opts.enable_load_coalesce) {
-        changed |= pt.run("coalesce", [&] { return coalesce_gpu_v4_accesses(fn, opts.assume_disjoint_buffers); });
+        changed |= pt.run("coalesce", [&] {
+            return coalesce_gpu_v4_accesses(fn, opts.assume_disjoint_buffers, opts.contract);
+        });
     }
     if (opts.enable_fma) {
         FmaOptOptions fma_opts;

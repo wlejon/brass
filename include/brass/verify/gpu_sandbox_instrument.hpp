@@ -16,6 +16,7 @@ struct GpuClampOptions {
     bool force_clamp_all = false;
     bool zero_oob_loads = true;
     bool reject_untracked_pointers = true;
+    bool selective_skip_proven = true;
     const DebugContext* debug_ctx = nullptr;
 };
 
@@ -23,6 +24,7 @@ struct GpuClampResult {
     bool ok = true;
     size_t clamped_global_loads = 0;
     size_t clamped_global_stores = 0;
+    size_t skipped_proven_accesses = 0;
     size_t untracked_accesses = 0;
     std::vector<std::string> violations;
     std::string diagnostic;

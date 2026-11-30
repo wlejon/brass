@@ -146,10 +146,16 @@ Value* build_buffer_byte_capacity(Builder& b, const Function& fn, const GpuBuffe
         if (!d3) return nullptr;
         elems = b.build_mul(elems, d3);
     }
-    const uint64_t scale_bytes = static_cast<uint64_t>(std::max<uint32_t>(1u, spec.elem_scale)) *
-                                 static_cast<uint64_t>(std::max<uint32_t>(1u, spec.elem_bytes));
-    if (scale_bytes == 1) return elems;
-    return b.build_mul(elems, b.build_iconst_i64(static_cast<int64_t>(scale_bytes)));
+    const uint64_t scale = static_cast<uint64_t>(std::max<uint32_t>(1u, spec.elem_scale));
+    if (scale > 1) {
+        elems = b.build_mul(elems, b.build_iconst_i64(static_cast<int64_t>(scale)));
+    }
+    if (spec.elem_offset > 0) {
+        elems = b.build_add(elems, b.build_iconst_i64(static_cast<int64_t>(spec.elem_offset)));
+    }
+    const uint64_t eb = static_cast<uint64_t>(std::max<uint32_t>(1u, spec.elem_bytes));
+    if (eb == 1) return elems;
+    return b.build_mul(elems, b.build_iconst_i64(static_cast<int64_t>(eb)));
 }
 
 Value* build_zero_value(Builder& b, Type t) {
@@ -378,6 +384,17 @@ GpuClampResult instrument_unproven_gpu_accesses(
         }
     }
 
+    std::unordered_set<const Instruction*> proven_set;
+    if (!opts.force_clamp_all && opts.selective_skip_proven) {
+        const GpuMemorySafetyResult mir_mem = verify_gpu_memory_safety(fn, prover_opts);
+        for (const Instruction* p : mir_mem.proven_mir_accesses) {
+            if (p) proven_set.insert(p);
+        }
+        for (const Instruction* u : mir_mem.unproven_mir_accesses) {
+            if (u) proven_set.erase(u);
+        }
+    }
+
     Module& mod = *fn.parent();
     Builder b(mod);
     b.set_function(&fn);
@@ -385,6 +402,10 @@ GpuClampResult instrument_unproven_gpu_accesses(
     for (Instruction* inst : access_insts) {
         BasicBlock* cur_bb = inst ? inst->parent() : nullptr;
         if (!cur_bb || cur_bb->parent() != &fn) continue;
+        if (proven_set.count(inst)) {
+            ++res.skipped_proven_accesses;
+            continue;
+        }
 
         AccessItem item;
         item.inst = inst;

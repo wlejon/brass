@@ -40,6 +40,7 @@ struct GpuSymAccess {
     uint32_t required_align = 4;
     uint32_t shared_elem_count = 0;
     uint32_t shared_elem_bytes = 4;
+    const Instruction* source_inst = nullptr;
 };
 
 struct GpuSymBarrier {
@@ -143,7 +144,8 @@ void record_global_access(
     bool is_store,
     BVNodeId full_addr,
     uint32_t access_bytes,
-    uint32_t required_align = 0);
+    uint32_t required_align = 0,
+    const Instruction* source_inst = nullptr);
 
 void record_shared_access(
     BVContext& ctx,
