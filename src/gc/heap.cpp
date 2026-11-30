@@ -808,6 +808,7 @@ uint64_t Heap::collection_count() const noexcept {
     return s_->stats.minor_collections + s_->stats.full_collections;
 }
 uint64_t Heap::relocation_epoch() const noexcept { return s_->relocation_epoch; }
+const uint64_t* Heap::relocation_epoch_ptr() const noexcept { return &s_->relocation_epoch; }
 
 size_t Heap::release_unused_young() noexcept {
     HeapState& s = *s_;

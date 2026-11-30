@@ -585,6 +585,7 @@ public:
     // Incremented once per object a collection moves: anything keyed on an
     // object's address (an identity hash table) is stale once it changes.
     [[nodiscard]] uint64_t relocation_epoch() const noexcept;
+    [[nodiscard]] const uint64_t* relocation_epoch_ptr() const noexcept;
     [[nodiscard]] size_t young_used_bytes() const noexcept;
     [[nodiscard]] HeapPressure pressure() const noexcept;
     [[nodiscard]] size_t old_used_bytes() const noexcept;
