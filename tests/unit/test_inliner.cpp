@@ -656,3 +656,102 @@ TEST_CASE("Inliner - Multiple sibling calls beyond max_inline_depth and per-site
         CHECK_EQ(interp.run(mod, "chain_root", {RuntimeValue::from_i64(0)}).as_i64(), 21);
     }
 }
+
+TEST_CASE("Inliner - Entry-cell call (extra_symbol set) is not inlined") {
+        Module mod("test_entry_cell_no_inline");
+
+        Function* callee = mod.create_function("spec_callee", Type::i64(), {Type::i64()});
+        {
+            Builder b(mod);
+            b.set_function(callee);
+            BasicBlock* entry = b.append_block("entry");
+            Value* x = b.add_block_param(entry, Type::i64());
+            b.build_ret(b.build_add(x, b.build_iconst_i64(7)));
+            callee->rebuild_cfg_predecessors();
+            REQUIRE(verify_function(*callee));
+        }
+
+        Function* caller = mod.create_function("cell_caller", Type::i64(), {Type::i64()});
+        {
+            Builder b(mod);
+            b.set_function(caller);
+            BasicBlock* entry = b.append_block("entry");
+            Value* x = b.add_block_param(entry, Type::i64());
+            Value* res = b.build_call("spec_callee", Type::i64(), {x});
+            b.current_block()->tail()->set_extra_symbol(mod.string_pool().intern("cell"));
+            b.build_ret(res);
+            caller->rebuild_cfg_predecessors();
+            REQUIRE(verify_function(*caller));
+        }
+
+        InlinerOptions opts;
+        opts.max_caller_growth_factor = 10.0;
+        CHECK(!inline_function(*caller, mod, opts));
+        REQUIRE(verify_function(*caller));
+
+        size_t calls = 0;
+        for (BasicBlock* bb : caller->blocks()) {
+            for (Instruction* inst : *bb) {
+                if (inst->opcode() == Opcode::call && inst->symbol() == "spec_callee") ++calls;
+            }
+        }
+        CHECK_EQ(calls, 1ULL);
+}
+
+TEST_CASE("Inliner - Guarded callee is non-leaf and skipped under only_inline_leaf_functions") {
+        Module mod("test_guard_non_leaf");
+
+        Function* exit_stub = mod.create_function("twin_exit", Type::i64(), {Type::i32(), Type::ptr()});
+        exit_stub->set_resume_twin(true);
+        {
+            Builder b(mod);
+            b.set_function(exit_stub);
+            BasicBlock* entry = b.append_block("entry");
+            b.add_block_param(entry, Type::i32());
+            b.add_block_param(entry, Type::ptr());
+            b.build_ret(b.build_iconst_i64(0));
+            exit_stub->rebuild_cfg_predecessors();
+        }
+
+        Function* callee = mod.create_function("guarded_callee", Type::i64(), {Type::i64()});
+        {
+            Builder b(mod);
+            b.set_function(callee);
+            BasicBlock* entry = b.append_block("entry");
+            Value* x = b.add_block_param(entry, Type::i64());
+            Value* cond = b.build_sge(x, b.build_iconst_i64(0));
+            Instruction* g = b.build_guard(cond, "twin_exit", {x});
+            g->set_resume_id(0);
+            b.build_ret(b.build_add(x, b.build_iconst_i64(1)));
+            callee->rebuild_cfg_predecessors();
+            REQUIRE(verify_function(*callee));
+        }
+
+        Function* caller = mod.create_function("leaf_only_caller", Type::i64(), {Type::i64()});
+        {
+            Builder b(mod);
+            b.set_function(caller);
+            BasicBlock* entry = b.append_block("entry");
+            Value* x = b.add_block_param(entry, Type::i64());
+            b.build_ret(b.build_call("guarded_callee", Type::i64(), {x}));
+            caller->rebuild_cfg_predecessors();
+            REQUIRE(verify_function(*caller));
+        }
+
+        CallGraph cg(mod);
+        CHECK(!cg.is_leaf(callee));
+
+        InlinerOptions opts;
+        opts.only_inline_leaf_functions = true;
+        opts.max_caller_growth_factor = 10.0;
+        CHECK(!inline_function(*caller, mod, opts));
+        REQUIRE(verify_function(*caller));
+
+        size_t calls = 0;
+        for (BasicBlock* bb : caller->blocks()) {
+            for (Instruction* inst : *bb) {
+                if (inst->opcode() == Opcode::call && inst->symbol() == "guarded_callee") ++calls;
+            }
+        }
+        CHECK_EQ(calls, 1ULL);
+}

@@ -103,12 +103,13 @@ void CallGraph::scan(CallGraphNode& node) {
     };
 
     size_t inst_count = 0;
+    bool has_guard = false;
     for (BasicBlock* bb : caller_fn->blocks()) {
         if (!bb) continue;
         inst_count += bb->instruction_count();
         for (Instruction* inst : *bb) {
             if (!inst) continue;
-            if (inst->opcode() == Opcode::call) {
+            if (inst->opcode() == Opcode::call || inst->opcode() == Opcode::invoke) {
                 std::string_view callee_name = inst->symbol();
                 auto it = name_map_.find(callee_name);
                 Function* callee_fn = (it != name_map_.end()) ? it->second->function : nullptr;
@@ -118,11 +119,13 @@ void CallGraph::scan(CallGraphNode& node) {
                 add_site(inst, bb, module_.get_function(callee_name), callee_name, true, false);
             } else if (inst->opcode() == Opcode::call_indirect) {
                 add_site(inst, bb, nullptr, "", false, true);
+            } else if (inst->opcode() == Opcode::guard) {
+                has_guard = true;
             }
         }
     }
     node.instruction_count = inst_count;
-    node.is_leaf = node.call_sites.empty();
+    node.is_leaf = node.call_sites.empty() && !has_guard;
 }
 
 void CallGraph::compute_sccs_and_order() {

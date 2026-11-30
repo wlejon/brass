@@ -67,6 +67,7 @@ std::vector<std::pair<Instruction*, Function*>> inline_sites(Function& fn, const
         if (!bb || bb->is_cold()) continue;
         for (Instruction* inst : *bb) {
             if (!inst || (inst->opcode() != Opcode::call && inst->opcode() != Opcode::invoke)) continue;
+            if (!inst->extra_symbol().empty()) continue;
             Function* callee = mod.get_function(inst->symbol());
             if (!callee || callee == &fn) continue;
             if (callee->blocks().empty() || !callee->entry_block()) continue;
@@ -129,6 +130,7 @@ InlineGate inline_gate(
 ) {
     InlineGate no;
     if (&caller == &callee) return no;
+    if (site.instruction && !site.instruction->extra_symbol().empty()) return no;
     if (caller.name().starts_with("__wrapper_") || callee.name().starts_with("__wrapper_")) return no;
     if (callee.blocks().empty() || !callee.entry_block()) return no;
 
