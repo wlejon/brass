@@ -481,65 +481,6 @@ void LinearScanAllocator::evict_from(uint32_t idx, uint32_t pos, std::vector<uin
     spill_and_requeue(right, pos, unhandled);
 }
 
-LinearScanAllocator::HintRegs LinearScanAllocator::hint_regs(const AllocPiece& p) const {
-    const VReg v = p.vreg();
-    const auto& pool = v.is_gpr() ? available_gprs_ : available_xmms_;
-    uint32_t pool_mask = 0;
-    for (const PReg& x : pool) {
-        if (x.code < 32) pool_mask |= 1u << x.code;
-    }
-    HintRegs hints;
-    uint32_t added = 0;
-    // Only a register the allocator could have picked anyway: a copy from
-    // the stack pointer (`read_sp`) hints its destination at SP, and a value
-    // that lives in SP is not a value. AArch64's register 31 is SP only to
-    // the few encodings that say so and XZR to every other one, so `cmp`
-    // against a vreg allocated there compared against zero.
-    auto add = [&](PReg r) {
-        if (!r.is_valid() || r.reg_class != v.reg_class || r.code >= 32) return;
-        const uint32_t bit = 1u << r.code;
-        if (!(pool_mask & bit) || (added & bit)) return;
-        added |= bit;
-        hints.regs[hints.count++] = r;
-    };
-    // The value's own previous piece: the same register needs no move.
-    const auto& list = vreg_pieces_[v.id];
-    for (uint32_t i : list) {
-        const AllocPiece& q = pieces_[i];
-        if (q.to == p.from && &q != &p && !q.spilled) add(q.reg);
-    }
-    // The value this one is copied from where it starts (a join's parameter
-    // from the edge's argument, which ends there): no move on that edge.
-    const auto c = coalesce_hints_.find(v.id);
-    if (c != coalesce_hints_.end()) {
-        for (VReg partner : c->second) {
-            if (partner.id >= vreg_pieces_.size()) continue;
-            for (uint32_t i : vreg_pieces_[partner.id]) {
-                const AllocPiece& q = pieces_[i];
-                if (!q.spilled && q.reg.is_valid() && q.end == p.start) add(q.reg);
-            }
-        }
-    }
-    const auto& uses = p.base->use_positions;
-    auto it = std::lower_bound(uses.begin(), uses.end(), p.from,
-        [](const UsePosition& u, uint32_t x) { return u.inst_id < x; });
-    for (; it != uses.end() && it->inst_id <= p.to; ++it) add(it->fixed_reg);
-    if (auto f = fixed_preg_hints_.find(v.id); f != fixed_preg_hints_.end()) {
-        for (PReg r : f->second) add(r);
-    }
-    if (c != coalesce_hints_.end()) {
-        for (VReg partner : c->second) {
-            if (partner.id >= vreg_pieces_.size()) continue;
-            for (uint32_t i : vreg_pieces_[partner.id]) {
-                const AllocPiece& q = pieces_[i];
-                if (q.spilled || !q.reg.is_valid()) continue;
-                if (q.start <= p.end + 1 && p.start <= q.end + 1) add(q.reg);
-            }
-        }
-    }
-    return hints;
-}
-
 bool LinearScanAllocator::try_allocate_free(uint32_t idx, std::vector<uint32_t>& unhandled) {
     const AllocPiece p = pieces_[idx];
     const VReg v = p.vreg();

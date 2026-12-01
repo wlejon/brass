@@ -204,4 +204,82 @@ void LinearScanAllocator::pool_constant_slots() {
     for (const auto& [s, c] : slots) fn_.frame.constant_slots.emplace_back(s, c);
 }
 
+LinearScanAllocator::HintRegs LinearScanAllocator::hint_regs(const AllocPiece& p) const {
+    const VReg v = p.vreg();
+    const auto& pool = v.is_gpr() ? available_gprs_ : available_xmms_;
+    uint32_t pool_mask = 0;
+    for (const PReg& x : pool) {
+        if (x.code < 32) pool_mask |= 1u << x.code;
+    }
+    HintRegs hints;
+    uint32_t added = 0;
+    // Only a register the allocator could have picked anyway: a copy from
+    // the stack pointer (`read_sp`) hints its destination at SP, and a value
+    // that lives in SP is not a value. AArch64's register 31 is SP only to
+    // the few encodings that say so and XZR to every other one, so `cmp`
+    // against a vreg allocated there compared against zero.
+    auto add = [&](PReg r) {
+        if (!r.is_valid() || r.reg_class != v.reg_class || r.code >= 32) return;
+        const uint32_t bit = 1u << r.code;
+        if (!(pool_mask & bit) || (added & bit)) return;
+        if (hints.count >= std::size(hints.regs)) return;
+        added |= bit;
+        hints.regs[hints.count++] = r;
+    };
+    // 1. Immediate contiguous piece of `v`: the same register needs no move.
+    const auto& list = vreg_pieces_[v.id];
+    for (uint32_t i : list) {
+        const AllocPiece& q = pieces_[i];
+        if (q.to == p.from && &q != &p && !q.spilled) add(q.reg);
+    }
+    // 2. CFG predecessor block's end register for `v` when `p` starts at a
+    //    block entry: picking it directly eliminates the incoming edge move/xchg.
+    auto sp = std::lower_bound(spans_.begin(), spans_.end(), p.from,
+                               [](const BlockSpan& s, uint32_t x) { return s.start < x; });
+    if (sp != spans_.end() && sp->block &&
+        (sp->start == p.from || sp->start == p.from + 1 || sp->start == p.start)) {
+        for (const LirBlock* pred : sp->block->predecessors) {
+            if (!pred || pred->instructions.empty()) continue;
+            const uint32_t e = liveness_.block_liveness(pred).end_id;
+            auto vit = std::upper_bound(list.begin(), list.end(), e,
+                                        [this](uint32_t x, uint32_t i) { return x < pieces_[i].from; });
+            if (vit == list.begin()) continue;
+            const AllocPiece& q = pieces_[*(vit - 1)];
+            if (e <= q.to && &q != &p && !q.spilled && q.reg.is_valid()) add(q.reg);
+        }
+    }
+    // 3. The value this one is copied from where it starts (a join's parameter
+    //    from the edge's argument, which ends there): no move on that edge.
+    const auto c = coalesce_hints_.find(v.id);
+    if (c != coalesce_hints_.end()) {
+        for (VReg partner : c->second) {
+            if (partner.id >= vreg_pieces_.size()) continue;
+            for (uint32_t i : vreg_pieces_[partner.id]) {
+                const AllocPiece& q = pieces_[i];
+                if (!q.spilled && q.reg.is_valid() && q.end == p.start) add(q.reg);
+            }
+        }
+    }
+    // 4. Fixed register uses inside `p` and fixed_preg_hints_.
+    const auto& uses = p.base->use_positions;
+    auto it = std::lower_bound(uses.begin(), uses.end(), p.from,
+        [](const UsePosition& u, uint32_t x) { return u.inst_id < x; });
+    for (; it != uses.end() && it->inst_id <= p.to; ++it) add(it->fixed_reg);
+    if (auto f = fixed_preg_hints_.find(v.id); f != fixed_preg_hints_.end()) {
+        for (PReg r : f->second) add(r);
+    }
+    // 5. Overlapping coalesce partners.
+    if (c != coalesce_hints_.end()) {
+        for (VReg partner : c->second) {
+            if (partner.id >= vreg_pieces_.size()) continue;
+            for (uint32_t i : vreg_pieces_[partner.id]) {
+                const AllocPiece& q = pieces_[i];
+                if (q.spilled || !q.reg.is_valid()) continue;
+                if (q.start <= p.end + 1 && p.start <= q.end + 1) add(q.reg);
+            }
+        }
+    }
+    return hints;
+}
+
 } // namespace brass::codegen

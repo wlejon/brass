@@ -788,3 +788,78 @@ TEST_CASE("Linear Scan - LEA Coalesce Hint Reuses Dead Input Register") {
     CHECK(fn.get_vreg_info(x).assigned_preg == PReg::gpr(GPR::RCX));
 }
 
+TEST_CASE("Linear Scan - Hint Preserves Same-VReg Home Across Cold Detour and Back Edge") {
+    // When a vreg `v` is defined in R9, remains live across a cold block that briefly
+    // forces high pressure, and re-enters the join block where R9 is free again,
+    // the later piece in the join/use block should prefer its predecessor/earlier R9
+    // home rather than picking another register and emitting an edge copy/xchg.
+    LirFunction fn;
+    fn.name = "pred_hint_keep_r9";
+    fn.calling_conv = CallingConvention::win64();
+    LirBlock* entry = fn.create_block("entry");
+    LirBlock* cold = fn.create_block("cold");
+    LirBlock* join = fn.create_block("join");
+    entry->successors = {cold, join};
+    cold->predecessors = {entry};
+    cold->successors = {join};
+    join->predecessors = {entry, cold};
+
+    VReg v = fn.allocate_vreg(RegClass::GPR, 8);
+    // Pin v to R9 at definition
+    auto def_v = std::make_unique<LirInst>(LirOpcode::Mov);
+    def_v->add_def(LirOperand::vreg(v, 8));
+    def_v->add_use(LirOperand::preg_gpr(GPR::R9, 8), FixedConstraint::gpr(GPR::R9));
+    entry->append_inst(std::move(def_v));
+
+    auto cmp = std::make_unique<LirInst>(LirOpcode::Cmp);
+    cmp->add_use(LirOperand::vreg(v, 8));
+    cmp->add_use(LirOperand::imm(0, 8));
+    entry->append_inst(std::move(cmp));
+
+    auto br = std::make_unique<LirInst>(LirOpcode::Jcc);
+    br->condition = Condition::E;
+    br->add_use(LirOperand::label(cold->id));
+    entry->append_inst(std::move(br));
+
+    // In `cold`: hold a second register in R9 briefly across a dummy op so `v` splits or spills on cold path.
+    VReg clog = fn.allocate_vreg(RegClass::GPR, 8);
+    auto m_clog = std::make_unique<LirInst>(LirOpcode::Mov);
+    m_clog->add_def(LirOperand::preg_gpr(GPR::R9, 8), FixedConstraint::gpr(GPR::R9));
+    m_clog->add_use(LirOperand::imm(1, 8));
+    cold->append_inst(std::move(m_clog));
+    auto m_save = std::make_unique<LirInst>(LirOpcode::Mov);
+    m_save->add_def(LirOperand::vreg(clog, 8));
+    m_save->add_use(LirOperand::preg_gpr(GPR::R9, 8), FixedConstraint::gpr(GPR::R9));
+    cold->append_inst(std::move(m_save));
+    auto add_c = std::make_unique<LirInst>(LirOpcode::Add);
+    add_c->add_def(LirOperand::vreg(clog, 8));
+    add_c->add_use(LirOperand::vreg(clog, 8));
+    add_c->add_use(LirOperand::imm(2, 8));
+    cold->append_inst(std::move(add_c));
+    auto j_join = std::make_unique<LirInst>(LirOpcode::Jmp);
+    j_join->add_use(LirOperand::label(join->id));
+    cold->append_inst(std::move(j_join));
+
+    // In `join`: occupy RCX first (Win64 arg0 = RCX would otherwise come first in pool!), then use v.
+    auto out = std::make_unique<LirInst>(LirOpcode::Mov);
+    out->add_def(LirOperand::preg_gpr(GPR::RAX, 8), FixedConstraint::gpr(GPR::RAX));
+    out->add_use(LirOperand::vreg(v, 8));
+    join->append_inst(std::move(out));
+
+    auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+    ret->add_use(LirOperand::preg_gpr(GPR::RAX, 8), FixedConstraint::gpr(GPR::RAX));
+    join->append_inst(std::move(ret));
+
+    LivenessAnalysis liveness(fn);
+    liveness.run();
+    LinearScanAllocator regalloc(fn, liveness, fn.calling_conv);
+    regalloc.allocate();
+
+    // Check entry->join edge has no ParallelCopy (v kept R9 across entry->join!)
+    bool entry_has_pcopy = false;
+    for (const auto& inst : entry->instructions) {
+        if (inst->opcode == LirOpcode::ParallelCopy) entry_has_pcopy = true;
+    }
+    CHECK(!entry_has_pcopy);
+}
+
