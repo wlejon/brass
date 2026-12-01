@@ -57,7 +57,7 @@ private:
     // Function-wide: a block entered only by falling through keeps what the
     // block before it left.
     bool reuse_scratch_reloads();
-    bool reuse_scratch_reloads_block(LirBlock& block, std::array<ScratchHeld, 5>& held, PReg r11, PReg fp, PReg sp);
+    bool reuse_scratch_reloads_block(LirBlock& block, std::array<ScratchHeld, 6>& held, PReg r11, PReg fp, PReg sp);
     bool simplify_arithmetic(LirBlock& block);
     bool eliminate_redundant_compares(LirBlock& block);
     bool fold_setcc_test_jcc(LirBlock& block);
@@ -74,6 +74,8 @@ private:
     // moves). A value in one of them does not survive to a later
     // instruction as far as the LIR can tell, so it is never forwarded.
     bool is_reserved_scratch(PReg reg) const noexcept;
+    bool is_untracked_emitter_scratch(PReg reg) const noexcept;
+    bool implicitly_clobbers_scratch(const LirInst& inst, PReg reg) const noexcept;
 };
 
 PeepholeStats run_lir_peephole_optimizations(LirFunction& fn);

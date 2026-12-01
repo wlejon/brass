@@ -291,11 +291,10 @@ bool PeepholeOptimizer::eliminate_load_after_store(LirBlock& block) {
         const LirOperand& store_loc = store_inst.defs[0];
         PReg store_src_reg = store_inst.uses[0].preg_val;
         // A spilled definition is stored from a rewrite scratch (XMM14/XMM15 /
-        // R10/R11/R14/R15 on x64; V26..V29 / X12..X15 on AArch64), which the next
-        // fabs, memory-to-memory move or spilled def reuses without a LIR def:
-        // forwarding it to a later reload read a fabs mask instead of a 0.5
-        // constant (Linux x64 fuzz seeds 1103, 2195).
-        if (is_reserved_scratch(store_src_reg)) continue;
+        // R10/R11/R14/R15 on x64; V26..V29 / X12..X15 on AArch64); stop
+        // forwarding if an instruction may implicitly clobber it, or if it is
+        // an untracked emitter scratch.
+        if (is_untracked_emitter_scratch(store_src_reg)) continue;
 
         size_t scanned = 0;
         for (size_t j = i + 1; j < n; ++j) {
@@ -304,6 +303,7 @@ bool PeepholeOptimizer::eliminate_load_after_store(LirBlock& block) {
             auto& candidate = *block.instructions[j];
             if (is_protected(candidate)) break;
             if (candidate.is_call() || candidate.is_branch() || candidate.is_terminator()) break;
+            if (candidate.opcode == LirOpcode::ParallelCopy || candidate.opcode == LirOpcode::WriteBarrier) break;
 
             bool same_op_load = (candidate.opcode == store_inst.opcode ||
                                  (store_inst.opcode == LirOpcode::Vmovups && candidate.opcode == LirOpcode::Vmovaps) ||
@@ -353,6 +353,9 @@ bool PeepholeOptimizer::eliminate_load_after_store(LirBlock& block) {
 
             // Check for invalidation
             if (defines_register(candidate, store_src_reg)) {
+                break;
+            }
+            if (implicitly_clobbers_scratch(candidate, store_src_reg)) {
                 break;
             }
             // The same operand text names another address once its base or
@@ -791,7 +794,7 @@ bool PeepholeOptimizer::propagate_copies(LirBlock& block) {
         PReg dst_reg = mov_inst.defs[0].preg_val;
         PReg src_reg = mov_inst.uses[0].preg_val;
         uint8_t sz = mov_inst.defs[0].size;
-        if (is_reserved_scratch(src_reg)) continue;  // see eliminate_load_after_store
+        if (is_untracked_emitter_scratch(src_reg)) continue;
 
         if (src_reg.is_gpr()) {
             if (fn_.calling_conv.target().is_aarch64()) {
@@ -807,6 +810,9 @@ bool PeepholeOptimizer::propagate_copies(LirBlock& block) {
             if (candidate.is_call() || candidate.is_branch() || candidate.is_terminator()) break;
 
             if (defines_register(candidate, src_reg)) {
+                break;
+            }
+            if (implicitly_clobbers_scratch(candidate, src_reg)) {
                 break;
             }
 

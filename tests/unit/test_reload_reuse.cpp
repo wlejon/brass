@@ -155,11 +155,11 @@ TEST_CASE("Reload reuse - the emitters' implicit R11 writes keep an R11 reload")
 }
 
 TEST_CASE("Reload reuse - a write of the slot, a call, a parallel copy or a width change keeps the reload") {
-    // Stored from the def scratch, which store-to-load forwarding leaves
-    // alone (peephole.cpp is_reserved_scratch), so the reload stays a reload.
+    // An immediate store writes slot(3) without leaving the value in a
+    // register, so store-to-load forwarding does not apply and R10 must reload.
     auto st = std::make_unique<LirInst>(LirOpcode::Mov);
     st->add_def(LirOperand::slot(3, 8));
-    st->add_use(LirOperand::preg(PReg::gpr(GPR::R14), 8));
+    st->add_use(LirOperand::imm(42, 8));
     CHECK_EQ(reloads_left(std::move(st)), size_t(2));
     // A reload of another slot into the scratch, used.
     {
@@ -282,7 +282,7 @@ TEST_CASE("Reload reuse - AArch64: X12 reloads are reused, the same writes keep 
     CHECK_EQ(reloads_left(std::move(add), x12, true), size_t(2));
     auto st = std::make_unique<LirInst>(LirOpcode::Mov);
     st->add_def(LirOperand::slot(3, 8));
-    st->add_use(LirOperand::preg(PReg::aarch64_gpr(aarch64::GPR::X14), 8));
+    st->add_use(LirOperand::preg(PReg::aarch64_gpr(aarch64::GPR::X15), 8));
     CHECK_EQ(reloads_left(std::move(st), x12, true), size_t(2));
     auto call = std::make_unique<LirInst>(LirOpcode::Call);
     call->add_use(LirOperand::symbol("f"));
@@ -347,5 +347,54 @@ TEST_CASE("Reload reuse - XMM14 and XMM15 reloads are reused unless implicitly c
         fabs->add_def(LirOperand::preg(PReg::xmm(x64::XMM::XMM2), 8));
         fabs->add_use(LirOperand::preg(PReg::xmm(x64::XMM::XMM2), 8));
         CHECK_EQ(xmm_reloads_left(std::move(fabs), xmm15), size_t(2));
+    }
+}
+
+TEST_CASE("Reload reuse - cross-register scratch forwarding respects implicit clobbers") {
+    auto count_slot_loads = [](const LirBlock& bb, int32_t slot) {
+        size_t n = 0;
+        for (const auto& inst : bb.instructions) {
+            if (!inst->uses.empty() && inst->uses[0].is_spill_slot() && inst->uses[0].spill_slot == slot) ++n;
+        }
+        return n;
+    };
+
+    {
+        LirFunction fn;
+        fn.calling_conv = CallingConvention::sysv64();
+        LirBlock* bb = fn.create_block("entry");
+        const PReg r14 = PReg::gpr(GPR::R14);
+        auto st = std::make_unique<LirInst>(LirOpcode::Mov);
+        st->add_def(LirOperand::slot(3, 8));
+        st->add_use(LirOperand::preg(kR10, 8));
+        bb->append_inst(std::move(st));
+        auto add = std::make_unique<LirInst>(LirOpcode::Add);
+        add->add_def(LirOperand::preg(kRax, 8));
+        add->add_use(LirOperand::preg(kRax, 8));
+        add->add_use(LirOperand::imm(1, 8));
+        bb->append_inst(std::move(add));
+        bb->append_inst(reload(r14, 3));
+        bb->append_inst(use_base(r14, kRcx));
+        run_lir_peephole_optimizations(fn);
+        CHECK_EQ(count_slot_loads(*bb, 3), size_t(0));
+    }
+    {
+        LirFunction fn;
+        fn.calling_conv = CallingConvention::sysv64();
+        LirBlock* bb = fn.create_block("entry");
+        const PReg xmm0 = PReg::xmm(x64::XMM::XMM0);
+        const PReg xmm1 = PReg::xmm(x64::XMM::XMM1);
+        const PReg xmm15 = PReg::xmm(x64::XMM::XMM15);
+        auto st = std::make_unique<LirInst>(LirOpcode::Movsd);
+        st->add_def(LirOperand::slot(3, 8));
+        st->add_use(LirOperand::preg(xmm15, 8));
+        bb->append_inst(std::move(st));
+        auto fabs = std::make_unique<LirInst>(LirOpcode::Fabs64);
+        fabs->add_def(LirOperand::preg(xmm0, 8));
+        fabs->add_use(LirOperand::preg(xmm0, 8));
+        bb->append_inst(std::move(fabs));
+        bb->append_inst(reload(xmm1, 3, LirOpcode::Movsd, 8));
+        run_lir_peephole_optimizations(fn);
+        CHECK_EQ(count_slot_loads(*bb, 3), size_t(1));
     }
 }
