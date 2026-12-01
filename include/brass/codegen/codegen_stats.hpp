@@ -15,7 +15,7 @@ struct ObjectFile;
 namespace brass::codegen {
 
 class LirFunction;
-struct LirInst;
+class LirInst;
 
 struct CodegenStats {
     uint64_t total_insts = 0;
