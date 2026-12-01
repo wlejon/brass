@@ -276,6 +276,12 @@ void scan_card_work(Tracer& t, const CardWork& w) {
         while (starts) {
             const unsigned bit = ctz64(starts);
             starts &= starts - 1;
+#if defined(__GNUC__) || defined(__clang__)
+            if (starts != 0) {
+                __builtin_prefetch(
+                    reinterpret_cast<const void*>(w.object + ctz64(starts) * kGranuleBytes - kHeaderBytes), 0, 3);
+            }
+#endif
             scan_object(t, w.object + bit * kGranuleBytes, true);
         }
         return;

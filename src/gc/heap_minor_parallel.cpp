@@ -220,12 +220,7 @@ namespace {
 // ---- allocation ----
 
 // A survivor-space copy of `total` bytes, or 0 when the space has no room.
-uintptr_t survivor_allocate(Worker& w, size_t total) {
-    if (w.buffer_limit - w.buffer_cursor >= total) {
-        const uintptr_t at = w.buffer_cursor;
-        w.buffer_cursor += total;
-        return at;
-    }
+BRASS_PAR_NOINLINE uintptr_t survivor_allocate_slow(Worker& w, size_t total) {
     ParMinor& pm = w.pm;
     const size_t need = (total + kBufferAlign - 1) & ~(kBufferAlign - 1);
     // A large object takes a piece of its own; the buffer keeps its room.
@@ -270,6 +265,15 @@ uintptr_t survivor_allocate(Worker& w, size_t total) {
     }
 }
 
+inline uintptr_t survivor_allocate(Worker& w, size_t total) {
+    if (w.buffer_limit - w.buffer_cursor >= total) {
+        const uintptr_t at = w.buffer_cursor;
+        w.buffer_cursor += total;
+        return at;
+    }
+    return survivor_allocate_slow(w, total);
+}
+
 [[noreturn]] void outgrew_reservation() {
     gc_fatal("a parallel minor collection's promotion outgrew the block or page table room it reserved");
 }
@@ -308,7 +312,7 @@ bool next_block(Worker& w, BumpRegion& region, bool whole_block) {
 
 // HeapState::refill_region for a thread's own region: the next hole of the
 // block it holds needs no lock (the block is its alone), another block does.
-bool refill(Worker& w, BumpRegion& region, bool whole_block) {
+BRASS_PAR_NOINLINE bool refill(Worker& w, BumpRegion& region, bool whole_block) {
     HeapState& s = w.pm.s;
     if (whole_block) return next_block(w, region, true);
     for (;;) {
@@ -349,8 +353,7 @@ uintptr_t mature_allocate(Worker& w, size_t total) {
     return header;
 }
 
-uintptr_t old_allocate(Worker& w, size_t total) {
-    if (total <= kMaxMediumObjectBytes) return mature_allocate(w, total);
+BRASS_PAR_NOINLINE uintptr_t large_allocate_slow(Worker& w, size_t total) {
     ParMinor& pm = w.pm;
     HeapState& s = pm.s;
     std::lock_guard<std::mutex> lock(pm.alloc_mutex);
@@ -362,7 +365,46 @@ uintptr_t old_allocate(Worker& w, size_t total) {
     return s.large_allocate(total);
 }
 
+inline uintptr_t old_allocate(Worker& w, size_t total) {
+    if (total <= kMaxMediumObjectBytes) return mature_allocate(w, total);
+    return large_allocate_slow(w, total);
+}
+
 // ---- copying ----
+
+BRASS_PAR_NOINLINE uint64_t* lookup_memento_slow(const HeapState& s, LayoutId layout, uintptr_t object,
+                                                 size_t total) noexcept {
+    return memento_counter(s, layout, object, total);
+}
+
+BRASS_PAR_NOINLINE void finish_memento_slow(HeapState& s, uint64_t* memento, bool promoted, uintptr_t dest,
+                                            uintptr_t object, size_t total) noexcept {
+    if (promoted) {
+        AtomicRef<uint64_t>(*memento).fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // Behind the copy, in this thread's buffer like it.
+    copy_small_aligned(reinterpret_cast<void*>(dest + total),
+                       reinterpret_cast<const void*>(object - kHeaderBytes + total), kMementoBytes);
+    s.set_young_start(dest + total + kHeaderBytes);
+}
+
+BRASS_PAR_NOINLINE void shade_promoted_slow(Worker& w, uintptr_t moved, ObjectHeader* nh) {
+    HeapState& s = w.pm.s;
+    // Grey, as shade marks it; no other thread can name it yet.
+    if (s.in_mature(moved)) {
+        const uint32_t index = s.block_index(moved);
+        BlockMeta& meta = *s.blocks[index];
+        const size_t granule = (moved - s.block_base(index)) / kGranuleBytes;
+        const uint64_t bit = uint64_t{1} << (granule & 63);
+        if ((AtomicRef<uint64_t>(meta.marks[granule >> 6]).fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+            push_shaded(w, moved);
+        }
+    } else if ((nh->gc_bits & kGcLargeMarked) == 0) {
+        nh->gc_bits = static_cast<uint8_t>(nh->gc_bits | kGcLargeMarked);
+        push_shaded(w, moved);
+    }
+}
 
 // evacuate_young's copy, for the thread that claimed the object (`bits`: its
 // gc_bits before the claim).
@@ -374,8 +416,10 @@ uintptr_t copy(Worker& w, uintptr_t object, uint8_t bits) {
     const size_t total = kHeaderBytes + h->size;
     const unsigned age = std::min<unsigned>(((bits & kGcAgeMask) >> kGcAgeShift) + 1u, 7u);
     const bool young_enough = !w.force_promote && age < g.tenure_age;
-    uint64_t* const memento =
-        g.memento_layout == kNoMemento ? nullptr : memento_counter(s, g.memento_layout, object, total);
+    uint64_t* memento = nullptr;
+    if (g.memento_layout != kNoMemento) [[unlikely]] {
+        memento = lookup_memento_slow(s, g.memento_layout, object, total);
+    }
     uintptr_t dest = young_enough ? survivor_allocate(w, memento ? total + kMementoBytes : total) : 0;
     const bool promoted = dest == 0;
     if (promoted) {
@@ -384,14 +428,7 @@ uintptr_t copy(Worker& w, uintptr_t object, uint8_t bits) {
         if (dest == 0) gc_fatal("the old generation's reservation is exhausted while promoting a young object");
     }
     copy_small_aligned(reinterpret_cast<void*>(dest), h, total);
-    if (memento && promoted) {
-        AtomicRef<uint64_t>(*memento).fetch_add(1, std::memory_order_relaxed);
-    } else if (memento) {
-        // Behind the copy, in this thread's buffer like it.
-        copy_small_aligned(reinterpret_cast<void*>(dest + total),
-                           reinterpret_cast<const void*>(object - kHeaderBytes + total), kMementoBytes);
-        s.set_young_start(dest + total + kHeaderBytes);
-    }
+    if (memento) [[unlikely]] finish_memento_slow(s, memento, promoted, dest, object, total);
     auto* nh = reinterpret_cast<ObjectHeader*>(dest);
     uint8_t nbits = static_cast<uint8_t>(bits & ~(kGcForwarded | kGcBusy | kGcAgeMask | kGcResident));
     if (!promoted) nbits = static_cast<uint8_t>(nbits | (age << kGcAgeShift));
@@ -400,21 +437,7 @@ uintptr_t copy(Worker& w, uintptr_t object, uint8_t bits) {
     if (promoted) {
         // Ahead of a pending sweep's cursor: marked (note_large_allocated).
         s.note_large_allocated(dest);
-        if (g.shade) {
-            // Grey, as shade marks it; no other thread can name it yet.
-            if (s.in_mature(moved)) {
-                const uint32_t index = s.block_index(moved);
-                BlockMeta& meta = *s.blocks[index];
-                const size_t granule = (moved - s.block_base(index)) / kGranuleBytes;
-                const uint64_t bit = uint64_t{1} << (granule & 63);
-                if ((AtomicRef<uint64_t>(meta.marks[granule >> 6]).fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
-                    push_shaded(w, moved);
-                }
-            } else if ((nh->gc_bits & kGcLargeMarked) == 0) {
-                nh->gc_bits = static_cast<uint8_t>(nh->gc_bits | kGcLargeMarked);
-                push_shaded(w, moved);
-            }
-        }
+        if (g.shade) [[unlikely]] shade_promoted_slow(w, moved, nh);
         w.promoted_bytes += total;
         ++w.promoted_objects;
         if (!s.in_eden(object)) w.tenured_bytes += total;
@@ -490,6 +513,7 @@ void work_pretenured(Worker& w) {
         if (at >= count) break;
         const size_t end = std::min(count, at + step);
         for (size_t i = at; i < end; ++i) {
+            if (i + 2 < end) prefetch_read(list[i + 2] - kHeaderBytes);
             w.copy_budget = kCopyBudget;
             scan_object(w.tracer, list[i], true);
         }
@@ -565,7 +589,14 @@ bool take_cards(Worker& w) {
     const size_t at = pm.card_next.fetch_add(step, std::memory_order_relaxed);
     if (at >= count) return false;
     const size_t end = std::min(count, at + step);
-    for (size_t i = at; i < end; ++i) scan_card_work(w.tracer, pm.cards[i]);
+    for (size_t i = at; i < end; ++i) {
+        if (i + 1 < end) {
+            const CardWork& next = pm.cards[i + 1];
+            prefetch_read(next.starts != 0 ? next.object + ctz64(next.starts) * kGranuleBytes - kHeaderBytes
+                                           : next.object + next.begin);
+        }
+        scan_card_work(w.tracer, pm.cards[i]);
+    }
     return true;
 }
 
@@ -578,6 +609,7 @@ void work(Worker& w) {
         while (!w.stack.empty()) {
             const uintptr_t object = w.stack.back();
             w.stack.pop_back();
+            if (!w.stack.empty()) prefetch_read(w.stack.back() - kHeaderBytes);
             w.copy_budget = kCopyBudget;
             scan_object(w.tracer, object, heap.is_old(object));
             w.copy_budget = 0;

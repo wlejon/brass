@@ -131,6 +131,14 @@ struct ParMinor {
 
 inline Worker& worker_of(Tracer& t) noexcept { return *static_cast<Worker*>(t.state()); }
 
+inline void prefetch_read(uintptr_t addr) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(reinterpret_cast<const void*>(addr), 0, 3);
+#else
+    (void)addr;
+#endif
+}
+
 void dirty(HeapState& s, uintptr_t a) noexcept;
 void remember(HeapState& s, uintptr_t owner, const void* slot) noexcept;
 void shade_old(Worker& w, uintptr_t a);
