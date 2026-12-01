@@ -483,7 +483,21 @@ SymExecOutput symbolically_execute_mir_region(
                     auto it = vals.find(v);
                     if (it == vals.end()) {
                         out.has_type_error = true;
-                        out.error_msg = "Use of undefined/undominated SSA value";
+                        std::string def = "an entry value";
+                        for (size_t di = 0; di < rpo.size(); ++di) {
+                            for (size_t pi = 0; pi < rpo[di]->param_count(); ++pi) {
+                                if (rpo[di]->param(pi) == v) def = "a parameter of block " + std::string(rpo[di]->name()) + " #" + std::to_string(di);
+                            }
+                            for (const Instruction* d = rpo[di]->head(); d; d = d->next()) {
+                                if (d->result() == v) {
+                                    def = std::string(opcode_name(d->opcode())) + " in block " +
+                                          std::string(rpo[di]->name()) + " #" + std::to_string(di);
+                                }
+                            }
+                        }
+                        if (out.error_msg.empty()) out.error_msg = "Use of undefined/undominated SSA value (" + def + ") by " +
+                                        std::string(opcode_name(op)) + " in block " + std::string(rpo[bi]->name()) +
+                                        " #" + std::to_string(bi) + " at level " + std::to_string(level);
                         uint32_t w = type_bv_width(v->type());
                         return ctx.make_const(0, w ? w : 64);
                     }
@@ -883,7 +897,18 @@ SymExecOutput symbolically_execute_mir_region(
                     case Opcode::patchable_call: {
                         std::string_view sym = inst->symbol();
                         std::vector<BVNodeId> call_args;
-                        for (size_t i = 0; i < inst->operand_count(); ++i) call_args.push_back(get_op(i));
+                        // A vector argument (a texel stored, a sample's coordinates)
+                        // is passed as its lanes, in place.
+                        for (size_t i = 0; i < inst->operand_count(); ++i) {
+                            const Value* a = inst->operand(i);
+                            if (a && a->type().is_vector()) {
+                                if (auto vit = vec_vals.find(a); vit != vec_vals.end()) {
+                                    call_args.insert(call_args.end(), vit->second.begin(), vit->second.end());
+                                    continue;
+                                }
+                            }
+                            call_args.push_back(get_op(i));
+                        }
                         if (region_cfg.model_call) {
                             BVNodeId scalar = UINT32_MAX;
                             std::vector<BVNodeId> lanes;

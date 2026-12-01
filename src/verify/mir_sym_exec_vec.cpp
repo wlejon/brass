@@ -41,7 +41,13 @@ bool get_vec_operand(const Instruction* inst, size_t idx, const SymVecMap& vec_v
     auto it = vec_vals.find(v);
     if (it == vec_vals.end()) {
         out.has_type_error = true;
-        out.error_msg = "Use of undefined/undominated vector SSA value";
+        if (out.error_msg.empty()) {
+            out.error_msg = "Use of undefined/undominated vector SSA value by " + std::string(opcode_name(inst->opcode()));
+            if (const Instruction* d = v->is_instruction() ? v->defining_instruction() : nullptr) {
+                out.error_msg += " (defined by " + std::string(opcode_name(d->opcode())) +
+                                 (d->opcode() == Opcode::call ? " @" + std::string(d->symbol()) : std::string{}) + ")";
+            }
+        }
         return false;
     }
     lanes_out = it->second;
@@ -174,7 +180,19 @@ bool symbolically_execute_vec_inst(
             std::vector<BVNodeId> src;
             if (!get_vec_operand(inst, 0, vec_vals, out, src)) return true;
             uint32_t lane = inst->lane();
-            if (lane >= src.size()) { out.has_type_error = true; return true; }
+            if (lane >= src.size()) {
+                out.has_type_error = true;
+                if (out.error_msg.empty()) {
+                    const Value* v = inst->operand(0);
+                    const Instruction* d = v->is_instruction() ? v->defining_instruction() : nullptr;
+                    out.error_msg = "vextract_lane " + std::to_string(lane) + " of a vector modelled with " +
+                                    std::to_string(src.size()) + " lanes" +
+                                    (d ? " (defined by " + std::string(opcode_name(d->opcode())) +
+                                             (d->opcode() == Opcode::call ? " @" + std::string(d->symbol()) : std::string{}) + ")"
+                                       : std::string{});
+                }
+                return true;
+            }
             set_scalar(vec_coerce(ctx, src[lane], type_bv_width(rt)));
             return true;
         }

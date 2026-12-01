@@ -19,6 +19,9 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <optional>
+#include <set>
+#include <tuple>
 #include <unordered_set>
 
 namespace brass::verify {
@@ -99,8 +102,8 @@ std::string math_base_name(std::string_view sym) {
     for (const char* p : {"ptx_", "gpu_"}) {
         if (s.rfind(p, 0) == 0) s = s.substr(std::strlen(p));
     }
-    if (s == "ex2") s = "exp2";
-    if (s == "lg2") s = "log2";
+    if (s == "ex2" || s == "ex2f") s = "exp2";
+    if (s == "lg2" || s == "lg2f") s = "log2";
     for (const auto& m : kMathModels) {
         if (s == m.name) return s;
         if (s.size() == std::strlen(m.name) + 1 && s.back() == 'f' && s.compare(0, s.size() - 1, m.name) == 0) {
@@ -190,6 +193,12 @@ private:
     std::map<std::pair<const Instruction*, uint32_t>, uint32_t> visits_;
     std::map<std::pair<std::string, std::vector<BVNodeId>>, std::vector<BVNodeId>> call_cache_;
     std::unordered_set<std::string> unmodelled_;
+    // A read-only descriptor's 32-bit slots, by (set, binding, byte offset,
+    // as float): every read of one is one value. Descriptors the function
+    // writes (or any, when a write's binding is not a constant) are not.
+    std::map<std::tuple<int64_t, int64_t, int64_t, bool>, BVNodeId> slot_vars_;
+    std::set<std::pair<int64_t, int64_t>> written_bindings_;
+    bool written_unknown_ = false;
 
     BVNodeId tru() { return ctx_.make_const(1, 1); }
     BVNodeId land(BVNodeId a, BVNodeId b) { return ctx_.make_binary(BVOp::And, a, b, 1); }
@@ -317,7 +326,9 @@ bool Prover::model_call(const Instruction* call, const std::vector<BVNodeId>& ar
         return false;
     }
     auto cached = [&](uint32_t count, auto make) -> std::vector<BVNodeId>& {
-        auto key = std::make_pair(sym, args);
+        // By result type too: a scalar and a vector read at one offset
+        // (`u.v.x`, then `u.v`) are different values.
+        auto key = std::make_pair(sym + "#" + to_string(rt) + "#" + std::to_string(count), args);
         auto it = call_cache_.find(key);
         if (it != call_cache_.end()) return it->second;
         std::vector<BVNodeId> v;
@@ -381,7 +392,36 @@ bool Prover::model_call(const Instruction* call, const std::vector<BVNodeId>& ar
         if (!m || args.size() < m->arity) return false;
         const uint32_t w = ctx_.width(args[0]);
         auto& v = cached(1, [&](uint32_t) {
-            BVNodeId var = new_float(result_ref(0), {m->lo, m->hi}, w);
+            MirInputDomain d{m->lo, m->hi};
+            // A monotone function's result lies between its values at the
+            // ends of its argument's enclosure (over the input domains), with
+            // room for a GPU's approximate math. Arguments outside where it
+            // is defined are its NaN / infinity cases, spelled out below.
+            const bool inc = math == "exp" || math == "exp2" || math == "log" || math == "log2" ||
+                             math == "atan" || math == "tanh" || math == "asin";
+            if (m->arity == 1 && (inc || math == "acos")) {
+                FloatIcpOptions eo;
+                eo.max_boxes = 8;
+                eo.timeout_ms = std::min<uint64_t>(opts_.query_timeout_ms, 20);
+                eo.int_var_bounds = int_bounds_;
+                const FpRange ar = enclose_fp(ctx_, args[0], domain_for(args[0]), eo);
+                double lo = ar.lo, hi = ar.hi;
+                if (math == "log" || math == "log2") lo = std::max(lo, 0.0);
+                if (math == "asin" || math == "acos") {
+                    lo = std::max(lo, -1.0);
+                    hi = std::min(hi, 1.0);
+                }
+                if (ar.reachable && std::isfinite(lo) && std::isfinite(hi) && lo <= hi) {
+                    double flo = run_math(math, {inc ? lo : hi});
+                    double fhi = run_math(math, {inc ? hi : lo});
+                    auto widen = [](double y, double dir) { return y + dir * (std::fabs(y) * 1e-3 + 1e-6); };
+                    if (std::isfinite(flo)) d.lo = std::max(d.lo, widen(flo, -1.0));
+                    if (std::isfinite(fhi)) d.hi = std::min(d.hi, widen(fhi, 1.0));
+                    if (math == "exp" || math == "exp2") d.lo = std::max(d.lo, 0.0);
+                    if (d.lo > d.hi) d = {m->lo, m->hi};
+                }
+            }
+            BVNodeId var = new_float(result_ref(0), d, w);
             modelled_.push_back({static_cast<uint32_t>(ctx_.nodes()[var].imm), math,
                                  std::vector<BVNodeId>(args.begin(), args.begin() + m->arity), w});
             return var;
@@ -443,6 +483,43 @@ bool Prover::model_call(const Instruction* call, const std::vector<BVNodeId>& ar
         return true;
     }
 
+    // A stage's inputs: (location, desc, lane), named "in<location>.<lane>";
+    // a float takes the default float domain, an integer the default int's.
+    if (sym == "spirv_stage_in" && !rt.is_void() && !rt.is_vector()) {
+        auto& v = cached(1, [&](uint32_t) {
+            static const char* kLane[] = {"x", "y", "z", "w"};
+            auto const_arg = [&](size_t i) -> int64_t {
+                if (i >= args.size()) return -1;
+                const BVNode& n = ctx_.nodes()[args[i]];
+                return n.op == BVOp::Const ? static_cast<int64_t>(static_cast<int32_t>(n.imm)) : -1;
+            };
+            const int64_t loc = const_arg(0);
+            const int64_t lane = const_arg(2);
+            MirInputRef r = result_ref(0);
+            r.label = "in" + (loc >= 0 ? std::to_string(loc) : std::string("?")) +
+                      (lane >= 0 && lane < 4 ? std::string(".") + kLane[lane] : std::string{});
+            r.binding = static_cast<int32_t>(loc);
+            r.lane = lane >= 0 ? static_cast<uint32_t>(lane) : 0;
+            MirInputDomain d = rt.is_float() ? opts_.default_float : opts_.default_int;
+            if (opts_.describe_input) opts_.describe_input(r, d);
+            return rt.is_float() ? new_float(std::move(r), d, type_bv_width(rt))
+                                 : new_int(std::move(r), d, type_bv_width(rt));
+        });
+        scalar = v[0];
+        return true;
+    }
+    if ((sym == "spirv_vertex_index" || sym == "spirv_instance_index") && rt.is_integer()) {
+        auto& v = cached(1, [&](uint32_t) {
+            MirInputRef r = result_ref(0);
+            r.label = sym == "spirv_vertex_index" ? "vertex_index" : "instance_index";
+            MirInputDomain d{0.0, 16777216.0};
+            if (opts_.describe_input) opts_.describe_input(r, d);
+            return new_int(std::move(r), d, type_bv_width(rt));
+        });
+        scalar = v[0];
+        return true;
+    }
+
     // Values read through descriptors: buffers and textures.
     if (sym == "spirv_buffer_length") {
         auto& v = cached(1, [&](uint32_t) {
@@ -480,11 +557,24 @@ bool Prover::model_call(const Instruction* call, const std::vector<BVNodeId>& ar
             if (opts_.describe_input) opts_.describe_input(r, d);
             return is_float ? new_float(std::move(r), d, w) : new_int(std::move(r), d, w);
         };
+        // A 32-bit lane of a read-only buffer at a constant offset is its
+        // slot's value, whichever load reads it (`u.v.x`, then `u.v`).
+        const int64_t cset = const_arg(0), cbinding = const_arg(1), coff = is_buffer ? const_arg(3) : -1;
+        const bool by_slot = is_buffer && cset >= 0 && cbinding >= 0 && coff >= 0 && !written_unknown_ &&
+                             !written_bindings_.count({cset, cbinding});
+        auto slot = [&](uint32_t lane, bool is_float, MirInputDomain d, uint32_t w) {
+            if (!by_slot || w != 32) return described(lane, is_float, d, w);
+            const auto key = std::make_tuple(cset, cbinding, coff + 4 * static_cast<int64_t>(lane), is_float);
+            if (auto it = slot_vars_.find(key); it != slot_vars_.end()) return it->second;
+            const BVNodeId v = described(lane, is_float, d, w);
+            slot_vars_.emplace(key, v);
+            return v;
+        };
         if (rt.is_vector()) {
             const Type et = rt.element_type();
             const uint32_t ew = type_bv_width(et);
             lanes = cached(rt.vector_lanes(), [&](uint32_t l) {
-                return described(l, et.is_float(), et.is_float() ? opts_.loaded_float : opts_.default_int, ew);
+                return slot(l, et.is_float(), et.is_float() ? opts_.loaded_float : opts_.default_int, ew);
             });
             return true;
         }
@@ -492,7 +582,7 @@ bool Prover::model_call(const Instruction* call, const std::vector<BVNodeId>& ar
         const uint32_t w = type_bv_width(rt);
         const bool as_float = rt.is_float() || float_bits_.count(call->result()) > 0;
         auto& v = cached(1, [&](uint32_t) {
-            return described(0, as_float, as_float ? opts_.loaded_float : opts_.default_int, w);
+            return slot(0, as_float, as_float ? opts_.loaded_float : opts_.default_int, w);
         });
         scalar = v[0];
         return true;
@@ -505,6 +595,20 @@ bool Prover::model_call(const Instruction* call, const std::vector<BVNodeId>& ar
     }
     if (sym.find("sync") != std::string::npos || sym.find("barrier") != std::string::npos) {
         return true;   // ordering only: no value
+    }
+    // A stage's outputs and stores: values leave the function and nothing it
+    // computes depends on them. A demoted fragment keeps running as a helper,
+    // so what follows is still checked. A later read of a stored resource
+    // takes the loaded domain, not the value stored: that is an assumption.
+    if (rt.is_void() && (sym == "spirv_stage_out" || sym == "spirv_set_vertex_position" ||
+                         sym == "spirv_set_frag_depth" || sym == "spirv_set_frag_depth_less" ||
+                         sym == "spirv_demote_to_helper")) {
+        return true;
+    }
+    if (rt.is_void() && (sym == "spirv_buffer_store" || sym == "spirv_img_store" ||
+                         sym.rfind("ptx_shared_store_", 0) == 0)) {
+        unmodelled_.insert(sym + " (a later read takes the loaded domain, not the value stored)");
+        return true;
     }
     if (call->opcode() == Opcode::call && !rt.is_void()) {
         // Anything else: an unconstrained result, so what depends on it stays unknown.
@@ -1024,6 +1128,24 @@ MirValueProofResult Prover::run() {
             if ((inst->opcode() == Opcode::bitcast_i32_f32 || inst->opcode() == Opcode::bitcast_i64_f64) &&
                 inst->operand(0)) {
                 float_bits_.insert(inst->operand(0));
+            }
+            // The descriptors this function writes.
+            if (inst->opcode() == Opcode::call || inst->opcode() == Opcode::patchable_call) {
+                const std::string_view s = inst->symbol();
+                if (s == "spirv_buffer_store" || s.rfind("spirv_buffer_atomic", 0) == 0 ||
+                    s == "spirv_img_store") {
+                    auto const_of = [&](size_t i) -> std::optional<int64_t> {
+                        const Value* v = i < inst->operand_count() ? inst->operand(i) : nullptr;
+                        const Instruction* d = v && v->is_instruction() ? v->defining_instruction() : nullptr;
+                        if (!d || (d->opcode() != Opcode::iconst_i32 && d->opcode() != Opcode::iconst_i64)) {
+                            return std::nullopt;
+                        }
+                        return d->imm_i64();
+                    };
+                    auto set = const_of(0), binding = const_of(1);
+                    if (set && binding) written_bindings_.insert({*set, *binding});
+                    else written_unknown_ = true;
+                }
             }
         }
     }
