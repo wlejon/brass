@@ -557,3 +557,167 @@ TEST_CASE("Peephole - Bitcast Through a Spill Slot Keeps a Register Read Later")
     CHECK(bb->instructions[0]->opcode == LirOpcode::Mov);
     CHECK(bb->instructions[1]->opcode == LirOpcode::Movq_xg);
 }
+
+TEST_CASE("Peephole - Eliminate Store After Load Across Jcc") {
+    // Positive: Mov rax, [slot 0]; Cmp rbx, 0; Jcc NE target; Mov [slot 0], rax; Ret rcx
+    // Jcc only reads flags and jumps; on fallthrough rax still holds [slot 0], so
+    // the store back to [slot 0] is redundant and should be eliminated.
+    {
+        LirFunction fn;
+        LirBlock* bb = fn.create_block("entry");
+        LirBlock* target = fn.create_block("target");
+
+        auto load = std::make_unique<LirInst>(LirOpcode::Mov);
+        load->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        load->add_use(LirOperand::slot(0, 8));
+        bb->append_inst(std::move(load));
+
+        auto cmp = std::make_unique<LirInst>(LirOpcode::Cmp);
+        cmp->add_use(LirOperand::preg_gpr(GPR::RBX, 8));
+        cmp->add_use(LirOperand::imm(0, 8));
+        bb->append_inst(std::move(cmp));
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = Condition::NE;
+        jcc->add_use(LirOperand::label(target->id));
+        bb->append_inst(std::move(jcc));
+
+        auto store = std::make_unique<LirInst>(LirOpcode::Mov);
+        store->add_def(LirOperand::slot(0, 8));
+        store->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        bb->append_inst(std::move(store));
+
+        auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret->add_use(LirOperand::preg_gpr(GPR::RCX, 8));
+        bb->append_inst(std::move(ret));
+
+        auto tret = std::make_unique<LirInst>(LirOpcode::Ret);
+        tret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        target->append_inst(std::move(tret));
+
+        PeepholeStats stats = run_lir_peephole_optimizations(fn);
+        CHECK_EQ(stats.redundant_moves_eliminated, size_t(1));
+        CHECK_EQ(bb->instructions.size(), size_t(4));
+        CHECK(bb->instructions[0]->opcode == LirOpcode::Mov);
+        CHECK(bb->instructions[0]->defs[0].is_preg());
+        CHECK(bb->instructions[0]->uses[0].is_spill_slot());
+    }
+
+    // Negative 1: rax is modified after Jcc -> store must be kept.
+    {
+        LirFunction fn;
+        LirBlock* bb = fn.create_block("entry");
+        LirBlock* target = fn.create_block("target");
+
+        auto load = std::make_unique<LirInst>(LirOpcode::Mov);
+        load->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        load->add_use(LirOperand::slot(0, 8));
+        bb->append_inst(std::move(load));
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = Condition::NE;
+        jcc->add_use(LirOperand::label(target->id));
+        bb->append_inst(std::move(jcc));
+
+        auto add = std::make_unique<LirInst>(LirOpcode::Add);
+        add->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        add->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        add->add_use(LirOperand::imm(1, 8));
+        bb->append_inst(std::move(add));
+
+        auto store = std::make_unique<LirInst>(LirOpcode::Mov);
+        store->add_def(LirOperand::slot(0, 8));
+        store->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        bb->append_inst(std::move(store));
+
+        auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        bb->append_inst(std::move(ret));
+
+        auto tret = std::make_unique<LirInst>(LirOpcode::Ret);
+        tret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        target->append_inst(std::move(tret));
+
+        PeepholeStats stats = run_lir_peephole_optimizations(fn);
+        CHECK_EQ(stats.redundant_moves_eliminated, size_t(0));
+        CHECK_EQ(bb->instructions.size(), size_t(5));
+    }
+
+    // Negative 2: slot 0 is overwritten after Jcc -> store must be kept.
+    {
+        LirFunction fn;
+        LirBlock* bb = fn.create_block("entry");
+        LirBlock* target = fn.create_block("target");
+
+        auto load = std::make_unique<LirInst>(LirOpcode::Mov);
+        load->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        load->add_use(LirOperand::slot(0, 8));
+        bb->append_inst(std::move(load));
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = Condition::NE;
+        jcc->add_use(LirOperand::label(target->id));
+        bb->append_inst(std::move(jcc));
+
+        auto overwrite = std::make_unique<LirInst>(LirOpcode::Mov);
+        overwrite->add_def(LirOperand::slot(0, 8));
+        overwrite->add_use(LirOperand::preg_gpr(GPR::RCX, 8));
+        bb->append_inst(std::move(overwrite));
+
+        auto store = std::make_unique<LirInst>(LirOpcode::Mov);
+        store->add_def(LirOperand::slot(0, 8));
+        store->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        bb->append_inst(std::move(store));
+
+        auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        bb->append_inst(std::move(ret));
+
+        auto tret = std::make_unique<LirInst>(LirOpcode::Ret);
+        tret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        target->append_inst(std::move(tret));
+
+        PeepholeStats stats = run_lir_peephole_optimizations(fn);
+        CHECK_EQ(stats.redundant_moves_eliminated, size_t(0));
+        CHECK_EQ(bb->instructions.size(), size_t(5));
+    }
+
+    // Negative 3: Call intervenes after Jcc -> store must be kept.
+    {
+        LirFunction fn;
+        LirBlock* bb = fn.create_block("entry");
+        LirBlock* target = fn.create_block("target");
+
+        auto load = std::make_unique<LirInst>(LirOpcode::Mov);
+        load->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        load->add_use(LirOperand::slot(0, 8));
+        bb->append_inst(std::move(load));
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = Condition::NE;
+        jcc->add_use(LirOperand::label(target->id));
+        bb->append_inst(std::move(jcc));
+
+        auto call = std::make_unique<LirInst>(LirOpcode::Call);
+        call->callee_symbol = "helper";
+        call->add_use(LirOperand::symbol("helper"));
+        bb->append_inst(std::move(call));
+
+        auto store = std::make_unique<LirInst>(LirOpcode::Mov);
+        store->add_def(LirOperand::slot(0, 8));
+        store->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        bb->append_inst(std::move(store));
+
+        auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        bb->append_inst(std::move(ret));
+
+        auto tret = std::make_unique<LirInst>(LirOpcode::Ret);
+        tret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        target->append_inst(std::move(tret));
+
+        PeepholeStats stats = run_lir_peephole_optimizations(fn);
+        CHECK_EQ(stats.redundant_moves_eliminated, size_t(0));
+        CHECK_EQ(bb->instructions.size(), size_t(5));
+    }
+}

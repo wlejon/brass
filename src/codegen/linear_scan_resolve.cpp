@@ -243,29 +243,6 @@ void LinearScanAllocator::collect_resolution_moves() {
                                    [](uint32_t v, const BlockSpan& s) { return v < s.start; });
         return it == spans_.begin() ? spans_.end() : std::prev(it);
     };
-    auto slot_still_holds = [&](const ScratchVector<uint32_t>& list, size_t k, uint32_t q) {
-        auto span = block_of(q);
-        if (span == spans_.end() || q > span->end) return false;
-        for (size_t j = k - 1; j-- > 0;) {
-            const AllocPiece& p = pieces_[list[j]];
-            while (p.to < span->start) {
-                if (span == spans_.begin()) return false;
-                const LirBlock* b = span->block;
-                const auto prev = std::prev(span);
-                if (b->predecessors.size() != 1 || b->predecessors[0] != prev->block ||
-                    is_entered_implicitly(b)) {
-                    return false;
-                }
-                span = prev;
-            }
-            if (!p.spilled) continue;
-            for (const UsePosition& u : p.base->use_positions) {
-                if (u.is_def && u.inst_id > p.to && u.inst_id <= q) return false;
-            }
-            return true;
-        }
-        return false;
-    };
     auto exit_pos_for = [](const LirBlock* from, const LirBlock* to) -> uint32_t {
         uint32_t pos = from->instructions.back()->id;
         for (const auto& inst : from->instructions) {
@@ -284,6 +261,89 @@ void LinearScanAllocator::collect_resolution_moves() {
             }
         }
         return false;
+    };
+    auto walk_fallthrough_top = [&](auto start_span, uint32_t end_pos, bool gc_val) {
+        auto top = start_span;
+        uint32_t cur_hi = end_pos;
+        while (true) {
+            if (gc_val && has_gc_point_in(top->block, top->start, cur_hi)) return spans_.end();
+            const LirBlock* b = top->block;
+            if (top == spans_.begin() || is_entered_implicitly(b) || b->predecessors.size() != 1) break;
+            const auto prev = std::prev(top);
+            if (b->predecessors[0] != prev->block) break;
+            top = prev;
+            cur_hi = top->end;
+        }
+        return top;
+    };
+    auto spilled_into_chain = [&](VReg v, const LiveInterval* base, auto start_span, uint32_t end_pos,
+                                  int32_t slot, uint8_t sz) -> bool {
+        const bool gc_val = v.is_gcref || v.is_tagged;
+        const auto top = walk_fallthrough_top(start_span, end_pos, gc_val);
+        if (top == spans_.end()) return false;
+        const LirBlock* blk = top->block;
+        if (is_entered_implicitly(blk) || blk->predecessors.empty()) return false;
+        for (const UsePosition& u : base->use_positions) {
+            if (u.is_def && u.inst_id >= top->start && u.inst_id <= end_pos) return false;
+        }
+        for (const LirBlock* pp : blk->predecessors) {
+            if (!pp || pp->instructions.empty() || is_guard_exit(pp)) return false;
+            const uint32_t pp_end = exit_pos_for(pp, blk);
+            const LirOperand loc = location_at(v, pp_end, sz);
+            if (!loc.is_spill_slot() || loc.spill_slot != slot) return false;
+        }
+        return true;
+    };
+    auto slot_still_holds = [&](VReg v, const ScratchVector<uint32_t>& list, size_t k, uint32_t q,
+                                int32_t slot, uint8_t sz) -> bool {
+        const auto orig_span = block_of(q);
+        if (orig_span == spans_.end() || q > orig_span->end) return false;
+        const bool gc_val = v.is_gcref || v.is_tagged;
+        const LiveInterval* base = pieces_[list.front()].base;
+
+        // (a) Walk backwards along single-predecessor fallthrough blocks to an earlier spilled piece.
+        auto span = orig_span;
+        uint32_t cur_hi = q;
+        bool walk_ok = true;
+        for (size_t j = k - 1; j-- > 0;) {
+            const AllocPiece& p = pieces_[list[j]];
+            while (p.to < span->start) {
+                if (gc_val && has_gc_point_in(span->block, span->start, cur_hi)) {
+                    walk_ok = false;
+                    break;
+                }
+                if (span == spans_.begin()) {
+                    walk_ok = false;
+                    break;
+                }
+                const LirBlock* b = span->block;
+                const auto prev = std::prev(span);
+                if (b->predecessors.size() != 1 || b->predecessors[0] != prev->block ||
+                    is_entered_implicitly(b)) {
+                    walk_ok = false;
+                    break;
+                }
+                span = prev;
+                cur_hi = span->end;
+            }
+            if (!walk_ok) break;
+            if (!p.spilled) continue;
+            bool defined_after = false;
+            for (const UsePosition& u : p.base->use_positions) {
+                if (u.is_def && u.inst_id > p.to && u.inst_id <= q) {
+                    defined_after = true;
+                    break;
+                }
+            }
+            if (!defined_after && !(gc_val && has_gc_point_in(span->block, p.to + 1, cur_hi))) {
+                return true;
+            }
+            break;
+        }
+
+        // (b) Spilled on entry to the single-predecessor fallthrough chain reaching `orig_span`
+        // along every predecessor edge and unmodified (with no GC point) up to `q`.
+        return spilled_into_chain(v, base, orig_span, q, slot, sz);
     };
     auto edge_slot_still_holds = [&](VReg v, const LirBlock* pred, uint32_t pred_end,
                                      int32_t slot, uint8_t sz) -> bool {
@@ -311,19 +371,11 @@ void LinearScanAllocator::collect_resolution_moves() {
             break;
         }
 
-        // (b) Spilled on entry to `pred` along every predecessor edge and unmodified in `pred`.
-        if (is_entered_implicitly(pred) || pred->predecessors.empty()) return false;
-        for (const UsePosition& u : base->use_positions) {
-            if (u.is_def && u.inst_id >= pred_start && u.inst_id <= pred_end) return false;
-        }
-        if (gc_val && has_gc_point_in(pred, pred_start, pred_end)) return false;
-        for (const LirBlock* pp : pred->predecessors) {
-            if (!pp || pp->instructions.empty() || is_guard_exit(pp)) return false;
-            const uint32_t pp_end = exit_pos_for(pp, pred);
-            const LirOperand loc = location_at(v, pp_end, sz);
-            if (!loc.is_spill_slot() || loc.spill_slot != slot) return false;
-        }
-        return true;
+        // (b) Spilled on entry to the single-predecessor fallthrough chain reaching `pred`
+        // along every predecessor edge and unmodified (with no GC point) up to `pred_end`.
+        const auto pred_span = block_of(pred_end);
+        if (pred_span == spans_.end() || pred_span->block != pred) return false;
+        return spilled_into_chain(v, base, pred_span, pred_end, slot, sz);
     };
 
     // 1. Inside blocks.
@@ -340,7 +392,10 @@ void LinearScanAllocator::collect_resolution_moves() {
             LirOperand src = piece_location(left, sz);
             LirOperand dst = piece_location(right, sz);
             if (same_location(src, dst)) continue;
-            if (src.is_preg() && dst.is_spill_slot() && slot_still_holds(list, k, q)) continue;
+            if (src.is_preg() && dst.is_spill_slot() &&
+                slot_still_holds(v, list, k, q, dst.spill_slot, sz)) {
+                continue;
+            }
             candidates.push_back(Candidate{PendingMove{dst, src, v.is_xmm(), sz, shuffle_tag(ShuffleCause::SplitMove, v)},
                                            static_cast<uint32_t>(id), liveness_.get_loop_depth_at(q + 1), Place::Before,
                                            q + 1});

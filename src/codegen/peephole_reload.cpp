@@ -418,7 +418,8 @@ bool PeepholeOptimizer::eliminate_store_after_load(LirBlock& block) {
                 if (blocks) break;
                 continue;
             }
-            if (ends_all(cand) || is_protected(cand) || cand.is_branch() || cand.is_terminator()) break;
+            if (ends_all(cand) || is_protected(cand) ||
+                ((cand.is_branch() || cand.is_terminator()) && cand.opcode != LirOpcode::Jcc)) break;
             if (op_matches_store(cand.opcode, is_gpr, is_32_gpr, slot_sz) &&
                 cand.defs.size() == 1 && cand.uses.size() == 1 &&
                 cand.defs[0].is_spill_slot() && cand.defs[0].spill_slot == slot &&

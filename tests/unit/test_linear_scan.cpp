@@ -7,6 +7,7 @@
 #include <brass/target/aarch64/aarch64_registers.hpp>
 #include <brass/codegen/live_range.hpp>
 #include <brass/codegen/linear_scan.hpp>
+#include <brass/brass.hpp>
 
 using namespace brass;
 using namespace brass::codegen;
@@ -861,5 +862,97 @@ TEST_CASE("Linear Scan - Hint Preserves Same-VReg Home Across Cold Detour and Ba
         if (inst->opcode == LirOpcode::ParallelCopy) entry_has_pcopy = true;
     }
     CHECK(!entry_has_pcopy);
+}
+
+TEST_CASE("Linear Scan - Spilled Entry Zero-Use Eviction And Multi-Pred Slot Still Holds") {
+    // Diamond CFG where %v is defined in entry, spilled across 14-live-value
+    // pressure in entry and both diamond arms (left, right), then enters join
+    // where 14 more live values are computed before %v is used. Zero-use
+    // spilled-entry eviction + multi-pred slot_still_holds ensure join neither
+    // reloads nor redundantly stores %v back to its spill slot before use.
+    std::string mir = "module @m\n\nfunc @diamond(%a: i64, %b: i64) -> i64 {\nentry:\n";
+    mir += "  %z = iconst.i64 0\n";
+    mir += "  %k7 = iconst.i64 7\n";
+    mir += "  %v = add.i64 %a, %k7\n";
+    mir += "  %cond = sgt.i64 %a, %z\n";
+    mir += "  br_if %cond, left, right\n";
+    auto emit_arm = [&](const char* name, int bias) {
+        mir += std::string(name) + ":\n";
+        for (int i = 0; i < 14; ++i) {
+            const std::string id = std::string(name) + "_" + std::to_string(i);
+            mir += "  %c_" + id + " = iconst.i64 " + std::to_string(bias + i + 1) + "\n";
+            mir += "  %" + std::string(name) + "_x" + std::to_string(i) + " = add.i64 %b, %c_" + id + "\n";
+        }
+        mir += "  %" + std::string(name) + "_s0 = add.i64 %" + std::string(name) + "_x0, %" +
+               std::string(name) + "_x1\n";
+        for (int i = 2; i < 14; ++i) {
+            mir += "  %" + std::string(name) + "_s" + std::to_string(i - 1) + " = add.i64 %" +
+                   std::string(name) + "_s" + std::to_string(i - 2) + ", %" + std::string(name) +
+                   "_x" + std::to_string(i) + "\n";
+        }
+        mir += "  br join(%" + std::string(name) + "_s12)\n";
+    };
+    emit_arm("left", 0);
+    emit_arm("right", 10);
+    mir += "join(%jsum: i64):\n";
+    for (int i = 0; i < 14; ++i) {
+        mir += "  %jc_" + std::to_string(i) + " = iconst.i64 " + std::to_string(i + 1) + "\n";
+        mir += "  %j_x" + std::to_string(i) + " = add.i64 %jsum, %jc_" + std::to_string(i) + "\n";
+    }
+    mir += "  %j_s0 = add.i64 %j_x0, %j_x1\n";
+    for (int i = 2; i < 14; ++i) {
+        mir += "  %j_s" + std::to_string(i - 1) + " = add.i64 %j_s" + std::to_string(i - 2) +
+               ", %j_x" + std::to_string(i) + "\n";
+    }
+    mir += "  %out = add.i64 %j_s12, %v\n";
+    mir += "  ret %out\n}\n";
+
+    auto mod = parse_module(mir);
+    REQUIRE(mod != nullptr);
+    Function* fn = mod->get_function("diamond");
+    REQUIRE(fn != nullptr);
+    fn->rebuild_cfg_predecessors();
+
+    X64ISel isel(Target::x64_linux(), CallingConvention::sysv64());
+    auto lir = isel.lower(*fn);
+    REQUIRE(lir != nullptr);
+    lir->sort_blocks_rpo();
+    LivenessAnalysis liveness(*lir);
+    liveness.run();
+    LinearScanAllocator regalloc(*lir, liveness, CallingConvention::sysv64());
+    regalloc.allocate();
+
+    const LirBlock* entry_blk = lir->blocks.front().get();
+    const LirBlock* join_blk = nullptr;
+    for (const auto& blk : lir->blocks) {
+        if (blk->name == "join") join_blk = blk.get();
+    }
+    REQUIRE(join_blk != nullptr);
+    std::vector<int32_t> entry_slots;
+    for (const auto& inst : entry_blk->instructions) {
+        if (inst->opcode == LirOpcode::Mov && inst->defs.size() == 1 && inst->defs[0].is_spill_slot() &&
+            inst->uses.size() == 1 && inst->uses[0].is_preg()) {
+            entry_slots.push_back(inst->defs[0].spill_slot);
+        }
+    }
+    int redundant_re_stores_in_join = 0;
+    for (const auto& inst : join_blk->instructions) {
+        if (inst->opcode == LirOpcode::Mov && inst->defs.size() == 1 && inst->defs[0].is_spill_slot() &&
+            inst->uses.size() == 1 && inst->uses[0].is_preg()) {
+            if (std::find(entry_slots.begin(), entry_slots.end(), inst->defs[0].spill_slot) != entry_slots.end()) {
+                ++redundant_re_stores_in_join;
+            }
+        }
+    }
+    CHECK_EQ(redundant_re_stores_in_join, 0);
+
+    JitExecutionEngine jit;
+    REQUIRE(jit.compile_and_load(*mod));
+    auto exec_fn = jit.get_function_ptr<int64_t (*)(int64_t, int64_t)>("diamond");
+    REQUIRE(exec_fn != nullptr);
+    // left: 14*b + sum(1..14)=105; join: 14*left + 105 + (a + 7)
+    CHECK_EQ(exec_fn(5, 2), 14 * (14 * 2 + 105) + 105 + (5 + 7));
+    // right: 14*b + sum(11..24)=245; join: 14*right + 105 + (a + 7)
+    CHECK_EQ(exec_fn(-3, 4), 14 * (14 * 4 + 245) + 105 + (-3 + 7));
 }
 
