@@ -346,6 +346,7 @@ bool Collector::mark_cycle(Heap& heap, uint64_t deadline_ns) {
 
 void Collector::finish_cycle(Heap& heap, bool rescan) {
     HeapState& s = state(heap);
+    s.invalidate_remembered_cache();
     MarkCycle& c = *s.cycle;
     GcState& g = c.g;
     const uint64_t t0 = gc_now_ns();

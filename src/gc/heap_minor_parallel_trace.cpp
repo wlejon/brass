@@ -14,6 +14,11 @@ namespace brass::gc::detail::par_minor {
 namespace {
 
 BRASS_PAR_NOINLINE void par_remember_slow(Worker& w, uintptr_t owner, const void* slot) noexcept {
+    if (!w.pm.s.in_large(owner)) {
+        dirty(w.pm.s, owner);
+        w.last_dirty_mature_owner = owner;
+        return;
+    }
     remember(w.pm.s, owner, slot);
 }
 
@@ -45,7 +50,9 @@ BRASS_PAR_NOINLINE void par_evacuate_and_scan(Tracer& t, Worker& w, uint64_t* sl
             t.set_owner(owner, owner_old);
         }
     }
-    if (t.owner_old() && w.is_young(now)) remember(w.pm.s, t.owner(), slot);
+    if (t.owner_old() && w.is_young(now) && t.owner() != w.last_dirty_mature_owner) {
+        par_remember_slow(w, t.owner(), slot);
+    }
 }
 
 inline void handle_run_hit(Tracer& t, Worker& w, uint64_t* slot, uint64_t word, uintptr_t a,
@@ -64,11 +71,11 @@ inline void handle_run_hit(Tracer& t, Worker& w, uint64_t* slot, uint64_t word, 
         if (b & kGcForwarded) {
             const uintptr_t now = *reinterpret_cast<const uintptr_t*>(a);
             *slot = (word & ~kAddressMask) | now;
-            if (owner_old && is_young(now)) par_remember_slow(w, owner, slot);
+            if (owner_old && is_young(now) && owner != w.last_dirty_mature_owner) par_remember_slow(w, owner, slot);
             return;
         }
         if (b & kGcPinned) {
-            if (owner_old && is_young(a)) par_remember_slow(w, owner, slot);
+            if (owner_old && is_young(a) && owner != w.last_dirty_mature_owner) par_remember_slow(w, owner, slot);
             return;
         }
         par_evacuate_and_scan(t, w, slot, word, a, b);
@@ -78,7 +85,7 @@ inline void handle_run_hit(Tracer& t, Worker& w, uint64_t* slot, uint64_t word, 
         if (owner_old) par_shade_old_slow(w, a);
         return;
     }
-    if (owner_old && is_young(a)) par_remember_slow(w, owner, slot);
+    if (owner_old && is_young(a) && owner != w.last_dirty_mature_owner) par_remember_slow(w, owner, slot);
 }
 
 BRASS_PAR_NOINLINE void par_visit_run_hit_and_rest(Tracer& t, uint64_t* slots, uint64_t* end,
@@ -143,11 +150,15 @@ void par_visit(Tracer& t, uint64_t* slot, uint64_t word) {
         if (b & kGcForwarded) {
             const uintptr_t now = *reinterpret_cast<const uintptr_t*>(a);
             *slot = (word & ~kAddressMask) | now;
-            if (t.owner_old() && w.is_young(now)) par_remember_slow(w, t.owner(), slot);
+            if (t.owner_old() && w.is_young(now) && t.owner() != w.last_dirty_mature_owner) {
+                par_remember_slow(w, t.owner(), slot);
+            }
             return;
         }
         if (b & kGcPinned) {
-            if (t.owner_old() && w.is_young(a)) par_remember_slow(w, t.owner(), slot);
+            if (t.owner_old() && w.is_young(a) && t.owner() != w.last_dirty_mature_owner) {
+                par_remember_slow(w, t.owner(), slot);
+            }
             return;
         }
         par_evacuate_and_scan(t, w, slot, word, a, b);
@@ -158,7 +169,9 @@ void par_visit(Tracer& t, uint64_t* slot, uint64_t word) {
         if (t.owner_old()) par_shade_old_slow(w, a);
         return;
     }
-    if (t.owner_old() && w.is_young(a)) par_remember_slow(w, t.owner(), slot);
+    if (t.owner_old() && w.is_young(a) && t.owner() != w.last_dirty_mature_owner) {
+        par_remember_slow(w, t.owner(), slot);
+    }
 }
 
 void par_visit_run(Tracer& t, uint64_t* slots, size_t count) noexcept {

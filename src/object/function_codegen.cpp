@@ -49,7 +49,9 @@ void mark_no_gc_calls(codegen::LirFunction& lir, const Module& mod) {
         for (auto& inst : block->instructions) {
             if (!inst->is_call() || inst->callee_symbol.empty() || inst->is_patchable) continue;
             const std::string_view sym = inst->callee_symbol;
-            inst->no_gc_point = sym == "brass_gc_write_barrier" || mod.has_symbol_role(sym, SymbolRole::Pure) ||
+            inst->no_gc_point = sym == "brass_gc_write_barrier" ||
+                                (!mod.write_barrier_symbol().empty() && sym == mod.write_barrier_symbol()) ||
+                                mod.has_symbol_role(sym, SymbolRole::Pure) ||
                                 mod.has_symbol_role(sym, SymbolRole::NoCollect);
         }
     }

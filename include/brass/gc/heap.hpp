@@ -329,6 +329,15 @@ public:
     // every allocation and collection until rebound.
     void bind_allocation_buffer(AllocationBuffer* buffer) noexcept;
 
+    // A host-owned {base, span} pair updated whenever set_barrier_marking()
+    // flips between the young range and the whole heap reservation, so
+    // compiled code's write barrier can filter stored values inline.
+    struct BarrierRange {
+        uintptr_t base = 0;
+        size_t span = 0;
+    };
+    void bind_barrier_value_range(BarrierRange* range) noexcept;
+
     // ---- Collection --------------------------------------------------------
     void collect(CollectionKind kind = CollectionKind::Full) { collect_at(kind, 0, 0); }
     void collect_at(CollectionKind kind, uintptr_t caller_fp, uintptr_t caller_ip);
@@ -610,6 +619,10 @@ private:
     void set_barrier_marking(bool marking) noexcept {
         barrier_lo_ = marking ? heap_lo_ : young_lo_;
         barrier_span_ = marking ? heap_span_ : young_span_;
+        if (barrier_range_) {
+            barrier_range_->base = barrier_lo_;
+            barrier_range_->span = barrier_span_;
+        }
     }
     // Runs the finalizers collections have queued (after collect_at and
     // finish_marking), unless a batch is already running.
@@ -631,6 +644,7 @@ private:
 
     AllocationBuffer own_alloc_;
     AllocationBuffer* alloc_ = &own_alloc_;
+    BarrierRange* barrier_range_ = nullptr;
     size_t max_young_total_ = 0;
     // The barrier's fields first, in one cache line: the value range where
     // the young range sat before it had its own, so the barrier's loads are

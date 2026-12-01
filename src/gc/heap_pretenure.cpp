@@ -88,7 +88,6 @@ uintptr_t Heap::try_allocate_pretenured(size_t bytes, LayoutId layout, Pretenure
     // (remember_interior).
     s.remembered_lo = object;
     s.remembered_size = payload;
-    s.remembered_at = s.stats.minor_collections + s.stats.full_collections;
     return object;
 }
 

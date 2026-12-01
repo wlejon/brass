@@ -839,6 +839,7 @@ void trace_to_fixpoint(Tracer& t, GcState& g) {
 
 void begin_collection(GcState& g) {
     HeapState& s = g.s;
+    s.invalidate_remembered_cache();
     s.collecting = true;
     s.collecting_kind = g.kind;
     g.from = s.from_survivor;

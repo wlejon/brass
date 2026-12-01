@@ -262,4 +262,65 @@ TEST_CASE("Write barrier filter - every tier calls the host's barrier for an old
     runtime::FunctionDispatchTable::instance().forget_module(*mod);
 }
 
+TEST_CASE("Write barrier symbol - prints, parses, expands with +2 blocks, and calls custom symbol") {
+    const char* src = R"(module @wbl_sym
+attributes pinned_tls_register young_range 16 24 write_barrier_symbol @wbl_custom
+
+func @wbl_sym_store(%tls: i64, %obj: i64, %val: i64) -> i64 {
+entry:
+  pinned_tls_write %tls
+  %mask = iconst.i64 281474976710655
+  %a = and.i64 %obj, %mask
+  store.i64 %a, %val
+  write_barrier %obj, %val
+  %one = iconst.i64 1
+  %r = add.i64 %val, %one
+  ret %r
+}
+)";
+    auto mod = parse_ok(src);
+    CHECK_EQ(mod->write_barrier_symbol(), "wbl_custom");
+    std::ostringstream os;
+    print_module(*mod, os);
+    CHECK(os.str().find("write_barrier_symbol @wbl_custom") != std::string::npos);
+    auto again = parse_ok(os.str().c_str());
+    CHECK_EQ(again->write_barrier_symbol(), "wbl_custom");
+
+    Module copy("copy");
+    copy.set_pinned_tls_register(true);
+    copy.copy_declarations_from(*mod);
+    CHECK_EQ(copy.write_barrier_symbol(), "wbl_custom");
+    Function* fn = clone_function(*mod->get_function("wbl_sym_store"), copy);
+    const size_t before = fn->blocks().size();
+    CHECK_EQ(expand_write_barriers(*fn), size_t{1});
+    CHECK_EQ(fn->blocks().size(), before + 2);
+    size_t custom_calls = 0, cold = 0;
+    for (const BasicBlock* bb : fn->blocks()) {
+        if (bb->is_cold()) ++cold;
+        for (const Instruction* inst : *bb) {
+            if (inst->opcode() == Opcode::call && inst->symbol() == "wbl_custom") ++custom_calls;
+        }
+    }
+    CHECK_EQ(cold, size_t{1});
+    CHECK_EQ(custom_calls, size_t{1});
+    DiagnosticReporter diag;
+    CHECK(verify_function(*fn, &diag));
+
+    codegen::JitExecutionEngine jit;
+    jit.register_external_symbol("wbl_custom", reinterpret_cast<void*>(&wbl_barrier));
+    REQUIRE(jit.compile_and_load(*mod));
+    Fn3 p = jit.get_function_ptr<Fn3>("wbl_sym_store");
+    REQUIRE(p != nullptr);
+
+    reset();
+    const int64_t tls = addr(&t_wb.tls[0]);
+    CHECK_EQ(p(tls, addr(&t_wb.young[1]), 41), int64_t{42});
+    CHECK_EQ(t_wb.calls, 0);
+    CHECK_EQ(p(tls, addr(&t_wb.old[1]), 77), int64_t{78});
+    CHECK_EQ(t_wb.calls, 1);
+    CHECK_EQ(t_wb.last_obj, static_cast<uint64_t>(addr(&t_wb.old[1])));
+    CHECK_EQ(t_wb.last_val, uint64_t{77});
+    runtime::FunctionDispatchTable::instance().forget_module(*mod);
+}
+
 #endif

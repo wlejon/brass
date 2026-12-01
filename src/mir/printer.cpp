@@ -836,7 +836,7 @@ void print_module(const Module& mod, std::ostream& os) {
     // Module attributes.
     if (mod.allow_fp_reassociation() || mod.pinned_tls_register() || mod.precise_stack_roots() ||
         mod.has_loop_optimizations() || mod.interrupt_poll() || mod.young_range() ||
-        mod.tagged_allocator() || !mod.pinned_constants().empty()) {
+        !mod.write_barrier_symbol().empty() || mod.tagged_allocator() || !mod.pinned_constants().empty()) {
         os << "attributes";
         if (mod.allow_fp_reassociation()) os << " fp_reassociation";
         if (mod.pinned_tls_register()) os << " pinned_tls_register";
@@ -847,6 +847,9 @@ void print_module(const Module& mod, std::ostream& os) {
         }
         if (mod.young_range()) {
             os << " young_range " << mod.young_range().base_offset << " " << mod.young_range().span_offset;
+        }
+        if (!mod.write_barrier_symbol().empty()) {
+            os << " write_barrier_symbol " << sym_ref(mod.write_barrier_symbol());
         }
         if (const Module::TaggedAllocator& a = mod.tagged_allocator()) {
             char hex[24];

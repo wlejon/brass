@@ -81,6 +81,7 @@ Module::Module(Module&& other) noexcept
       precise_stack_roots_(other.precise_stack_roots_),
       interrupt_poll_(other.interrupt_poll_),
       young_range_(other.young_range_),
+      write_barrier_symbol_(other.write_barrier_symbol_),
       tagged_allocator_(other.tagged_allocator_),
       pinned_constants_(std::move(other.pinned_constants_)),
       has_loop_optimizations_(other.has_loop_optimizations_),
@@ -124,6 +125,7 @@ Module& Module::operator=(Module&& other) noexcept {
     precise_stack_roots_ = other.precise_stack_roots_;
     interrupt_poll_ = other.interrupt_poll_;
     young_range_ = other.young_range_;
+    write_barrier_symbol_ = other.write_barrier_symbol_;
     tagged_allocator_ = other.tagged_allocator_;
     pinned_constants_ = std::move(other.pinned_constants_);
     has_loop_optimizations_ = other.has_loop_optimizations_;
@@ -437,6 +439,7 @@ void Module::copy_declarations_from(const Module& src) {
     for (const auto& [sym, text] : src.string_symbols()) define_string_symbol(sym, text);
     if (src.interrupt_poll()) set_interrupt_poll(src.interrupt_poll().tls_offset, src.interrupt_poll().handler);
     young_range_ = src.young_range();
+    if (!src.write_barrier_symbol().empty()) set_write_barrier_symbol(src.write_barrier_symbol());
     if (const TaggedAllocator& a = src.tagged_allocator()) {
         set_tagged_allocator(a.symbol, a.top_offset, a.end_offset, a.tag);
     }
@@ -472,6 +475,10 @@ void Module::set_interrupt_poll(int32_t tls_offset, std::string_view handler) {
     add_external_symbol(handler);
     interrupt_poll_.tls_offset = tls_offset;
     interrupt_poll_.handler = string_pool_.intern(handler);
+}
+
+void Module::set_write_barrier_symbol(std::string_view sym) {
+    write_barrier_symbol_ = sym.empty() ? std::string_view{} : string_pool_.intern(sym);
 }
 
 } // namespace brass

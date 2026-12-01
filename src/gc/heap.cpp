@@ -881,6 +881,14 @@ void Heap::bind_allocation_buffer(AllocationBuffer* buffer) noexcept {
     alloc_ = next;
 }
 
+void Heap::bind_barrier_value_range(BarrierRange* range) noexcept {
+    barrier_range_ = range;
+    if (range) {
+        range->base = barrier_lo_;
+        range->span = barrier_span_;
+    }
+}
+
 runtime::CoroFrameRegistry& Heap::coro_frames() {
     if (!s_->coro_frames) {
         s_->coro_frames = runtime::make_coro_frame_registry([this](uintptr_t address) {

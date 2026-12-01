@@ -187,8 +187,7 @@ void Heap::remember_interior(uintptr_t address, uint64_t value) noexcept {
     // the nearest start below a live object's slot is still that object's:
     // objects never overlap.)
     if (s.in_mature(address)) {
-        const uint64_t collections = s.stats.minor_collections + s.stats.full_collections;
-        if (address - s.remembered_lo < s.remembered_size && s.remembered_at == collections) {
+        if (address - s.remembered_lo < s.remembered_size) {
             dirty_card(s.remembered_lo);
             return;
         }
@@ -205,7 +204,6 @@ void Heap::remember_interior(uintptr_t address, uint64_t value) noexcept {
                     dirty_card(object);
                     s.remembered_lo = object;
                     s.remembered_size = size;
-                    s.remembered_at = collections;
                     return;
                 }
             }

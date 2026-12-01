@@ -167,6 +167,11 @@ public:
     void set_young_range(int32_t base_offset, int32_t span_offset) noexcept {
         young_range_ = (base_offset >= 0 && span_offset >= 0) ? YoungRange{base_offset, span_offset} : YoungRange{};
     }
+    // Symbol called on the cold path of expanded write barriers (defaults to
+    // brass_gc_write_barrier when empty): allows a host to interpose a local
+    // stub that filters stored values inline with zero per-site code bloat.
+    std::string_view write_barrier_symbol() const noexcept { return write_barrier_symbol_; }
+    void set_write_barrier_symbol(std::string_view sym);
 
     // The module's tagged allocator (tagged_alloc.hpp, gc_contract.md 2.13):
     // `call.tagged @symbol(%bytes, %header)` allocates an object of `bytes`
@@ -301,6 +306,7 @@ private:
     bool precise_stack_roots_ = false;
     InterruptPoll interrupt_poll_;
     YoungRange young_range_;
+    std::string_view write_barrier_symbol_;
     TaggedAllocator tagged_allocator_;
     std::vector<PinnedConstant> pinned_constants_;
     bool has_loop_optimizations_ = false;

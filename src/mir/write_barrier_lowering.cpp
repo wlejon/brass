@@ -92,7 +92,9 @@ size_t expand_write_barriers(Function& fn) {
     Module* mod = fn.parent();
     const UseCounts uses = compute_use_counts(fn);
     const Module::YoungRange range = mod->young_range();
-    mod->add_external_symbol(kBarrierSymbol);
+    const std::string_view sym =
+        mod->write_barrier_symbol().empty() ? kBarrierSymbol : mod->write_barrier_symbol();
+    if (!mod->get_function(sym)) mod->add_external_symbol(sym);
     Builder b(fn);
     for (Instruction* barrier : sites) {
         BasicBlock* bb = barrier->parent();
@@ -134,7 +136,7 @@ size_t expand_write_barriers(Function& fn) {
 
         b.position_at_end(cold);
         b.set_current_loc(loc);
-        b.build_call(kBarrierSymbol, Type::void_type(), {obj, val});
+        b.build_call(sym, Type::void_type(), {obj, val});
         b.build_br(cont);
     }
     fn.rebuild_cfg_predecessors();

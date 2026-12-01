@@ -196,6 +196,13 @@ bool Parser::parse_module_attributes(Module& mod) {
             if (!take_unsigned(INT32_MAX, "the young range's span TLS offset", span)) return false;
             mod.set_young_range(static_cast<int32_t>(base), static_cast<int32_t>(span));
             continue;
+        } else if (attr == "write_barrier_symbol") {
+            // `write_barrier_symbol @sym` (Module::set_write_barrier_symbol)
+            advance();
+            std::string_view sym = parse_symbol_name();
+            if (sym.empty()) return false;
+            mod.set_write_barrier_symbol(sym);
+            continue;
         } else if (attr == "tagged_allocator") {
             // `tagged_allocator @sym <top offset> <end offset> <tag>`
             // (Module::set_tagged_allocator; -1 offsets: no inline window)
