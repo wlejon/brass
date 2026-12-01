@@ -36,6 +36,10 @@ enum class SymbolRole : uint8_t {
     // address, so an engine that cannot resolve it when it compiles the
     // reference rejects the function (a lazy-link call stub is code).
     Data,
+    // `local_data`: data symbol defined in the same compiled object/image
+    // within 32-bit PC-relative reach (no GOT indirection required; safe for
+    // direct `[rip + sym + disp]` addressing on x64).
+    LocalData,
     // `nocollect`: never reaches a GC point (no collection can run while it
     // does), though it may have side effects. The caller's dead spill slots
     // and callee-saved registers need no clearing for it (`pure` says the
@@ -55,7 +59,7 @@ enum class SymbolRole : uint8_t {
 inline constexpr SymbolRole kAllSymbolRoles[] = {
     SymbolRole::Allocator, SymbolRole::Pure, SymbolRole::ArrayNew,
     SymbolRole::ArrayGet, SymbolRole::ArraySet, SymbolRole::FloatRem,
-    SymbolRole::Data, SymbolRole::NoCollect, SymbolRole::SinF64,
+    SymbolRole::Data, SymbolRole::LocalData, SymbolRole::NoCollect, SymbolRole::SinF64,
     SymbolRole::CosF64, SymbolRole::SinCosF64,
 };
 

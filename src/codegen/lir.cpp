@@ -354,6 +354,15 @@ LirOperand LirOperand::mem_custom(const LirMem& m, uint8_t sz) {
     return op;
 }
 
+LirOperand LirOperand::rip_mem(std::string sym, int32_t disp, uint8_t sz) {
+    LirOperand op;
+    op.kind = LirOperandKind::Mem;
+    op.mem_val.disp = disp;
+    op.mem_val.rip_symbol = std::move(sym);
+    op.size = sz;
+    return op;
+}
+
 LirOperand LirOperand::slot(int32_t slot_idx, uint8_t sz) {
     LirOperand op;
     op.kind = LirOperandKind::SpillSlot;
@@ -434,6 +443,10 @@ std::string to_string(const LirOperand& op) {
         case LirOperandKind::Mem: {
             ss << "[";
             bool has_prev = false;
+            if (!op.mem_val.rip_symbol.empty()) {
+                ss << "rip + @" << op.mem_val.rip_symbol;
+                has_prev = true;
+            }
             if (op.mem_val.base_preg.is_valid()) {
                 if (op.mem_val.base_preg.code < 16) {
                     ss << x64::to_string(op.mem_val.base_preg.as_gpr());

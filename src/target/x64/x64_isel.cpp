@@ -243,17 +243,18 @@ void X64ISel::analyze_function(const Function& mir_fn) {
             if (skipped_insts_.count(inst)) continue;
 
             if (inst->opcode() == Opcode::load) {
-                MemFold mf = match_address(inst->operand(0), inst->offset(), bb);
+                MemFold mf = match_address(inst->operand(0), inst->offset(), bb, true);
                 count_address_fold(mf, {inst->operand(0)});
                 continue;
             }
 
             if (inst->opcode() == Opcode::store) {
-                MemFold mf = match_address(inst->operand(0), inst->offset(), bb);
-                count_address_fold(mf, {inst->operand(0)});
                 const Value* src = inst->operand(1);
                 ImmIntInfo imm_src = get_imm_int_info(src);
-                if (imm_src.is_imm && imm_src.fits_i32) {
+                const bool imm_store = !src->type().is_float() && imm_src.is_imm && imm_src.fits_i32;
+                MemFold mf = match_address(inst->operand(0), inst->offset(), bb, !imm_store);
+                count_address_fold(mf, {inst->operand(0)});
+                if (imm_store) {
                     folded_uses[src]++;
                 }
                 continue;
@@ -405,6 +406,22 @@ void X64ISel::analyze_function(const Function& mir_fn) {
             if (inst->opcode() == Opcode::add) {
                 const Instruction* sh = scaled_lea_shift(*inst);
                 if (sh && skipped_insts_.count(sh)) continue;
+                if (inst->operand_count() == 2 && inst->type().size_in_bytes() == 8) {
+                    const Value* op0 = inst->operand(0);
+                    const Value* op1 = inst->operand(1);
+                    const ImmIntInfo imm0 = get_imm_int_info(op0);
+                    const ImmIntInfo imm1 = get_imm_int_info(op1);
+                    if (is_local_data_addr(op0) && imm1.is_imm && imm1.fits_i32) {
+                        folded_uses[op0]++;
+                        folded_uses[op1]++;
+                        continue;
+                    }
+                    if (is_local_data_addr(op1) && imm0.is_imm && imm0.fits_i32) {
+                        folded_uses[op1]++;
+                        folded_uses[op0]++;
+                        continue;
+                    }
+                }
             }
             if (inst->opcode() == Opcode::or_) {
                 const FunnelShiftMatch m = match_funnel_shift(*inst);
@@ -457,11 +474,14 @@ void X64ISel::analyze_function(const Function& mir_fn) {
     }
 
     // 4. Skip instructions whose uses have all been folded
+    std::unordered_set<const Value*> address_reg_set(address_regs.begin(), address_regs.end());
     for (const auto& [val, fold_count] : folded_uses) {
         auto it = use_count_.find(val);
         if (it != use_count_.end() && it->second == fold_count) {
             if (val->is_instruction()) {
-                skipped_insts_.insert(val->defining_instruction());
+                const Instruction* def = val->defining_instruction();
+                if (def->opcode() == Opcode::func_addr && address_reg_set.count(val)) continue;
+                skipped_insts_.insert(def);
             }
         }
     }
@@ -492,7 +512,6 @@ void X64ISel::analyze_function(const Function& mir_fn) {
     // only readers are such sums is computed for nothing (`mov; shl` with
     // no reader, three per dense-array cursor). It is skipped too, unless
     // some address reads it as a register part (address_regs).
-    std::unordered_set<const Value*> address_reg_set(address_regs.begin(), address_regs.end());
     std::unordered_map<const Value*, uint32_t> dead_sum_uses;
     for (const auto& [val, fold_count] : folded_uses) {
         if (!val->is_instruction()) continue;
@@ -840,7 +859,13 @@ void X64ISel::lower_branch(const Instruction& inst, LirBlock& lir_bb) {
 // (analyze_function marks it skipped, append_fused_compare reads it in place).
 bool X64ISel::fuses_compare_imm_load(const Value* side, const Instruction* user) const {
     if (!side || !side->is_instruction() || side->type().is_float() || side->type().is_vector()) return false;
-    return can_fuse_load(side->defining_instruction(), user);
+    const Instruction* load = side->defining_instruction();
+    if (!can_fuse_load(load, user)) return false;
+    if (load->opcode() == Opcode::load &&
+        !match_address(load->operand(0), load->offset(), load->parent(), true).rip_symbol.empty()) {
+        return false;
+    }
+    return true;
 }
 
 LirOperand X64ISel::compare_imm_side(const Value* side, uint8_t sz) {

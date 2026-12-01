@@ -29,6 +29,9 @@ enum class RelocationKind : uint8_t {
     // once the symbol is known to be defined in the same image
     // (object::relax_got_loads).
     GotPCRel32,
+    // 32-bit PC-relative displacement directly to a local data symbol
+    // (`[rip + sym + disp]`): maps to `RelocKind::PCRel32` rather than `Plt32`.
+    DataPCRel32,
 };
 
 struct Relocation {

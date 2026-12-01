@@ -330,7 +330,7 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
             } else if (d.is_mem()) {
                 const auto& m = d.mem_val;
                 if (m.base_preg == fp || m.base_preg == sp || m.index_preg == fp || m.index_preg == sp ||
-                    (!m.base_preg.is_valid() && !m.index_preg.is_valid())) {
+                    (!m.base_preg.is_valid() && !m.index_preg.is_valid() && m.rip_symbol.empty())) {
                     forget_all();
                 }
             }
@@ -431,7 +431,7 @@ bool PeepholeOptimizer::eliminate_store_after_load() {
         if (d.is_mem()) {
             const auto& m = d.mem_val;
             if (m.base_preg == fp || m.base_preg == sp || m.index_preg == fp || m.index_preg == sp ||
-                (!m.base_preg.is_valid() && !m.index_preg.is_valid())) {
+                (!m.base_preg.is_valid() && !m.index_preg.is_valid() && m.rip_symbol.empty())) {
                 return true;
             }
         }

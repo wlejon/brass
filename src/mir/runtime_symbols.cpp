@@ -12,6 +12,7 @@ std::string_view symbol_role_name(SymbolRole role) noexcept {
         case SymbolRole::ArraySet: return "array_set";
         case SymbolRole::FloatRem: return "frem";
         case SymbolRole::Data: return "data";
+        case SymbolRole::LocalData: return "local_data";
         case SymbolRole::NoCollect: return "nocollect";
         case SymbolRole::SinF64: return "sin_f64";
         case SymbolRole::CosF64: return "cos_f64";

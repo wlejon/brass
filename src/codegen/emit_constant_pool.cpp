@@ -31,6 +31,7 @@ MemAddress EmitContext::to_mem_address(const LirOperand& op) const {
     if (op.is_local_slot()) return X64FrameLayout::local_frame_address(op.local_offset, frame_);
     if (op.is_mem()) {
         const auto& m = op.mem_val;
+        if (!m.rip_symbol.empty()) return MemAddress::rip_symbol_ref(m.rip_symbol, m.disp);
         GPR base = m.base_preg.is_valid() ? m.base_preg.as_gpr() : GPR::None;
         GPR index = m.index_preg.is_valid() ? m.index_preg.as_gpr() : GPR::None;
 

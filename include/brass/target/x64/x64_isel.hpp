@@ -115,6 +115,7 @@ private:
         const Value* index_val = nullptr;
         Scale scale = Scale::One;
         int32_t disp = 0;
+        std::string_view rip_symbol;
         std::vector<const Instruction*> folded_instructions;
     };
     // The memory operand for a matched address. Its base and index values
@@ -159,8 +160,11 @@ private:
     void append_fused_float_compare(const Instruction& cmp, codegen::LirBlock& lir_bb, Condition& cond);
     // `user_bb` is the block of the memory operation: a register + register
     // sum is folded into its address only there (x64_isel_mem.cpp).
-    MemFold match_address(const Value* ptr, int32_t offset, const BasicBlock* user_bb) const;
+    bool is_local_data_addr(const Value* v) const;
+    MemFold match_address(const Value* ptr, int32_t offset, const BasicBlock* user_bb, bool allow_rip_sym = false) const;
     bool fold_two_register_sum(const Instruction* sum, const Value* ptr, const BasicBlock* user_bb) const;
+    bool lower_local_addr_add(const Instruction& inst, codegen::VReg dst, const Value* op0, const Value* op1,
+                              const ImmIntInfo& imm0, const ImmIntInfo& imm1, codegen::LirBlock& lir_bb);
     // Fills address_only_ from use_count_ (x64_isel_mem.cpp).
     void find_address_only(const Function& mir_fn);
     // True when the lowering of this sdiv / udiv / smod / umod never reads its

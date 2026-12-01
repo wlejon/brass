@@ -765,6 +765,7 @@ void X64ISel::lower_binary_alu(
         }
     }
     if (inst.opcode() == Opcode::add) {
+        if (lower_local_addr_add(inst, dst, op0_val, op1_val, imm0, imm1, lir_bb)) return;
         const Value* reg_val = (imm1.is_imm && imm1.fits_i32) ? op0_val : ((imm0.is_imm && imm0.fits_i32) ? op1_val : nullptr);
         ImmIntInfo imm_info = (imm1.is_imm && imm1.fits_i32) ? imm1 : imm0;
 

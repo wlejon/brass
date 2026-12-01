@@ -35,8 +35,14 @@ void X64Encoder::emit_mem_operand(uint8_t reg_code_val, const MemAddress& mem) {
     if (mem.is_rip_rel) {
         emit_modrm(0, reg_code_val, 5);
         const size_t at = buffer_.size();
-        buffer_.emit32(static_cast<uint32_t>(mem.disp));
-        if (mem.rip_label != 0) buffer_.record_label_fixup(Label{mem.rip_label}, at, FixupKind::Rel32);
+        if (!mem.rip_symbol.empty()) {
+            buffer_.emit32(0);
+            buffer_.add_relocation(at, RelocationKind::DataPCRel32, std::string(mem.rip_symbol),
+                                   static_cast<int64_t>(mem.disp) - 4);
+        } else {
+            buffer_.emit32(static_cast<uint32_t>(mem.disp));
+            if (mem.rip_label != 0) buffer_.record_label_fixup(Label{mem.rip_label}, at, FixupKind::Rel32);
+        }
         return;
     }
 

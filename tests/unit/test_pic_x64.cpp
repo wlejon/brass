@@ -10,11 +10,13 @@
 #include <brass/mir/verifier.hpp>
 #include <brass/codegen/jit_exec.hpp>
 #include <brass/object/object_writer.hpp>
+#include <brass/object/elf_writer.hpp>
 #include <brass/object/coff_writer.hpp>
 #include <brass/object/macho_writer.hpp>
 #include <brass/target/aot_linker.hpp>
 #include <brass/target/elf_so_writer.hpp>
 #include <brass/target/pe_dll_writer.hpp>
+#include <brass/target/x64/x64_isel.hpp>
 
 #include <cstdio>
 #include <cstring>
@@ -429,4 +431,183 @@ TEST_CASE("PIC x64 - JIT Binds an Import's Address Through Its Own Slot") {
     auto far_addr = jit.get_function_ptr<void* (*)()>("far_addr");
     REQUIRE(far_addr != nullptr);
     CHECK_EQ(far_addr(), far_ptr);
+}
+
+TEST_CASE("PIC x64 - LocalData folds func_addr plus disp directly into RIP-relative LIR and encoding") {
+    auto mod = std::make_unique<Module>("rip_local_data");
+    mod->add_external_symbol("tbl");
+    mod->add_symbol_role("tbl", SymbolRole::Data);
+    mod->add_symbol_role("tbl", SymbolRole::LocalData);
+    mod->add_external_symbol("ext_data");
+    mod->add_symbol_role("ext_data", SymbolRole::Data);
+    Builder b(*mod);
+
+    // Function using load, cmp-with-load, store-reg, and add(func_addr, disp) at 0, 4, 1808, -16.
+    Function* f_rip = mod->create_function("use_rip", Type::i64(), {Type::i64()});
+    b.set_function(f_rip);
+    BasicBlock* bb = b.append_block("entry");
+    Value* arg = b.add_block_param(bb, Type::i64());
+    Value* t0 = b.build_func_addr("tbl");
+    Value* l0 = b.build_load(Type::i64(), t0, 0);
+    Value* a4 = b.build_add(b.build_func_addr("tbl"), b.build_iconst_i64(4));
+    Value* l4 = b.build_load(Type::i32(), a4, 0);
+    Value* l1808 = b.build_load(Type::i64(), b.build_add(b.build_func_addr("tbl"), b.build_iconst_i64(1808)), 0);
+    Value* cmp_rhs = b.build_load(Type::i64(), b.build_add(b.build_func_addr("tbl"), b.build_iconst_i64(-16)), 0);
+    Value* eq_cmp = b.build_eq(arg, cmp_rhs);
+    BasicBlock* b_true = b.append_block("bt");
+    BasicBlock* b_false = b.append_block("bf");
+    b.position_at_end(bb);
+    b.build_br_if(eq_cmp, b_true, b_false);
+    b.position_at_end(b_true);
+    b.build_store(Type::i64(), b.build_add(b.build_func_addr("tbl"), b.build_iconst_i64(16)), 0, l0);
+    Value* ptr1808 = b.build_add(b.build_func_addr("tbl"), b.build_iconst_i64(1808));
+    b.build_ret(b.build_add(b.build_add(l1808, b.build_sext_i64(l4)), b.build_load(Type::i64(), ptr1808, 0)));
+    b.position_at_end(b_false);
+    Value* l24 = b.build_load(Type::i64(), b.build_add(b.build_func_addr("tbl"), b.build_iconst_i64(24)), 0);
+    b.build_ret(l24);
+    f_rip->rebuild_cfg_predecessors();
+
+    Function* f_lea = mod->create_function("use_lea", Type::ptr());
+    b.set_function(f_lea);
+    b.append_block("entry");
+    b.build_ret(b.build_add(b.build_func_addr("tbl"), b.build_iconst_i64(24)));
+    f_lea->rebuild_cfg_predecessors();
+
+    // Non-LocalData symbol must NOT fold into rip_symbol.
+    Function* f_ext = mod->create_function("use_ext", Type::i64());
+    b.set_function(f_ext);
+    b.append_block("entry");
+    b.build_ret(b.build_load(Type::i64(), b.build_func_addr("ext_data"), 8));
+    f_ext->rebuild_cfg_predecessors();
+
+    REQUIRE(verify_module(*mod));
+
+    // Verify LIR for use_rip has rip_symbol == "tbl" and zero Movabs.
+    x64::X64ISel isel_rip(Target::x64_linux(), CallingConvention::sysv64());
+    isel_rip.set_callee_module(mod.get());
+    auto lir_rip = isel_rip.lower(*f_rip);
+    REQUIRE(lir_rip != nullptr);
+    size_t rip_mem_ops = 0;
+    bool has_movabs = false;
+    bool saw_disp4 = false;
+    bool saw_disp1808 = false;
+    bool saw_disp_neg16 = false;
+    for (const auto& blk : lir_rip->blocks) {
+        for (const auto& inst : blk->instructions) {
+            if (inst->opcode == codegen::LirOpcode::Movabs) has_movabs = true;
+            for (const auto& op : inst->defs) {
+                if (op.is_mem() && op.mem_val.rip_symbol == "tbl") ++rip_mem_ops;
+            }
+            for (const auto& op : inst->uses) {
+                if (op.is_mem() && op.mem_val.rip_symbol == "tbl") {
+                    ++rip_mem_ops;
+                    if (op.mem_val.disp == 4) saw_disp4 = true;
+                    if (op.mem_val.disp == 1808) saw_disp1808 = true;
+                    if (op.mem_val.disp == -16) saw_disp_neg16 = true;
+                }
+            }
+        }
+    }
+    CHECK_FALSE(has_movabs);
+    CHECK(rip_mem_ops >= 6);
+    CHECK(saw_disp4);
+    CHECK(saw_disp1808);
+    CHECK(saw_disp_neg16);
+
+    // Verify LIR for use_lea emits Lea [rip + @tbl + 24] with zero Movabs.
+    x64::X64ISel isel_lea(Target::x64_linux(), CallingConvention::sysv64());
+    isel_lea.set_callee_module(mod.get());
+    auto lir_lea = isel_lea.lower(*f_lea);
+    REQUIRE(lir_lea != nullptr);
+    bool lea_has_movabs = false;
+    bool lea_saw_rip24 = false;
+    for (const auto& blk : lir_lea->blocks) {
+        for (const auto& inst : blk->instructions) {
+            if (inst->opcode == codegen::LirOpcode::Movabs) lea_has_movabs = true;
+            if (inst->opcode == codegen::LirOpcode::Lea && inst->uses.size() == 1 && inst->uses[0].is_mem() &&
+                inst->uses[0].mem_val.rip_symbol == "tbl" && inst->uses[0].mem_val.disp == 24) {
+                lea_saw_rip24 = true;
+            }
+        }
+    }
+    CHECK_FALSE(lea_has_movabs);
+    CHECK(lea_saw_rip24);
+
+    // Verify LIR for ext_data has no rip_symbol.
+    x64::X64ISel isel_ext(Target::x64_linux(), CallingConvention::sysv64());
+    isel_ext.set_callee_module(mod.get());
+    auto lir_ext = isel_ext.lower(*f_ext);
+    REQUIRE(lir_ext != nullptr);
+    bool ext_used_rip_sym = false;
+    for (const auto& blk : lir_ext->blocks) {
+        for (const auto& inst : blk->instructions) {
+            for (const auto& op : inst->uses) {
+                if (op.is_mem() && !op.mem_val.rip_symbol.empty()) ext_used_rip_sym = true;
+            }
+        }
+    }
+    CHECK_FALSE(ext_used_rip_sym);
+
+    // Mixed uses on tbl (load + store imm + load_indexed) + ELF .o addend==0 preservation check.
+    Function* f_mixed = mod->create_function("use_mixed", Type::i64(), {Type::i64()});
+    b.set_function(f_mixed);
+    BasicBlock* mb = b.append_block("entry");
+    Value* idx = b.add_block_param(mb, Type::i64());
+    Value* base_tbl = b.build_func_addr("tbl");
+    Value* v0 = b.build_load(Type::i64(), b.build_add(base_tbl, b.build_iconst_i64(4)), 0);
+    b.build_store(Type::i64(), base_tbl, 8, b.build_iconst_i64(42));
+    Value* vi = b.build_load_indexed(Type::i64(), base_tbl, idx, 8, 0);
+    b.build_ret(b.build_add(v0, vi));
+    f_mixed->rebuild_cfg_predecessors();
+    REQUIRE(verify_module(*mod));
+
+    object::ObjectFile obj = object::compile_module_to_object(*mod, Target::x64_linux());
+    // Ensure disp=+4 relocation carries r.addend == 0 in ObjectFile and ElfWriter does NOT overwrite it to -4.
+    bool saw_zero_addend = false;
+    for (const auto& r : obj.get_section(".text")->relocations) {
+        if (r.symbol_name == "tbl" && r.kind == object::RelocKind::PCRel32 && r.addend == 0) {
+            saw_zero_addend = true;
+        }
+    }
+    CHECK(saw_zero_addend);
+
+    std::vector<uint8_t> elf_obj = object::emit_elf_object(obj);
+    REQUIRE(!elf_obj.empty());
+    // Parse ELF64 section headers to inspect .rela.text and confirm an R_X86_64_PC32 entry has r_addend == 0.
+    const uint64_t shoff = rd64(elf_obj.data() + 40);
+    const uint16_t shentsize = rd16(elf_obj.data() + 58);
+    const uint16_t shnum = rd16(elf_obj.data() + 60);
+    const uint16_t shstrndx = rd16(elf_obj.data() + 62);
+    const uint64_t shstr_off = rd64(elf_obj.data() + shoff + shstrndx * shentsize + 24);
+    bool elf_zero_addend = false;
+    for (uint16_t s = 0; s < shnum; ++s) {
+        const uint8_t* sh = elf_obj.data() + shoff + s * shentsize;
+        const uint32_t sh_name = rd32(sh);
+        const char* sname = reinterpret_cast<const char*>(elf_obj.data() + shstr_off + sh_name);
+        if (std::strcmp(sname, ".rela.text") != 0) continue;
+        const uint64_t r_off = rd64(sh + 24);
+        const uint64_t r_size = rd64(sh + 32);
+        for (uint64_t pos = 0; pos < r_size; pos += 24) {
+            const uint64_t r_info = rd64(elf_obj.data() + r_off + pos + 8);
+            const int64_t r_addend = static_cast<int64_t>(rd64(elf_obj.data() + r_off + pos + 16));
+            if ((r_info & 0xFFFFFFFFULL) == 2 /* R_X86_64_PC32 */ && r_addend == 0) {
+                elf_zero_addend = true;
+            }
+        }
+    }
+    CHECK(elf_zero_addend);
+
+    // Also link as an ELF shared object (with defined .data tbl + ext_only) to verify AOT relocation patching.
+    object::Section& data_sec = obj.get_or_create_section(
+        ".data", object::SectionKind::Data, object::SectionFlags::Read | object::SectionFlags::Write | object::SectionFlags::Alloc, 16);
+    data_sec.align_to(16);
+    for (int i = 0; i < 4; ++i) data_sec.emit64(0);
+    const size_t tbl_off = data_sec.data.size();
+    for (int i = 0; i < 256; ++i) data_sec.emit64(static_cast<uint64_t>(i));
+    obj.add_symbol({"tbl", obj.get_section_index(".data"), tbl_off, 2048,
+                    object::SymbolBinding::Global, object::SymbolType::Object});
+    std::string link_err;
+    auto so = AotLinker::link(obj, link_options("libext.so"), &link_err);
+    if (so.empty()) std::fprintf(stderr, "ELF link failed: %s\n", link_err.c_str());
+    CHECK(!so.empty());
 }

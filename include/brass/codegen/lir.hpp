@@ -129,6 +129,7 @@ struct LirMem {
     PReg index_preg;
     x64::Scale scale = x64::Scale::One;
     int32_t disp = 0;
+    std::string rip_symbol;
 
     bool has_base() const noexcept { return base_vreg.is_valid() || base_preg.is_valid(); }
     bool has_index() const noexcept { return index_vreg.is_valid() || index_preg.is_valid(); }
@@ -163,6 +164,7 @@ struct LirOperand {
     static LirOperand mem(VReg base, VReg index, x64::Scale scale = x64::Scale::One, int32_t disp = 0, uint8_t sz = 8);
     static LirOperand mem(PReg base, PReg index, x64::Scale scale = x64::Scale::One, int32_t disp = 0, uint8_t sz = 8);
     static LirOperand mem_custom(const LirMem& m, uint8_t sz = 8);
+    static LirOperand rip_mem(std::string sym, int32_t disp = 0, uint8_t sz = 8);
     static LirOperand slot(int32_t slot_idx, uint8_t sz = 8);
     static LirOperand local_slot(int32_t offset, uint8_t sz = 8);
     static LirOperand label(uint32_t id);

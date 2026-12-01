@@ -149,6 +149,10 @@ void encode_macho_reloc(MachOSectionEntry& s, const ObjectRelocation& r, bool is
         if (r.kind == RelocKind::PCRel32) {
             r_pcrel = 1;
             r_type = macho::X86_64_RELOC_SIGNED;
+            if (r_extern && r.addend + 4 != 0 && r.offset + 4 <= s.data.size()) {
+                const int32_t inline_addend = static_cast<int32_t>(r.addend + 4);
+                std::memcpy(s.data.data() + r.offset, &inline_addend, sizeof(inline_addend));
+            }
         } else if (r.kind == RelocKind::Plt32) {
             r_pcrel = 1;
             r_type = is_func ? macho::X86_64_RELOC_BRANCH : macho::X86_64_RELOC_SIGNED;

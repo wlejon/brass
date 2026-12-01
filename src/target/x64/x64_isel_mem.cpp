@@ -1,5 +1,6 @@
 #include <brass/target/x64/x64_isel.hpp>
 #include <brass/mir/gc_refs.hpp>
+#include <brass/mir/module.hpp>
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
@@ -12,7 +13,17 @@ namespace brass::x64 {
 
 using namespace brass::codegen;
 
+bool X64ISel::is_local_data_addr(const Value* v) const {
+    if (!v || !v->is_instruction() || !callee_module_) return false;
+    const Instruction* def = v->defining_instruction();
+    return def && def->opcode() == Opcode::func_addr &&
+           callee_module_->has_symbol_role(def->symbol(), SymbolRole::LocalData);
+}
+
 LirOperand X64ISel::mem_operand(const MemFold& mf, uint8_t size) const {
+    if (!mf.rip_symbol.empty()) {
+        return LirOperand::rip_mem(std::string(mf.rip_symbol), mf.disp, size);
+    }
     auto reg = [&](const Value* v, const char* role) {
         VReg r = get_vreg(v);
         if (v && !r.is_valid()) {
@@ -92,133 +103,136 @@ bool X64ISel::materialized(const Value* v) const {
     return skipped_insts_.count(v->defining_instruction()) == 0;
 }
 
-X64ISel::MemFold X64ISel::match_address(const Value* ptr, int32_t offset, const BasicBlock* user_bb) const {
+X64ISel::MemFold X64ISel::match_address(const Value* ptr, int32_t offset, const BasicBlock* user_bb, bool allow_rip_sym) const {
     MemFold fold;
     fold.disp = offset;
-    // `(x + c1) + c2`: the outer constant joins the displacement and the
-    // address is matched on the inner sum (a cell of a table that is itself
-    // a constant past the module's base).
-    while (ptr && ptr->is_instruction()) {
-        const Instruction* outer = ptr->defining_instruction();
-        if (!outer || outer->opcode() != Opcode::add) break;
-        const ImmIntInfo c2 = get_imm_int_info(outer->operand(1));
-        const Value* inner = outer->operand(0);
-        const Instruction* inner_def = inner && inner->is_instruction() ? inner->defining_instruction() : nullptr;
-        if (!c2.is_imm || !c2.fits_i32 || !inner_def || inner_def->opcode() != Opcode::add || !materialized(inner)) {
-            break;
-        }
-        const ImmIntInfo c1 = get_imm_int_info(inner_def->operand(1));
-        const int64_t new_disp = static_cast<int64_t>(fold.disp) + c2.val;
-        if (!c1.is_imm || !c1.fits_i32 || new_disp < INT32_MIN || new_disp > INT32_MAX) break;
-        fold.disp = static_cast<int32_t>(new_disp);
-        fold.folded_instructions.push_back(outer);
-        if (c2.def_inst) fold.folded_instructions.push_back(c2.def_inst);
-        ptr = inner;
-    }
-    fold.base_val = ptr;
-    if (!ptr || !ptr->is_instruction()) return fold;
-
-    const Instruction* def = ptr->defining_instruction();
-    if (!def || def->opcode() != Opcode::add) return fold;
-
-    const Value* op0 = def->operand(0);
-    const Value* op1 = def->operand(1);
-    ImmIntInfo imm0 = get_imm_int_info(op0);
-    ImmIntInfo imm1 = get_imm_int_info(op1);
-
-    if (imm1.is_imm && imm1.fits_i32 && materialized(op0)) {
-        int64_t new_disp = static_cast<int64_t>(fold.disp) + imm1.val;
-        if (new_disp >= INT32_MIN && new_disp <= INT32_MAX) {
-            // `(a + b) + imm` from another block: the inner sum is one lea
-            // with the constant (analyze_function's lea fusion skips it
-            // as a value), so the address takes that lea's result whole.
-            // An inner sum with other uses is a value of its own whatever
-            // happens here (a module's base, held in a register through the
-            // function): the constant folds onto it.
-            const auto uses0 = use_count_.find(op0);
-            if (op0 && op0->is_instruction() && (uses0 == use_count_.end() || uses0->second <= 1)) {
-                const Instruction* def0 = op0->defining_instruction();
-                if (def0 && def0->opcode() == Opcode::add && def0->parent() == def->parent() &&
-                    !get_imm_int_info(def0->operand(0)).is_imm && !get_imm_int_info(def0->operand(1)).is_imm &&
-                    !fold_two_register_sum(def0, ptr, user_bb)) {
-                    return fold;
-                }
+    auto base_ok = [&](const Value* v) { return materialized(v) || (allow_rip_sym && is_local_data_addr(v)); };
+    auto fill = [&]() {
+        // `(x + c1) + c2`: the outer constant joins the displacement and the
+        // address is matched on the inner sum (a cell of a table that is itself
+        // a constant past the module's base).
+        while (ptr && ptr->is_instruction()) {
+            const Instruction* outer = ptr->defining_instruction();
+            if (!outer || outer->opcode() != Opcode::add) break;
+            const ImmIntInfo c2 = get_imm_int_info(outer->operand(1));
+            const Value* inner = outer->operand(0);
+            const Instruction* inner_def = inner && inner->is_instruction() ? inner->defining_instruction() : nullptr;
+            if (!c2.is_imm || !c2.fits_i32 || !inner_def || inner_def->opcode() != Opcode::add || !materialized(inner)) {
+                break;
             }
+            const ImmIntInfo c1 = get_imm_int_info(inner_def->operand(1));
+            const int64_t new_disp = static_cast<int64_t>(fold.disp) + c2.val;
+            if (!c1.is_imm || !c1.fits_i32 || new_disp < INT32_MIN || new_disp > INT32_MAX) break;
             fold.disp = static_cast<int32_t>(new_disp);
-            fold.base_val = op0;
-            fold.folded_instructions.push_back(def);
-            if (imm1.def_inst) fold.folded_instructions.push_back(imm1.def_inst);
-            // That inner sum is the base, whole: its addends stay out of it.
-            if (uses0 != use_count_.end() && uses0->second > 1) return fold;
+            fold.folded_instructions.push_back(outer);
+            if (c2.def_inst) fold.folded_instructions.push_back(c2.def_inst);
+            ptr = inner;
+        }
+        fold.base_val = ptr;
+        if (!ptr || !ptr->is_instruction()) return;
 
-            if (op0 && op0->is_instruction()) {
-                const Instruction* def0 = op0->defining_instruction();
-                if (def0 && def0->opcode() == Opcode::add && def0->parent() == def->parent()) {
-                    const Value* a0 = def0->operand(0);
-                    const Value* a1 = def0->operand(1);
-                    ImmIntInfo imm_a0 = get_imm_int_info(a0);
-                    ImmIntInfo imm_a1 = get_imm_int_info(a1);
-                    if (!imm_a0.is_imm && !imm_a1.is_imm && materialized(a0)) {
-                        if (a1 && a1->is_instruction()) {
-                            const Instruction* s_def = a1->defining_instruction();
-                            if (s_def && s_def->parent() == def->parent() && s_def->opcode() == Opcode::shl &&
-                                materialized(s_def->operand(0))) {
-                                ImmIntInfo s_imm = get_imm_int_info(s_def->operand(1));
-                                if (s_imm.is_imm && s_imm.val >= 1 && s_imm.val <= 3) {
-                                    fold.base_val = a0;
-                                    fold.index_val = s_def->operand(0);
-                                    fold.scale = scale_from_int(1 << s_imm.val);
-                                    fold.folded_instructions.push_back(def0);
-                                    fold.folded_instructions.push_back(s_def);
-                                    if (s_imm.def_inst) fold.folded_instructions.push_back(s_imm.def_inst);
-                                    return fold;
+        const Instruction* def = ptr->defining_instruction();
+        if (!def || def->opcode() != Opcode::add) return;
+
+        const Value* op0 = def->operand(0);
+        const Value* op1 = def->operand(1);
+        ImmIntInfo imm0 = get_imm_int_info(op0);
+        ImmIntInfo imm1 = get_imm_int_info(op1);
+
+        if (imm1.is_imm && imm1.fits_i32 && base_ok(op0)) {
+            int64_t new_disp = static_cast<int64_t>(fold.disp) + imm1.val;
+            if (new_disp >= INT32_MIN && new_disp <= INT32_MAX) {
+                const auto uses0 = use_count_.find(op0);
+                if (op0 && op0->is_instruction() && (uses0 == use_count_.end() || uses0->second <= 1)) {
+                    const Instruction* def0 = op0->defining_instruction();
+                    if (def0 && def0->opcode() == Opcode::add && def0->parent() == def->parent() &&
+                        !get_imm_int_info(def0->operand(0)).is_imm && !get_imm_int_info(def0->operand(1)).is_imm &&
+                        !fold_two_register_sum(def0, ptr, user_bb)) {
+                        return;
+                    }
+                }
+                fold.disp = static_cast<int32_t>(new_disp);
+                fold.base_val = op0;
+                fold.folded_instructions.push_back(def);
+                if (imm1.def_inst) fold.folded_instructions.push_back(imm1.def_inst);
+                if (uses0 != use_count_.end() && uses0->second > 1) return;
+
+                if (op0 && op0->is_instruction()) {
+                    const Instruction* def0 = op0->defining_instruction();
+                    if (def0 && def0->opcode() == Opcode::add && def0->parent() == def->parent()) {
+                        const Value* a0 = def0->operand(0);
+                        const Value* a1 = def0->operand(1);
+                        ImmIntInfo imm_a0 = get_imm_int_info(a0);
+                        ImmIntInfo imm_a1 = get_imm_int_info(a1);
+                        if (!imm_a0.is_imm && !imm_a1.is_imm && materialized(a0)) {
+                            if (a1 && a1->is_instruction()) {
+                                const Instruction* s_def = a1->defining_instruction();
+                                if (s_def && s_def->parent() == def->parent() && s_def->opcode() == Opcode::shl &&
+                                    materialized(s_def->operand(0))) {
+                                    ImmIntInfo s_imm = get_imm_int_info(s_def->operand(1));
+                                    if (s_imm.is_imm && s_imm.val >= 1 && s_imm.val <= 3) {
+                                        fold.base_val = a0;
+                                        fold.index_val = s_def->operand(0);
+                                        fold.scale = scale_from_int(1 << s_imm.val);
+                                        fold.folded_instructions.push_back(def0);
+                                        fold.folded_instructions.push_back(s_def);
+                                        if (s_imm.def_inst) fold.folded_instructions.push_back(s_imm.def_inst);
+                                        return;
+                                    }
                                 }
                             }
+                            if (materialized(a1)) {
+                                fold.base_val = a0;
+                                fold.index_val = a1;
+                                fold.scale = Scale::One;
+                                fold.folded_instructions.push_back(def0);
+                            }
+                            return;
                         }
-                        if (materialized(a1)) {
-                            fold.base_val = a0;
-                            fold.index_val = a1;
-                            fold.scale = Scale::One;
-                            fold.folded_instructions.push_back(def0);
-                        }
-                        return fold;
+                    }
+                }
+                return;
+            }
+        } else if (imm0.is_imm && imm0.fits_i32 && base_ok(op1)) {
+            int64_t new_disp = static_cast<int64_t>(fold.disp) + imm0.val;
+            if (new_disp >= INT32_MIN && new_disp <= INT32_MAX) {
+                fold.disp = static_cast<int32_t>(new_disp);
+                fold.base_val = op1;
+                fold.folded_instructions.push_back(def);
+                if (imm0.def_inst) fold.folded_instructions.push_back(imm0.def_inst);
+                return;
+            }
+        } else if (fold_two_register_sum(def, ptr, user_bb) && materialized(op0)) {
+            if (op1 && op1->is_instruction()) {
+                const Instruction* s_def = op1->defining_instruction();
+                if (s_def && s_def->parent() == def->parent() && s_def->opcode() == Opcode::shl &&
+                    materialized(s_def->operand(0))) {
+                    ImmIntInfo s_imm = get_imm_int_info(s_def->operand(1));
+                    if (s_imm.is_imm && s_imm.val >= 1 && s_imm.val <= 3) {
+                        fold.base_val = op0;
+                        fold.index_val = s_def->operand(0);
+                        fold.scale = scale_from_int(1 << s_imm.val);
+                        fold.folded_instructions.push_back(def);
+                        fold.folded_instructions.push_back(s_def);
+                        if (s_imm.def_inst) fold.folded_instructions.push_back(s_imm.def_inst);
+                        return;
                     }
                 }
             }
-            return fold;
-        }
-    } else if (imm0.is_imm && imm0.fits_i32 && materialized(op1)) {
-        int64_t new_disp = static_cast<int64_t>(fold.disp) + imm0.val;
-        if (new_disp >= INT32_MIN && new_disp <= INT32_MAX) {
-            fold.disp = static_cast<int32_t>(new_disp);
-            fold.base_val = op1;
-            fold.folded_instructions.push_back(def);
-            if (imm0.def_inst) fold.folded_instructions.push_back(imm0.def_inst);
-            return fold;
-        }
-    } else if (fold_two_register_sum(def, ptr, user_bb) && materialized(op0)) {
-        if (op1 && op1->is_instruction()) {
-            const Instruction* s_def = op1->defining_instruction();
-            if (s_def && s_def->parent() == def->parent() && s_def->opcode() == Opcode::shl &&
-                materialized(s_def->operand(0))) {
-                ImmIntInfo s_imm = get_imm_int_info(s_def->operand(1));
-                if (s_imm.is_imm && s_imm.val >= 1 && s_imm.val <= 3) {
-                    fold.base_val = op0;
-                    fold.index_val = s_def->operand(0);
-                    fold.scale = scale_from_int(1 << s_imm.val);
-                    fold.folded_instructions.push_back(def);
-                    fold.folded_instructions.push_back(s_def);
-                    if (s_imm.def_inst) fold.folded_instructions.push_back(s_imm.def_inst);
-                    return fold;
-                }
+            if (materialized(op1)) {
+                fold.base_val = op0;
+                fold.index_val = op1;
+                fold.scale = Scale::One;
+                fold.folded_instructions.push_back(def);
             }
         }
-        if (materialized(op1)) {
-            fold.base_val = op0;
-            fold.index_val = op1;
-            fold.scale = Scale::One;
-            fold.folded_instructions.push_back(def);
-        }
+    };
+    fill();
+    if (allow_rip_sym && !fold.index_val && is_local_data_addr(fold.base_val)) {
+        const Instruction* fa = fold.base_val->defining_instruction();
+        fold.rip_symbol = fa->symbol();
+        fold.folded_instructions.push_back(fa);
+        fold.base_val = nullptr;
     }
     return fold;
 }
@@ -289,7 +303,7 @@ LirOperand X64ISel::get_load_mem_operand(const Instruction* load_inst) const {
     uint8_t sz = static_cast<uint8_t>(load_inst->type().size_in_bytes());
     if (sz == 0) sz = 8;
     if (load_inst->opcode() == Opcode::load) {
-        return mem_operand(match_address(load_inst->operand(0), load_inst->offset(), load_inst->parent()), sz);
+        return mem_operand(match_address(load_inst->operand(0), load_inst->offset(), load_inst->parent(), true), sz);
     } else if (load_inst->opcode() == Opcode::load_indexed) {
         return mem_operand(match_indexed_address(load_inst->operand(0), load_inst->operand(1),
                                                  scale_from_int(load_inst->scale()), load_inst->offset()), sz);
@@ -300,7 +314,7 @@ LirOperand X64ISel::get_load_mem_operand(const Instruction* load_inst) const {
 void X64ISel::lower_load(const Instruction& inst, LirBlock& lir_bb) {
     VReg dst = get_vreg(inst.result());
     uint8_t sz = dst.size;
-    const LirOperand mem_op = mem_operand(match_address(inst.operand(0), inst.offset(), inst.parent()), sz);
+    const LirOperand mem_op = mem_operand(match_address(inst.operand(0), inst.offset(), inst.parent(), true), sz);
 
     LirOpcode op = dst.is_xmm() ? (sz == 4 ? LirOpcode::Movss : LirOpcode::Movsd)
                                 : (sz == 1 ? LirOpcode::Movzx8 : sz == 2 ? LirOpcode::Movzx16
@@ -313,17 +327,40 @@ void X64ISel::lower_load(const Instruction& inst, LirBlock& lir_bb) {
     lir_bb.append_inst(std::move(lir_inst));
 }
 
+bool X64ISel::lower_local_addr_add(const Instruction& inst, VReg dst, const Value* op0, const Value* op1,
+                                   const ImmIntInfo& imm0, const ImmIntInfo& imm1, LirBlock& lir_bb) {
+    if (inst.type().size_in_bytes() != 8) return false;
+    const Value* addr = nullptr;
+    int32_t disp = 0;
+    if (imm1.is_imm && imm1.fits_i32 && is_local_data_addr(op0)) {
+        addr = op0;
+        disp = static_cast<int32_t>(imm1.val);
+    } else if (imm0.is_imm && imm0.fits_i32 && is_local_data_addr(op1)) {
+        addr = op1;
+        disp = static_cast<int32_t>(imm0.val);
+    } else {
+        return false;
+    }
+    auto lea_inst = std::make_unique<LirInst>(LirOpcode::Lea);
+    lea_inst->add_def(LirOperand::vreg(dst, 8));
+    lea_inst->add_use(LirOperand::rip_mem(std::string(addr->defining_instruction()->symbol()), disp, 8));
+    lea_inst->mir_origin = &inst;
+    lir_bb.append_inst(std::move(lea_inst));
+    return true;
+}
+
 void X64ISel::lower_store(const Instruction& inst, LirBlock& lir_bb) {
     const Value* src_val = inst.operand(1);
     ImmIntInfo imm_src = get_imm_int_info(src_val);
     const Type mem_t = inst.memory_type().is_void() ? src_val->type() : inst.memory_type();
     uint8_t sz = static_cast<uint8_t>(mem_t.size_in_bytes());
     if (sz == 0) sz = 8;
-    const LirOperand mem_op = mem_operand(match_address(inst.operand(0), inst.offset(), inst.parent()), sz);
+    const bool is_xmm = src_val->type().is_float();
+    const bool imm_store = !is_xmm && imm_src.is_imm && imm_src.fits_i32;
+    const LirOperand mem_op = mem_operand(match_address(inst.operand(0), inst.offset(), inst.parent(), !imm_store), sz);
     if (lower_nan_canon_store(inst, mem_op, lir_bb)) return;
 
-    bool is_xmm = src_val->type().is_float();
-    if (!is_xmm && imm_src.is_imm && imm_src.fits_i32) {
+    if (imm_store) {
         auto lir_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Mov32 : LirOpcode::Mov);
         lir_inst->add_def(mem_op);
         lir_inst->add_use(LirOperand::imm(imm_src.val, sz));

@@ -207,6 +207,7 @@ std::string_view to_string(RelocationKind kind) noexcept {
     case RelocationKind::Abs64:    return "Abs64";
     case RelocationKind::SecRel32: return "SecRel32";
     case RelocationKind::GotPCRel32: return "GotPCRel32";
+    case RelocationKind::DataPCRel32: return "DataPCRel32";
     default: return "unknown";
     }
 }

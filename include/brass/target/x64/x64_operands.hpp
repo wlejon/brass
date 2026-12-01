@@ -3,6 +3,7 @@
 #include <brass/target/x64/x64_registers.hpp>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace brass::x64 {
 
@@ -47,6 +48,7 @@ struct MemAddress {
     // to the end of the displacement: an instruction that names one carries
     // no immediate after it.
     uint32_t rip_label = 0;
+    std::string_view rip_symbol;
 
     constexpr MemAddress() noexcept = default;
 
@@ -91,6 +93,14 @@ struct MemAddress {
         MemAddress m;
         m.is_rip_rel = true;
         m.rip_label = label_id;
+        return m;
+    }
+
+    static constexpr MemAddress rip_symbol_ref(std::string_view sym, int32_t d = 0) noexcept {
+        MemAddress m;
+        m.is_rip_rel = true;
+        m.disp = d;
+        m.rip_symbol = sym;
         return m;
     }
 

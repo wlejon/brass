@@ -107,6 +107,7 @@ RelocKind object_kind(x64::RelocationKind k) {
         case x64::RelocationKind::Abs64: return RelocKind::Abs64;
         case x64::RelocationKind::SecRel32: return RelocKind::SecRel32;
         case x64::RelocationKind::GotPCRel32: return RelocKind::GotPCRel32;
+        case x64::RelocationKind::DataPCRel32: return RelocKind::PCRel32;
     }
     return RelocKind::Plt32;
 }
