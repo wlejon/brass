@@ -937,3 +937,54 @@ TEST_CASE("x64 peephole - cross-block fallthrough_only eliminate_store_after_loa
         CHECK_EQ(cont->instructions.size(), size_t(3));
     }
 }
+
+TEST_CASE("Peephole - zext32 across Jcc, ALU-flag Test elimination, and spill-slot cmp aliasing") {
+    auto add_succ = [](LirBlock* from, LirBlock* to) { from->successors.push_back(to); to->predecessors.push_back(from); };
+    auto mk_alu = [](GPR dst, int64_t imm) {
+        auto i = std::make_unique<LirInst>(LirOpcode::Add32);
+        i->add_def(LirOperand::preg_gpr(dst, 4)); i->add_use(LirOperand::preg_gpr(dst, 4)); i->add_use(LirOperand::imm(imm, 4));
+        return i;
+    };
+    auto mk_jcc = [](Condition c, LirBlock* t) {
+        auto j = std::make_unique<LirInst>(LirOpcode::Jcc); j->condition = c; j->add_use(LirOperand::label(t->id)); return j;
+    };
+    auto mk_ret = [](GPR r) { auto rt = std::make_unique<LirInst>(LirOpcode::Ret); rt->add_use(LirOperand::preg_gpr(r, 8)); return rt; };
+    auto mk_test32 = [](GPR r) {
+        auto t = std::make_unique<LirInst>(LirOpcode::Test32); t->add_use(LirOperand::preg_gpr(r, 4)); t->add_use(LirOperand::preg_gpr(r, 4)); return t;
+    };
+    {
+        LirFunction fn; fn.calling_conv = CallingConvention::sysv64();
+        LirBlock *e = fn.create_block("e"), *c = fn.create_block("c"), *t = fn.create_block("t");
+        add_succ(e, t); add_succ(e, c);
+        e->append_inst(mk_alu(GPR::RAX, 1)); e->append_inst(mk_jcc(Condition::O, t));
+        auto z = std::make_unique<LirInst>(LirOpcode::Mov32);
+        z->add_def(LirOperand::preg_gpr(GPR::RAX, 4)); z->add_use(LirOperand::preg_gpr(GPR::RAX, 4));
+        c->append_inst(std::move(z)); c->append_inst(mk_ret(GPR::RAX)); t->append_inst(mk_ret(GPR::RAX));
+        CHECK(run_lir_peephole_optimizations(fn).redundant_moves_eliminated >= size_t(1)); CHECK_EQ(c->instructions.size(), size_t(1));
+    }
+    {
+        LirFunction fn; fn.calling_conv = CallingConvention::sysv64();
+        LirBlock *e = fn.create_block("e"), *c = fn.create_block("c"), *t = fn.create_block("t");
+        add_succ(e, t); add_succ(e, c); add_succ(c, t);
+        e->append_inst(mk_alu(GPR::RAX, -1)); e->append_inst(mk_jcc(Condition::O, t));
+        c->append_inst(mk_test32(GPR::RAX)); c->append_inst(mk_jcc(Condition::E, t)); c->append_inst(mk_ret(GPR::RAX)); t->append_inst(mk_ret(GPR::RAX));
+        CHECK(run_lir_peephole_optimizations(fn).arithmetic_simplified >= size_t(1)); CHECK_EQ(c->instructions.size(), size_t(2));
+    }
+    {
+        LirFunction fn; fn.calling_conv = CallingConvention::sysv64();
+        LirBlock *e = fn.create_block("e"), *t = fn.create_block("t"); add_succ(e, t);
+        e->append_inst(mk_alu(GPR::RAX, -1)); e->append_inst(mk_test32(GPR::RAX));
+        e->append_inst(mk_jcc(Condition::L, t)); e->append_inst(mk_ret(GPR::RAX)); t->append_inst(mk_ret(GPR::RAX));
+        CHECK_EQ(run_lir_peephole_optimizations(fn).arithmetic_simplified, size_t(0)); CHECK_EQ(e->instructions.size(), size_t(4));
+    }
+    {
+        LirFunction fn; fn.calling_conv = CallingConvention::sysv64(); fn.frame.num_spill_slots = 1;
+        LirBlock *e = fn.create_block("e"), *t = fn.create_block("t"); add_succ(e, t);
+        auto mk_cmp = [] { auto cp = std::make_unique<LirInst>(LirOpcode::Cmp); cp->add_use(LirOperand::slot(0, 8)); cp->add_use(LirOperand::preg_gpr(GPR::RSI, 8)); return cp; };
+        auto st = std::make_unique<LirInst>(LirOpcode::Movsd);
+        st->add_def(LirOperand::mem(PReg::gpr(GPR::R15), 24, 8)); st->add_use(LirOperand::preg_xmm(XMM::XMM0, 8));
+        e->append_inst(mk_cmp()); e->append_inst(mk_jcc(Condition::NE, t)); e->append_inst(std::move(st));
+        e->append_inst(mk_cmp()); e->append_inst(mk_jcc(Condition::E, t)); e->append_inst(mk_ret(GPR::RAX)); t->append_inst(mk_ret(GPR::RAX));
+        CHECK(run_lir_peephole_optimizations(fn).arithmetic_simplified >= size_t(1)); CHECK_EQ(e->instructions.size(), size_t(5));
+    }
+}

@@ -912,7 +912,6 @@ bool PeepholeOptimizer::optimize_block(LirBlock& block, size_t block_index) {
     changed |= eliminate_dead_moves(block);
     changed |= bitcast_through_slots(block);
     changed |= simplify_arithmetic(block);
-    changed |= eliminate_redundant_compares(block);
     if (lir_arch(fn_) == Arch::x64) changed |= fold_setcc_test_jcc(block);
     changed |= simplify_branches(block, block_index);
     return changed;
@@ -927,6 +926,8 @@ bool PeepholeOptimizer::run_pass() {
     // drop a jump, and over the layout as it now stands.
     changed |= eliminate_store_after_load();
     changed |= reuse_scratch_reloads();
+    changed |= eliminate_redundant_zext32();
+    changed |= eliminate_redundant_compares();
     return changed;
 }
 

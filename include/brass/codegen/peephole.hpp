@@ -59,7 +59,8 @@ private:
     bool reuse_scratch_reloads();
     bool reuse_scratch_reloads_block(LirBlock& block, std::array<ScratchHeld, 6>& held, PReg r11, PReg fp, PReg sp);
     bool simplify_arithmetic(LirBlock& block);
-    bool eliminate_redundant_compares(LirBlock& block);
+    bool eliminate_redundant_zext32();
+    bool eliminate_redundant_compares();
     bool fold_setcc_test_jcc(LirBlock& block);
     bool simplify_branches(LirBlock& block, size_t block_index);
 

@@ -102,6 +102,18 @@ bool ends_all(const LirInst& inst) {
     }
 }
 
+bool aliases_slot_mem(const LirOperand& d, int32_t slot, PReg fp, PReg sp) noexcept {
+    if (d.is_spill_slot() && (d.spill_slot == slot || d.size > 8)) return true;
+    if (d.is_mem()) {
+        const auto& m = d.mem_val;
+        if (m.base_preg == fp || m.base_preg == sp || m.index_preg == fp || m.index_preg == sp ||
+            (!m.base_preg.is_valid() && !m.index_preg.is_valid() && m.rip_symbol.empty())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 // Which blocks are entered only by falling through from the block laid out
@@ -426,16 +438,29 @@ bool PeepholeOptimizer::eliminate_store_after_load() {
         if (slot_sz == 8) return op == LirOpcode::Movsd;
         return op == LirOpcode::Movaps || op == LirOpcode::Vmovaps || op == LirOpcode::Vmovups;
     };
-    auto aliases_slot_mem = [&](const LirOperand& d, int32_t slot) noexcept {
-        if (d.is_spill_slot() && (d.spill_slot == slot || d.size > 8)) return true;
-        if (d.is_mem()) {
-            const auto& m = d.mem_val;
-            if (m.base_preg == fp || m.base_preg == sp || m.index_preg == fp || m.index_preg == sp ||
-                (!m.base_preg.is_valid() && !m.index_preg.is_valid() && m.rip_symbol.empty())) {
-                return true;
+    // Slots ever read at a width other than 4 bytes cannot skip an 8-byte
+    // spill-back after a 4-byte reload, because upper bits [32..63] in the
+    // slot might still differ from the zero-extended reload.
+    std::unordered_set<int32_t> wide_read_slots;
+    for (const auto& b : fn_.blocks) {
+        for (const auto& ip : b->instructions) {
+            if (!ip) continue;
+            if (ip->opcode == LirOpcode::ParallelCopy) {
+                for (size_t m = 0; m < ip->uses.size(); ++m) {
+                    const LirOperand& u = ip->uses[m];
+                    if (u.is_spill_slot() && (u.size != 4 || (m < ip->defs.size() && ip->defs[m].size != 4))) {
+                        wide_read_slots.insert(u.spill_slot);
+                    }
+                }
+            } else {
+                for (const LirOperand& u : ip->uses) {
+                    if (u.is_spill_slot() && u.size != 4) wide_read_slots.insert(u.spill_slot);
+                }
             }
         }
-        return false;
+    }
+    auto aliases_slot_mem = [&](const LirOperand& d, int32_t slot) noexcept {
+        return ::brass::codegen::aliases_slot_mem(d, slot, fp, sp);
     };
 
     struct HeldSlot {
@@ -450,9 +475,12 @@ bool PeepholeOptimizer::eliminate_store_after_load() {
     auto matches_held = [&](PReg reg, int32_t slot, uint8_t reg_sz, uint8_t slot_sz, bool is_gpr,
                             bool is_32_gpr) noexcept {
         for (const HeldSlot& h : held) {
-            if (h.reg == reg && h.slot == slot && h.def_sz == reg_sz && h.slot_sz == slot_sz &&
-                h.is_gpr == is_gpr && h.is_32_gpr == is_32_gpr) {
-                return true;
+            if (h.reg == reg && h.slot == slot && h.is_gpr == is_gpr) {
+                if (h.def_sz == reg_sz && h.slot_sz == slot_sz && h.is_32_gpr == is_32_gpr) return true;
+                if (is_gpr && h.is_32_gpr && h.def_sz == 4 && h.slot_sz == 4 &&
+                    !is_32_gpr && reg_sz == 8 && slot_sz == 8 && !wide_read_slots.count(slot)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -698,39 +726,106 @@ bool PeepholeOptimizer::eliminate_dead_parallel_copy_defs(LirBlock& block) {
     return changed;
 }
 
-bool PeepholeOptimizer::eliminate_redundant_compares(LirBlock& block) {
+bool PeepholeOptimizer::eliminate_redundant_zext32() {
+    const bool a64 = fn_.calling_conv.target().is_aarch64();
+    const std::vector<char> inherits = fallthrough_only(fn_);
+    uint32_t zext_mask = 0;
+    bool changed = false;
+
+    for (size_t bi = 0; bi < fn_.blocks.size(); ++bi) {
+        if (!inherits[bi]) zext_mask = 0;
+        LirBlock& block = *fn_.blocks[bi];
+        bool block_changed = false;
+        const size_t n = block.instructions.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (!block.instructions[i]) continue;
+            const LirInst& inst = *block.instructions[i];
+
+            const bool plain_zext_self =
+                inst.opcode == LirOpcode::Mov32 && !is_protected(inst) && inst.safepoint_id == 0 &&
+                inst.resume_id == 0 && !inst.is_patchable && inst.clobbered_gprs == 0 &&
+                inst.clobbered_xmms == 0 && inst.defs.size() == 1 && inst.uses.size() == 1 &&
+                inst.defs[0].is_preg() && inst.uses[0].is_preg() &&
+                inst.defs[0].size == 4 && inst.uses[0].size == 4 &&
+                inst.defs[0].preg_val == inst.uses[0].preg_val && inst.defs[0].preg_val.is_gpr() &&
+                inst.defs[0].preg_val.code < 32 && !is_implicit_scratch_reg(a64, inst.defs[0].preg_val);
+            if (plain_zext_self && (zext_mask & (1u << inst.defs[0].preg_val.code)) != 0) {
+                block.instructions[i].reset();
+                stats_.redundant_moves_eliminated++;
+                block_changed = changed = true;
+                continue;
+            }
+            if (ends_all(inst) || is_protected(inst) ||
+                ((inst.is_branch() || inst.is_terminator()) && inst.opcode != LirOpcode::Jcc)) {
+                zext_mask = 0;
+                continue;
+            }
+
+            bool propagate_mov = false;
+            PReg mov_dst{};
+            if (inst.opcode == LirOpcode::Mov && inst.clobbered_gprs == 0 && inst.defs.size() == 1 &&
+                inst.uses.size() == 1 && inst.defs[0].is_preg() && inst.uses[0].is_preg() &&
+                inst.defs[0].size == 8 && inst.uses[0].size == 8) {
+                const PReg dst = inst.defs[0].preg_val, src = inst.uses[0].preg_val;
+                if (dst.is_gpr() && dst.code < 32 && !is_implicit_scratch_reg(a64, dst) &&
+                    src.is_gpr() && src.code < 32 && (zext_mask & (1u << src.code)) != 0) {
+                    propagate_mov = true;
+                    mov_dst = dst;
+                }
+            }
+            PReg def_zext{};
+            if (inst.defs.size() == 1 && inst.defs[0].is_preg() && inst.defs[0].preg_val.is_gpr() &&
+                inst.defs[0].preg_val.code < 32 && is_zero_ext32_def(inst, inst.defs[0].preg_val) &&
+                !is_implicit_scratch_reg(a64, inst.defs[0].preg_val)) {
+                def_zext = inst.defs[0].preg_val;
+            }
+            for (uint32_t bit = 0, m = zext_mask; m != 0; ++bit, m >>= 1) {
+                if ((m & 1u) == 0) continue;
+                const PReg r = a64 ? PReg::aarch64_gpr(static_cast<aarch64::GPR>(bit))
+                                   : PReg::gpr(static_cast<x64::GPR>(bit));
+                if (defines_register(inst, r) || implicitly_clobbers_scratch(inst, r)) zext_mask &= ~(1u << bit);
+            }
+            if (propagate_mov) zext_mask |= (1u << mov_dst.code);
+            else if (def_zext.is_valid()) zext_mask |= (1u << def_zext.code);
+        }
+        if (block_changed) {
+            std::erase_if(block.instructions, [](const std::unique_ptr<LirInst>& p) { return !p; });
+        }
+    }
+    return changed;
+}
+
+bool PeepholeOptimizer::eliminate_redundant_compares() {
     const Arch arch = lir_arch(fn_);
     const bool a64 = arch == Arch::aarch64;
+    const PReg fp = a64 ? PReg::aarch64_gpr(aarch64::GPR::X29) : PReg::gpr(x64::GPR::RBP);
+    const PReg sp = a64 ? PReg::aarch64_gpr(aarch64::GPR::SP) : PReg::gpr(x64::GPR::RSP);
+    const std::vector<char> inherits = fallthrough_only(fn_);
+
     auto is_pure_compare = [this](const LirInst& inst) noexcept {
         if (is_protected(inst) || inst.resume_id != 0 || inst.safepoint_id != 0 || inst.is_patchable ||
             inst.clobbered_gprs != 0 || inst.clobbered_xmms != 0 || !inst.defs.empty() || inst.uses.size() != 2) {
             return false;
         }
         switch (inst.opcode) {
-            case LirOpcode::Cmp:
-            case LirOpcode::Cmp32:
-            case LirOpcode::Test:
-            case LirOpcode::Test32:
-            case LirOpcode::Ucomisd:
-            case LirOpcode::Ucomiss:
+            case LirOpcode::Cmp: case LirOpcode::Cmp32:
+            case LirOpcode::Test: case LirOpcode::Test32:
+            case LirOpcode::Ucomisd: case LirOpcode::Ucomiss:
                 return true;
             default:
                 return false;
         }
     };
+    auto reg_dead = [this](const LirInst& cur, PReg r) noexcept {
+        return r.is_valid() && (defines_register(cur, r) || implicitly_clobbers_scratch(cur, r));
+    };
     auto uses_implicit_scratch = [a64](const LirInst& inst) noexcept {
         for (const LirOperand& u : inst.uses) {
             if (u.is_preg() && is_implicit_scratch_reg(a64, u.preg_val)) return true;
-            if (u.is_mem()) {
-                if (u.mem_val.base_preg.is_valid() && is_implicit_scratch_reg(a64, u.mem_val.base_preg)) return true;
-                if (u.mem_val.index_preg.is_valid() && is_implicit_scratch_reg(a64, u.mem_val.index_preg)) return true;
+            if (u.is_mem() && ((u.mem_val.base_preg.is_valid() && is_implicit_scratch_reg(a64, u.mem_val.base_preg)) ||
+                               (u.mem_val.index_preg.is_valid() && is_implicit_scratch_reg(a64, u.mem_val.index_preg)))) {
+                return true;
             }
-        }
-        return false;
-    };
-    auto reads_memory = [](const LirInst& inst) noexcept {
-        for (const LirOperand& u : inst.uses) {
-            if (u.is_mem() || u.is_spill_slot() || u.is_local_slot()) return true;
         }
         return false;
     };
@@ -744,41 +839,144 @@ bool PeepholeOptimizer::eliminate_redundant_compares(LirBlock& block) {
         }
         return false;
     };
-    auto invalidates_compare = [&](const LirInst& cmp, const LirInst& cur) noexcept {
-        for (const LirOperand& u : cmp.uses) {
-            if (u.is_preg() && defines_register(cur, u.preg_val)) return true;
-            if (u.is_mem()) {
-                if (u.mem_val.base_preg.is_valid() && defines_register(cur, u.mem_val.base_preg)) return true;
-                if (u.mem_val.index_preg.is_valid() && defines_register(cur, u.mem_val.index_preg)) return true;
+    struct SavedCmp {
+        bool valid = false;
+        LirOpcode opcode = LirOpcode::Nop;
+        LirOperand use0;
+        LirOperand use1;
+    };
+    auto operand_invalidated = [&](const LirOperand& u, const LirInst& cur) noexcept {
+        if (u.is_preg()) return defines_register(cur, u.preg_val) || implicitly_clobbers_scratch(cur, u.preg_val);
+        if (u.is_spill_slot()) {
+            if (cur.opcode == LirOpcode::Push) return true;
+            for (const LirOperand& d : cur.defs) {
+                if (aliases_slot_mem(d, u.spill_slot, fp, sp)) return true;
+            }
+            return false;
+        }
+        if (u.is_local_slot()) return writes_memory(cur);
+        if (u.is_mem()) {
+            if (reg_dead(cur, u.mem_val.base_preg) || reg_dead(cur, u.mem_val.index_preg) ||
+                cur.opcode == LirOpcode::Push) {
+                return true;
+            }
+            for (const LirOperand& d : cur.defs) {
+                if (d.is_mem() || d.is_local_slot() || (d.is_spill_slot() && aliases_slot_mem(u, d.spill_slot, fp, sp))) {
+                    return true;
+                }
             }
         }
-        return reads_memory(cmp) && writes_memory(cur);
+        return false;
+    };
+    struct AluFlags {
+        bool valid = false;
+        PReg reg{};
+        bool is_64 = false;
+        bool exact = false;
+    };
+    auto alu_result_flags = [this](const LirInst& inst) noexcept -> AluFlags {
+        if (is_protected(inst) || inst.resume_id != 0 || inst.safepoint_id != 0 || inst.is_patchable ||
+            inst.clobbered_gprs != 0 || inst.clobbered_xmms != 0 || inst.defs.size() != 1 ||
+            !inst.defs[0].is_preg() || !inst.defs[0].preg_val.is_gpr() ||
+            is_implicit_scratch_reg(false, inst.defs[0].preg_val)) {
+            return {};
+        }
+        const PReg r = inst.defs[0].preg_val;
+        switch (inst.opcode) {
+            case LirOpcode::Add: case LirOpcode::Sub: return {true, r, true, false};
+            case LirOpcode::Add32: case LirOpcode::Sub32: return {true, r, false, false};
+            case LirOpcode::And: case LirOpcode::Or: case LirOpcode::Xor: return {true, r, true, true};
+            case LirOpcode::And32: case LirOpcode::Or32: case LirOpcode::Xor32: return {true, r, false, true};
+            default: return {};
+        }
+    };
+    auto only_reads_zf_sf_until_kill = [&](size_t start_bi, size_t start_i) noexcept {
+        size_t scanned = 0, b = start_bi, idx = start_i;
+        while (b < fn_.blocks.size()) {
+            const auto& instrs = fn_.blocks[b]->instructions;
+            for (; idx < instrs.size(); ++idx) {
+                if (!instrs[idx]) continue;
+                if (++scanned > 128) return false;
+                const LirInst& nxt = *instrs[idx];
+                if (lir_reads_flags(nxt, Arch::x64)) {
+                    const auto c = nxt.condition;
+                    if ((nxt.opcode != LirOpcode::Jcc && nxt.opcode != LirOpcode::Setcc &&
+                         nxt.opcode != LirOpcode::Cmovcc) ||
+                        (c != x64::Condition::E && c != x64::Condition::NE &&
+                         c != x64::Condition::S && c != x64::Condition::NS)) {
+                        return false;
+                    }
+                }
+                if (lir_kills_flags(nxt, Arch::x64) || nxt.is_call() || nxt.opcode == LirOpcode::Safepoint ||
+                    nxt.opcode == LirOpcode::GuardExit || nxt.opcode == LirOpcode::WriteBarrier ||
+                    nxt.opcode == LirOpcode::Trap || nxt.opcode == LirOpcode::Ret) {
+                    return true;
+                }
+                if (nxt.opcode == LirOpcode::ParallelCopy || nxt.resume_id != 0 ||
+                    lir_flag_effect(nxt, Arch::x64) != FlagEffect::None) {
+                    return false;
+                }
+            }
+            if (b + 1 >= fn_.blocks.size() || !inherits[b + 1]) return true;
+            ++b;
+            idx = 0;
+        }
+        return true;
     };
 
     bool changed = false;
-    const LirInst* last_cmp = nullptr;
-    const size_t n = block.instructions.size();
-    for (size_t i = 0; i < n; ++i) {
-        if (!block.instructions[i]) continue;
-        const LirInst& cur = *block.instructions[i];
-        if (last_cmp && is_pure_compare(cur) && cur.opcode == last_cmp->opcode &&
-            operands_equal(cur.uses[0], last_cmp->uses[0]) &&
-            operands_equal(cur.uses[1], last_cmp->uses[1])) {
-            block.instructions[i].reset();
-            stats_.arithmetic_simplified++;
-            changed = true;
-            continue;
+    SavedCmp last_cmp{};
+    AluFlags alu_flags{};
+    for (size_t bi = 0; bi < fn_.blocks.size(); ++bi) {
+        if (!inherits[bi]) {
+            last_cmp.valid = false;
+            alu_flags.valid = false;
         }
-        if (ends_all(cur) || cur.is_branch() || cur.is_terminator() || is_protected(cur) ||
-            cur.opcode == LirOpcode::Push || cur.opcode == LirOpcode::Pop ||
-            lir_flag_effect(cur, arch) != FlagEffect::None) {
-            last_cmp = (is_pure_compare(cur) && !uses_implicit_scratch(cur)) ? &cur : nullptr;
-        } else if (last_cmp && invalidates_compare(*last_cmp, cur)) {
-            last_cmp = nullptr;
+        LirBlock& block = *fn_.blocks[bi];
+        bool block_changed = false;
+        const size_t n = block.instructions.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (!block.instructions[i]) continue;
+            const LirInst& cur = *block.instructions[i];
+
+            const bool matches_cmp =
+                last_cmp.valid && is_pure_compare(cur) && cur.opcode == last_cmp.opcode &&
+                operands_equal(cur.uses[0], last_cmp.use0) && operands_equal(cur.uses[1], last_cmp.use1);
+            const bool matches_alu =
+                !matches_cmp && alu_flags.valid && is_pure_compare(cur) &&
+                ((cur.opcode == LirOpcode::Test32 && !alu_flags.is_64) ||
+                 (cur.opcode == LirOpcode::Test && alu_flags.is_64)) &&
+                cur.uses[0].is_preg() && cur.uses[1].is_preg() &&
+                cur.uses[0].preg_val == alu_flags.reg && cur.uses[1].preg_val == alu_flags.reg &&
+                (alu_flags.exact || only_reads_zf_sf_until_kill(bi, i + 1));
+            if (matches_cmp || matches_alu) {
+                block.instructions[i].reset();
+                stats_.arithmetic_simplified++;
+                block_changed = changed = true;
+                continue;
+            }
+
+            if (ends_all(cur) || ((cur.is_branch() || cur.is_terminator()) && cur.opcode != LirOpcode::Jcc) ||
+                is_protected(cur) || cur.opcode == LirOpcode::Push || cur.opcode == LirOpcode::Pop ||
+                lir_flag_effect(cur, arch) != FlagEffect::None) {
+                last_cmp.valid = false;
+                alu_flags.valid = false;
+                if (is_pure_compare(cur) && !uses_implicit_scratch(cur)) {
+                    last_cmp = {true, cur.opcode, cur.uses[0], cur.uses[1]};
+                } else if (arch == Arch::x64) {
+                    alu_flags = alu_result_flags(cur);
+                }
+            } else {
+                if (last_cmp.valid &&
+                    (operand_invalidated(last_cmp.use0, cur) || operand_invalidated(last_cmp.use1, cur))) {
+                    last_cmp.valid = false;
+                }
+                if (alu_flags.valid && reg_dead(cur, alu_flags.reg)) alu_flags.valid = false;
+            }
         }
-    }
-    if (changed) {
-        std::erase_if(block.instructions, [](const std::unique_ptr<LirInst>& p) { return !p; });
+        if (block_changed) {
+            std::erase_if(block.instructions, [](const std::unique_ptr<LirInst>& p) { return !p; });
+        }
     }
     return changed;
 }
