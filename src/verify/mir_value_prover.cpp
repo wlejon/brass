@@ -192,7 +192,7 @@ private:
     std::vector<Out> outs_;
     std::map<std::pair<const Instruction*, uint32_t>, uint32_t> visits_;
     std::map<std::pair<std::string, std::vector<BVNodeId>>, std::vector<BVNodeId>> call_cache_;
-    std::map<uint32_t, BVNodeId> local_id_;   // a thread's place in its workgroup, by axis
+    std::map<std::string, BVNodeId> coords_;   // thread coordinates with the workgroup size known, by label
     std::unordered_set<std::string> unmodelled_;
     // A read-only descriptor's 32-bit slots, by (set, binding, byte offset,
     // as float): every read of one is one value. Descriptors the function
@@ -349,27 +349,35 @@ bool Prover::model_call(const Instruction* call, const std::vector<BVNodeId>& ar
                         BVNodeId& scalar, std::vector<BVNodeId>& lanes) {
     const std::string sym(call->symbol());
     const Type rt = call->type();
-    // With the workgroup size known, a workgroup's size is that constant and
-    // a thread's place in it below it.
-    if (args.empty() && rt.is_integer() && (sym.rfind("ptx_ntid_", 0) == 0 || sym.rfind("ptx_tid_", 0) == 0) &&
+    // With the workgroup size known, the thread coordinates are plain bounded
+    // integers: a workgroup's size that constant, a thread's place in it
+    // below it, a workgroup's place below 65536, a global id below 65536
+    // workgroups (no masks of the executor's model, which interval solving
+    // cannot narrow).
+    if (args.empty() && rt.is_integer() && sym.rfind("ptx_", 0) == 0 &&
         (sym.back() == 'x' || sym.back() == 'y' || sym.back() == 'z')) {
         const uint32_t axis = static_cast<uint32_t>(sym.back() - 'x');
         const uint32_t size = opts_.workgroup_size[axis];
-        if (size > 0) {
+        const std::string base = sym.substr(4, sym.size() - 6);
+        const char* name = base == "tid" ? "local_id" : base == "ctaid" ? "workgroup_id"
+                         : (base == "global_tid" || base == "global_id") ? "global_id" : nullptr;
+        if (size > 0 && (base == "ntid" || name)) {
             const uint32_t w = type_bv_width(rt);
-            if (sym.rfind("ptx_ntid_", 0) == 0) {
+            if (base == "ntid") {
                 scalar = ctx_.make_const(size, w);
                 return true;
             }
-            auto it = local_id_.find(axis);
-            if (it == local_id_.end()) {
+            const std::string label = std::string(name) + "." + sym.back();
+            auto it = coords_.find(label);
+            if (it == coords_.end()) {
                 MirInputRef r;
                 r.kind = MirInputRef::Kind::Call;
                 r.inst = call;
-                r.label = std::string("local_id.") + sym.back();
-                MirInputDomain d{0.0, size - 1.0};
+                r.label = label;
+                const double hi = base == "tid" ? size - 1.0 : base == "ctaid" ? 65535.0 : 65536.0 * size - 1.0;
+                MirInputDomain d{0.0, hi};
                 if (opts_.describe_input) opts_.describe_input(r, d);
-                it = local_id_.emplace(axis, new_int(std::move(r), d, w)).first;
+                it = coords_.emplace(label, new_int(std::move(r), d, w)).first;
             }
             scalar = it->second;
             return true;
