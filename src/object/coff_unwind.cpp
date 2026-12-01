@@ -432,7 +432,7 @@ void CoffUnwindBuilder::build_unwind_info(
         };
 
         uint8_t prolog_sz = 0;
-        const std::vector<UnwindOpSlot> prologue_ops = frame_ops(0, true, prolog_sz);
+        const std::vector<UnwindOpSlot> prologue_ops = frame_ops(0, !fn.is_cold_split(), prolog_sz);
         const size_t xdata_offset = emit_info(prologue_ops, prolog_sz);
 
         // A RUNTIME_FUNCTION (12 bytes): [begin, end) of this function, and

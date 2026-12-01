@@ -23,6 +23,7 @@
 #include <brass/object/aarch64_reloc.hpp>
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -38,6 +39,215 @@ namespace {
 // function, and the section under it, start 32-byte aligned too.
 constexpr uint32_t kX64FunctionAlignment = 32;
 constexpr uint32_t kAArch64FunctionAlignment = 16;
+constexpr size_t kMinColdSplitBytes = 128;
+
+std::unique_ptr<EmittedFunction> try_split_x64_function(
+    const Function& fn,
+    const FunctionCodegenConfig& cfg,
+    const codegen::CompilationResult& res,
+    EmittedFunction& hot) {
+    const size_t split_off = res.cold_split_offset;
+    const size_t total = hot.code.size();
+    if (split_off == 0 || split_off >= total || total - split_off < kMinColdSplitBytes) return nullptr;
+    if (!hot.info.resume_table.entries().empty() || !hot.info.patch_sites.empty()) return nullptr;
+
+    std::string cold_name = std::string(fn.name()) + ".cold";
+    std::string hot_local_name = std::string(fn.name()) + ".hot";
+    if (cfg.all_function_names &&
+        (cfg.all_function_names->count(cold_name) || cfg.all_function_names->count(hot_local_name))) {
+        return nullptr;
+    }
+
+    for (const auto& sc : hot.info.exception_table.scopes()) {
+        if (!(sc.end_offset <= split_off || sc.begin_offset >= split_off)) return nullptr;
+    }
+
+    for (const auto& reg : hot.info.stack_adjust_regions) {
+        if (!(reg.end <= split_off || reg.begin >= split_off)) return nullptr;
+    }
+
+    const auto& fixups = res.code_buffer.all_fixups();
+    for (const x64::LabelFixup& f : fixups) {
+        const x64::Label lbl{f.label_id};
+        if (!res.code_buffer.is_bound(lbl)) continue;
+        const size_t target_off = res.code_buffer.label_offset(lbl);
+        if ((f.patch_offset < split_off) != (target_off < split_off) &&
+            f.kind != x64::FixupKind::Rel32) {
+            throw std::logic_error("x64 cold splitting: non-Rel32 branch or fixup crosses split boundary in '" +
+                                   std::string(fn.name()) + "'");
+        }
+    }
+
+    auto cold = std::make_unique<EmittedFunction>();
+    cold->emitted = true;
+    cold->alignment = 16;
+    cold->symbol_binding = SymbolBinding::Local;
+    cold->code.assign(hot.code.begin() + static_cast<std::ptrdiff_t>(split_off), hot.code.end());
+    hot.code.resize(split_off);
+
+    std::vector<ObjectRelocation> hot_relocs;
+    hot_relocs.reserve(hot.relocations.size());
+    for (ObjectRelocation& r : hot.relocations) {
+        if (r.offset < split_off) {
+            hot_relocs.push_back(std::move(r));
+        } else {
+            r.offset -= split_off;
+            cold->relocations.push_back(std::move(r));
+        }
+    }
+    hot.relocations = std::move(hot_relocs);
+
+    bool has_cold_to_hot = false;
+    for (const x64::LabelFixup& f : fixups) {
+        const x64::Label lbl{f.label_id};
+        if (!res.code_buffer.is_bound(lbl)) continue;
+        const size_t target_off = res.code_buffer.label_offset(lbl);
+        const bool src_hot = f.patch_offset < split_off;
+        const bool dst_hot = target_off < split_off;
+        if (src_hot == dst_hot) continue;
+        if (src_hot) {
+            std::memset(hot.code.data() + f.patch_offset, 0, 4);
+            hot.relocations.push_back(ObjectRelocation{
+                f.patch_offset, RelocKind::PCRel32, cold_name,
+                static_cast<int64_t>(target_off - split_off) - 4, 0});
+        } else {
+            has_cold_to_hot = true;
+            const size_t cold_off = f.patch_offset - split_off;
+            std::memset(cold->code.data() + cold_off, 0, 4);
+            cold->relocations.push_back(ObjectRelocation{
+                cold_off, RelocKind::PCRel32, hot_local_name,
+                static_cast<int64_t>(target_off) - 4, 0});
+        }
+    }
+
+    std::vector<codegen::SafepointRecord> hot_sps;
+    for (auto& sp : hot.info.safepoints) {
+        if (sp.code_offset < split_off) {
+            hot_sps.push_back(std::move(sp));
+        } else {
+            sp.code_offset -= split_off;
+            cold->info.safepoints.push_back(std::move(sp));
+        }
+    }
+    hot.info.safepoints = std::move(hot_sps);
+
+    cold->info.stack_map.function_name = cold_name;
+    cold->info.stack_map.slot_area_lo = hot.info.stack_map.slot_area_lo;
+    cold->info.stack_map.slot_area_hi = hot.info.stack_map.slot_area_hi;
+    std::vector<StackMapRecord> hot_recs;
+    for (auto& rec : hot.info.stack_map.records) {
+        if (rec.instruction_offset < split_off) {
+            hot_recs.push_back(std::move(rec));
+        } else {
+            rec.instruction_offset -= static_cast<uint32_t>(split_off);
+            cold->info.stack_map.records.push_back(std::move(rec));
+        }
+    }
+    hot.info.stack_map.records = std::move(hot_recs);
+
+    std::vector<DebugLineEntry> hot_lines, cold_lines;
+    for (auto le : hot.debug_table.line_entries()) {
+        if (le.code_offset < split_off) {
+            hot_lines.push_back(le);
+        } else {
+            le.code_offset -= static_cast<uint32_t>(split_off);
+            cold_lines.push_back(le);
+        }
+    }
+    cold->debug_table.set_function_name(cold_name);
+    cold->debug_table.set_prologue_size(0);
+    cold->debug_table.set_decl_file(hot.debug_table.decl_file());
+    cold->debug_table.set_decl_line(hot.debug_table.decl_line());
+    cold->debug_table.set_line_entries(std::move(cold_lines));
+    hot.debug_table.set_line_entries(std::move(hot_lines));
+
+    runtime::FunctionExceptionTable hot_et(hot.info.name, 0, 0);
+    hot_et.set_frame_size(hot.info.exception_table.frame_size());
+    hot_et.set_saved_callee_gprs(hot.info.exception_table.saved_callee_gprs());
+    runtime::FunctionExceptionTable cold_et(cold_name, 0, 0);
+    cold_et.set_frame_size(hot.info.exception_table.frame_size());
+    cold_et.set_saved_callee_gprs(hot.info.exception_table.saved_callee_gprs());
+    const uint32_t s32 = static_cast<uint32_t>(split_off);
+    std::unordered_map<uint32_t, uint32_t> hot_pad_tramp;
+    std::unordered_map<uint32_t, uint32_t> cold_pad_tramp;
+    auto emit_pad_trampoline = [](std::vector<uint8_t>& code, std::vector<ObjectRelocation>& relocs,
+                                  const std::string& target_sym, int64_t target_off) -> uint32_t {
+        const uint32_t off = static_cast<uint32_t>(code.size());
+        code.insert(code.end(), {0xE9, 0x00, 0x00, 0x00, 0x00});
+        relocs.push_back(ObjectRelocation{off + 1, RelocKind::PCRel32, target_sym, target_off - 4, 0});
+        return off;
+    };
+    for (const auto& sc : hot.info.exception_table.scopes()) {
+        if (sc.begin_offset < s32) {
+            uint32_t lpad = sc.landing_pad_offset;
+            if (lpad >= s32) {
+                auto [it, inserted] = hot_pad_tramp.emplace(lpad, 0u);
+                if (inserted) {
+                    it->second = emit_pad_trampoline(hot.code, hot.relocations, cold_name,
+                                                     static_cast<int64_t>(lpad - s32));
+                }
+                lpad = it->second;
+            }
+            hot_et.add_scope(sc.begin_offset, sc.end_offset, lpad);
+        } else {
+            uint32_t lpad = 0;
+            if (sc.landing_pad_offset >= s32) {
+                lpad = sc.landing_pad_offset - s32;
+                if (lpad == 0) {
+                    auto [it, inserted] = cold_pad_tramp.emplace(sc.landing_pad_offset, 0u);
+                    if (inserted) {
+                        it->second = emit_pad_trampoline(cold->code, cold->relocations, cold_name, 0);
+                    }
+                    lpad = it->second;
+                }
+            } else {
+                has_cold_to_hot = true;
+                auto [it, inserted] = cold_pad_tramp.emplace(sc.landing_pad_offset, 0u);
+                if (inserted) {
+                    it->second = emit_pad_trampoline(cold->code, cold->relocations, hot_local_name,
+                                                     static_cast<int64_t>(sc.landing_pad_offset));
+                }
+                lpad = it->second;
+            }
+            cold_et.add_scope(sc.begin_offset - s32, sc.end_offset - s32, lpad);
+        }
+    }
+    if (has_cold_to_hot) hot.local_alias_name = hot_local_name;
+
+    const uint32_t hot_sz = static_cast<uint32_t>(hot.code.size());
+    const uint32_t cold_sz = static_cast<uint32_t>(cold->code.size());
+    hot_et.set_code_size(hot_sz);
+    cold_et.set_code_size(cold_sz);
+    hot.info.exception_table = std::move(hot_et);
+    cold->info.exception_table = std::move(cold_et);
+
+    std::vector<codegen::StackAdjustRegion> hot_adj;
+    for (auto reg : hot.info.stack_adjust_regions) {
+        if (reg.end <= s32) {
+            hot_adj.push_back(reg);
+        } else {
+            reg.begin -= s32;
+            reg.end -= s32;
+            cold->info.stack_adjust_regions.push_back(reg);
+        }
+    }
+    hot.info.stack_adjust_regions = std::move(hot_adj);
+
+    hot.info.text_size = hot.code.size();
+    hot.info.stack_map.code_size = hot_sz;
+    hot.debug_table.set_code_size(hot_sz);
+    cold->info.name = std::move(cold_name);
+    cold->info.cold_parent = hot.info.name;
+    cold->info.text_size = cold->code.size();
+    cold->info.stack_map.code_size = cold_sz;
+    cold->debug_table.set_code_size(cold_sz);
+    cold->info.prologue_size = 0;
+    cold->info.return_type = hot.info.return_type;
+    cold->info.param_types = hot.info.param_types;
+    cold->info.frame_info = hot.info.frame_info;
+    cold->info.cc = cfg.cc;
+    return cold;
+}
 
 // The calls of `lir` whose callee never reaches a GC point: one declared
 // `pure` or `nocollect`, and the write barrier, which by its contract
@@ -182,6 +392,7 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         cold.sched.enable_post_ra = false;
         cold.sched.enable_software_pipelining = false;
         cold.enable_trace_layout = false;
+        cold.enable_cold_splitting = false;
     }
     const FunctionCodegenConfig& cfg = fn.is_cold() ? cold : config;
     EmittedFunction out;
@@ -353,6 +564,7 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
     } else {
         // 4. Machine Code Emission
         codegen::EmitContext emit_ctx(*lir, cfg.target);
+        emit_ctx.set_cold_split(cfg.enable_cold_splitting);
         codegen::CompilationResult res = emit_ctx.compile();
         out.alignment = kX64FunctionAlignment;
         out.block_map = block_map_lines(fn.name(), *lir, res.block_offsets, res.inst_offsets);
@@ -368,6 +580,9 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
                 if (it != res.block_offsets.end()) blk_offs.emplace_back(b->name, it->second);
             }
             out.dump_text += codegen::format_asm_hex_annotated(std::string(fn.name()), out.code, blk_offs) + "\n";
+        }
+        if (cfg.enable_cold_splitting) {
+            out.cold_part = try_split_x64_function(fn, cfg, res, out);
         }
     }
     out.info.codegen_stats.spill_slots = lir->frame.num_spill_slots;
@@ -439,8 +654,19 @@ void place_function(ObjectPlacement& at, EmittedFunction&& fn) {
     fn_sym.section_index = obj.get_section_index(".text");
     fn_sym.value = fn_offset;
     fn_sym.size = fn.code.size();
-    fn_sym.binding = SymbolBinding::Global;
+    fn_sym.binding = fn.symbol_binding;
     fn_sym.type = SymbolType::Function;
+
+    if (!fn.local_alias_name.empty()) {
+        ObjectSymbol alias_sym;
+        alias_sym.name = fn.local_alias_name;
+        alias_sym.section_index = obj.get_section_index(".text");
+        alias_sym.value = fn_offset;
+        alias_sym.size = fn.code.size();
+        alias_sym.binding = SymbolBinding::Local;
+        alias_sym.type = SymbolType::Function;
+        obj.add_symbol(std::move(alias_sym));
+    }
 
     obj.functions.push_back(std::move(cfi));
     obj.debug_tables.push_back(std::move(fn.debug_table));

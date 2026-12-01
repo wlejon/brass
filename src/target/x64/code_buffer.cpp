@@ -113,6 +113,9 @@ void CodeBuffer::record_label_fixup(Label label, size_t patch_offset, FixupKind 
     if (!label.is_valid()) {
         throw std::invalid_argument("CodeBuffer::record_label_fixup: invalid label");
     }
+    if (record_all_fixups_) {
+        all_fixups_.push_back(LabelFixup{ patch_offset, kind, label.id });
+    }
 
     if (is_bound(label)) {
         size_t target_offset = label_positions_[label.id];
@@ -134,6 +137,14 @@ void CodeBuffer::record_label_fixup(Label label, size_t patch_offset, FixupKind 
     } else {
         pending_fixups_.push_back(LabelFixup{ patch_offset, kind, label.id });
     }
+}
+
+bool CodeBuffer::has_pending_fixup(Label label) const noexcept {
+    if (!label.is_valid()) return false;
+    for (const auto& f : pending_fixups_) {
+        if (f.label_id == label.id) return true;
+    }
+    return false;
 }
 
 void CodeBuffer::add_relocation(size_t offset, RelocationKind kind, std::string symbol_name, int64_t addend) {
@@ -183,6 +194,8 @@ void CodeBuffer::clear() {
     bytes_.clear();
     relocations_.clear();
     pending_fixups_.clear();
+    all_fixups_.clear();
+    rel8_overflows_.clear();
     label_positions_.clear();
     next_label_id_ = 1;
 }

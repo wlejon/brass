@@ -216,6 +216,7 @@ CompilationResult EmitContext::compile() {
     if (!dirties_upper_ && enc_.wrote_256()) {
         EmitContext again(fn_, target_);
         again.dirties_upper_ = true;
+        again.cold_split_ = cold_split_;
         return again.compile();
     }
 
@@ -232,6 +233,32 @@ CompilationResult EmitContext::compile_once() {
     frame_ = fn_.frame;
     begin_constant_pool();
     analyze_tail_calls();
+    buffer_.record_all_fixups(cold_split_);
+
+    split_b_idx_ = fn_.blocks.size();
+    if (cold_split_ && fn_.blocks.size() >= 2 && !fn_.blocks[0]->cold && fn_.resume_entries.empty()) {
+        size_t first_cold = fn_.blocks.size();
+        for (size_t i = 1; i < fn_.blocks.size(); ++i) {
+            if (fn_.blocks[i] && fn_.blocks[i]->cold) {
+                first_cold = i;
+                break;
+            }
+        }
+        bool valid_split = first_cold < fn_.blocks.size();
+        for (size_t j = first_cold; valid_split && j < fn_.blocks.size(); ++j) {
+            if (!fn_.blocks[j] || !fn_.blocks[j]->cold) valid_split = false;
+        }
+        for (const auto& blk : fn_.blocks) {
+            if (!valid_split || !blk) break;
+            for (const auto& inst : blk->instructions) {
+                if (inst && inst->is_patchable) {
+                    valid_split = false;
+                    break;
+                }
+            }
+        }
+        if (valid_split) split_b_idx_ = first_cold;
+    }
 
     // 0. Allocate designated frame spill slots for unspilled callee-saved GPRs holding live GCRefs
     for (const auto& block : fn_.blocks) {
@@ -284,6 +311,16 @@ CompilationResult EmitContext::compile_once() {
     bool prev_falls_through = true;
     const bool record_offsets = shuffle_marks_wanted();
     for (size_t b_idx = 0; b_idx < fn_.blocks.size(); ++b_idx) {
+        if (b_idx == split_b_idx_) {
+            if (prev_falls_through) {
+                emit_jump(Condition::None, threading.target(fn_.blocks[b_idx]->id));
+                prev_falls_through = false;
+            }
+            const size_t pre_hot_pool = buffer_.size();
+            emit_hot_constant_pool();
+            stats_.const_pool_bytes += buffer_.size() - pre_hot_pool;
+            result.cold_split_offset = buffer_.size();
+        }
         const auto& block = fn_.blocks[b_idx];
         if (threading.skipped(b_idx)) {
             buffer_.bind(block_labels_[block->id]);
@@ -306,6 +343,11 @@ CompilationResult EmitContext::compile_once() {
                 buffer_.align(16);
             }
         }
+        if (block->is_landing_pad && result.cold_split_offset != 0 &&
+            buffer_.size() == result.cold_split_offset) {
+            // Keep DWARF LSDA landing_pad_offset non-zero (0 means no handler).
+            enc_.nop();
+        }
         const size_t blk_start = buffer_.size();
         stats_.align_pad_bytes += blk_start - pre_align;
         buffer_.bind(block_labels_[block->id]);
@@ -320,8 +362,11 @@ CompilationResult EmitContext::compile_once() {
             }
         }
 
+        const size_t end_idx = (split_b_idx_ < fn_.blocks.size() && b_idx < split_b_idx_)
+                                   ? split_b_idx_
+                                   : fn_.blocks.size();
         auto falls_to = [&](uint32_t target) {
-            for (size_t i = b_idx + 1; i < fn_.blocks.size(); ++i) {
+            for (size_t i = b_idx + 1; i < end_idx; ++i) {
                 if (fn_.blocks[i]->id == target) return true;
                 if (!emits_nothing(i)) return false;
             }
@@ -382,10 +427,10 @@ CompilationResult EmitContext::compile_once() {
                 prev_falls_through = true;
             }
         } else {
-            // Anything but a return or a trap may run on; assuming it does
+            // Anything but a return, a trap, or a guard exit may run on; assuming it does
             // only skips padding.
             const LirOpcode last = n_insts > 0 ? block->instructions[n_insts - 1]->opcode : LirOpcode::Nop;
-            prev_falls_through = !(last == LirOpcode::Ret || last == LirOpcode::Trap);
+            prev_falls_through = !(last == LirOpcode::Ret || last == LirOpcode::Trap || last == LirOpcode::GuardExit);
         }
         const size_t blk_bytes = buffer_.size() - blk_start;
         if (emitting_cold_) stats_.cold_bytes += blk_bytes;
@@ -395,7 +440,7 @@ CompilationResult EmitContext::compile_once() {
     threading_ = nullptr;
     const size_t pre_pool = buffer_.size();
     emit_constant_pool();
-    stats_.const_pool_bytes = buffer_.size() - pre_pool;
+    stats_.const_pool_bytes += buffer_.size() - pre_pool;
     for (size_t off : buffer_.rel8_overflows()) {
         auto it = short_patch_ord_.find(off);
         if (it != short_patch_ord_.end()) overflow_ords_.push_back(it->second);

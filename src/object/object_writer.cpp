@@ -135,6 +135,7 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     cfg.sched = sched_opts_;
     cfg.deopt_stress = deopt_stress_;
     cfg.enable_trace_layout = enable_trace_layout_;
+    cfg.enable_cold_splitting = enable_cold_splitting_;
     cfg.x64_avx = x64_avx_;
     cfg.dump = dump_opts_;
     std::unique_ptr<Pipeline> loop_pipes[2];
@@ -153,13 +154,16 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     // object is the same whatever the thread count.
     std::vector<const Function*> fns;
     std::vector<size_t> weights;
+    std::unordered_set<std::string_view> all_fn_names;
     size_t total_weight = 0;
     for (const Function* fn : mod.functions()) {
         if (!fn) continue;
         fns.push_back(fn);
+        all_fn_names.insert(fn->name());
         weights.push_back(fn->block_count() + 1);
         total_weight += weights.back();
     }
+    cfg.all_function_names = &all_fn_names;
     std::vector<detail::EmittedFunction> emitted(fns.size());
     const size_t threads = threads_for_work(threads_, fns.size(), total_weight, min_blocks_per_thread_);
     parallel_for_each(heaviest_first(weights), threads, [&](size_t i) {
@@ -177,13 +181,19 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     detail::ObjectPlacement placement{obj, text_sec, mapped};
     const std::vector<size_t> order = detail::placement_order(fns, placement_);
     detail::BranchIslands islands(target_, emitted, order, branch_reach_);
+    std::vector<std::unique_ptr<detail::EmittedFunction>> cold_splits;
     for (size_t k : order) {
         detail::EmittedFunction& fn = emitted[k];
         if (!fn.dump_text.empty()) obj.dump_output += fn.dump_text;
         if (!fn.emitted) continue;
         detail::write_block_map(fn.block_map);
         islands.before_function(placement);
+        if (fn.cold_part) cold_splits.push_back(std::move(fn.cold_part));
         detail::place_function(placement, std::move(fn));
+    }
+    for (auto& cold_fn : cold_splits) {
+        islands.before_function(placement);
+        detail::place_function(placement, std::move(*cold_fn));
     }
     islands.retarget(placement);
 

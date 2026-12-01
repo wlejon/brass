@@ -36,6 +36,9 @@ struct BranchSite {
     // Only such a branch relays. A loop's latch back to its head, or a hot
     // block's branch to a join, would run the hub's jump on every pass.
     bool seldom = true;
+    // Whether the branch itself stands inside a cold block. Relays never
+    // cross the hot/cold boundary so function splitting sees no cross-split Rel8.
+    bool in_cold = false;
 };
 
 // For each branch, the ordinal of the branch it relays to, or UINT32_MAX.

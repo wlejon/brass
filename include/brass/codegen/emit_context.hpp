@@ -51,6 +51,8 @@ struct CompilationResult {
     FunctionDebugTable debug_table;
     runtime::FunctionExceptionTable exception_table;
     std::vector<StackAdjustRegion> stack_adjust_regions;
+    // Offset in code_buffer where split cold blocks begin (0 = not split).
+    size_t cold_split_offset = 0;
     // BRASS_BLOCK_MAP (shuffle_marks_wanted): each instruction's code offset.
     std::vector<std::pair<uint32_t, const LirInst*>> inst_offsets;
     codegen::FrameInfo frame_info;
@@ -61,6 +63,7 @@ class EmitContext {
 public:
     EmitContext(const LirFunction& fn, const Target& target);
 
+    void set_cold_split(bool on) noexcept { cold_split_ = on; }
     CompilationResult compile();
 
 private:
@@ -140,6 +143,8 @@ private:
     std::vector<BranchSite> sites_;        // this emission's branches, by ordinal
     std::vector<uint8_t> block_cold_;      // by block id: LirBlock::cold
     bool emitting_cold_ = false;           // the block being emitted is cold
+    bool cold_split_ = false;              // split cold tail from hot code at cold_split_offset
+    size_t split_b_idx_ = SIZE_MAX;        // first cold block index when splitting, else fn_.blocks.size()
     // Where a branch to a block goes while blocks are emitted (emit()).
     const class BranchThreading* threading_ = nullptr;
     std::vector<uint32_t> relay_to_;       // the plan emitted: ordinal -> hub ordinal, or UINT32_MAX
@@ -169,7 +174,9 @@ private:
     // Zeroes the `alloca.tagged` buffers (after the prologue).
     void zero_tagged_locals();
     void begin_constant_pool();
+    void emit_hot_constant_pool();
     void emit_constant_pool();
+    void emit_constant_pool_entries(bool only_pending_slots);
     x64::MemAddress pool_u128(uint64_t lo, uint64_t hi);
     x64::MemAddress pool_u64(uint64_t value);
     x64::MemAddress pool_u32(uint32_t value);

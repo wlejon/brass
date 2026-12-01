@@ -64,47 +64,27 @@ struct BlockBranchTargets {
 
 BlockBranchTargets get_branch_targets(const LirBlock& block) {
     BlockBranchTargets res;
-    size_t n = block.instructions.size();
+    const size_t n = block.instructions.size();
     if (n == 0) return res;
 
-    // Check if ends with Jmp
+    size_t jcc_count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& inst = *block.instructions[i];
+        if ((inst.opcode == LirOpcode::Jcc || inst.opcode == LirOpcode::Jmp) &&
+            !inst.uses.empty() && inst.uses[0].is_label()) {
+            res.targets.push_back(inst.uses[0].label_id);
+            if (inst.opcode == LirOpcode::Jcc) ++jcc_count;
+        }
+    }
+
     const auto& last = *block.instructions[n - 1];
     if (last.opcode == LirOpcode::Jmp && !last.uses.empty() && last.uses[0].is_label()) {
-        uint32_t jmp_target = last.uses[0].label_id;
-
-        // Search backwards for an earlier Jcc in the block
-        int jcc_idx = -1;
-        for (int i = static_cast<int>(n) - 2; i >= 0; --i) {
-            if (block.instructions[static_cast<size_t>(i)]->opcode == LirOpcode::Jcc) {
-                jcc_idx = i;
-                break;
-            }
-            if (block.instructions[static_cast<size_t>(i)]->opcode == LirOpcode::Jmp ||
-                block.instructions[static_cast<size_t>(i)]->opcode == LirOpcode::Ret ||
-                block.instructions[static_cast<size_t>(i)]->opcode == LirOpcode::Trap) {
-                break;
-            }
-        }
-
-        if (jcc_idx >= 0) {
-            const auto& jcc = *block.instructions[static_cast<size_t>(jcc_idx)];
-            if (!jcc.uses.empty() && jcc.uses[0].is_label()) {
-                uint32_t jcc_target = jcc.uses[0].label_id;
-                res.targets.push_back(jcc_target);
-                res.targets.push_back(jmp_target);
-                res.fallthrough_target = jmp_target;
-                return res;
-            }
-        }
-
-        res.targets.push_back(jmp_target);
-        res.fallthrough_target = jmp_target;
-        res.single_unconditional_jump = true;
+        res.fallthrough_target = last.uses[0].label_id;
+        res.single_unconditional_jump = (jcc_count == 0);
         return res;
     }
 
-    if (last.opcode == LirOpcode::Jcc && !last.uses.empty() && last.uses[0].is_label()) {
-        res.targets.push_back(last.uses[0].label_id);
+    if (!res.targets.empty()) {
         return res;
     }
 
@@ -462,9 +442,11 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
     }
 
     // Eliminate redundant unconditional jumps where target is immediate fall-through successor
+    // unless crossing the hot->cold partition boundary.
     for (size_t i = 0; i + 1 < fn.blocks.size(); ++i) {
         auto& b = fn.blocks[i];
         if (!b || b->instructions.empty()) continue;
+        if (!b->cold && fn.blocks[i + 1] && fn.blocks[i + 1]->cold) continue;
         uint32_t next_id = fn.blocks[i + 1]->id;
         const auto& last = *b->instructions.back();
         if (last.opcode == LirOpcode::Jmp && !last.uses.empty() &&

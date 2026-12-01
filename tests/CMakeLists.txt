@@ -131,6 +131,7 @@ add_executable(brass_unit_tests
     unit/test_layout_cold.cpp
     unit/test_branch_relay.cpp
     unit/test_cold_block_order.cpp
+    unit/test_cold_splitting_x64.cpp
     differential/test_unswitch_differential.cpp
     unit/test_profile_serialization.cpp
     unit/test_pgo_instrument.cpp

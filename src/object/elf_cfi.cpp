@@ -278,6 +278,22 @@ void ElfCfiBuilder::build_eh_frame(
                     emit_uleb128(eh_frame_sec, dreg);
                     emit_uleb128(eh_frame_sec, fpr_factored);
                 }
+            } else if (fn.is_cold_split()) {
+                // Cold tail enters with the prologue frame already established:
+                // CFA = RBP + 16, RBP at CFA - 16, callee GPRs saved relative to RBP.
+                eh_frame_sec.emit8(elf::DW_CFA_def_cfa);
+                eh_frame_sec.emit8(6); // RBP
+                eh_frame_sec.emit8(16);
+                eh_frame_sec.emit8(elf::DW_CFA_offset | 6); // RBP
+                eh_frame_sec.emit8(2); // offset 2 * -8 = -16
+
+                auto saved_gprs = X64FrameLayout::get_saved_callee_gprs(fn.frame_info);
+                for (size_t i = 0; i < saved_gprs.size(); ++i) {
+                    uint8_t dreg = to_dwarf_gpr(saved_gprs[i]);
+                    uint8_t factored = static_cast<uint8_t>(i + 3); // [rbp - (i+1)*8]
+                    eh_frame_sec.emit8(elf::DW_CFA_offset | dreg);
+                    eh_frame_sec.emit8(factored);
+                }
             } else {
                 // Call Frame Instructions:
                 // After push rbp (1 byte)

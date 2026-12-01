@@ -26,16 +26,23 @@ struct FunctionCodegenConfig {
     codegen::SchedOptions sched;
     DeoptStressPlan deopt_stress;
     bool enable_trace_layout = false;
+    bool enable_cold_splitting = false;
     bool x64_avx = false;
     codegen::FunctionDumpOptions dump;
     // The loop pipeline per FP-reassociation setting, or null for none (no
     // MIR optimization here: off, or the module's loops are optimized).
     const Pipeline* loop_pipes[2] = {nullptr, nullptr};
+    // Names of all functions in the module, used to avoid synthetic split symbol collisions.
+    const std::unordered_set<std::string_view>* all_function_names = nullptr;
 };
 
 struct EmittedFunction {
     bool emitted = false;  // false: instruction selection produced nothing
     uint32_t alignment = 16;
+    SymbolBinding symbol_binding = SymbolBinding::Global;
+    // Optional local alias symbol emitted at the same offset as the function
+    // entry (used so split cold tails can branch back via a local symbol).
+    std::string local_alias_name;
     std::vector<uint8_t> code;
     // Offsets from the function's first byte.
     std::vector<ObjectRelocation> relocations;
@@ -44,6 +51,8 @@ struct EmittedFunction {
     // relative to the function until place_function moves them.
     CompiledFunctionInfo info;
     FunctionDebugTable debug_table;
+    // Split cold tail placed at the end of .text after hot/normal functions.
+    std::unique_ptr<EmittedFunction> cold_part;
     // BRASS_BLOCK_MAP's lines for the function, when that diagnostic is on.
     std::string block_map;
     std::string dump_text;

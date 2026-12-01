@@ -48,6 +48,7 @@ std::vector<uint32_t> plan_branch_relays(const std::vector<BranchSite>& sites, i
             int64_t best_dist = 0;
             for (uint32_t h : group) {
                 if (h == b || relay[h] != none) continue;
+                if (sites[h].in_cold != s.in_cold) continue;
                 const int64_t d = static_cast<int64_t>(sites[h].start) - from;
                 if (d < -reach || d > reach) continue;
                 if (!condition_implies(s.cond, sites[h].cond)) continue;

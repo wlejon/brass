@@ -133,9 +133,12 @@ struct Section {
 
 struct CompiledFunctionInfo {
     std::string name;
+    // Non-empty when this entry is the split cold tail of `cold_parent`.
+    std::string cold_parent;
     size_t text_offset = 0;
     size_t text_size = 0;
     size_t prologue_size = 0;
+    bool is_cold_split() const noexcept { return !cold_parent.empty(); }
     // The MIR signature, for the procedure types in debug info.
     Type return_type = Type::void_type();
     std::vector<Type> param_types;
@@ -232,6 +235,11 @@ public:
     void set_enable_trace_layout(bool enable) { enable_trace_layout_ = enable; }
     bool enable_trace_layout() const noexcept { return enable_trace_layout_; }
 
+    // x64: split each function's trailing cold blocks into a separate symbol
+    // placed at the end of .text after all hot/normal functions.
+    void set_enable_cold_splitting(bool enable) { enable_cold_splitting_ = enable; }
+    bool enable_cold_splitting() const noexcept { return enable_cold_splitting_; }
+
     // The per-function MIR optimizer (loop opts, GVN, SCCP, DCE, unrolling,
     // vectorization) that runs on every function before instruction
     // selection. Off is the baseline tier: straight ISel of the MIR as given,
@@ -299,6 +307,7 @@ private:
     size_t min_blocks_per_thread_ = 2000;
     uint64_t branch_reach_ = uint64_t{1} << 27;
     bool enable_trace_layout_ = false;
+    bool enable_cold_splitting_ = false;
     bool enable_mir_opts_ = true;
     bool x64_avx_ = false;
     bool emit_stack_map_symbol_ = true;

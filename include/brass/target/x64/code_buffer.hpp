@@ -95,6 +95,9 @@ public:
     bool is_bound(Label label) const;
     size_t label_offset(Label label) const;
     void record_label_fixup(Label label, size_t patch_offset, FixupKind kind);
+    void record_all_fixups(bool on) noexcept { record_all_fixups_ = on; }
+    const std::vector<LabelFixup>& all_fixups() const noexcept { return all_fixups_; }
+    bool has_pending_fixup(Label label) const noexcept;
     // Rel8 fixups that do not reach are collected (their patch offsets)
     // instead of thrown: branch relaxation emits those long and tries again.
     void collect_rel8_overflows(bool on) noexcept { collect_rel8_overflows_ = on; }
@@ -125,6 +128,8 @@ private:
     std::vector<uint8_t> bytes_;
     std::vector<Relocation> relocations_;
     std::vector<LabelFixup> pending_fixups_;
+    bool record_all_fixups_ = false;
+    std::vector<LabelFixup> all_fixups_;
     bool collect_rel8_overflows_ = false;
     std::vector<size_t> rel8_overflows_;
     std::vector<size_t> label_positions_; // indexed by label id (1-based), size_t(-1) if unbound

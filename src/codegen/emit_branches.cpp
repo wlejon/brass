@@ -35,6 +35,7 @@ CompilationResult EmitContext::relax_branches(CompilationResult first) {
     for (int attempt = 0; any && attempt < 4; ++attempt) {
         EmitContext again(fn_, target_);
         again.dirties_upper_ = dirties_upper_;
+        again.cold_split_ = cold_split_;
         again.short_fwd_ = fits;
         again.relay_to_ = relay;
         again.hub_labels_.assign(relay.size(), Label{});
@@ -56,16 +57,17 @@ void EmitContext::emit_jump(Condition cond, uint32_t target_id) {
     const uint32_t ordinal = branch_ordinal_++;
     const Label label = block_labels_[target_id];
     const size_t start = buffer_.size();
+    const bool target_is_cold = target_id < block_cold_.size() && block_cold_[target_id];
+    const bool crosses_split = cold_split_ && split_b_idx_ < fn_.blocks.size() && (emitting_cold_ != target_is_cold);
     if (ordinal < hub_labels_.size() && hub_labels_[ordinal].is_valid()) buffer_.bind(hub_labels_[ordinal]);
     auto emit_short = [&](Label to) {
         if (cond == Condition::None) enc_.jmp_short(to);
         else enc_.j_short(cond, to);
     };
     auto record = [&](bool is_long) {
-        const bool to_cold = target_id < block_cold_.size() && block_cold_[target_id];
-        sites_.push_back(BranchSite{cond, target_id, start, is_long, emitting_cold_ || to_cold});
+        sites_.push_back(BranchSite{cond, target_id, start, is_long, emitting_cold_ || target_is_cold, emitting_cold_});
     };
-    if (buffer_.is_bound(label)) {
+    if (!crosses_split && buffer_.is_bound(label)) {
         // Backward: the distance is known exactly.
         const int64_t disp = static_cast<int64_t>(buffer_.label_offset(label)) - static_cast<int64_t>(start + 2);
         if (disp >= -128) {
@@ -73,7 +75,7 @@ void EmitContext::emit_jump(Condition cond, uint32_t target_id) {
             record(false);
             return;
         }
-    } else if (ordinal < short_fwd_.size() && short_fwd_[ordinal]) {
+    } else if (!crosses_split && ordinal < short_fwd_.size() && short_fwd_[ordinal]) {
         emit_short(label);
         short_patch_ord_[buffer_.size() - 1] = ordinal;
         record(false);
@@ -97,7 +99,9 @@ void EmitContext::emit_jump(Condition cond, uint32_t target_id) {
     if (cond == Condition::None) enc_.jmp_near(label);
     else enc_.j_near(cond, label);
     record(true);
-    if (!buffer_.is_bound(label)) forward_branches_.push_back(ForwardBranch{ordinal, buffer_.size(), label});
+    if (!crosses_split && !buffer_.is_bound(label)) {
+        forward_branches_.push_back(ForwardBranch{ordinal, buffer_.size(), label});
+    }
 }
 
 } // namespace brass::codegen

@@ -127,39 +127,85 @@ MemAddress EmitContext::pool_u32(uint32_t value) {
     return MemAddress::rip_label_ref(lbl.id);
 }
 
+namespace {
+
+template <typename Pred>
+void emit_pool_group_if(x64::CodeBuffer& buf, size_t align, Pred&& emit_body, bool needed) {
+    if (!needed) return;
+    while (buf.size() % align != 0) buf.emit8(0xCC);
+    emit_body();
+}
+
+} // namespace
+
+void EmitContext::emit_hot_constant_pool() {
+    emit_constant_pool_entries(/*only_pending_slots=*/true);
+}
+
 void EmitContext::emit_constant_pool() {
-    if (pool_labels_.empty() && extra_pool_16_.empty() && extra_pool_8_.empty() && extra_pool_4_.empty()) {
-        return;
+    emit_constant_pool_entries(/*only_pending_slots=*/false);
+}
+
+void EmitContext::emit_constant_pool_entries(bool only_pending_slots) {
+    auto slot_eligible = [&](x64::Label lbl) {
+        return !buffer_.is_bound(lbl) && (!only_pending_slots || buffer_.has_pending_fixup(lbl));
+    };
+
+    bool need16 = false;
+    for (const Pool128Entry& e : extra_pool_16_) {
+        if (!buffer_.is_bound(e.label)) { need16 = true; break; }
     }
-    // Never executed: the last block ends in a return, a jump or a trap.
-    if (!extra_pool_16_.empty()) {
-        while (buffer_.size() % 16 != 0) buffer_.emit8(0xCC);
+    bool need8 = false;
+    for (const auto& [slot, value] : frame_.constant_slots) {
+        (void)value;
+        auto it = pool_labels_.find(slot);
+        if (it != pool_labels_.end() && slot_eligible(it->second)) { need8 = true; break; }
+    }
+    if (!need8) {
+        for (const auto& [val, lbl] : extra_pool_8_) {
+            (void)val;
+            if (!buffer_.is_bound(lbl)) { need8 = true; break; }
+        }
+    }
+    bool need4 = false;
+    for (const auto& [val, lbl] : extra_pool_4_) {
+        (void)val;
+        if (!buffer_.is_bound(lbl)) { need4 = true; break; }
+    }
+    if (!need16 && !need8 && !need4) return;
+
+    // Never executed: a hot pool sits behind hot exits/jumps, a trailing pool
+    // behind the last block's return, jump or trap.
+    emit_pool_group_if(buffer_, 16, [&] {
         for (const Pool128Entry& e : extra_pool_16_) {
+            if (buffer_.is_bound(e.label)) continue;
             buffer_.bind(e.label);
             buffer_.emit64(e.lo);
             buffer_.emit64(e.hi);
         }
-    }
-    if (!pool_labels_.empty() || !extra_pool_8_.empty()) {
-        while (buffer_.size() % 8 != 0) buffer_.emit8(0xCC);
+    }, need16);
+
+    emit_pool_group_if(buffer_, 8, [&] {
         for (const auto& [slot, value] : frame_.constant_slots) {
             auto it = pool_labels_.find(slot);
-            if (it == pool_labels_.end()) continue;
+            if (it == pool_labels_.end() || !slot_eligible(it->second)) continue;
             buffer_.bind(it->second);
             buffer_.emit64(static_cast<uint64_t>(value));
         }
         for (const auto& [val, lbl] : extra_pool_8_) {
+            if (buffer_.is_bound(lbl)) continue;
             buffer_.bind(lbl);
             buffer_.emit64(val);
         }
-    }
-    if (!extra_pool_4_.empty()) {
-        while (buffer_.size() % 4 != 0) buffer_.emit8(0xCC);
+    }, need8);
+
+    emit_pool_group_if(buffer_, 4, [&] {
         for (const auto& [val, lbl] : extra_pool_4_) {
+            if (buffer_.is_bound(lbl)) continue;
             buffer_.bind(lbl);
             buffer_.emit32(val);
         }
-    }
+    }, need4);
 }
 
 } // namespace brass::codegen
