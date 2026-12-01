@@ -317,6 +317,16 @@ alignas(64) constexpr double kPoly[2][5] = {
     {C2, C3, C4, C5, C6},
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+using v2df = double __attribute__((vector_size(16)));
+constexpr v2df kSC6 = {S6, C6};
+constexpr v2df kSC5 = {S5, C5};
+constexpr v2df kSC4 = {S4, C4};
+constexpr v2df kSC3 = {S3, C3};
+constexpr v2df kSC2 = {S2, C2};
+constexpr v2df kSC1 = {S1, C1};
+#endif
+
 // sin(x) for 2^-27 <= |x| <= pi/4: kernel_sin with no tail (iy = 0).
 inline double kernel_sin_small(double x) noexcept {
     const double z = x * x;
@@ -617,51 +627,81 @@ inline double cos_impl(double x) noexcept {
 // functions' own for that range, so the results are their bits.
 inline void sincos_impl(double x, double* out) noexcept {
     const int32_t ix = high_word(x) & 0x7fffffff;
-    double y0, y1;
-    uint32_t m;
-    if (!medium(ix) || !reduce_medium(x, ix, y0, y1, m)) {
-        if (ix <= 0x3fe921fb) { // |x| <= pi/4
-            if (ix < 0x3e400000) {
-                out[0] = x;
-                out[1] = 1.0;
-            } else {
-                out[0] = kernel_sin_small(x);
-                out[1] = kernel_cos(x, 0.0);
-            }
-        } else if (ix >= 0x7ff00000) {
-            out[0] = qnan();
-            out[1] = qnan();
-        } else {
-            out[0] = sin_slow(x);
-            out[1] = cos_slow(x);
+    if (ix <= 0x3fe921fb) { // |x| <= pi/4
+        if (ix < 0x3e400000) [[unlikely]] {
+            out[0] = x;
+            out[1] = 1.0;
+            return;
         }
+#if defined(__GNUC__) || defined(__clang__)
+        const double qx = cos_qx(x);
+        const double z = x * x;
+        const v2df vz = {z, z};
+        v2df p = kSC5 + vz * kSC6;
+        p = kSC4 + vz * p;
+        p = kSC3 + vz * p;
+        p = kSC2 + vz * p;
+        p = kSC1 + vz * p;
+        const v2df pv = v2df{z * x, z} * p;
+        const double ks = x + pv[0];
+        const double rc = pv[1];
+        const double hz = 0.5 * z - qx;
+        const double a = 1.0 - qx;
+        out[0] = ks;
+        out[1] = a - (hz - z * rc);
+#else
+        out[0] = kernel_sin_small(x);
+        out[1] = kernel_cos(x, 0.0);
+#endif
         return;
     }
-    const double qx = cos_qx(y0);
-    const double z = y0 * y0;
-    const double v = z * y0;
-    double ps = S5 + z * S6;
-    double pc = C5 + z * C6;
-    ps = S4 + z * ps;
-    pc = C4 + z * pc;
-    ps = S3 + z * ps;
-    pc = C3 + z * pc;
-    ps = S2 + z * ps;
-    pc = C2 + z * pc;
-    const double rc = z * (C1 + z * pc);
-    const double ks = y0 - ((z * (0.5 * y1 - v * ps) - y1) - v * S1);
-    const double hz = 0.5 * z - qx;
-    const double a = 1.0 - qx;
-    const double kc = a - (hz - (z * rc - y0 * y1));
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-    const double swap = bit_and(bit_xor(ks, kc), from_bits(0ULL - static_cast<uint64_t>(m & 1u)));
-    out[0] = bit_xor(bit_xor(ks, swap), sin_sign(x, m));
-    out[1] = sign_by(bit_xor(kc, swap), m + 1u);
+    double y0, y1;
+    uint32_t m;
+    if (ix <= 0x413921fb && reduce_medium(x, ix, y0, y1, m)) [[likely]] {
+        const double qx = cos_qx(y0);
+        const double z = y0 * y0;
+        const double v = z * y0;
+#if defined(__GNUC__) || defined(__clang__)
+        const v2df vz = {z, z};
+        v2df p = kSC5 + vz * kSC6;
+        p = kSC4 + vz * p;
+        p = kSC3 + vz * p;
+        p = kSC2 + vz * p;
+        const double ps = p[0];
+        const double pc = p[1];
 #else
-    const uint32_t odd = m & 1u;
-    out[0] = bit_xor(odd ? kc : ks, sin_sign(x, m));
-    out[1] = sign_by(odd ? ks : kc, m + 1u);
+        double ps = S5 + z * S6;
+        double pc = C5 + z * C6;
+        ps = S4 + z * ps;
+        pc = C4 + z * pc;
+        ps = S3 + z * ps;
+        pc = C3 + z * pc;
+        ps = S2 + z * ps;
+        pc = C2 + z * pc;
 #endif
+        const double rc = z * (C1 + z * pc);
+        const double ks = y0 - ((z * (0.5 * y1 - v * ps) - y1) - v * S1);
+        const double hz = 0.5 * z - qx;
+        const double a = 1.0 - qx;
+        const double kc = a - (hz - (z * rc - y0 * y1));
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+        const double swap = bit_and(bit_xor(ks, kc), from_bits(0ULL - static_cast<uint64_t>(m & 1u)));
+        out[0] = bit_xor(bit_xor(ks, swap), sin_sign(x, m));
+        out[1] = sign_by(bit_xor(kc, swap), m + 1u);
+#else
+        const uint32_t odd = m & 1u;
+        out[0] = bit_xor(odd ? kc : ks, sin_sign(x, m));
+        out[1] = sign_by(odd ? ks : kc, m + 1u);
+#endif
+        return;
+    }
+    if (ix >= 0x7ff00000) {
+        out[0] = qnan();
+        out[1] = qnan();
+        return;
+    }
+    out[0] = sin_slow(x);
+    out[1] = cos_slow(x);
 }
 
 double sin_f64(double x) noexcept { return brass_sin_f64(x); }

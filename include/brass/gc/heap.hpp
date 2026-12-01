@@ -441,6 +441,14 @@ public:
             remember_interior(address, value);
         }
     }
+    // Same as write_barrier_interior when the caller already verified `value`
+    // carries a reference tag.
+    void write_barrier_interior_ref(uintptr_t address, uint64_t value) noexcept {
+        if (address - old_lo_ < old_span_ &&
+            (static_cast<uintptr_t>(value & kAddressMask) - barrier_lo_) < barrier_span_) {
+            remember_interior(address, value);
+        }
+    }
     // The barrier for a bulk write (a memcpy of many words) into `object`,
     // which must be an object's payload address: when the object is old, its
     // card is dirtied unconditionally, so the next minor collection rescans
@@ -463,6 +471,10 @@ public:
         const auto a = static_cast<uintptr_t>(word & kAddressMask);
         if (a - barrier_lo_ < barrier_span_ && !is_young(a) && is_reference_tag(word)) shade_stored(word);
     }
+    void shade_reference_ref(uint64_t word) noexcept {
+        const auto a = static_cast<uintptr_t>(word & kAddressMask);
+        if (a - barrier_lo_ < barrier_span_ && !is_young(a)) shade_stored(word);
+    }
     // Payload word `index` of `object`, and a store to it with its barrier.
     [[nodiscard]] static uint64_t load(uintptr_t object, size_t index) noexcept {
         return reinterpret_cast<const uint64_t*>(object)[index];
@@ -476,6 +488,9 @@ public:
     // address is young and its tag one of the reference tags.
     [[nodiscard]] bool holds_young(uint64_t word) const noexcept {
         return is_young(static_cast<uintptr_t>(word & kAddressMask)) && is_reference_tag(word);
+    }
+    [[nodiscard]] bool holds_young_ref(uint64_t word) const noexcept {
+        return is_young(static_cast<uintptr_t>(word & kAddressMask));
     }
     [[nodiscard]] bool is_old(uintptr_t address) const noexcept { return address - old_lo_ < old_span_; }
     // Whether `address` lies inside this heap's reservation.

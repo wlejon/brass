@@ -175,36 +175,31 @@ void Heap::remember_interior(uintptr_t address, uint64_t value) noexcept {
     // An old value reaches here only while a cycle is open (the barrier's
     // value range is the young generation otherwise): it is shaded, and no
     // card is needed for it.
-    if (!is_young(static_cast<uintptr_t>(value & kAddressMask))) {
+    if (!is_young(static_cast<uintptr_t>(value & kAddressMask))) [[unlikely]] {
         shade_stored(value);
         return;
     }
     HeapState& s = *s_;
-    if (s.in_large(address)) {
-        // No object search: the page table names the object, and the slot's
-        // own card is what needs rescanning.
-        const uint32_t head = s.large_head_of(address);
-        if (head != UINT32_MAX) s.remember_slot(s.large_object_at(head), reinterpret_cast<const void*>(address));
-        return;
-    }
     // A mature object's slot: the object is the nearest start at or below
     // the slot, and most are small enough that it lies in the same word of
     // the block's start bits. (In a block the lazy sweep has yet to reach,
     // the nearest start below a live object's slot is still that object's:
-    // objects never overlap.)
-    if (s.in_mature(address)) {
+    // objects never overlap; in a freed block all start bits are cleared.)
+    if (s.in_mature(address)) [[likely]] {
         if (address - s.remembered_lo < s.remembered_size) {
-            dirty_card(s.remembered_lo);
+            if (cards_[(s.remembered_lo - old_lo_) >> kCardShift] != kCardDirty) dirty_card(s.remembered_lo);
             return;
         }
         const uint32_t index = s.block_index(address);
-        if (index < s.blocks.size() && s.blocks[index]->in_use) {
+        if (index < s.blocks.size()) [[likely]] {
             const detail::BlockMeta& meta = *s.blocks[index];
             const uintptr_t lo = s.block_base(index);
             const size_t granule = (address - lo) / kGranuleBytes;
-            const uint64_t below = meta.starts[granule >> 6] & (~uint64_t{0} >> (63 - (granule & 63)));
-            if (below != 0) {
-                const size_t start = (granule & ~size_t{63}) + detail::clz_index64(below);
+            const size_t word = granule >> 6;
+            const uint64_t below = meta.starts[word] & (~uint64_t{0} >> (63 - (granule & 63)));
+            if (below != 0) [[likely]] {
+                if (cards_[(address - old_lo_) >> kCardShift] == kCardDirty) return;
+                const size_t start = (word << 6) + detail::clz_index64(below);
                 const uintptr_t object = lo + start * kGranuleBytes;
                 if (const size_t size = header_of(object)->size; address - object < size) {
                     dirty_card(object);
@@ -212,8 +207,30 @@ void Heap::remember_interior(uintptr_t address, uint64_t value) noexcept {
                     s.remembered_size = size;
                     return;
                 }
+            } else {
+                for (size_t w = word; w-- > 0;) {
+                    const uint64_t bits = meta.starts[w];
+                    if (bits == 0) continue;
+                    const uintptr_t card_addr = lo + (w << kCardShift);
+                    if (cards_[(card_addr - old_lo_) >> kCardShift] == kCardDirty) return;
+                    const size_t start = (w << 6) + detail::clz_index64(bits);
+                    const uintptr_t object = lo + start * kGranuleBytes;
+                    if (const size_t size = header_of(object)->size; address - object < size) {
+                        dirty_card(object);
+                        s.remembered_lo = object;
+                        s.remembered_size = size;
+                        return;
+                    }
+                    break;
+                }
             }
         }
+    } else if (s.in_large(address)) {
+        // No object search: the page table names the object, and the slot's
+        // own card is what needs rescanning.
+        const uint32_t head = s.large_head_of(address);
+        if (head != UINT32_MAX) s.remember_slot(s.large_object_at(head), reinterpret_cast<const void*>(address));
+        return;
     }
     const uintptr_t object = find_object(address);
     if (object != 0) dirty_card(object);
