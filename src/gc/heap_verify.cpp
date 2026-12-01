@@ -35,13 +35,19 @@ size_t find_prev_bit(const uint64_t* words, size_t from_bit, size_t min_bit) noe
 
 } // namespace
 
+namespace detail {
+uintptr_t eden_object_at(HeapState& s, uintptr_t a) noexcept;
+} // namespace detail
+
 bool Heap::is_valid_object(uintptr_t a) const noexcept {
     HeapState& s = *s_;
     if ((a & (kGranuleBytes - 1)) != 0 || !contains(a)) return false;
     if (is_young(a)) {
         if (s.in_eden(a)) {
             if (a < s.eden_lo + kHeaderBytes || a >= s.eden_end()) return false;
-            if (a >= s.eden_synced) s.sync_eden_starts();
+            if (a >= s.eden_synced) {
+                return detail::eden_object_at(s, a) == a && !header_of(a)->forwarded();
+            }
         } else {
             const int w = s.in_survivor(0, a) ? 0 : 1;
             if (a < s.survivor_lo[w] + kHeaderBytes || a >= s.survivor_top[w]) return false;
