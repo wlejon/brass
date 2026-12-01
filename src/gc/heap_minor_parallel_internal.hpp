@@ -75,7 +75,7 @@ struct alignas(kApart) Worker {
     uint64_t promoted_bytes = 0;
     uint64_t promoted_objects = 0;
     uint64_t tenured_bytes = 0;
-    uintptr_t last_dirty_mature_owner = 0;
+    uintptr_t last_dirty_mature_card = UINTPTR_MAX;
     bool overflow = false;
     uint64_t cards_done_ns = 0;  // when it found the card work all taken (logging only)
 
