@@ -224,6 +224,7 @@ CompilationResult EmitContext::compile() {
 
 CompilationResult EmitContext::compile_once() {
     CompilationResult result;
+    stats_ = CodegenStats{};
     safepoints_.clear();
     stack_map_records_.clear();
     block_labels_.clear();
@@ -265,6 +266,7 @@ CompilationResult EmitContext::compile_once() {
     // 3. Emit prologue at entry
     X64FrameLayout::emit_prologue(enc_, frame_, fn_.calling_conv);
     zero_tagged_locals();
+    stats_.prologue_bytes = buffer_.size();
 
     // 4. Emit blocks
     const BranchThreading threading(fn_);
@@ -287,6 +289,7 @@ CompilationResult EmitContext::compile_once() {
             buffer_.bind(block_labels_[block->id]);
             continue;
         }
+        const size_t pre_align = buffer_.size();
         if (b_idx > 0) {
             // A loop's head starts 32-byte aligned: a small loop then sits in
             // one 32-byte fetch window (on Zen one straddling two ran the
@@ -303,6 +306,8 @@ CompilationResult EmitContext::compile_once() {
                 buffer_.align(16);
             }
         }
+        const size_t blk_start = buffer_.size();
+        stats_.align_pad_bytes += blk_start - pre_align;
         buffer_.bind(block_labels_[block->id]);
         result.block_offsets[block->id] = buffer_.size();
         emitting_cold_ = block->cold;
@@ -337,6 +342,7 @@ CompilationResult EmitContext::compile_once() {
                 result.debug_table.add_line_entry(static_cast<uint32_t>(cur_offset), loc);
             }
             if (record_offsets) result.inst_offsets.emplace_back(static_cast<uint32_t>(cur_offset), &inst);
+            record_lir_inst_stats(stats_, inst, emitting_cold_, pool_slot_set_, pinned_slot_set_);
             if (tail_calls_.count(&inst)) {
                 emit_tail_call(inst);
                 break;
@@ -381,10 +387,15 @@ CompilationResult EmitContext::compile_once() {
             const LirOpcode last = n_insts > 0 ? block->instructions[n_insts - 1]->opcode : LirOpcode::Nop;
             prev_falls_through = !(last == LirOpcode::Ret || last == LirOpcode::Trap);
         }
+        const size_t blk_bytes = buffer_.size() - blk_start;
+        if (emitting_cold_) stats_.cold_bytes += blk_bytes;
+        else stats_.hot_bytes += blk_bytes;
     }
 
     threading_ = nullptr;
+    const size_t pre_pool = buffer_.size();
     emit_constant_pool();
+    stats_.const_pool_bytes = buffer_.size() - pre_pool;
     for (size_t off : buffer_.rel8_overflows()) {
         auto it = short_patch_ord_.find(off);
         if (it != short_patch_ord_.end()) overflow_ords_.push_back(it->second);
@@ -433,6 +444,7 @@ CompilationResult EmitContext::compile_once() {
         }
     }
 
+    result.codegen_stats = stats_;
     return result;
 }
 
@@ -453,6 +465,8 @@ void EmitContext::spill_callee_saved_roots(const LirInst& inst) {
         if (!info.is_spilled && info.assigned_preg.is_valid() && info.assigned_preg.is_gpr()) {
             auto it = callee_gpr_to_slot_.find(info.assigned_preg.code);
             if (it != callee_gpr_to_slot_.end()) {
+                if (emitting_cold_) stats_.cold_spill_stores++;
+                else stats_.hot_spill_stores++;
                 enc_.mov(X64FrameLayout::spill_slot_address(it->second, frame_), info.assigned_preg.as_gpr());
             }
         }
@@ -465,6 +479,8 @@ void EmitContext::reload_callee_saved_roots(const LirInst& inst) {
         if (!info.is_spilled && info.assigned_preg.is_valid() && info.assigned_preg.is_gpr()) {
             auto it = callee_gpr_to_slot_.find(info.assigned_preg.code);
             if (it != callee_gpr_to_slot_.end()) {
+                if (emitting_cold_) stats_.cold_spill_loads++;
+                else stats_.hot_spill_loads++;
                 enc_.mov(info.assigned_preg.as_gpr(), X64FrameLayout::spill_slot_address(it->second, frame_));
             }
         }

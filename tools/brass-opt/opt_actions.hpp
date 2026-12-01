@@ -11,6 +11,12 @@ struct CompileObjectOptions {
     std::string obj_format;
     bool enable_schedule_insns = true;
     bool enable_software_pipeline = false;
+    bool enable_trace_layout = true;
+    bool enable_lir_superopt = false;
+    bool x64_avx = false;
+    bool codegen_stats = false;
+    bool dump_lir = false;
+    std::string fn_filter;
     std::string output_file;
     std::string input_file;
 };

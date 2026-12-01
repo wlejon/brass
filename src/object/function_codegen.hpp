@@ -27,6 +27,7 @@ struct FunctionCodegenConfig {
     DeoptStressPlan deopt_stress;
     bool enable_trace_layout = false;
     bool x64_avx = false;
+    codegen::FunctionDumpOptions dump;
     // The loop pipeline per FP-reassociation setting, or null for none (no
     // MIR optimization here: off, or the module's loops are optimized).
     const Pipeline* loop_pipes[2] = {nullptr, nullptr};
@@ -45,6 +46,7 @@ struct EmittedFunction {
     FunctionDebugTable debug_table;
     // BRASS_BLOCK_MAP's lines for the function, when that diagnostic is on.
     std::string block_map;
+    std::string dump_text;
 };
 
 EmittedFunction compile_function(const Module& mod, const Function& fn, const FunctionCodegenConfig& cfg);

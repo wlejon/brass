@@ -107,6 +107,8 @@ public:
         // Function attributes.
         if (fn_.allow_fp_reassociation()) os_ << " fp_reassociation";
         if (fn_.is_resume_twin()) os_ << " resume_twin";
+        if (fn_.is_cold()) os_ << " cold";
+        if (fn_.allow_tail_calls()) os_ << " allow_tail_calls";
         os_ << " {\n";
 
         // Print basic blocks
@@ -128,6 +130,7 @@ public:
                 }
                 os_ << ")";
             }
+            if (bb->is_cold()) os_ << " cold";
             os_ << ":\n";
 
             // Block instructions

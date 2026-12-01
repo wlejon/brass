@@ -4,6 +4,7 @@
 #include <brass/target/target.hpp>
 #include <brass/target/calling_conv.hpp>
 #include <brass/target/x64/code_buffer.hpp>
+#include <brass/codegen/codegen_stats.hpp>
 #include <brass/codegen/lir.hpp>
 #include <brass/codegen/emit_context.hpp>
 #include <brass/codegen/instruction_scheduler.hpp>
@@ -148,6 +149,7 @@ struct CompiledFunctionInfo {
     // x64: code that runs with RSP below the prologue's frame (guard exits),
     // in ascending order; described by chained unwind entries.
     std::vector<codegen::StackAdjustRegion> stack_adjust_regions;
+    codegen::CodegenStats codegen_stats;
 };
 
 struct ObjectFile {
@@ -164,6 +166,7 @@ struct ObjectFile {
     std::vector<FunctionDebugTable> debug_tables;
     runtime::ExceptionTableRegistry exception_tables;
     DebugContext debug_context;
+    std::string dump_output;
 
     Section* get_section(std::string_view name);
     const Section* get_section(std::string_view name) const;
@@ -280,6 +283,9 @@ public:
     // BranchIslands); a test sets less to exercise them on a small module.
     void set_branch_reach(uint64_t bytes) { branch_reach_ = bytes; }
 
+    void set_dump_options(codegen::FunctionDumpOptions opts) { dump_opts_ = std::move(opts); }
+    const codegen::FunctionDumpOptions& dump_options() const noexcept { return dump_opts_; }
+
     ObjectFile compile(const Module& mod);
 
 private:
@@ -288,6 +294,7 @@ private:
     codegen::SchedOptions sched_opts_;
     DeoptStressPlan deopt_stress_;
     FunctionPlacement placement_;
+    codegen::FunctionDumpOptions dump_opts_;
     size_t threads_ = 0;
     size_t min_blocks_per_thread_ = 2000;
     uint64_t branch_reach_ = uint64_t{1} << 27;

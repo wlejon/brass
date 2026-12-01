@@ -454,19 +454,35 @@ bool Lexer::is_block_header_ahead() const noexcept {
         }
     }
 
-    // Skip whitespace and comments
-    while (pos < source_.size()) {
-        char c = source_[pos];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-            pos++;
-        } else if (c == ';' || (c == '/' && pos + 1 < source_.size() && source_[pos + 1] == '/')) {
-            while (pos < source_.size() && source_[pos] != '\n') {
+    auto skip_ws_comments = [&]() {
+        while (pos < source_.size()) {
+            char c = source_[pos];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
                 pos++;
+            } else if (c == ';' || (c == '/' && pos + 1 < source_.size() && source_[pos + 1] == '/')) {
+                while (pos < source_.size() && source_[pos] != '\n') {
+                    pos++;
+                }
+            } else {
+                break;
             }
-        } else {
-            break;
         }
-    }
+    };
+    auto consume_cold_before_colon = [&]() {
+        if (pos + 4 <= source_.size() && source_.compare(pos, 4, "cold") == 0) {
+            size_t after = pos + 4;
+            bool ident_end = (after >= source_.size()) ||
+                             !(std::isalnum(static_cast<unsigned char>(source_[after])) || source_[after] == '_' ||
+                               source_[after] == '.');
+            if (ident_end) {
+                pos = after;
+                skip_ws_comments();
+            }
+        }
+    };
+
+    skip_ws_comments();
+    consume_cold_before_colon();
 
     if (pos < source_.size() && source_[pos] == ':') {
         return true;
@@ -486,18 +502,8 @@ bool Lexer::is_block_header_ahead() const noexcept {
             pos++;
         }
 
-        while (pos < source_.size()) {
-            char c = source_[pos];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                pos++;
-            } else if (c == ';' || (c == '/' && pos + 1 < source_.size() && source_[pos + 1] == '/')) {
-                while (pos < source_.size() && source_[pos] != '\n') {
-                    pos++;
-                }
-            } else {
-                break;
-            }
-        }
+        skip_ws_comments();
+        consume_cold_before_colon();
 
         if (pos < source_.size() && source_[pos] == ':') {
             return true;

@@ -21,7 +21,13 @@ void EmitContext::emit_mov_instruction(const LirInst& inst) {
                 if (src.is_preg()) {
                     enc_.mov(dst_gpr, src.preg_val.as_gpr());
                 } else if (src.is_imm_int()) {
-                    if (!mov_pinned_constant(dst_gpr, src.imm_int)) enc_.mov(dst_gpr, src.imm_int);
+                    if (!mov_pinned_constant(dst_gpr, src.imm_int)) {
+                        if (src.imm_int < INT32_MIN || src.imm_int > static_cast<int64_t>(UINT32_MAX)) {
+                            if (emitting_cold_) stats_.cold_movabs++;
+                            else stats_.hot_movabs++;
+                        }
+                        enc_.mov(dst_gpr, src.imm_int);
+                    }
                 } else {
                     enc_.mov(dst_gpr, to_mem_address(src));
                 }
@@ -125,6 +131,8 @@ void EmitContext::emit_mov_instruction(const LirInst& inst) {
                     buffer_.emit_nops(pad);
                 }
                 size_t site_start = buffer_.size();
+                if (emitting_cold_) stats_.cold_movabs++;
+                else stats_.hot_movabs++;
                 enc_.movabs(dst_gpr, static_cast<uint64_t>(inst.uses[0].imm_int));
                 patch_sites_.emplace_back(
                     inst.patch_symbol,
@@ -138,7 +146,14 @@ void EmitContext::emit_mov_instruction(const LirInst& inst) {
                 // Its shortest encoding: a 32-bit or sign-extended move where
                 // the value has one (`0xffffffff` was a 10-byte movabs), else
                 // a read of the copy the host keeps at the pinned register.
-                if (!mov_pinned_constant(dst_gpr, inst.uses[0].imm_int)) enc_.mov(dst_gpr, inst.uses[0].imm_int);
+                if (!mov_pinned_constant(dst_gpr, inst.uses[0].imm_int)) {
+                    if (inst.uses[0].imm_int < INT32_MIN ||
+                        inst.uses[0].imm_int > static_cast<int64_t>(UINT32_MAX)) {
+                        if (emitting_cold_) stats_.cold_movabs++;
+                        else stats_.hot_movabs++;
+                    }
+                    enc_.mov(dst_gpr, inst.uses[0].imm_int);
+                }
             }
             break;
         }

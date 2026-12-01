@@ -353,11 +353,17 @@ Function* Parser::parse_function_decl(Module& mod) {
     // Function attributes.
     bool fp_reassociation = false;
     bool resume_twin = false;
+    bool is_cold = false;
+    bool allow_tail_calls = false;
     while (peek().is(TokenKind::Ident)) {
         if (peek().text == "fp_reassociation") {
             fp_reassociation = true;
         } else if (peek().text == "resume_twin") {
             resume_twin = true;
+        } else if (peek().text == "cold") {
+            is_cold = true;
+        } else if (peek().text == "allow_tail_calls") {
+            allow_tail_calls = true;
         } else {
             error(peek().location, "Unknown function attribute '" + std::string(peek().text) + "'");
             return nullptr;
@@ -370,6 +376,8 @@ Function* Parser::parse_function_decl(Module& mod) {
     Function* fn = mod.create_function(fn_name, ret_type, param_types);
     fn->set_allow_fp_reassociation(fp_reassociation);
     fn->set_resume_twin(resume_twin);
+    fn->set_cold(is_cold);
+    fn->set_allow_tail_calls(allow_tail_calls);
     for (size_t i = 0; i < param_noalias.size(); ++i) {
         if (param_noalias[i]) fn->set_param_noalias(i);
     }
@@ -444,6 +452,10 @@ Function* Parser::parse_function_decl(Module& mod) {
             }
         }
 
+        if (peek().is(TokenKind::Ident) && peek().text == "cold") {
+            advance();
+            bb->set_cold(true);
+        }
         if (!expect(TokenKind::Colon, "':'")) return nullptr;
         is_entry = false;
 

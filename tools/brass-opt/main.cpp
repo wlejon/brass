@@ -117,6 +117,12 @@ int emit(const OptCli& cli, brass::Module& mod) {
         o.obj_format = cli.obj_format;
         o.enable_schedule_insns = cli.enable_schedule_insns;
         o.enable_software_pipeline = cli.enable_software_pipeline;
+        o.enable_trace_layout = cli.enable_trace_layout;
+        o.enable_lir_superopt = cli.enable_lir_superopt;
+        o.x64_avx = cli.x64_avx;
+        o.codegen_stats = cli.codegen_stats;
+        o.dump_lir = cli.dump_lir;
+        o.fn_filter = cli.fn_filter;
         o.output_file = cli.output_file;
         o.input_file = cli.input_file;
         return brass::execute_compile_object(mod, o) ? 0 : 1;

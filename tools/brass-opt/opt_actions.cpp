@@ -154,8 +154,30 @@ bool execute_compile_object(const Module& mod, const CompileObjectOptions& opts)
     sched_opts.enable_pre_ra = opts.enable_schedule_insns;
     sched_opts.enable_post_ra = opts.enable_schedule_insns;
     sched_opts.enable_software_pipelining = opts.enable_software_pipeline;
+    sched_opts.enable_lir_superopt = opts.enable_lir_superopt;
 
-    auto obj = object::compile_module_to_object(mod, target, sched_opts);
+    object::ModuleCompiler compiler(target);
+    compiler.set_sched_options(sched_opts);
+    compiler.set_enable_trace_layout(opts.enable_trace_layout);
+    compiler.set_x64_avx(opts.x64_avx);
+    if (opts.dump_lir) {
+        codegen::FunctionDumpOptions dopts;
+        dopts.fn_filter = opts.fn_filter;
+        dopts.dump_mir = true;
+        dopts.dump_lir_isel = true;
+        dopts.dump_lir_ra = true;
+        dopts.dump_lir_final = true;
+        dopts.dump_asm_hex = true;
+        compiler.set_dump_options(std::move(dopts));
+    }
+
+    auto obj = compiler.compile(mod);
+    if (!obj.dump_output.empty()) {
+        std::cerr << obj.dump_output << "\n";
+    }
+    if (opts.codegen_stats) {
+        std::cerr << codegen::format_codegen_stats_report(obj) << "\n";
+    }
     register_debug_source(obj, opts.input_file);
     std::vector<uint8_t> binary_data;
     const char* format_name = "ELF64";

@@ -69,6 +69,11 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  --trace-layout        Run LIR Trace Scheduling & Fall-Through Block Layout\n"
        << "  --schedule-insns      Run Machine Instruction Scheduling\n"
        << "  --software-pipeline   Run Loop Modulo Scheduling & Software Pipelining\n"
+       << "  --lir-superopt        Run LIR peephole superoptimizer\n"
+       << "  --x64-avx             Enable x64 VEX/AVX scalar & vector lowering\n"
+       << "  --codegen-stats       Print Brass backend codegen & spill stats to stderr\n"
+       << "  --dump-lir            Dump post-ISel/RA/peephole LIR & asm-hex for matching --fn\n"
+       << "  --fn=<pattern>        Filter --dump-lir output to functions matching substring\n"
        << "  --wbe, --enable-wbe   Run Write Barrier Elimination (WBE)\n"
        << "  --dump-wbe-stats      Dump Write Barrier Elimination statistics\n"
        << "  --pgo-instrument      Instrument module with Knuth-Stevenson minimal edge counters\n"
@@ -137,6 +142,10 @@ bool apply_flag(std::string_view arg, OptCli& cli) {
         {{"--no-schedule-insns"}, {&OptCli::enable_schedule_insns}, false},
         {{"--software-pipeline"}, {&OptCli::enable_software_pipeline}},
         {{"--no-software-pipeline"}, {&OptCli::enable_software_pipeline}, false},
+        {{"--lir-superopt"}, {&OptCli::enable_lir_superopt}},
+        {{"--x64-avx"}, {&OptCli::x64_avx}},
+        {{"--codegen-stats"}, {&OptCli::codegen_stats}},
+        {{"--dump-lir"}, {&OptCli::dump_lir}},
         {{"--wbe", "--enable-wbe"}, {&OptCli::enable_wbe}},
         {{"--dump-wbe-stats"}, {&OptCli::dump_wbe_stats, &OptCli::enable_wbe}},
         {{"--enable-osr"}, {&OptCli::enable_osr}},
@@ -228,6 +237,8 @@ ParseOutcome parse_command_line(int argc, char** argv, OptCli& cli, std::ostream
                 cli.vector_width = static_cast<uint32_t>(std::stoul(arg.substr(15)));
             } else if (take_value("--pgo-use", arg, argc, argv, i, v)) {
                 cli.pgo_use_file = v;
+            } else if (take_value("--fn", arg, argc, argv, i, v)) {
+                cli.fn_filter = v;
             } else if (take_value("--format", arg, argc, argv, i, v)) {
                 if (v != "coff" && v != "elf" && v != "macho") {
                     err << "Error: unknown --format '" << v << "' (expected coff, elf or macho)\n";

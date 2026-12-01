@@ -3,6 +3,7 @@
 #include <brass/core/env.hpp>
 #include <brass/core/phase_times.hpp>
 #include <brass/codegen/block_layout.hpp>
+#include <brass/codegen/codegen_stats.hpp>
 #include <brass/codegen/instruction_scheduler.hpp>
 #include <brass/codegen/linear_scan.hpp>
 #include <brass/codegen/live_range.hpp>
@@ -10,6 +11,7 @@
 #include <brass/codegen/software_pipeline.hpp>
 #include <brass/mir/interrupt_poll.hpp>
 #include <brass/mir/loop_opt.hpp>
+#include <brass/mir/printer.hpp>
 #include <brass/mir/superopt.hpp>
 #include <brass/mir/verifier.hpp>
 #include <brass/mir/tagged_alloc_lowering.hpp>
@@ -252,6 +254,11 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         expand_tagged_allocations(*opt_fn_mut);
     }
 
+    const bool want_dump = cfg.dump.matches(fn.name());
+    if (want_dump && cfg.dump.dump_mir) {
+        out.dump_text += "=== Post-MIR: @" + std::string(fn.name()) + " ===\n" + to_string(*fn_to_lower) + "\n";
+    }
+
     // 1. ISel to LIR
     std::unique_ptr<codegen::LirFunction> lir;
     {
@@ -270,6 +277,10 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
     }
     if (!lir) return out;
     mark_no_gc_calls(*lir, mod);
+    if (want_dump && cfg.dump.dump_lir_isel) {
+        out.dump_text += "=== Post-ISel LIR: @" + std::string(fn.name()) + " ===\n" +
+                         codegen::format_lir_annotated(*lir) + "\n";
+    }
 
     // 1.5 Loop Software Pipelining (if enabled)
     if (cfg.sched.enable_software_pipelining) {
@@ -293,6 +304,10 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         codegen::LinearScanAllocator regalloc(*lir, liveness, cfg.cc);
         regalloc.allocate();
     }
+    if (want_dump && cfg.dump.dump_lir_ra) {
+        out.dump_text += "=== Post-RA LIR: @" + std::string(fn.name()) + " ===\n" +
+                         codegen::format_lir_annotated(*lir) + "\n";
+    }
 
     // 3.4 Post-RA Instruction Scheduling (if enabled)
     if (cfg.sched.enable_post_ra) {
@@ -310,7 +325,7 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
 
     // 3.6 LIR Peephole Optimization
     PhaseTimeScope peephole_timing("backend: peephole + emit");
-    codegen::run_lir_peephole_optimizations(*lir);
+    const codegen::PeepholeStats peephole_stats = codegen::run_lir_peephole_optimizations(*lir);
     if (cfg.sched.enable_lir_superopt) {
         SuperoptOptions sopts;
         sopts.lir_check_flags = true;
@@ -319,6 +334,10 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
             if (cfg.target.is_x64()) run_x64_lir_superopt(*blk, sopts);
             else if (cfg.target.is_aarch64()) run_arm64_lir_superopt(*blk, sopts);
         }
+    }
+    if (want_dump && cfg.dump.dump_lir_final) {
+        out.dump_text += "=== Post-Peephole LIR: @" + std::string(fn.name()) + " ===\n" +
+                         codegen::format_lir_annotated(*lir) + "\n";
     }
 
     if (cfg.target.is_aarch64()) {
@@ -335,9 +354,23 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         out.alignment = kX64FunctionAlignment;
         out.block_map = block_map_lines(fn.name(), *lir, res.block_offsets, res.inst_offsets);
         out.info.stack_adjust_regions = std::move(res.stack_adjust_regions);
+        out.info.codegen_stats = res.codegen_stats;
         take_result(out, fn, *lir, res, res.code_buffer);
         out.info.frame_info = res.frame_info;
+        if (want_dump && cfg.dump.dump_asm_hex) {
+            std::vector<std::pair<std::string, size_t>> blk_offs;
+            for (const auto& b : lir->blocks) {
+                if (!b) continue;
+                auto it = res.block_offsets.find(b->id);
+                if (it != res.block_offsets.end()) blk_offs.emplace_back(b->name, it->second);
+            }
+            out.dump_text += codegen::format_asm_hex_annotated(std::string(fn.name()), out.code, blk_offs) + "\n";
+        }
     }
+    out.info.codegen_stats.spill_slots = lir->frame.num_spill_slots;
+    out.info.codegen_stats.reg_moves_eliminated = peephole_stats.redundant_moves_eliminated;
+    out.info.codegen_stats.reloads_reused = peephole_stats.reloads_reused;
+    out.info.codegen_stats.load_after_store_eliminated = peephole_stats.load_after_store_eliminated;
     out.info.cc = cfg.cc;
     return out;
 }

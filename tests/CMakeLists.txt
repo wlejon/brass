@@ -7,6 +7,7 @@ add_executable(brass_unit_tests
     unit/test_mir_builder.cpp
     unit/test_mir_verifier.cpp
     unit/test_mir_printer_parser.cpp
+    unit/test_codegen_stats_and_dump.cpp
     unit/test_mir_parser_strictness.cpp
     unit/test_mir_loop_opt.cpp
     unit/test_interpreter.cpp

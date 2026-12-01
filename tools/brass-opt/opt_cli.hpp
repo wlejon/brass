@@ -79,6 +79,11 @@ struct OptCli {
     bool enable_trace_layout = true;
     bool enable_schedule_insns = true;
     bool enable_software_pipeline = false;
+    bool enable_lir_superopt = false;
+    bool x64_avx = false;
+    bool codegen_stats = false;
+    bool dump_lir = false;
+    std::string fn_filter;
     bool enable_pic = true;
     bool enable_osr = false;
     uint64_t osr_threshold = 0;

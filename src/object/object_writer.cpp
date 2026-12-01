@@ -136,6 +136,7 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     cfg.deopt_stress = deopt_stress_;
     cfg.enable_trace_layout = enable_trace_layout_;
     cfg.x64_avx = x64_avx_;
+    cfg.dump = dump_opts_;
     std::unique_ptr<Pipeline> loop_pipes[2];
     if (enable_mir_opts_ && !mod.has_loop_optimizations()) {
         for (int reassoc = 0; reassoc < 2; ++reassoc) {
@@ -178,6 +179,7 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     detail::BranchIslands islands(target_, emitted, order, branch_reach_);
     for (size_t k : order) {
         detail::EmittedFunction& fn = emitted[k];
+        if (!fn.dump_text.empty()) obj.dump_output += fn.dump_text;
         if (!fn.emitted) continue;
         detail::write_block_map(fn.block_map);
         islands.before_function(placement);

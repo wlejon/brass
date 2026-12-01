@@ -63,6 +63,8 @@ bool EmitContext::mov_pinned_constant(GPR dst, int64_t imm) {
     if (imm >= INT32_MIN && imm <= static_cast<int64_t>(UINT32_MAX)) return false;
     const std::optional<int32_t> off = pinned_constant(static_cast<uint64_t>(imm));
     if (!off) return false;
+    if (emitting_cold_) stats_.cold_pinned_loads++;
+    else stats_.hot_pinned_loads++;
     enc_.mov(dst, ptr(kPinnedTlsGpr, *off));
     return true;
 }
@@ -70,19 +72,25 @@ bool EmitContext::mov_pinned_constant(GPR dst, int64_t imm) {
 void EmitContext::begin_constant_pool() {
     pool_labels_.clear();
     pinned_slots_.clear();
+    pool_slot_set_.clear();
+    pinned_slot_set_.clear();
     extra_pool_16_.clear();
     extra_pool_8_.clear();
     extra_pool_4_.clear();
     for (const auto& [slot, value] : frame_.constant_slots) {
         if (const std::optional<int32_t> off = pinned_constant(static_cast<uint64_t>(value))) {
             pinned_slots_[slot] = *off;
+            pinned_slot_set_.insert(slot);
         } else {
             pool_labels_[slot] = buffer_.create_label();
+            pool_slot_set_.insert(slot);
         }
     }
 }
 
 MemAddress EmitContext::pool_u128(uint64_t lo, uint64_t hi) {
+    if (emitting_cold_) stats_.cold_rip_pool_loads++;
+    else stats_.hot_rip_pool_loads++;
     for (const Pool128Entry& e : extra_pool_16_) {
         if (e.lo == lo && e.hi == hi) return MemAddress::rip_label_ref(e.label.id);
     }
@@ -93,8 +101,12 @@ MemAddress EmitContext::pool_u128(uint64_t lo, uint64_t hi) {
 
 MemAddress EmitContext::pool_u64(uint64_t value) {
     if (const std::optional<int32_t> off = pinned_constant(value)) {
+        if (emitting_cold_) stats_.cold_pinned_loads++;
+        else stats_.hot_pinned_loads++;
         return ptr(kPinnedTlsGpr, *off);
     }
+    if (emitting_cold_) stats_.cold_rip_pool_loads++;
+    else stats_.hot_rip_pool_loads++;
     for (const auto& [v, lbl] : extra_pool_8_) {
         if (v == value) return MemAddress::rip_label_ref(lbl.id);
     }
@@ -104,6 +116,8 @@ MemAddress EmitContext::pool_u64(uint64_t value) {
 }
 
 MemAddress EmitContext::pool_u32(uint32_t value) {
+    if (emitting_cold_) stats_.cold_rip_pool_loads++;
+    else stats_.hot_rip_pool_loads++;
     for (const auto& [v, lbl] : extra_pool_4_) {
         if (v == value) return MemAddress::rip_label_ref(lbl.id);
     }

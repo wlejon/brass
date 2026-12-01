@@ -4,6 +4,7 @@
 #include <brass/target/x64/x64_encoder.hpp>
 #include <brass/target/x64/x64_frame.hpp>
 #include <brass/codegen/branch_relay.hpp>
+#include <brass/codegen/codegen_stats.hpp>
 #include <brass/codegen/lir.hpp>
 #include <brass/codegen/unsupported_operation.hpp>
 #include <brass/gc/stack_map.hpp>
@@ -53,6 +54,7 @@ struct CompilationResult {
     // BRASS_BLOCK_MAP (shuffle_marks_wanted): each instruction's code offset.
     std::vector<std::pair<uint32_t, const LirInst*>> inst_offsets;
     codegen::FrameInfo frame_info;
+    codegen::CodegenStats codegen_stats;
 };
 
 class EmitContext {
@@ -86,7 +88,10 @@ private:
     // The constant slots whose value the host keeps at the pinned register
     // (LirFunction::pinned_constants): slot -> offset; read there, never pooled.
     std::unordered_map<int32_t, int32_t> pinned_slots_;
+    std::unordered_set<int32_t> pool_slot_set_;
+    std::unordered_set<int32_t> pinned_slot_set_;
     std::vector<runtime::PatchSite> patch_sites_;
+    codegen::CodegenStats stats_;
 
     struct PendingExceptionScope {
         size_t call_start = 0;
