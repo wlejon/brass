@@ -7,10 +7,10 @@
 #include <brass/interpreter/interpreter.hpp>
 #include <brass/runtime/exception.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <list>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_set>
@@ -54,6 +54,15 @@ struct CoroFrameCell {
     State state = State::Live;
 };
 
+struct FrameEntry {
+    uintptr_t addr = 0;
+    std::shared_ptr<CoroFrameCell> cell;
+    uintptr_t& addr_slot() noexcept { return cell ? cell->addr : addr; }
+    uintptr_t current_addr() const noexcept { return cell ? cell->addr : addr; }
+};
+
+std::atomic<size_t> g_active_coro_frames{0};
+
 // One heap's frames. Cells do not move, so a collection may update an entry
 // through the slot it was handed while other heaps' registries change.
 class CoroFrameRegistry {
@@ -69,19 +78,24 @@ public:
         // The heap's memory goes with it: a frame still registered here is
         // unfinished, and every reference to it is now stale.
         std::lock_guard<std::recursive_mutex> own(mutex);
-        for (auto& cell : frames) {
-            cell->state = CoroFrameCell::State::HeapGone;
-            cell->owner = nullptr;
+        if (!frames.empty()) {
+            g_active_coro_frames.fetch_sub(frames.size(), std::memory_order_acq_rel);
+        }
+        for (auto& entry : frames) {
+            if (entry.cell) {
+                entry.cell->state = CoroFrameCell::State::HeapGone;
+                entry.cell->owner = nullptr;
+            }
         }
         frames.clear();
     }
     CoroFrameRegistry(const CoroFrameRegistry&) = delete;
     CoroFrameRegistry& operator=(const CoroFrameRegistry&) = delete;
 
-    // Guards `frames` and every cell's `addr`. Held by the heap's collection
+    // Guards `frames` and every entry's address. Held by the heap's collection
     // for as long as it updates root slots (CoroRootsLock).
     std::recursive_mutex mutex;
-    std::list<std::shared_ptr<CoroFrameCell>> frames;
+    std::vector<FrameEntry> frames;
     // Whether the heap holds a frame at an address (coroutine.hpp). Guarded
     // by `mutex`.
     CoroFrameHolds holds;
@@ -118,6 +132,10 @@ namespace {
 // The frame `handle` names, once some live heap is known to hold it (its
 // registry's `holds`); otherwise a hard error, before any access through it.
 BrassCoroFrame* checked_coro_frame(uintptr_t handle, const char* what) {
+    if (gc::Heap* heap = gc::Heap::current();
+        heap && heap->is_valid_object(handle) && heap->type_tag_of(handle) == TYPE_TAG_CORO_FRAME) {
+        return reinterpret_cast<BrassCoroFrame*>(handle);
+    }
     std::lock_guard<std::recursive_mutex> lock(registries_mutex());
     for (CoroFrameRegistry* r : live_registries()) {
         std::lock_guard<std::recursive_mutex> own(r->mutex);
@@ -126,8 +144,8 @@ BrassCoroFrame* checked_coro_frame(uintptr_t handle, const char* what) {
     // A registered frame is unfinished and live wherever it is.
     for (CoroFrameRegistry* r : live_registries()) {
         std::lock_guard<std::recursive_mutex> own(r->mutex);
-        for (auto& cell : r->frames) {
-            if (cell->addr == handle) return reinterpret_cast<BrassCoroFrame*>(handle);
+        for (const auto& entry : r->frames) {
+            if (entry.current_addr() == handle) return reinterpret_cast<BrassCoroFrame*>(handle);
         }
     }
     char msg[256];
@@ -145,11 +163,29 @@ CoroFrameRegistry& current_coro_registry() {
     return unmanaged_frames();
 }
 
-// The cell of `frame` in `r`, or null. Caller holds registries_mutex().
-std::shared_ptr<CoroFrameCell> find_in(CoroFrameRegistry& r, uintptr_t frame) {
+// Whether `r` currently holds `frame` (no cell allocation). Caller holds registries_mutex().
+bool has_in(CoroFrameRegistry& r, uintptr_t frame) {
     std::lock_guard<std::recursive_mutex> own(r.mutex);
-    for (auto& cell : r.frames) {
-        if (cell->addr == frame) return cell;
+    for (size_t i = r.frames.size(); i-- > 0;) {
+        if (r.frames[i].current_addr() == frame) return true;
+    }
+    return false;
+}
+
+// The cell of `frame` in `r` (allocated lazily), or null. Caller holds registries_mutex().
+std::shared_ptr<CoroFrameCell> find_or_create_cell(CoroFrameRegistry& r, uintptr_t frame) {
+    std::lock_guard<std::recursive_mutex> own(r.mutex);
+    for (size_t i = r.frames.size(); i-- > 0;) {
+        FrameEntry& entry = r.frames[i];
+        if (entry.current_addr() != frame) continue;
+        if (!entry.cell) {
+            auto cell = std::make_shared<CoroFrameCell>();
+            cell->addr = entry.addr;
+            cell->owner = &r;
+            cell->state = CoroFrameCell::State::Live;
+            entry.cell = std::move(cell);
+        }
+        return entry.cell;
     }
     return nullptr;
 }
@@ -157,13 +193,17 @@ std::shared_ptr<CoroFrameCell> find_in(CoroFrameRegistry& r, uintptr_t frame) {
 // Caller holds registries_mutex().
 bool erase_from(CoroFrameRegistry& r, uintptr_t frame) {
     std::lock_guard<std::recursive_mutex> own(r.mutex);
-    for (auto it = r.frames.begin(); it != r.frames.end(); ++it) {
-        if ((*it)->addr == frame) {
-            (*it)->state = CoroFrameCell::State::Finished;
-            (*it)->owner = nullptr;
-            r.frames.erase(it);
-            return true;
+    for (size_t i = r.frames.size(); i-- > 0;) {
+        FrameEntry& entry = r.frames[i];
+        if (entry.current_addr() != frame) continue;
+        if (entry.cell) {
+            entry.cell->state = CoroFrameCell::State::Finished;
+            entry.cell->owner = nullptr;
         }
+        if (i + 1 != r.frames.size()) r.frames[i] = std::move(r.frames.back());
+        r.frames.pop_back();
+        g_active_coro_frames.fetch_sub(1, std::memory_order_acq_rel);
+        return true;
     }
     return false;
 }
@@ -171,10 +211,19 @@ bool erase_from(CoroFrameRegistry& r, uintptr_t frame) {
 // The cell of a registered frame, the thread's own heap first. Caller holds
 // registries_mutex().
 std::shared_ptr<CoroFrameCell> find_registered(CoroFrameRegistry& mine, uintptr_t frame) {
-    if (auto cell = find_in(mine, frame)) return cell;
+    if (auto cell = find_or_create_cell(mine, frame)) return cell;
     for (CoroFrameRegistry* r : live_registries()) {
         if (r == &mine) continue;
-        if (auto cell = find_in(*r, frame)) return cell;
+        if (auto cell = find_or_create_cell(*r, frame)) return cell;
+    }
+    return nullptr;
+}
+
+// Owning registry of a registered frame, or null. Caller holds registries_mutex().
+CoroFrameRegistry* find_owner_registry(CoroFrameRegistry& mine, uintptr_t frame) {
+    if (has_in(mine, frame)) return &mine;
+    for (CoroFrameRegistry* r : live_registries()) {
+        if (r != &mine && has_in(*r, frame)) return r;
     }
     return nullptr;
 }
@@ -295,16 +344,14 @@ void register_active_coro_frame(BrassCoroFrame* frame) {
     if (!frame) return;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(frame);
     CoroFrameRegistry& r = current_coro_registry(); // may create it: before the lock
-    auto cell = std::make_shared<CoroFrameCell>();
-    cell->addr = addr;
-    cell->owner = &r;
     std::lock_guard<std::recursive_mutex> lock(registries_mutex());
     std::lock_guard<std::recursive_mutex> own(r.mutex);
-    r.frames.push_back(std::move(cell));
+    r.frames.push_back(FrameEntry{addr, nullptr});
+    g_active_coro_frames.fetch_add(1, std::memory_order_release);
 }
 
 void unregister_active_coro_frame(BrassCoroFrame* frame) {
-    if (!frame) return;
+    if (!frame || g_active_coro_frames.load(std::memory_order_acquire) == 0) return;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(frame);
     // The thread's own heap first. Another heap's entries are read under
     // that registry's lock, which its collection holds while it updates them.
@@ -317,10 +364,10 @@ void unregister_active_coro_frame(BrassCoroFrame* frame) {
 }
 
 bool is_active_coro_frame(uintptr_t frame) {
-    if (!frame) return false;
+    if (!frame || g_active_coro_frames.load(std::memory_order_acquire) == 0) return false;
     std::lock_guard<std::recursive_mutex> lock(registries_mutex());
     for (CoroFrameRegistry* r : live_registries()) {
-        if (find_in(*r, frame)) return true;
+        if (has_in(*r, frame)) return true;
     }
     return false;
 }
@@ -329,10 +376,11 @@ void visit_active_coro_frames(const std::function<void(uintptr_t*)>& visitor) {
     std::lock_guard<std::recursive_mutex> lock(registries_mutex());
     for (CoroFrameRegistry* r : live_registries()) {
         std::lock_guard<std::recursive_mutex> own(r->mutex);
-        for (auto& cell : r->frames) {
-            auto* frame = reinterpret_cast<BrassCoroFrame*>(cell->addr);
+        for (auto& entry : r->frames) {
+            uintptr_t& slot = entry.addr_slot();
+            auto* frame = reinterpret_cast<BrassCoroFrame*>(slot);
             if (frame && !frame->is_done) {
-                visitor(&cell->addr);
+                visitor(&slot);
             }
         }
     }
@@ -340,10 +388,11 @@ void visit_active_coro_frames(const std::function<void(uintptr_t*)>& visitor) {
 
 void append_active_coro_roots(CoroFrameRegistry& registry, std::vector<uintptr_t*>& roots) {
     std::lock_guard<std::recursive_mutex> own(registry.mutex);
-    for (auto& cell : registry.frames) {
-        auto* frame = reinterpret_cast<BrassCoroFrame*>(cell->addr);
+    for (auto& entry : registry.frames) {
+        uintptr_t& slot = entry.addr_slot();
+        auto* frame = reinterpret_cast<BrassCoroFrame*>(slot);
         if (frame && !frame->is_done) {
-            roots.push_back(&cell->addr);
+            roots.push_back(&slot);
         }
     }
 }
@@ -561,14 +610,34 @@ uint64_t coro_resume_impl(uintptr_t coro_frame, uint64_t input_val, uint32_t mod
 // The C++ entry (hosts, interpreters, the microtask queue): an exception the
 // body throws reaches the caller as a C++ exception.
 BRASS_CORO_NOINLINE uint64_t brass_coro_resume(uintptr_t coro_frame, uint64_t input_val) {
+#if !defined(_MSC_VER) && (defined(__x86_64__) || defined(__aarch64__))
+    const auto* fp = static_cast<const uintptr_t*>(__builtin_frame_address(0));
+    const uintptr_t caller_rbp = fp ? fp[0] : 0;
+    uintptr_t caller_ip = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+#if defined(__aarch64__)
+    caller_ip &= (uintptr_t{1} << 48) - 1;
+#endif
+    const bool have_caller = caller_rbp != 0 && caller_ip != 0;
+#else
     uintptr_t caller_rbp = 0, caller_ip = 0;
     const bool have_caller = brass_capture_caller_frame(caller_rbp, caller_ip);
+#endif
     return coro_resume_impl(coro_frame, input_val, 0, have_caller, caller_rbp, caller_ip);
 }
 
 BRASS_CORO_NOINLINE uint64_t brass_coro_resume_with(uintptr_t coro_frame, uint64_t input_val, uint32_t mode) {
+#if !defined(_MSC_VER) && (defined(__x86_64__) || defined(__aarch64__))
+    const auto* fp = static_cast<const uintptr_t*>(__builtin_frame_address(0));
+    const uintptr_t caller_rbp = fp ? fp[0] : 0;
+    uintptr_t caller_ip = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+#if defined(__aarch64__)
+    caller_ip &= (uintptr_t{1} << 48) - 1;
+#endif
+    const bool have_caller = caller_rbp != 0 && caller_ip != 0;
+#else
     uintptr_t caller_rbp = 0, caller_ip = 0;
     const bool have_caller = brass_capture_caller_frame(caller_rbp, caller_ip);
+#endif
     return coro_resume_impl(coro_frame, input_val, mode, have_caller, caller_rbp, caller_ip);
 }
 
@@ -579,8 +648,18 @@ BRASS_CORO_NOINLINE uint64_t brass_coro_resume_with(uintptr_t coro_frame, uint64
 // frame, which holds nothing to unwind.
 BRASS_CORO_NOINLINE uint64_t brass_coro_resume_from_generated(uintptr_t coro_frame, uint64_t input_val,
                                                               uint32_t mode) {
+#if !defined(_MSC_VER) && (defined(__x86_64__) || defined(__aarch64__))
+    const auto* fp = static_cast<const uintptr_t*>(__builtin_frame_address(0));
+    const uintptr_t caller_rbp = fp ? fp[0] : 0;
+    uintptr_t caller_ip = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+#if defined(__aarch64__)
+    caller_ip &= (uintptr_t{1} << 48) - 1;
+#endif
+    const bool have_caller = caller_rbp != 0 && caller_ip != 0;
+#else
     uintptr_t caller_rbp = 0, caller_ip = 0;
     const bool have_caller = brass_capture_caller_frame(caller_rbp, caller_ip);
+#endif
     HostValue pending{};
     try {
         return coro_resume_impl(coro_frame, input_val, mode, have_caller, caller_rbp, caller_ip);
@@ -599,17 +678,20 @@ uint32_t brass_coro_is_done(uintptr_t coro_frame) {
 
 void brass_coro_destroy(uintptr_t coro_frame) {
     if (!coro_frame) return;
+    if (g_active_coro_frames.load(std::memory_order_acquire) == 0) {
+        (void)checked_coro_frame(coro_frame, "brass_coro_destroy");
+        return;
+    }
     // Only a registered frame is written. Every frame leaves its registry
     // finished (is_done set), so an unregistered handle a live heap holds is
     // already done; one no live heap holds is stale (a hard error).
     CoroFrameRegistry& mine = current_coro_registry(); // may create it: before the lock
     std::lock_guard<std::recursive_mutex> lock(registries_mutex());
-    auto cell = find_registered(mine, coro_frame);
-    if (!cell) {
+    CoroFrameRegistry* owner = find_owner_registry(mine, coro_frame);
+    if (!owner) {
         (void)checked_coro_frame(coro_frame, "brass_coro_destroy");
         return;
     }
-    CoroFrameRegistry* owner = cell->owner;
     std::lock_guard<std::recursive_mutex> own(owner->mutex);
     reinterpret_cast<BrassCoroFrame*>(coro_frame)->is_done = 1;
     erase_from(*owner, coro_frame);
