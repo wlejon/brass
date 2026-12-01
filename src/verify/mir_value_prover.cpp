@@ -199,6 +199,35 @@ private:
     std::map<std::tuple<int64_t, int64_t, int64_t, bool>, BVNodeId> slot_vars_;
     std::set<std::pair<int64_t, int64_t>> written_bindings_;
     bool written_unknown_ = false;
+    // Each value's uses (operands and branch arguments), and each scalar
+    // select's condition and visits: a site whose value reaches only one arm
+    // of a select is a hazard only where that arm is taken.
+    std::unordered_map<const Value*, std::vector<const Instruction*>> users_;
+    std::unordered_map<const Instruction*, BVNodeId> sel_cond_;
+    std::unordered_map<const Instruction*, uint32_t> sel_visits_;
+    // The select a site's value is used by alone (through single-use float
+    // arithmetic), and whether as its true arm.
+    std::optional<std::pair<const Instruction*, bool>> select_guard(const Instruction* site) const {
+        const Value* v = site->result();
+        for (int depth = 0; v && depth < 16; ++depth) {
+            auto it = users_.find(v);
+            if (it == users_.end() || it->second.size() != 1) return std::nullopt;
+            const Instruction* u = it->second[0];
+            if (u->opcode() == Opcode::select && u->operand_count() == 3 && u->operand(0) != v) {
+                if (u->operand(1) == v && u->operand(2) != v) return std::make_pair(u, true);
+                if (u->operand(2) == v && u->operand(1) != v) return std::make_pair(u, false);
+                return std::nullopt;
+            }
+            const Opcode op = u->opcode();
+            const bool arith = op == Opcode::add || op == Opcode::sub || op == Opcode::mul ||
+                               op == Opcode::sdiv || op == Opcode::neg ||
+                               ((op == Opcode::call || op == Opcode::patchable_call) &&
+                                !math_base_name(u->symbol()).empty());
+            if (!arith || !u->result() || !u->type().is_float()) return std::nullopt;
+            v = u->result();
+        }
+        return std::nullopt;
+    }
 
     BVNodeId tru() { return ctx_.make_const(1, 1); }
     BVNodeId land(BVNodeId a, BVNodeId b) { return ctx_.make_binary(BVOp::And, a, b, 1); }
@@ -861,6 +890,14 @@ void Prover::observe(SymInstEvent& ev) {
             }
             break;
         }
+        case Opcode::select: {
+            if (inst->operand_count() == 3 && !t.is_vector()) {
+                const BVNodeId c = scalar_of(inst->operand(0));
+                if (c != UINT32_MAX) sel_cond_[inst] = c;
+                ++sel_visits_[inst];
+            }
+            break;
+        }
         case Opcode::ret: {
             if (inst->operand_count() == 0 || !inst->operand(0)) break;
             const Value* v = inst->operand(0);
@@ -1054,6 +1091,23 @@ void Prover::check(const Occ& o, const std::vector<FpRange>& global, const std::
         record(kind, o, st, std::move(h));
     };
     BVNodeId pre = o.cond;
+    // A value only one arm of a select takes is discarded where the other is
+    // chosen: the site matters where its arm is. Both visited once, so the
+    // condition is this visit's.
+    if (o.kind != CheckKind::IntDiv) {
+        if (auto g = select_guard(o.inst)) {
+            auto vs = visits_.find({o.inst, o.lane});
+            auto sv = sel_visits_.find(g->first);
+            auto sc = sel_cond_.find(g->first);
+            if (vs != visits_.end() && vs->second == 1 && sv != sel_visits_.end() && sv->second == 1 &&
+                sc != sel_cond_.end()) {
+                const BVNodeId c = sc->second;
+                const uint32_t cw = ctx_.width(c);
+                const BVNodeId nz = ctx_.make_binary(BVOp::Ne, c, ctx_.make_const(0, cw), 1);
+                pre = land(pre, g->second ? nz : lnot(nz));
+            }
+        }
+    }
     if (o.kind != CheckKind::IntDiv) {
         for (BVNodeId op : o.ops) {
             if (ctx_.width(op) == 32 || ctx_.width(op) == 64) pre = land(pre, finite(op));
@@ -1128,6 +1182,23 @@ MirValueProofResult Prover::run() {
             if ((inst->opcode() == Opcode::bitcast_i32_f32 || inst->opcode() == Opcode::bitcast_i64_f64) &&
                 inst->operand(0)) {
                 float_bits_.insert(inst->operand(0));
+            }
+            for (const Value* op : inst->operands()) {
+                if (op) users_[op].push_back(inst);
+            }
+            auto add_args = [&](const BranchTarget& t) {
+                for (const Value* a : t.args) {
+                    if (a) users_[a].push_back(inst);
+                }
+            };
+            if (inst->opcode() == Opcode::br) add_args(inst->branch_target());
+            if (inst->opcode() == Opcode::br_if) {
+                add_args(inst->true_target());
+                add_args(inst->false_target());
+            }
+            if (inst->opcode() == Opcode::switch_) {
+                add_args(inst->default_target());
+                for (const auto& sc : inst->switch_cases()) add_args(sc.target);
             }
             // The descriptors this function writes.
             if (inst->opcode() == Opcode::call || inst->opcode() == Opcode::patchable_call) {
