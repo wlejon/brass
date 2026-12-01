@@ -512,3 +512,215 @@ TEST_CASE("x64 peephole - ParallelCopy preserves modified or clobbered spill sto
     CHECK_EQ(count_lir_slot_loads(*bb, 0), size_t{1});
     CHECK_EQ(count_lir_slot_loads(*bb, 1), size_t{1});
 }
+
+TEST_CASE("x64 linear_scan - Rule 3 DefStore hoists hot inner-loop spill past cold exits") {
+    auto add_succ = [](LirBlock* from, LirBlock* to) {
+        from->successors.push_back(to);
+        to->predecessors.push_back(from);
+    };
+    auto count_all_slot_stores = [](const LirBlock& blk) {
+        size_t n = 0;
+        for (const auto& inst : blk.instructions) {
+            if (!inst) continue;
+            for (const auto& d : inst->defs) {
+                if (d.is_spill_slot()) ++n;
+            }
+        }
+        return n;
+    };
+
+    // Case 1: 8 non-rematerializable vregs defined in `outer` (depth 1), used in registers
+    // BEFORE and AFTER a Call in `inner` (depth 2), AND also used after a Call in `cold_exit`
+    // (cold=true, depth 0). Even with the cold depth-0 spill, caller-saved vregs that spill
+    // MUST hoist to DefStore in `outer` and leave 0 spill stores inside `inner`.
+    {
+        LirFunction lir;
+        lir.name = "defstore_hot_over_cold";
+        lir.calling_conv = CallingConvention::sysv64();
+
+        LirBlock* outer = lir.create_block("outer");
+        outer->loop_depth = 1;
+        LirBlock* inner = lir.create_block("inner");
+        inner->loop_depth = 2;
+        LirBlock* cold_exit = lir.create_block("cold_exit");
+        cold_exit->loop_depth = 0;
+        cold_exit->cold = true;
+        add_succ(outer, cold_exit);
+        add_succ(outer, inner);
+
+        VReg seed = lir.allocate_vreg(RegClass::GPR, 8);
+        auto mseed = std::make_unique<LirInst>(LirOpcode::Mov);
+        mseed->add_def(LirOperand::vreg(seed));
+        mseed->add_use(LirOperand::preg_gpr(x64::GPR::RDI, 8));
+        outer->append_inst(std::move(mseed));
+
+        std::vector<VReg> vs;
+        for (int k = 0; k < 8; ++k) {
+            VReg v = lir.allocate_vreg(RegClass::GPR, 8);
+            vs.push_back(v);
+            auto def = std::make_unique<LirInst>(LirOpcode::Add);
+            def->add_def(LirOperand::vreg(v));
+            def->add_use(LirOperand::vreg(seed));
+            def->add_use(LirOperand::imm(k + 1, 8));
+            outer->append_inst(std::move(def));
+        }
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = x64::Condition::E;
+        jcc->add_use(LirOperand::label(cold_exit->id));
+        outer->append_inst(std::move(jcc));
+
+        // Use vs[0..7] in registers in `inner` (depth 2) BEFORE the Call so they start in regs.
+        VReg pre_acc = lir.allocate_vreg(RegClass::GPR, 8);
+        auto pre0 = std::make_unique<LirInst>(LirOpcode::Mov);
+        pre0->add_def(LirOperand::vreg(pre_acc));
+        pre0->add_use(LirOperand::vreg(vs[0]));
+        inner->append_inst(std::move(pre0));
+        for (size_t k = 1; k < vs.size(); ++k) {
+            VReg next_pre = lir.allocate_vreg(RegClass::GPR, 8);
+            auto add = std::make_unique<LirInst>(LirOpcode::Add);
+            add->add_def(LirOperand::vreg(next_pre));
+            add->add_use(LirOperand::vreg(pre_acc));
+            add->add_use(LirOperand::vreg(vs[k]));
+            inner->append_inst(std::move(add));
+            pre_acc = next_pre;
+        }
+
+        // Inner loop (depth 2): Call clobbers caller-saved regs while all 8 vregs remain live.
+        auto hot_call = std::make_unique<LirInst>(LirOpcode::Call);
+        hot_call->callee_symbol = "helper";
+        hot_call->add_use(LirOperand::symbol("helper"));
+        inner->append_inst(std::move(hot_call));
+
+        VReg acc = lir.allocate_vreg(RegClass::GPR, 8);
+        auto init_acc = std::make_unique<LirInst>(LirOpcode::Mov);
+        init_acc->add_def(LirOperand::vreg(acc));
+        init_acc->add_use(LirOperand::vreg(pre_acc));
+        inner->append_inst(std::move(init_acc));
+        for (size_t k = 0; k < vs.size(); ++k) {
+            VReg next_acc = lir.allocate_vreg(RegClass::GPR, 8);
+            auto add = std::make_unique<LirInst>(LirOpcode::Add);
+            add->add_def(LirOperand::vreg(next_acc));
+            add->add_use(LirOperand::vreg(acc));
+            add->add_use(LirOperand::vreg(vs[k]));
+            inner->append_inst(std::move(add));
+            acc = next_acc;
+        }
+        auto hret = std::make_unique<LirInst>(LirOpcode::Ret);
+        hret->add_use(LirOperand::vreg(acc));
+        inner->append_inst(std::move(hret));
+
+        // Cold exit (depth 0, cold=true): Call also forces splits for live vregs.
+        auto cold_call = std::make_unique<LirInst>(LirOpcode::Call);
+        cold_call->callee_symbol = "slow";
+        cold_call->add_use(LirOperand::symbol("slow"));
+        cold_exit->append_inst(std::move(cold_call));
+
+        VReg cacc = lir.allocate_vreg(RegClass::GPR, 8);
+        auto cinit = std::make_unique<LirInst>(LirOpcode::Mov);
+        cinit->add_def(LirOperand::vreg(cacc));
+        cinit->add_use(LirOperand::vreg(vs[0]));
+        cold_exit->append_inst(std::move(cinit));
+        for (size_t k = 1; k < vs.size(); ++k) {
+            VReg next_cacc = lir.allocate_vreg(RegClass::GPR, 8);
+            auto add = std::make_unique<LirInst>(LirOpcode::Add);
+            add->add_def(LirOperand::vreg(next_cacc));
+            add->add_use(LirOperand::vreg(cacc));
+            add->add_use(LirOperand::vreg(vs[k]));
+            cold_exit->append_inst(std::move(add));
+            cacc = next_cacc;
+        }
+        auto cret = std::make_unique<LirInst>(LirOpcode::Ret);
+        cret->add_use(LirOperand::vreg(cacc));
+        cold_exit->append_inst(std::move(cret));
+
+        LivenessAnalysis liveness(lir);
+        liveness.run();
+        LinearScanAllocator alloc(lir, liveness, CallingConvention::sysv64());
+        alloc.allocate();
+
+        CHECK(count_all_slot_stores(*outer) > 0);
+        CHECK_EQ(count_all_slot_stores(*inner), size_t{0});
+    }
+
+    // Case 2 (Negative cold_only): hot path never crosses a call (`inner` has no Call),
+    // only `cold_exit` has a Call -> NO DefStore may be placed on the hot `outer` path!
+    {
+        LirFunction lir;
+        lir.name = "defstore_cold_only_neg";
+        lir.calling_conv = CallingConvention::sysv64();
+
+        LirBlock* outer = lir.create_block("outer");
+        outer->loop_depth = 1;
+        LirBlock* inner = lir.create_block("inner");
+        inner->loop_depth = 2;
+        LirBlock* cold_exit = lir.create_block("cold_exit");
+        cold_exit->loop_depth = 0;
+        cold_exit->cold = true;
+        add_succ(outer, cold_exit);
+        add_succ(outer, inner);
+
+        std::vector<VReg> vs;
+        for (int k = 0; k < 8; ++k) {
+            VReg v = lir.allocate_vreg(RegClass::GPR, 8);
+            vs.push_back(v);
+            auto def = std::make_unique<LirInst>(LirOpcode::Mov);
+            def->add_def(LirOperand::vreg(v));
+            def->add_use(LirOperand::imm(k + 1, 8));
+            outer->append_inst(std::move(def));
+        }
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = x64::Condition::E;
+        jcc->add_use(LirOperand::label(cold_exit->id));
+        outer->append_inst(std::move(jcc));
+
+        VReg acc = lir.allocate_vreg(RegClass::GPR, 8);
+        auto init_acc = std::make_unique<LirInst>(LirOpcode::Mov);
+        init_acc->add_def(LirOperand::vreg(acc));
+        init_acc->add_use(LirOperand::vreg(vs[0]));
+        inner->append_inst(std::move(init_acc));
+        for (size_t k = 1; k < vs.size(); ++k) {
+            VReg next_acc = lir.allocate_vreg(RegClass::GPR, 8);
+            auto add = std::make_unique<LirInst>(LirOpcode::Add);
+            add->add_def(LirOperand::vreg(next_acc));
+            add->add_use(LirOperand::vreg(acc));
+            add->add_use(LirOperand::vreg(vs[k]));
+            inner->append_inst(std::move(add));
+            acc = next_acc;
+        }
+        auto hret = std::make_unique<LirInst>(LirOpcode::Ret);
+        hret->add_use(LirOperand::vreg(acc));
+        inner->append_inst(std::move(hret));
+
+        auto cold_call = std::make_unique<LirInst>(LirOpcode::Call);
+        cold_call->callee_symbol = "slow";
+        cold_call->add_use(LirOperand::symbol("slow"));
+        cold_exit->append_inst(std::move(cold_call));
+
+        VReg cacc = lir.allocate_vreg(RegClass::GPR, 8);
+        auto cinit = std::make_unique<LirInst>(LirOpcode::Mov);
+        cinit->add_def(LirOperand::vreg(cacc));
+        cinit->add_use(LirOperand::vreg(vs[0]));
+        cold_exit->append_inst(std::move(cinit));
+        for (size_t k = 1; k < vs.size(); ++k) {
+            VReg next_cacc = lir.allocate_vreg(RegClass::GPR, 8);
+            auto add = std::make_unique<LirInst>(LirOpcode::Add);
+            add->add_def(LirOperand::vreg(next_cacc));
+            add->add_use(LirOperand::vreg(cacc));
+            add->add_use(LirOperand::vreg(vs[k]));
+            cold_exit->append_inst(std::move(add));
+            cacc = next_cacc;
+        }
+        auto cret = std::make_unique<LirInst>(LirOpcode::Ret);
+        cret->add_use(LirOperand::vreg(cacc));
+        cold_exit->append_inst(std::move(cret));
+
+        LivenessAnalysis liveness(lir);
+        liveness.run();
+        LinearScanAllocator alloc(lir, liveness, CallingConvention::sysv64());
+        alloc.allocate();
+
+        CHECK_EQ(count_all_slot_stores(*outer), size_t{0});
+    }
+}

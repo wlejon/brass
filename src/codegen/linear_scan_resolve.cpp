@@ -489,11 +489,17 @@ void LinearScanAllocator::collect_resolution_moves() {
         return false;
     };
     std::vector<uint32_t> store_depth(vreg_pieces_.size(), UINT32_MAX);
+    std::vector<uint32_t> min_hot_depth(vreg_pieces_.size(), UINT32_MAX);
+    std::vector<uint32_t> max_hot_depth(vreg_pieces_.size(), 0);
     std::vector<uint8_t> hot_store(vreg_pieces_.size(), 0);
     for (const auto& c : candidates) {
         if (c.move.src.is_preg() && c.move.dst.is_spill_slot()) {
             store_depth[c.vreg] = std::min(store_depth[c.vreg], c.depth);
-            if (!candidate_cold(c)) hot_store[c.vreg] = 1;
+            if (!candidate_cold(c)) {
+                hot_store[c.vreg] = 1;
+                min_hot_depth[c.vreg] = std::min(min_hot_depth[c.vreg], c.depth);
+                max_hot_depth[c.vreg] = std::max(max_hot_depth[c.vreg], c.depth);
+            }
         }
     }
     std::vector<uint8_t> drop_stores(vreg_pieces_.size(), 0);
@@ -505,9 +511,13 @@ void LinearScanAllocator::collect_resolution_moves() {
         LirOperand at_def = location_at(v, def, sz);
         auto def_span = block_of(def);
         const bool cold_only = !hot_store[id] && def_span != spans_.end() && !def_span->block->cold;
+        const uint32_t def_depth = liveness_.get_loop_depth_at(def);
+        const bool depth_ok = hot_store[id]
+                                  ? (def_depth < max_hot_depth[id] || def_depth <= min_hot_depth[id])
+                                  : (def_depth <= store_depth[id]);
         if (at_def.is_spill_slot()) {
             drop_stores[id] = 1;
-        } else if (at_def.is_preg() && !cold_only && liveness_.get_loop_depth_at(def) <= store_depth[id]) {
+        } else if (at_def.is_preg() && !cold_only && depth_ok) {
             drop_stores[id] = 1;
             moves_after_[def].push_back(PendingMove{LirOperand::slot(vreg_slot_[id], sz), at_def, v.is_xmm(), sz,
                                                     shuffle_tag(ShuffleCause::DefStore, v)});

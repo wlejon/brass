@@ -350,7 +350,7 @@ bool erase_pcopy_entries(LirInst& pc, const std::vector<bool>& drop) {
 
 }  // namespace
 
-bool PeepholeOptimizer::eliminate_store_after_load(LirBlock& block) {
+bool PeepholeOptimizer::eliminate_store_after_load() {
     const bool a64 = fn_.calling_conv.target().is_aarch64();
     const PReg fp = a64 ? PReg::aarch64_gpr(aarch64::GPR::X29) : PReg::gpr(x64::GPR::RBP);
     const PReg sp = a64 ? PReg::aarch64_gpr(aarch64::GPR::SP) : PReg::gpr(x64::GPR::RSP);
@@ -383,107 +383,182 @@ bool PeepholeOptimizer::eliminate_store_after_load(LirBlock& block) {
         return false;
     };
 
-    bool changed = false;
-    const size_t n = block.instructions.size();
-    auto scan_from = [&](size_t start_idx, PReg dst_reg, int32_t slot, uint8_t def_sz, uint8_t slot_sz,
-                         bool is_gpr, bool is_32_gpr) {
-        size_t scanned = 0;
-        for (size_t j = start_idx + 1; j < n && scanned < 128; ++j) {
-            if (!block.instructions[j]) continue;
-            ++scanned;
-            LirInst& cand = *block.instructions[j];
-            if (cand.opcode == LirOpcode::ParallelCopy) {
-                if (!pcopy_safe(cand)) break;
-                std::vector<bool> drop(cand.defs.size(), false);
-                bool any_drop = false;
-                bool blocks = false;
-                for (size_t m = 0; m < cand.defs.size(); ++m) {
-                    const LirOperand& cd = cand.defs[m];
-                    const LirOperand& cu = cand.uses[m];
-                    if (cd.is_spill_slot() && cd.spill_slot == slot && cd.size == slot_sz &&
-                        cu.is_preg() && cu.preg_val == dst_reg && cu.size == def_sz) {
-                        drop[m] = true;
-                        any_drop = true;
-                        stats_.redundant_moves_eliminated++;
-                        continue;
-                    }
-                    if ((cd.is_preg() && cd.preg_val == dst_reg) || aliases_slot_mem(cd, slot)) {
-                        blocks = true;
-                    }
-                }
-                if (any_drop) {
-                    changed = true;
-                    if (!erase_pcopy_entries(cand, drop)) block.instructions[j].reset();
-                }
-                if (blocks) break;
-                continue;
+    struct HeldSlot {
+        PReg reg;
+        int32_t slot;
+        uint8_t def_sz;
+        uint8_t slot_sz;
+        bool is_gpr;
+        bool is_32_gpr;
+    };
+    std::vector<HeldSlot> held;
+    auto matches_held = [&](PReg reg, int32_t slot, uint8_t reg_sz, uint8_t slot_sz, bool is_gpr,
+                            bool is_32_gpr) noexcept {
+        for (const HeldSlot& h : held) {
+            if (h.reg == reg && h.slot == slot && h.def_sz == reg_sz && h.slot_sz == slot_sz &&
+                h.is_gpr == is_gpr && h.is_32_gpr == is_32_gpr) {
+                return true;
             }
-            if (ends_all(cand) || is_protected(cand) ||
-                ((cand.is_branch() || cand.is_terminator()) && cand.opcode != LirOpcode::Jcc)) break;
-            if (op_matches_store(cand.opcode, is_gpr, is_32_gpr, slot_sz) &&
-                cand.defs.size() == 1 && cand.uses.size() == 1 &&
-                cand.defs[0].is_spill_slot() && cand.defs[0].spill_slot == slot &&
-                cand.defs[0].size == slot_sz && cand.uses[0].is_preg() &&
-                cand.uses[0].preg_val == dst_reg && cand.uses[0].size == def_sz) {
-                block.instructions[j].reset();
-                stats_.redundant_moves_eliminated++;
-                changed = true;
-                continue;
-            }
-            if (defines_register(cand, dst_reg)) break;
-            bool aliased = false;
-            for (const LirOperand& d : cand.defs) {
-                if (aliases_slot_mem(d, slot)) {
-                    aliased = true;
-                    break;
-                }
-            }
-            if (aliased) break;
         }
+        return false;
+    };
+    auto set_held = [&](HeldSlot entry) {
+        for (HeldSlot& h : held) {
+            if (h.reg == entry.reg) {
+                h = entry;
+                return;
+            }
+        }
+        held.push_back(entry);
+    };
+    auto kill_reg = [&](PReg reg) {
+        std::erase_if(held, [&](const HeldSlot& h) { return h.reg == reg; });
+    };
+    auto kill_slot_aliases = [&](const LirOperand& d) {
+        std::erase_if(held, [&](const HeldSlot& h) { return aliases_slot_mem(d, h.slot); });
     };
 
-    for (size_t i = 0; i < n; ++i) {
-        if (!block.instructions[i]) continue;
-        const LirInst& load_inst = *block.instructions[i];
-        if (load_inst.opcode == LirOpcode::ParallelCopy) {
-            if (!pcopy_safe(load_inst)) continue;
-            for (size_t k = 0; k < load_inst.defs.size(); ++k) {
-                if (!load_inst.defs[k].is_preg() || !load_inst.uses[k].is_spill_slot()) continue;
-                const PReg dst_reg = load_inst.defs[k].preg_val;
-                if (is_implicit_scratch_reg(a64, dst_reg)) continue;
-                const int32_t slot = load_inst.uses[k].spill_slot;
-                bool clobbered_in_pc = false;
-                for (size_t m = 0; m < load_inst.defs.size(); ++m) {
-                    if (aliases_slot_mem(load_inst.defs[m], slot) ||
-                        (m > k && load_inst.defs[m].is_preg() && load_inst.defs[m].preg_val == dst_reg)) {
-                        clobbered_in_pc = true;
-                        break;
+    const std::vector<char> inherits = fallthrough_only(fn_);
+    bool changed = false;
+    for (size_t bi = 0; bi < fn_.blocks.size(); ++bi) {
+        if (!inherits[bi]) held.clear();
+        LirBlock& block = *fn_.blocks[bi];
+        bool block_changed = false;
+        const size_t n = block.instructions.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (!block.instructions[i]) continue;
+            LirInst& inst = *block.instructions[i];
+
+            if (inst.opcode == LirOpcode::ParallelCopy) {
+                if (!pcopy_safe(inst)) {
+                    held.clear();
+                    continue;
+                }
+                const size_t m_count = inst.defs.size();
+                std::vector<bool> drop(m_count, false);
+                bool any_drop = false;
+                for (size_t m = 0; m < m_count; ++m) {
+                    const LirOperand& cd = inst.defs[m];
+                    const LirOperand& cu = inst.uses[m];
+                    if (cd.is_spill_slot() && cu.is_preg()) {
+                        const PReg src_reg = cu.preg_val;
+                        const bool is_gpr = src_reg.is_gpr();
+                        const bool is_32_gpr = is_gpr && cu.size == 4;
+                        if (matches_held(src_reg, cd.spill_slot, cu.size, cd.size, is_gpr, is_32_gpr)) {
+                            drop[m] = true;
+                            any_drop = true;
+                            stats_.redundant_moves_eliminated++;
+                        }
                     }
                 }
-                if (clobbered_in_pc) continue;
-                const uint8_t def_sz = load_inst.defs[k].size;
-                const uint8_t slot_sz = load_inst.uses[k].size;
-                const bool is_gpr = dst_reg.is_gpr();
-                scan_from(i, dst_reg, slot, def_sz, slot_sz, is_gpr, is_gpr && def_sz == 4);
+                std::vector<HeldSlot> next_held;
+                for (size_t m = 0; m < m_count; ++m) {
+                    if (drop[m]) continue;
+                    const LirOperand& cd = inst.defs[m];
+                    const LirOperand& cu = inst.uses[m];
+                    if (cd.is_preg() && cu.is_spill_slot() && !is_implicit_scratch_reg(a64, cd.preg_val)) {
+                        const PReg dst_reg = cd.preg_val;
+                        const int32_t slot = cu.spill_slot;
+                        bool clobbered = false;
+                        for (size_t s = 0; s < m_count; ++s) {
+                            if (drop[s]) continue;
+                            if (aliases_slot_mem(inst.defs[s], slot) ||
+                                (s != m && inst.defs[s].is_preg() && inst.defs[s].preg_val == dst_reg)) {
+                                clobbered = true;
+                                break;
+                            }
+                        }
+                        if (!clobbered) {
+                            const bool is_gpr = dst_reg.is_gpr();
+                            next_held.push_back(
+                                HeldSlot{dst_reg, slot, cd.size, cu.size, is_gpr, is_gpr && cd.size == 4});
+                        }
+                    } else if (cd.is_spill_slot() && cu.is_preg() && !is_implicit_scratch_reg(a64, cu.preg_val)) {
+                        const PReg src_reg = cu.preg_val;
+                        const int32_t slot = cd.spill_slot;
+                        bool clobbered = false;
+                        for (size_t s = 0; s < m_count; ++s) {
+                            if (drop[s]) continue;
+                            if ((s != m && aliases_slot_mem(inst.defs[s], slot)) ||
+                                (inst.defs[s].is_preg() && inst.defs[s].preg_val == src_reg)) {
+                                clobbered = true;
+                                break;
+                            }
+                        }
+                        if (!clobbered) {
+                            const bool is_gpr = src_reg.is_gpr();
+                            next_held.push_back(
+                                HeldSlot{src_reg, slot, cu.size, cd.size, is_gpr, is_gpr && cu.size == 4});
+                        }
+                    }
+                }
+                for (size_t m = 0; m < m_count; ++m) {
+                    if (drop[m]) continue;
+                    if (inst.defs[m].is_preg()) kill_reg(inst.defs[m].preg_val);
+                    kill_slot_aliases(inst.defs[m]);
+                }
+                for (const HeldSlot& nh : next_held) set_held(nh);
+                if (any_drop) {
+                    block_changed = changed = true;
+                    if (!erase_pcopy_entries(inst, drop)) block.instructions[i].reset();
+                }
+                continue;
             }
-            continue;
+
+            if (ends_all(inst) || is_protected(inst) ||
+                ((inst.is_branch() || inst.is_terminator()) && inst.opcode != LirOpcode::Jcc)) {
+                held.clear();
+                continue;
+            }
+
+            if (is_plain_slot_op(inst.opcode) && inst.clobbered_gprs == 0 && inst.clobbered_xmms == 0 &&
+                inst.defs.size() == 1 && inst.uses.size() == 1 && inst.defs[0].is_spill_slot() &&
+                inst.uses[0].is_preg()) {
+                const PReg src_reg = inst.uses[0].preg_val;
+                const bool is_gpr = src_reg.is_gpr();
+                const bool is_32_gpr = is_gpr && inst.opcode == LirOpcode::Mov32;
+                const int32_t slot = inst.defs[0].spill_slot;
+                const uint8_t reg_sz = inst.uses[0].size;
+                const uint8_t slot_sz = inst.defs[0].size;
+                if (op_matches_store(inst.opcode, is_gpr, is_32_gpr, slot_sz) &&
+                    matches_held(src_reg, slot, reg_sz, slot_sz, is_gpr, is_32_gpr)) {
+                    block.instructions[i].reset();
+                    stats_.redundant_moves_eliminated++;
+                    block_changed = changed = true;
+                    continue;
+                }
+                kill_slot_aliases(inst.defs[0]);
+                if (!is_implicit_scratch_reg(a64, src_reg) &&
+                    op_matches_store(inst.opcode, is_gpr, is_32_gpr, slot_sz)) {
+                    set_held(HeldSlot{src_reg, slot, reg_sz, slot_sz, is_gpr, is_32_gpr});
+                }
+                continue;
+            }
+
+            if (is_plain_slot_op(inst.opcode) && inst.clobbered_gprs == 0 && inst.clobbered_xmms == 0 &&
+                inst.defs.size() == 1 && inst.uses.size() == 1 && inst.defs[0].is_preg() &&
+                inst.uses[0].is_spill_slot()) {
+                const PReg dst_reg = inst.defs[0].preg_val;
+                kill_reg(dst_reg);
+                if (!is_implicit_scratch_reg(a64, dst_reg)) {
+                    const bool is_gpr = dst_reg.is_gpr();
+                    set_held(HeldSlot{dst_reg, inst.uses[0].spill_slot, inst.defs[0].size, inst.uses[0].size, is_gpr,
+                                      is_gpr && inst.opcode == LirOpcode::Mov32});
+                }
+                continue;
+            }
+
+            std::erase_if(held, [&](const HeldSlot& h) {
+                if (defines_register(inst, h.reg)) return true;
+                for (const LirOperand& d : inst.defs) {
+                    if (aliases_slot_mem(d, h.slot)) return true;
+                }
+                return false;
+            });
         }
-        if (!is_plain_slot_op(load_inst.opcode) || is_protected(load_inst) ||
-            load_inst.clobbered_gprs != 0 || load_inst.clobbered_xmms != 0 ||
-            load_inst.defs.size() != 1 || load_inst.uses.size() != 1 ||
-            !load_inst.defs[0].is_preg() || !load_inst.uses[0].is_spill_slot()) {
-            continue;
+        if (block_changed) {
+            std::erase_if(block.instructions, [](const std::unique_ptr<LirInst>& p) { return !p; });
         }
-        const PReg dst_reg = load_inst.defs[0].preg_val;
-        if (is_implicit_scratch_reg(a64, dst_reg)) continue;
-        const int32_t slot = load_inst.uses[0].spill_slot;
-        const uint8_t def_sz = load_inst.defs[0].size;
-        const uint8_t slot_sz = load_inst.uses[0].size;
-        const bool is_gpr = dst_reg.is_gpr();
-        scan_from(i, dst_reg, slot, def_sz, slot_sz, is_gpr, is_gpr && load_inst.opcode == LirOpcode::Mov32);
-    }
-    if (changed) {
-        std::erase_if(block.instructions, [](const std::unique_ptr<LirInst>& p) { return !p; });
     }
     return changed;
 }

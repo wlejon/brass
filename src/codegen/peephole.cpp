@@ -902,7 +902,6 @@ bool PeepholeOptimizer::optimize_block(LirBlock& block, size_t block_index) {
     changed |= eliminate_redundant_moves(block);
     changed |= propagate_copies(block);
     changed |= eliminate_load_after_store(block);
-    changed |= eliminate_store_after_load(block);
     changed |= eliminate_dead_parallel_copy_defs(block);
     changed |= eliminate_dead_moves(block);
     changed |= bitcast_through_slots(block);
@@ -920,6 +919,7 @@ bool PeepholeOptimizer::run_pass() {
     }
     // After the block passes, which can forward a store into a reload or
     // drop a jump, and over the layout as it now stands.
+    changed |= eliminate_store_after_load();
     changed |= reuse_scratch_reloads();
     return changed;
 }

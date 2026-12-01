@@ -721,3 +721,219 @@ TEST_CASE("Peephole - Eliminate Store After Load Across Jcc") {
         CHECK_EQ(bb->instructions.size(), size_t(5));
     }
 }
+
+TEST_CASE("x64 peephole - cross-block fallthrough_only eliminate_store_after_load") {
+    auto add_succ = [](LirBlock* from, LirBlock* to) {
+        from->successors.push_back(to);
+        to->predecessors.push_back(from);
+    };
+
+    // Positive 1: load in `entry`, Jcc to `target`, redundant store in fallthrough `cont` -> eliminated.
+    {
+        LirFunction fn;
+        fn.calling_conv = CallingConvention::sysv64();
+        fn.frame.num_spill_slots = 1;
+        LirBlock* entry = fn.create_block("entry");
+        LirBlock* cont = fn.create_block("cont");
+        LirBlock* target = fn.create_block("target");
+        add_succ(entry, target);
+        add_succ(entry, cont);
+
+        auto load = std::make_unique<LirInst>(LirOpcode::Mov);
+        load->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        load->add_use(LirOperand::slot(0, 8));
+        entry->append_inst(std::move(load));
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = Condition::NE;
+        jcc->add_use(LirOperand::label(target->id));
+        entry->append_inst(std::move(jcc));
+
+        auto store = std::make_unique<LirInst>(LirOpcode::Mov);
+        store->add_def(LirOperand::slot(0, 8));
+        store->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cont->append_inst(std::move(store));
+
+        auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cont->append_inst(std::move(ret));
+
+        auto tret = std::make_unique<LirInst>(LirOpcode::Ret);
+        tret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        target->append_inst(std::move(tret));
+
+        PeepholeStats stats = run_lir_peephole_optimizations(fn);
+        CHECK_EQ(stats.redundant_moves_eliminated, size_t(1));
+        CHECK_EQ(cont->instructions.size(), size_t(1));
+        CHECK(cont->instructions[0]->opcode == LirOpcode::Ret);
+    }
+
+    // Positive 2: store in `entry`, Jcc to `target`, duplicate store in fallthrough `cont` -> eliminated.
+    {
+        LirFunction fn;
+        fn.calling_conv = CallingConvention::sysv64();
+        fn.frame.num_spill_slots = 1;
+        LirBlock* entry = fn.create_block("entry");
+        LirBlock* cont = fn.create_block("cont");
+        LirBlock* target = fn.create_block("target");
+        add_succ(entry, target);
+        add_succ(entry, cont);
+
+        auto st1 = std::make_unique<LirInst>(LirOpcode::Mov);
+        st1->add_def(LirOperand::slot(0, 8));
+        st1->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        entry->append_inst(std::move(st1));
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = Condition::NE;
+        jcc->add_use(LirOperand::label(target->id));
+        entry->append_inst(std::move(jcc));
+
+        auto st2 = std::make_unique<LirInst>(LirOpcode::Mov);
+        st2->add_def(LirOperand::slot(0, 8));
+        st2->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cont->append_inst(std::move(st2));
+
+        auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cont->append_inst(std::move(ret));
+
+        auto tret = std::make_unique<LirInst>(LirOpcode::Ret);
+        tret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        target->append_inst(std::move(tret));
+
+        PeepholeStats stats = run_lir_peephole_optimizations(fn);
+        CHECK_EQ(stats.redundant_moves_eliminated, size_t(1));
+        CHECK_EQ(cont->instructions.size(), size_t(1));
+        CHECK(cont->instructions[0]->opcode == LirOpcode::Ret);
+    }
+
+    // Negative 1: Join block (`cont` has two predecessors) -> store MUST be kept.
+    {
+        LirFunction fn;
+        fn.calling_conv = CallingConvention::sysv64();
+        fn.frame.num_spill_slots = 1;
+        LirBlock* entry = fn.create_block("entry");
+        LirBlock* cont = fn.create_block("cont");
+        LirBlock* target = fn.create_block("target");
+        add_succ(entry, target);
+        add_succ(entry, cont);
+        add_succ(target, cont);
+
+        auto load = std::make_unique<LirInst>(LirOpcode::Mov);
+        load->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        load->add_use(LirOperand::slot(0, 8));
+        entry->append_inst(std::move(load));
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = Condition::NE;
+        jcc->add_use(LirOperand::label(target->id));
+        entry->append_inst(std::move(jcc));
+
+        auto store = std::make_unique<LirInst>(LirOpcode::Mov);
+        store->add_def(LirOperand::slot(0, 8));
+        store->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cont->append_inst(std::move(store));
+
+        auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cont->append_inst(std::move(ret));
+
+        auto tjmp = std::make_unique<LirInst>(LirOpcode::Jmp);
+        tjmp->add_use(LirOperand::label(cont->id));
+        target->append_inst(std::move(tjmp));
+
+        PeepholeStats stats = run_lir_peephole_optimizations(fn);
+        CHECK_EQ(stats.redundant_moves_eliminated, size_t(0));
+        CHECK_EQ(cont->instructions.size(), size_t(2));
+    }
+
+    // Negative 2: Slot overwritten before Jcc -> store in `cont` MUST be kept.
+    {
+        LirFunction fn;
+        fn.calling_conv = CallingConvention::sysv64();
+        fn.frame.num_spill_slots = 1;
+        LirBlock* entry = fn.create_block("entry");
+        LirBlock* cont = fn.create_block("cont");
+        LirBlock* target = fn.create_block("target");
+        add_succ(entry, target);
+        add_succ(entry, cont);
+
+        auto load = std::make_unique<LirInst>(LirOpcode::Mov);
+        load->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        load->add_use(LirOperand::slot(0, 8));
+        entry->append_inst(std::move(load));
+
+        auto ov = std::make_unique<LirInst>(LirOpcode::Mov);
+        ov->add_def(LirOperand::slot(0, 8));
+        ov->add_use(LirOperand::preg_gpr(GPR::RCX, 8));
+        entry->append_inst(std::move(ov));
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = Condition::NE;
+        jcc->add_use(LirOperand::label(target->id));
+        entry->append_inst(std::move(jcc));
+
+        auto store = std::make_unique<LirInst>(LirOpcode::Mov);
+        store->add_def(LirOperand::slot(0, 8));
+        store->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cont->append_inst(std::move(store));
+
+        auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cont->append_inst(std::move(ret));
+
+        auto tret = std::make_unique<LirInst>(LirOpcode::Ret);
+        tret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        target->append_inst(std::move(tret));
+
+        PeepholeStats stats = run_lir_peephole_optimizations(fn);
+        CHECK_EQ(stats.redundant_moves_eliminated, size_t(0));
+        CHECK_EQ(cont->instructions.size(), size_t(2));
+    }
+
+    // Negative 3: Register modified in `cont` before store -> store MUST be kept.
+    {
+        LirFunction fn;
+        fn.calling_conv = CallingConvention::sysv64();
+        fn.frame.num_spill_slots = 1;
+        LirBlock* entry = fn.create_block("entry");
+        LirBlock* cont = fn.create_block("cont");
+        LirBlock* target = fn.create_block("target");
+        add_succ(entry, target);
+        add_succ(entry, cont);
+
+        auto load = std::make_unique<LirInst>(LirOpcode::Mov);
+        load->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        load->add_use(LirOperand::slot(0, 8));
+        entry->append_inst(std::move(load));
+
+        auto jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jcc->condition = Condition::NE;
+        jcc->add_use(LirOperand::label(target->id));
+        entry->append_inst(std::move(jcc));
+
+        auto mod = std::make_unique<LirInst>(LirOpcode::Add);
+        mod->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        mod->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        mod->add_use(LirOperand::imm(1, 8));
+        cont->append_inst(std::move(mod));
+
+        auto store = std::make_unique<LirInst>(LirOpcode::Mov);
+        store->add_def(LirOperand::slot(0, 8));
+        store->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cont->append_inst(std::move(store));
+
+        auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cont->append_inst(std::move(ret));
+
+        auto tret = std::make_unique<LirInst>(LirOpcode::Ret);
+        tret->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        target->append_inst(std::move(tret));
+
+        PeepholeStats stats = run_lir_peephole_optimizations(fn);
+        CHECK_EQ(stats.redundant_moves_eliminated, size_t(0));
+        CHECK_EQ(cont->instructions.size(), size_t(3));
+    }
+}
