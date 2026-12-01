@@ -192,6 +192,7 @@ private:
     std::vector<Out> outs_;
     std::map<std::pair<const Instruction*, uint32_t>, uint32_t> visits_;
     std::map<std::pair<std::string, std::vector<BVNodeId>>, std::vector<BVNodeId>> call_cache_;
+    std::map<uint32_t, BVNodeId> local_id_;   // a thread's place in its workgroup, by axis
     std::unordered_set<std::string> unmodelled_;
     // A read-only descriptor's 32-bit slots, by (set, binding, byte offset,
     // as float): every read of one is one value. Descriptors the function
@@ -348,6 +349,32 @@ bool Prover::model_call(const Instruction* call, const std::vector<BVNodeId>& ar
                         BVNodeId& scalar, std::vector<BVNodeId>& lanes) {
     const std::string sym(call->symbol());
     const Type rt = call->type();
+    // With the workgroup size known, a workgroup's size is that constant and
+    // a thread's place in it below it.
+    if (args.empty() && rt.is_integer() && (sym.rfind("ptx_ntid_", 0) == 0 || sym.rfind("ptx_tid_", 0) == 0) &&
+        (sym.back() == 'x' || sym.back() == 'y' || sym.back() == 'z')) {
+        const uint32_t axis = static_cast<uint32_t>(sym.back() - 'x');
+        const uint32_t size = opts_.workgroup_size[axis];
+        if (size > 0) {
+            const uint32_t w = type_bv_width(rt);
+            if (sym.rfind("ptx_ntid_", 0) == 0) {
+                scalar = ctx_.make_const(size, w);
+                return true;
+            }
+            auto it = local_id_.find(axis);
+            if (it == local_id_.end()) {
+                MirInputRef r;
+                r.kind = MirInputRef::Kind::Call;
+                r.inst = call;
+                r.label = std::string("local_id.") + sym.back();
+                MirInputDomain d{0.0, size - 1.0};
+                if (opts_.describe_input) opts_.describe_input(r, d);
+                it = local_id_.emplace(axis, new_int(std::move(r), d, w)).first;
+            }
+            scalar = it->second;
+            return true;
+        }
+    }
     // Thread and grid coordinates: the executor's own bounded model.
     if (sym.rfind("ptx_", 0) == 0 &&
         (sym.find("tid") != std::string::npos || sym.find("ctaid") != std::string::npos ||

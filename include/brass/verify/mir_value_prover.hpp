@@ -61,6 +61,10 @@ struct MirValueProverOptions {
     MirInputDomain loaded_float{-1e6, 1e6};
     // A fragment's screen derivative (dpdx / dpdy; fwidth is |dpdx| + |dpdy|).
     MirInputDomain derivative{-1e6, 1e6};
+    // The workgroup size a compute stage runs with, by axis (0: not known, so
+    // the coordinates take the executor's bounds): ntid is that size and tid
+    // inside [0, size).
+    uint32_t workgroup_size[3] = {0, 0, 0};
     uint32_t loop_unroll_bound = 4;
     uint32_t max_boxes = 256;          // interval boxes per query
     uint64_t query_timeout_ms = 200;
