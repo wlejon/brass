@@ -1305,8 +1305,8 @@ SolveOutcome solve_fp_icp(
 
     // Integer variables take a value inside their bounds (0 when it is).
     // Integers are never split, so the one assignment taken must meet the
-    // conjuncts that hold no float: of 0 clamped into the bounds, every
-    // integer at its upper bound and every one at its lower, the first that
+    // conjuncts that hold no float: of opts.int_seed, 0 clamped into the
+    // bounds, every integer at its upper bound and every one at its lower, the first that
     // does (`x * 4 + 1 < width` fails with width 0, holds with it at its top).
     std::vector<uint64_t> base_model(ctx.vars().size(), 0);
     {
@@ -1342,18 +1342,24 @@ SolveOutcome solve_fp_icp(
             if (!has_float) int_conjuncts.push_back(u);
         }
         std::vector<uint64_t> cand(ctx.vars().size(), 0);
-        for (int pick = 0; pick < 3; ++pick) {
+        for (int pick = 0; pick < 4; ++pick) {
             std::fill(cand.begin(), cand.end(), 0);
             for (const auto& [vi, b] : opts.int_var_bounds) {
                 if (vi >= cand.size()) continue;
-                const int64_t v = pick == 0 ? std::clamp<int64_t>(0, b.first, b.second) : pick == 1 ? b.second : b.first;
+                const int64_t v = pick <= 1 ? std::clamp<int64_t>(0, b.first, b.second) : pick == 2 ? b.second : b.first;
                 cand[vi] = static_cast<uint64_t>(v) & width_mask(ctx.vars()[vi].width);
+            }
+            if (pick == 0) {
+                if (opts.int_seed.empty()) continue;
+                for (const auto& [vi, bits] : opts.int_seed) {
+                    if (vi < cand.size() && !ctx.vars()[vi].is_float) cand[vi] = bits & width_mask(ctx.vars()[vi].width);
+                }
             }
             bool ok = true;
             for (BVNodeId c : int_conjuncts) {
                 if (ctx.eval_concrete(c, cand) == 0) { ok = false; break; }
             }
-            if (pick == 0 || ok) base_model = cand;
+            if (pick == 1 || ok) base_model = cand;
             if (ok) break;
         }
     }

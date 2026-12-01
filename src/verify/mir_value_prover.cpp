@@ -1052,6 +1052,54 @@ MirProofStatus Prover::decide(BVNodeId bad, uint32_t sat_conflicts, MirHazard& h
     io.max_boxes = quick_ ? std::min<uint32_t>(opts_.max_boxes, 32) : opts_.max_boxes;
     io.timeout_ms = quick_ ? std::min<uint64_t>(opts_.query_timeout_ms, 10) : opts_.query_timeout_ms;
     io.int_var_bounds = int_bounds_;
+    // ICP never splits integers: an assignment of them that meets the
+    // conjuncts holding no float (`p.x < width && i < BINS`), from a solver of
+    // those alone, is the one it samples with.
+    {
+        BVNodeId ints = tru();
+        bool any = false;
+        std::vector<BVNodeId> stk{full};
+        while (!stk.empty()) {
+            const BVNodeId u = stk.back();
+            stk.pop_back();
+            const BVNode& n = ctx_.nodes()[u];
+            if (n.op == BVOp::And && n.width == 1) {
+                stk.push_back(n.a);
+                stk.push_back(n.b);
+                continue;
+            }
+            bool has_float = false, has_var = false;
+            std::vector<BVNodeId> s2{u};
+            std::set<BVNodeId> seen;
+            while (!s2.empty() && !has_float) {
+                const BVNodeId v = s2.back();
+                s2.pop_back();
+                if (v >= ctx_.nodes().size() || !seen.insert(v).second) continue;
+                const BVNode& m = ctx_.nodes()[v];
+                if (m.op == BVOp::Var) {
+                    has_var = true;
+                    has_float = ctx_.vars()[static_cast<uint32_t>(m.imm)].is_float;
+                    continue;
+                }
+                if (m.op == BVOp::Const) continue;
+                s2.push_back(m.a);
+                s2.push_back(m.b);
+                s2.push_back(m.c);
+            }
+            if (!has_float && has_var) {
+                ints = land(ints, u);
+                any = true;
+            }
+        }
+        if (any) {
+            const SolveOutcome s = solve_nonzero(ctx_, ints, std::min<uint32_t>(sat_conflicts, 2000));
+            if (s.status == SolveOutcome::Sat) {
+                for (uint32_t vi = 0; vi < ctx_.vars().size() && vi < s.model.size(); ++vi) {
+                    if (!ctx_.vars()[vi].is_float) io.int_seed[vi] = s.model[vi];
+                }
+            }
+        }
+    }
     io.default_lo = -3.4e38;
     io.default_hi = 3.4e38;
     using clk = std::chrono::steady_clock;

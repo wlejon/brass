@@ -20,6 +20,10 @@ struct FloatIcpOptions {
     // nodes are over-approximated from these and the context's intervals
     // (never split), so they hold in every box.
     std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> int_var_bounds;
+    // An assignment of the integer variables (their bits, by index) to try
+    // first for the points sampled: one that meets the conjuncts holding no
+    // float, as a solver of those alone finds it.
+    std::unordered_map<uint32_t, uint64_t> int_seed;
 };
 
 // Interval Constraint Propagation (HC4Revise + Branch-and-Bound) for BVContext
