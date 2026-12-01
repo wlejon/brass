@@ -357,8 +357,8 @@ void EmitContext::emit_sse_instruction(const LirInst& inst) {
             XMM dst = to_xmm(inst.defs[0]);
             XMM src = to_xmm(inst.uses[0]);
             if (fn_.x64_avx) {
-                if (inst.opcode == LirOpcode::Fabs32) enc_.vandps(dst, src, pool_u128(0x7FFFFFFFULL, 0));
-                else enc_.vandpd(dst, src, pool_u128(0x7FFFFFFFFFFFFFFFULL, 0));
+                if (inst.opcode == LirOpcode::Fabs32) enc_.vandps128(dst, src, pool_u128(0x7FFFFFFFULL, 0));
+                else enc_.vandpd128(dst, src, pool_u128(0x7FFFFFFFFFFFFFFFULL, 0));
                 break;
             }
             if (dst != src) enc_.movaps(dst, src);
@@ -379,8 +379,8 @@ void EmitContext::emit_sse_instruction(const LirInst& inst) {
             XMM dst = to_xmm(inst.defs[0]);
             XMM src = to_xmm(inst.uses[0]);
             if (fn_.x64_avx) {
-                if (inst.opcode == LirOpcode::Fneg32) enc_.vxorps(dst, src, pool_u128(0x80000000ULL, 0));
-                else enc_.vxorpd(dst, src, pool_u128(0x8000000000000000ULL, 0));
+                if (inst.opcode == LirOpcode::Fneg32) enc_.vxorps128(dst, src, pool_u128(0x80000000ULL, 0));
+                else enc_.vxorpd128(dst, src, pool_u128(0x8000000000000000ULL, 0));
                 break;
             }
             if (dst != src) enc_.movaps(dst, src);

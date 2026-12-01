@@ -507,6 +507,14 @@ public:
     void vminss(XMM dst, XMM src1, const MemAddress& src2);
     void vmaxss(XMM dst, XMM src1, XMM src2);
     void vmaxss(XMM dst, XMM src1, const MemAddress& src2);
+    void vandps128(XMM dst, XMM src1, XMM src2);
+    void vandps128(XMM dst, XMM src1, const MemAddress& src2);
+    void vandpd128(XMM dst, XMM src1, XMM src2);
+    void vandpd128(XMM dst, XMM src1, const MemAddress& src2);
+    void vxorps128(XMM dst, XMM src1, XMM src2);
+    void vxorps128(XMM dst, XMM src1, const MemAddress& src2);
+    void vxorpd128(XMM dst, XMM src1, XMM src2);
+    void vxorpd128(XMM dst, XMM src1, const MemAddress& src2);
 
     // 256-bit AVX/AVX2 Moves
     void vmovaps(XMM dst, XMM src);
