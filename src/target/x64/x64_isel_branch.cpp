@@ -137,25 +137,56 @@ const Instruction* X64ISel::matching_sum(const Instruction& check, const BasicBl
 bool X64ISel::find_peeled_branch(const Instruction& br) {
     const BasicBlock* bb = br.parent();
     const Value* cond = br.operand_count() > 0 ? br.operand(0) : nullptr;
+    auto match_bool_select = [&](const Value* v, const Value*& inner_cmp, bool& flips) -> bool {
+        const Instruction* s = (v && v->is_instruction()) ? v->defining_instruction() : nullptr;
+        if (!s || s->opcode() != Opcode::select || s->operand_count() != 3) return false;
+        const Value* c = s->operand(0);
+        if (!is_comparison_value(c)) return false;
+        const ImmIntInfo it = get_imm_int_info(s->operand(1));
+        const ImmIntInfo ifv = get_imm_int_info(s->operand(2));
+        if (!it.is_imm || !ifv.is_imm) return false;
+        if (it.val == 1 && ifv.val == 0) {
+            inner_cmp = c;
+            flips = false;
+            return true;
+        }
+        if (it.val == 0 && ifv.val == 1) {
+            inner_cmp = c;
+            flips = true;
+            return true;
+        }
+        return false;
+    };
+    auto is_bool_val = [&](const Value* v) -> bool {
+        const Value* dummy_c = nullptr;
+        bool dummy_f = false;
+        return is_comparison_value(v) || match_bool_select(v, dummy_c, dummy_f);
+    };
     PeeledBranch pb;
     // A handful of layers: `!!x` and an `and 1` around it is three.
     for (int depth = 0; depth < 6 && cond; ++depth) {
         const Instruction* def = cond->is_instruction() ? cond->defining_instruction() : nullptr;
-        if (!def || def->parent() != bb || def->operand_count() != 2) return false;
+        if (!def || def->parent() != bb) return false;
         if (use_count_[cond] != 1) return false;
-        const Value* a = def->operand(0);
-        const Value* b = def->operand(1);
-        const ImmIntInfo ia = get_imm_int_info(a);
-        const ImmIntInfo ib = get_imm_int_info(b);
         const Value* inner = nullptr;
         bool flips = false;
-        if (def->opcode() == Opcode::and_) {
-            if (ib.is_imm && ib.val == 1 && is_comparison_value(a)) inner = a;
-            else if (ia.is_imm && ia.val == 1 && is_comparison_value(b)) inner = b;
-        } else if ((def->opcode() == Opcode::eq || def->opcode() == Opcode::ne) && !a->type().is_float()) {
-            if (ib.is_imm && ib.val == 0 && is_comparison_value(a)) inner = a;
-            else if (ia.is_imm && ia.val == 0 && is_comparison_value(b)) inner = b;
-            flips = def->opcode() == Opcode::eq;
+        if (def->opcode() == Opcode::select && def->operand_count() == 3) {
+            match_bool_select(cond, inner, flips);
+        } else if (def->operand_count() == 2) {
+            const Value* a = def->operand(0);
+            const Value* b = def->operand(1);
+            const ImmIntInfo ia = get_imm_int_info(a);
+            const ImmIntInfo ib = get_imm_int_info(b);
+            if (def->opcode() == Opcode::and_) {
+                if (ib.is_imm && ib.val == 1 && is_bool_val(a)) inner = a;
+                else if (ia.is_imm && ia.val == 1 && is_bool_val(b)) inner = b;
+            } else if ((def->opcode() == Opcode::eq || def->opcode() == Opcode::ne) && !a->type().is_float()) {
+                if (ib.is_imm && ib.val == 0 && is_bool_val(a)) inner = a;
+                else if (ia.is_imm && ia.val == 0 && is_bool_val(b)) inner = b;
+                flips = def->opcode() == Opcode::eq;
+            }
+        } else {
+            return false;
         }
         if (!inner) {
             if (is_comparison(def->opcode()) || is_overflow_check(*def)) pb.cmp = def;

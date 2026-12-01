@@ -339,3 +339,40 @@ out(%r: i32):
     CHECK_EQ(f(7, -7), 0);
     CHECK_EQ(f(-3, -4), -7);
 }
+
+TEST_CASE("x64 branch peel - peels select(cmp, 1/0, 0/1) wrapped in and 1") {
+    const char* kSelectBool = R"(module @peel_select_bool
+
+func @f(%a: i32, %b: i32) -> i32 {
+entry:
+  %c0 = ult.i32 %a, %b
+  %o1 = iconst.i32 1
+  %z1 = iconst.i32 0
+  %s0 = select.i32 %c0, %o1, %z1
+  %m0 = and.i32 %s0, %o1
+  br_if %m0, yes, no
+yes:
+  %c1 = eq.i32 %a, %b
+  %s1 = select.i32 %c1, %z1, %o1
+  br_if %s1, res1, res2
+no:
+  ret %z1
+res1:
+  ret %o1
+res2:
+  %two = iconst.i32 2
+  ret %two
+}
+)";
+    auto mod = parse_module(kSelectBool);
+    REQUIRE(mod != nullptr);
+    Function* fn = mod->functions().front();
+    fn->rebuild_cfg_predecessors();
+    CHECK_EQ(count_setcc(*mod), size_t(0));
+    JitExecutionEngine jit;
+    REQUIRE(jit.compile_and_load(*mod));
+    auto f = jit.get_function_ptr<int32_t (*)(int32_t, int32_t)>("f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(f(1, 2), 1);
+    CHECK_EQ(f(3, 2), 0);
+}

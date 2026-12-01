@@ -182,6 +182,15 @@ bool as_i32_imm(const Value* v, int64_t& out) {
     return out >= INT32_MIN && out <= INT32_MAX;
 }
 
+bool defined_in_block(const Value* v, const BasicBlock* bb) {
+    if (!v || !bb) return false;
+    if (v->is_instruction()) return v->defining_instruction()->parent() == bb;
+    for (const Value* p : bb->params()) {
+        if (p == v) return true;
+    }
+    return false;
+}
+
 bool same_val_or_i32_imm(const Value* x, const Value* y) {
     if (x == y) return true;
     int64_t xi = 0, yi = 0;
@@ -464,6 +473,12 @@ size_t sink_code(Function& fn) {
                                                u->operand(1) != inst->result() && u->operand(2) != inst->result();
                                     }));
                 }
+                // A bitcast_tagged_i64 of a value made in this block shares one
+                // vreg with its source (X64ISel::name_tagged_sources); cloning
+                // it onto multiple edges breaks that coalescing and forces copies.
+                const bool tied_box = inst->opcode() == Opcode::bitcast_tagged_i64 && inst->operand_count() == 1 &&
+                                      defined_in_block(inst->operand(0), bb);
+                if (tied_box && groups.size() > 1) pays = false;
                 if (pays) {
                     // One edge is taken, so one copy runs where one ran.
                     for (size_t i = 1; i < groups.size(); ++i) {
@@ -483,10 +498,12 @@ size_t sink_code(Function& fn) {
                         }
                     }
                     moved += groups.size();
-                } else if (BasicBlock* join = gc_after ? nullptr : join_that_takes(bb, it->second, resumed)) {
-                    bb->remove_instruction(inst);
-                    join->prepend_instruction(inst);
-                    ++moved;
+                } else if (!tied_box) {
+                    if (BasicBlock* join = gc_after ? nullptr : join_that_takes(bb, it->second, resumed)) {
+                        bb->remove_instruction(inst);
+                        join->prepend_instruction(inst);
+                        ++moved;
+                    }
                 }
             } else if (to_readers && sinkable(*inst, gc_after) && it != users.end() && !it->second.empty() &&
                        inst->opcode() != Opcode::bitcast_tagged_i64) {

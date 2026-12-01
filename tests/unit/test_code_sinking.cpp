@@ -255,3 +255,34 @@ TEST_CASE("Code sinking - a comparison goes with the selects that read it, a val
     // The sum is one add wherever it stands: it stays.
     CHECK_EQ(count_in(entry, Opcode::add), 1ULL);
 }
+
+TEST_CASE("Code sinking - bitcast_tagged_i64 of an in-block load stays when used on multiple edges") {
+    Module mod("sink_box_multi");
+    Builder b(mod);
+    Function* fn = mod.create_function("sink_box_multi", Type::tagged(), {Type::i64(), Type::i32()});
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    BasicBlock* left = b.append_block("left");
+    BasicBlock* right = b.append_block("right");
+    BasicBlock* mid = b.append_block("mid");
+    BasicBlock* join = b.append_block("join");
+    b.position_at_end(entry);
+    Value* ptr = b.add_block_param(entry, Type::i64());
+    Value* c = b.add_block_param(entry, Type::i32());
+    Value* loaded = b.build_load(Type::i64(), ptr, 0);
+    Value* boxed = b.build_bitcast_tagged_i64(loaded);
+    b.build_br_if(c, left, mid);
+    b.position_at_end(left);
+    b.build_ret(boxed);
+    b.position_at_end(mid);
+    b.build_br_if(c, right, join);
+    b.position_at_end(right);
+    b.build_ret(boxed);
+    b.position_at_end(join);
+    b.build_ret(b.build_bitcast_tagged_i64(b.build_iconst_i64(0)));
+    fn->rebuild_cfg_predecessors();
+    REQUIRE(verify_function(*fn));
+    sink_code(*fn);
+    REQUIRE(verify_function(*fn));
+    CHECK_EQ(count_in(entry, Opcode::bitcast_tagged_i64), 1ULL);
+}

@@ -11,6 +11,20 @@ namespace brass {
 
 namespace {
 
+bool as_const_int(const Value* v, int64_t& out) {
+    const Instruction* def = (v && v->is_instruction()) ? v->defining_instruction() : nullptr;
+    if (!def) return false;
+    if (def->opcode() == Opcode::iconst_i32) {
+        out = static_cast<int64_t>(def->imm_i32());
+        return true;
+    }
+    if (def->opcode() == Opcode::iconst_i64) {
+        out = def->imm_i64();
+        return true;
+    }
+    return false;
+}
+
 bool is_safe_for_select_hoist(const Instruction* inst) {
     if (!inst) return false;
     if (inst->has_side_effects() || inst->is_terminator() || inst->is_call()) {
@@ -223,8 +237,23 @@ bool simplify_cfg_diamonds(Function& fn, size_t max_instructions_per_branch) {
                             if (v_true == v_false) {
                                 join_args.push_back(v_true);
                             } else {
-                                Value* sel = b.build_select(cond, v_true, v_false);
-                                join_args.push_back(sel);
+                                int64_t tc = 0;
+                                int64_t fc = 0;
+                                const Instruction* cdef = (cond && cond->is_instruction()) ? cond->defining_instruction() : nullptr;
+                                if (cdef && is_comparison(cdef->opcode()) && v_true && v_false &&
+                                    v_true->type() == cond->type() && v_false->type() == cond->type() &&
+                                    as_const_int(v_true, tc) && as_const_int(v_false, fc) &&
+                                    ((tc == 1 && fc == 0) || (tc == 0 && fc == 1))) {
+                                    if (tc == 1) {
+                                        join_args.push_back(cond);
+                                    } else {
+                                        Value* zero = cond->type() == Type::i32() ? b.build_iconst_i32(0) : b.build_iconst_i64(0);
+                                        join_args.push_back(b.build_eq(cond, zero));
+                                    }
+                                } else {
+                                    Value* sel = b.build_select(cond, v_true, v_false);
+                                    join_args.push_back(sel);
+                                }
                             }
                         }
 

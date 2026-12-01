@@ -521,3 +521,51 @@ TEST_CASE("Diamond to Select - Rejects sdiv/smod by -1, derived gcrefs, and resu
         CHECK(simplify_cfg_diamonds(*fn));
     }
 }
+
+TEST_CASE("Diamond to Select - Boolean 1/0 diamonds from comparison omit select") {
+    Module mod("test_diamond_bool");
+    Builder b(mod);
+    Function* fn = mod.create_function("bool_diamond", Type::i32(), {Type::i32(), Type::i32()});
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    BasicBlock* t0 = b.append_block("t0");
+    BasicBlock* f0 = b.append_block("f0");
+    BasicBlock* j0 = b.append_block("j0");
+    BasicBlock* t1 = b.append_block("t1");
+    BasicBlock* f1 = b.append_block("f1");
+    BasicBlock* j1 = b.append_block("j1");
+
+    b.position_at_end(entry);
+    Value* x = b.add_block_param(entry, Type::i32());
+    Value* y = b.add_block_param(entry, Type::i32());
+    Value* c0 = b.build_ult(x, y);
+    b.build_br_if(c0, t0, {}, f0, {});
+
+    b.position_at_end(t0);
+    b.build_br(j0, {b.build_iconst_i32(1)});
+    b.position_at_end(f0);
+    b.build_br(j0, {b.build_iconst_i32(0)});
+
+    b.position_at_end(j0);
+    Value* p0 = b.add_block_param(j0, Type::i32());
+    Value* c1 = b.build_sgt(x, y);
+    b.build_br_if(c1, t1, {}, f1, {});
+
+    b.position_at_end(t1);
+    b.build_br(j1, {b.build_iconst_i32(0)});
+    b.position_at_end(f1);
+    b.build_br(j1, {b.build_iconst_i32(1)});
+
+    b.position_at_end(j1);
+    Value* p1 = b.add_block_param(j1, Type::i32());
+    b.build_ret(b.build_add(p0, p1));
+
+    fn->rebuild_cfg_predecessors();
+    CHECK(simplify_cfg_diamonds(*fn));
+    CHECK(verify_function(*fn));
+    for (const BasicBlock* bb : fn->blocks()) {
+        for (const Instruction* inst : *bb) {
+            CHECK(inst->opcode() != Opcode::select);
+        }
+    }
+}
