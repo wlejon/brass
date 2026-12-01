@@ -230,6 +230,8 @@ private:
     // The constants the peeled `and` / `eq` / `ne` instructions of `pb` read,
     // none of which is emitted.
     void count_peeled_folds(const PeeledBranch& pb, std::unordered_map<const Value*, uint32_t>& folded_uses) const;
+    void emit_target_args(codegen::LirBlock& bb, const BranchTarget& target);
+    codegen::LirBlock* create_branch_trampoline(const BranchTarget& target, const char* name, codegen::LirBlock* pred);
     void lower_parity_branch(const Instruction& inst, const PeeledBranch& pb, codegen::LirBlock& lir_bb);
     // The flags of a comparison folded into branch `user`, and the condition
     // true exactly when it is.

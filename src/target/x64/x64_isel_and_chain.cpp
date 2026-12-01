@@ -78,9 +78,6 @@ void X64ISel::find_and_chains(const Function& mir_fn) {
         for (const auto* inst : *bb) {
             const bool is_guard = (inst->opcode() == Opcode::guard);
             if (inst->opcode() != Opcode::br_if && !is_guard) continue;
-            // Edge arguments need their copies on the edge; a chain has
-            // several edges to the false target, so it takes none.
-            if (!is_guard && (!inst->true_target().args.empty() || !inst->false_target().args.empty())) continue;
             const Value* cond = inst->operand(0);
             const Instruction* root = cond && cond->is_instruction() ? cond->defining_instruction() : nullptr;
             if (!root) continue;
@@ -210,7 +207,13 @@ void X64ISel::lower_and_chain_branch(const Instruction& inst, LirBlock& lir_bb) 
             jump(*cur, LirOpcode::Jmp, Condition::None, on_false);
         }
     };
-    lower(lower, inst.operand(0), &lir_bb, t_target.block->id(), f_target.block->id(), f_target.block->id());
+    const uint32_t true_id = t_target.args.empty()
+                                 ? t_target.block->id()
+                                 : create_branch_trampoline(t_target, "and_chain_true", nullptr)->id;
+    const uint32_t false_id = f_target.args.empty()
+                                  ? f_target.block->id()
+                                  : create_branch_trampoline(f_target, "and_chain_false", nullptr)->id;
+    lower(lower, inst.operand(0), &lir_bb, true_id, false_id, false_id);
 }
 
 void X64ISel::lower_and_chain_guard(const Instruction& inst, LirBlock& lir_bb, LirBlock& deopt_block) {

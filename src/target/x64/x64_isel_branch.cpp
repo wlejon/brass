@@ -19,8 +19,8 @@
 // at NaN as `!(a < b)` is.
 //
 // A float `eq` / `ne` needs two flags, ZF and PF (unordered compares equal
-// in ZF), and is not fused anywhere else. As a branch with no edge
-// arguments it is ucomis and two jumps to one side:
+// in ZF), and is not fused anywhere else. As a branch it is ucomis and two
+// jumps to one side (through per-side trampolines when an edge carries args):
 //
 //   eq (ordered):    jp F; je T; jmp F
 //   ne (unordered):  jp T; jne T; jmp F
@@ -175,8 +175,6 @@ bool X64ISel::find_peeled_branch(const Instruction& br) {
         pb.sum = matching_sum(*pb.cmp, passes, bb);
         if (pb.sum != nullptr) skipped_insts_.insert(pb.sum);
     } else if (float_eq) {
-        // The two jumps to one side need that side to take no copies.
-        if (!br.true_target().args.empty() || !br.false_target().args.empty()) return false;
         pb.parity = true;
     } else if (pb.peeled.empty() || !comparison_fusible(*pb.cmp)) {
         return false;
@@ -207,6 +205,45 @@ void X64ISel::count_peeled_folds(const PeeledBranch& pb, std::unordered_map<cons
     }
 }
 
+void X64ISel::emit_target_args(LirBlock& bb, const BranchTarget& target) {
+    if (target.args.empty()) return;
+    if (target.args.size() == 1) {
+        VReg arg_v = get_vreg(target.args[0]);
+        VReg param_v = get_vreg(target.block->param(0));
+        uint8_t sz = param_v.size;
+        if (arg_v != param_v) {
+            auto mov_inst = std::make_unique<LirInst>(copy_opcode(param_v.is_xmm(), sz));
+            mov_inst->add_def(LirOperand::vreg(param_v, sz));
+            mov_inst->add_use(LirOperand::vreg(arg_v, sz));
+            bb.append_inst(std::move(mov_inst));
+        }
+    } else {
+        auto pcopy = std::make_unique<LirInst>(LirOpcode::ParallelCopy);
+        for (size_t i = 0; i < target.args.size(); ++i) {
+            VReg arg_v = get_vreg(target.args[i]);
+            VReg param_v = get_vreg(target.block->param(i));
+            uint8_t sz = param_v.size;
+            pcopy->add_def(LirOperand::vreg(param_v, sz));
+            pcopy->add_use(LirOperand::vreg(arg_v, sz));
+        }
+        bb.append_inst(std::move(pcopy));
+    }
+}
+
+LirBlock* X64ISel::create_branch_trampoline(const BranchTarget& target, const char* name, LirBlock* pred) {
+    auto* tramp = lir_fn_->create_block(name);
+    tramp->cold = target.block->is_cold();
+    if (pred) link_blocks(*pred, *tramp);
+    if (auto* target_lir = lir_fn_->get_block_by_id(target.block->id())) {
+        link_blocks(*tramp, *target_lir);
+    }
+    emit_target_args(*tramp, target);
+    auto jmp_on = std::make_unique<LirInst>(LirOpcode::Jmp);
+    jmp_on->add_use(LirOperand::label(target.block->id()));
+    tramp->append_inst(std::move(jmp_on));
+    return tramp;
+}
+
 void X64ISel::lower_parity_branch(const Instruction& inst, const PeeledBranch& pb, LirBlock& lir_bb) {
     const Instruction& cmp = *pb.cmp;
     uint8_t sz = static_cast<uint8_t>(cmp.operand(0)->type().size_in_bytes());
@@ -217,8 +254,14 @@ void X64ISel::lower_parity_branch(const Instruction& inst, const PeeledBranch& p
     lir_bb.append_inst(std::move(ucomi));
 
     const bool ordered_eq = (cmp.opcode() == Opcode::eq) != pb.negate;
-    const uint32_t t = inst.true_target().block->id();
-    const uint32_t f = inst.false_target().block->id();
+    const auto& t_target = inst.true_target();
+    const auto& f_target = inst.false_target();
+    const uint32_t t = t_target.args.empty()
+                           ? t_target.block->id()
+                           : create_branch_trampoline(t_target, "br_if_true", &lir_bb)->id;
+    const uint32_t f = f_target.args.empty()
+                           ? f_target.block->id()
+                           : create_branch_trampoline(f_target, "br_if_false", &lir_bb)->id;
     auto jump = [&](LirOpcode op, Condition c, uint32_t label) {
         auto j = std::make_unique<LirInst>(op);
         j->condition = c;
@@ -270,31 +313,6 @@ void X64ISel::lower_branch_if(const Instruction& inst, LirBlock& lir_bb) {
         branch_cond = Condition::NE;
     }
 
-    auto emit_target_args = [&](LirBlock& bb, const BranchTarget& target) {
-        if (target.args.empty()) return;
-        if (target.args.size() == 1) {
-            VReg arg_v = get_vreg(target.args[0]);
-            VReg param_v = get_vreg(target.block->param(0));
-            uint8_t sz = param_v.size;
-            if (arg_v != param_v) {
-                auto mov_inst = std::make_unique<LirInst>(copy_opcode(param_v.is_xmm(), sz));
-                mov_inst->add_def(LirOperand::vreg(param_v, sz));
-                mov_inst->add_use(LirOperand::vreg(arg_v, sz));
-                bb.append_inst(std::move(mov_inst));
-            }
-        } else {
-            auto pcopy = std::make_unique<LirInst>(LirOpcode::ParallelCopy);
-            for (size_t i = 0; i < target.args.size(); ++i) {
-                VReg arg_v = get_vreg(target.args[i]);
-                VReg param_v = get_vreg(target.block->param(i));
-                uint8_t sz = param_v.size;
-                pcopy->add_def(LirOperand::vreg(param_v, sz));
-                pcopy->add_use(LirOperand::vreg(arg_v, sz));
-            }
-            bb.append_inst(std::move(pcopy));
-        }
-    };
-
     if (t_target.args.empty() && f_target.args.empty()) {
         auto jcc_inst = std::make_unique<LirInst>(LirOpcode::Jcc);
         jcc_inst->condition = branch_cond;
@@ -314,10 +332,7 @@ void X64ISel::lower_branch_if(const Instruction& inst, LirBlock& lir_bb) {
         const bool true_side = !t_target.args.empty();
         const auto& with_args = true_side ? t_target : f_target;
         const auto& plain = true_side ? f_target : t_target;
-        auto* trampoline = lir_fn_->create_block(true_side ? "br_if_true" : "br_if_false");
-        trampoline->cold = with_args.block->is_cold();
-        link_blocks(lir_bb, *trampoline);
-        if (auto* target_lir = lir_fn_->get_block_by_id(with_args.block->id())) link_blocks(*trampoline, *target_lir);
+        auto* trampoline = create_branch_trampoline(with_args, true_side ? "br_if_true" : "br_if_false", &lir_bb);
 
         auto jcc_inst = std::make_unique<LirInst>(LirOpcode::Jcc);
         jcc_inst->condition = true_side ? invert(branch_cond) : branch_cond;
@@ -328,20 +343,9 @@ void X64ISel::lower_branch_if(const Instruction& inst, LirBlock& lir_bb) {
         jmp_inst->add_use(LirOperand::label(trampoline->id));
         jmp_inst->mir_origin = &inst;
         lir_bb.append_inst(std::move(jmp_inst));
-
-        emit_target_args(*trampoline, with_args);
-        auto jmp_on = std::make_unique<LirInst>(LirOpcode::Jmp);
-        jmp_on->add_use(LirOperand::label(with_args.block->id()));
-        trampoline->append_inst(std::move(jmp_on));
     } else {
-        auto* true_trampoline = lir_fn_->create_block("br_if_true");
-        auto* false_trampoline = lir_fn_->create_block("br_if_false");
-        true_trampoline->cold = t_target.block->is_cold();
-        false_trampoline->cold = f_target.block->is_cold();
-        link_blocks(lir_bb, *true_trampoline);
-        link_blocks(lir_bb, *false_trampoline);
-        if (auto* t_lir = lir_fn_->get_block_by_id(t_target.block->id())) link_blocks(*true_trampoline, *t_lir);
-        if (auto* f_lir = lir_fn_->get_block_by_id(f_target.block->id())) link_blocks(*false_trampoline, *f_lir);
+        auto* true_trampoline = create_branch_trampoline(t_target, "br_if_true", &lir_bb);
+        auto* false_trampoline = create_branch_trampoline(f_target, "br_if_false", &lir_bb);
 
         auto jcc_inst = std::make_unique<LirInst>(LirOpcode::Jcc);
         jcc_inst->condition = invert(branch_cond);
@@ -352,16 +356,6 @@ void X64ISel::lower_branch_if(const Instruction& inst, LirBlock& lir_bb) {
         jmp_true->add_use(LirOperand::label(true_trampoline->id));
         jmp_true->mir_origin = &inst;
         lir_bb.append_inst(std::move(jmp_true));
-
-        emit_target_args(*true_trampoline, t_target);
-        auto jmp_t = std::make_unique<LirInst>(LirOpcode::Jmp);
-        jmp_t->add_use(LirOperand::label(t_target.block->id()));
-        true_trampoline->append_inst(std::move(jmp_t));
-
-        emit_target_args(*false_trampoline, f_target);
-        auto jmp_f = std::make_unique<LirInst>(LirOpcode::Jmp);
-        jmp_f->add_use(LirOperand::label(f_target.block->id()));
-        false_trampoline->append_inst(std::move(jmp_f));
     }
 }
 

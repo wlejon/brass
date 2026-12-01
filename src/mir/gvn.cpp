@@ -14,6 +14,29 @@ namespace brass {
 
 namespace {
 
+bool is_bool_i32(const Value* v, int depth = 0) {
+    if (!v || !v->type().is_i32() || !v->is_instruction() || depth > 4) return false;
+    const Instruction* def = v->defining_instruction();
+    if (!def) return false;
+    const Opcode op = def->opcode();
+    if (is_comparison(op) || op == Opcode::sadd_overflow || op == Opcode::ssub_overflow ||
+        op == Opcode::smul_overflow || op == Opcode::uadd_overflow || op == Opcode::usub_overflow) {
+        return true;
+    }
+    if (op == Opcode::and_ && def->operand_count() == 2) {
+        for (size_t i = 0; i < 2; ++i) {
+            const Value* o = def->operand(i);
+            const Instruction* od = (o && o->is_instruction()) ? o->defining_instruction() : nullptr;
+            if (od && od->opcode() == Opcode::iconst_i32 && od->imm_i32() == 1) return true;
+        }
+        return is_bool_i32(def->operand(0), depth + 1) && is_bool_i32(def->operand(1), depth + 1);
+    }
+    if (op == Opcode::or_ && def->operand_count() == 2) {
+        return is_bool_i32(def->operand(0), depth + 1) && is_bool_i32(def->operand(1), depth + 1);
+    }
+    return false;
+}
+
 void apply_substitutions(Function& fn, const std::unordered_map<Value*, Value*>& subst_map) {
     if (subst_map.empty()) return;
 
@@ -295,6 +318,47 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                         cur->set_operand(i, b.build_iconst_i32(it->second));
                         iter_changed = true;
                         break;
+                    }
+                }
+                if (cur->has_extra()) {
+                    auto apply_facts_to_args = [&](std::vector<Value*>& args) {
+                        for (Value*& arg : args) {
+                            Value* r = resolve(arg);
+                            if (r != arg) arg = r;
+                            for (auto it = branch_facts.rbegin(); it != branch_facts.rend(); ++it) {
+                                if (it->first != r) continue;
+                                if (it->second != 0 && !is_bool_i32(r)) continue;
+                                Builder b(*fn.parent());
+                                b.position_before(cur);
+                                arg = b.build_iconst_i32(it->second);
+                                iter_changed = true;
+                                break;
+                            }
+                        }
+                    };
+                    apply_facts_to_args(cur->branch_target().args);
+                    apply_facts_to_args(cur->true_target().args);
+                    apply_facts_to_args(cur->false_target().args);
+                    for (auto& sc : cur->switch_cases()) {
+                        apply_facts_to_args(sc.target.args);
+                    }
+                    if (op == Opcode::br_if && cur->operand_count() >= 1 && cur->operand(0) &&
+                        cur->operand(0)->type().is_i32()) {
+                        Value* cond = resolve(cur->operand(0));
+                        if (cond && cond->is_instruction() &&
+                            cond->defining_instruction()->opcode() != Opcode::iconst_i32) {
+                            auto replace_self = [&](std::vector<Value*>& args, int32_t imm) {
+                                for (Value*& arg : args) {
+                                    if (resolve(arg) != cond) continue;
+                                    Builder b(*fn.parent());
+                                    b.position_before(cur);
+                                    arg = b.build_iconst_i32(imm);
+                                    iter_changed = true;
+                                }
+                            };
+                            replace_self(cur->false_target().args, 0);
+                            if (is_bool_i32(cond)) replace_self(cur->true_target().args, 1);
+                        }
                     }
                 }
 
