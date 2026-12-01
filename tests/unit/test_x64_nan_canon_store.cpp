@@ -74,7 +74,17 @@ TEST_CASE("x64 NaN-canonicalizing store - blends in the FP domain with AVX, a cm
     CHECK_EQ(count(*avx, LirOpcode::Vblendvpd), 2u);
     CHECK_EQ(count(*avx, LirOpcode::Vcmppd), 2u);
     CHECK_EQ(count(*avx, LirOpcode::Cmovcc), 0u);
-    CHECK_EQ(count(*avx, LirOpcode::Movq_xg), 1u);  // K made once for both stores
+    CHECK_EQ(count(*avx, LirOpcode::Movq_xg), 0u);
+    CHECK_EQ(count(*avx, LirOpcode::Movabs), 0u);
+    size_t k_loads = 0;
+    for (const auto& blk : avx->blocks) {
+        for (const auto& inst : blk->instructions) {
+            if (inst->opcode == LirOpcode::Movsd && inst->uses.size() == 1 && inst->uses[0].is_imm_float()) {
+                ++k_loads;
+            }
+        }
+    }
+    CHECK_EQ(k_loads, 1u);  // K made once for both stores
     auto sse = lower(*mod, "canon", false);
     CHECK_EQ(count(*sse, LirOpcode::Vblendvpd), 0u);
     CHECK_EQ(count(*sse, LirOpcode::Cmovcc), 2u);

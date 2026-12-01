@@ -81,20 +81,23 @@ void X64ISel::lower_fp_instruction(const Instruction& inst, LirBlock& lir_bb) {
             VReg dst = get_vreg(inst.result());
             const Value* src_val = inst.operand(0);
             VReg src = get_vreg(src_val);
-            if (dst != src) {
-                auto mov = std::make_unique<LirInst>(LirOpcode::Movss);
-                mov->add_def(LirOperand::vreg(dst, 4));
-                if (src_val && src_val->is_instruction() && can_fuse_load(src_val->defining_instruction(), &inst)) {
-                    mov->add_use(get_load_mem_operand(src_val->defining_instruction()));
-                } else {
-                    mov->add_use(LirOperand::vreg(src, 4));
+            if (!avx_) {
+                if (dst != src) {
+                    auto mov = std::make_unique<LirInst>(LirOpcode::Movss);
+                    mov->add_def(LirOperand::vreg(dst, 4));
+                    if (src_val && src_val->is_instruction() && can_fuse_load(src_val->defining_instruction(), &inst)) {
+                        mov->add_use(get_load_mem_operand(src_val->defining_instruction()));
+                    } else {
+                        mov->add_use(LirOperand::vreg(src, 4));
+                    }
+                    mov->mir_origin = &inst;
+                    lir_bb.append_inst(std::move(mov));
                 }
-                mov->mir_origin = &inst;
-                lir_bb.append_inst(std::move(mov));
+                src = dst;
             }
             auto lir_inst = std::make_unique<LirInst>(LirOpcode::Fabs32);
             lir_inst->add_def(LirOperand::vreg(dst, 4));
-            lir_inst->add_use(LirOperand::vreg(dst, 4));
+            lir_inst->add_use(LirOperand::vreg(src, 4));
             lir_inst->mir_origin = &inst;
             lir_bb.append_inst(std::move(lir_inst));
             break;
@@ -103,20 +106,23 @@ void X64ISel::lower_fp_instruction(const Instruction& inst, LirBlock& lir_bb) {
             VReg dst = get_vreg(inst.result());
             const Value* src_val = inst.operand(0);
             VReg src = get_vreg(src_val);
-            if (dst != src) {
-                auto mov = std::make_unique<LirInst>(LirOpcode::Movsd);
-                mov->add_def(LirOperand::vreg(dst, 8));
-                if (src_val && src_val->is_instruction() && can_fuse_load(src_val->defining_instruction(), &inst)) {
-                    mov->add_use(get_load_mem_operand(src_val->defining_instruction()));
-                } else {
-                    mov->add_use(LirOperand::vreg(src, 8));
+            if (!avx_) {
+                if (dst != src) {
+                    auto mov = std::make_unique<LirInst>(LirOpcode::Movsd);
+                    mov->add_def(LirOperand::vreg(dst, 8));
+                    if (src_val && src_val->is_instruction() && can_fuse_load(src_val->defining_instruction(), &inst)) {
+                        mov->add_use(get_load_mem_operand(src_val->defining_instruction()));
+                    } else {
+                        mov->add_use(LirOperand::vreg(src, 8));
+                    }
+                    mov->mir_origin = &inst;
+                    lir_bb.append_inst(std::move(mov));
                 }
-                mov->mir_origin = &inst;
-                lir_bb.append_inst(std::move(mov));
+                src = dst;
             }
             auto lir_inst = std::make_unique<LirInst>(LirOpcode::Fabs64);
             lir_inst->add_def(LirOperand::vreg(dst, 8));
-            lir_inst->add_use(LirOperand::vreg(dst, 8));
+            lir_inst->add_use(LirOperand::vreg(src, 8));
             lir_inst->mir_origin = &inst;
             lir_bb.append_inst(std::move(lir_inst));
             break;

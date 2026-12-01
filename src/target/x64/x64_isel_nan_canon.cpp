@@ -17,6 +17,7 @@
 #include <brass/target/x64/x64_isel.hpp>
 #include <brass/codegen/lir.hpp>
 #include <brass/mir/instruction.hpp>
+#include <cstring>
 
 namespace brass::x64 {
 
@@ -86,16 +87,13 @@ VReg X64ISel::xmm_constant(LirBlock& lir_bb, int64_t bits) {
             return kc->second.vreg;
         }
     }
-    const VReg g = lir_fn_->allocate_vreg(RegClass::GPR, 8);
-    auto mabs = std::make_unique<LirInst>(LirOpcode::Movabs);
-    mabs->add_def(LirOperand::vreg(g, 8));
-    mabs->add_use(LirOperand::imm(bits, 8));
-    lir_bb.append_inst(std::move(mabs));
+    double val = 0.0;
+    std::memcpy(&val, &bits, sizeof(val));
     const VReg k = lir_fn_->allocate_vreg(RegClass::XMM, 8);
-    auto mq = std::make_unique<LirInst>(LirOpcode::Movq_xg);
-    mq->add_def(LirOperand::vreg(k, 8));
-    mq->add_use(LirOperand::vreg(g, 8));
-    lir_bb.append_inst(std::move(mq));
+    auto ms = std::make_unique<LirInst>(LirOpcode::Movsd);
+    ms->add_def(LirOperand::vreg(k, 8));
+    ms->add_use(LirOperand::imm_f64(val));
+    lir_bb.append_inst(std::move(ms));
     xmm_constants_[bits] = XmmConstant{&lir_bb, lir_bb.instructions.size(), k};
     return k;
 }

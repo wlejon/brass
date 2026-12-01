@@ -1,8 +1,10 @@
 #include <brass/codegen/lir.hpp>
 #include <brass/target/x64/x64_isel.hpp>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 // The host keeps some 64-bit constants at fixed offsets from the pinned TLS
 // register (Module::pinned_constants). A constant the isel made as a
@@ -79,16 +81,31 @@ void fold_pinned_constants(LirFunction& fn) {
         size_t pos = 0;
         bool kept = false;
     };
+    struct FpPinned {
+        LirInst* inst;
+        int32_t offset;
+    };
+    std::vector<FpPinned> fp_pinned;
     std::unordered_map<uint32_t, Constant> constants;
     std::unordered_map<uint32_t, uint32_t> def_count;
     for (const auto& block : fn.blocks) {
         for (size_t i = 0; i < block->instructions.size(); ++i) {
-            const LirInst& in = *block->instructions[i];
+            LirInst& in = *block->instructions[i];
             for (const auto& d : in.defs) {
                 if (d.is_vreg()) def_count[d.vreg_val.id]++;
                 // A function that writes the register reads the caller's
                 // value before the write.
                 if (d.is_preg() && d.preg_val.is_gpr() && d.preg_val.as_gpr() == kPinnedTlsGpr) return;
+            }
+            if (in.opcode == LirOpcode::Movsd && !in.is_patchable && in.defs.size() == 1 &&
+                in.uses.size() == 1 && in.defs[0].is_vreg() && in.defs[0].size == 8 &&
+                in.defs[0].vreg_val.is_xmm() && in.uses[0].is_imm_float()) {
+                int64_t bits = 0;
+                std::memcpy(&bits, &in.uses[0].imm_float, sizeof(bits));
+                if (const std::optional<int32_t> off = offset_of(bits)) {
+                    fp_pinned.push_back(FpPinned{&in, *off});
+                }
+                continue;
             }
             if ((in.opcode != LirOpcode::Movabs && in.opcode != LirOpcode::Mov) || in.is_patchable ||
                 in.defs.size() != 1 || in.uses.size() != 1 || !in.uses[0].is_imm_int()) {
@@ -103,6 +120,9 @@ void fold_pinned_constants(LirFunction& fn) {
     }
     for (auto it = constants.begin(); it != constants.end();) {
         it = def_count[it->first] == 1 ? std::next(it) : constants.erase(it);
+    }
+    for (const FpPinned& fp : fp_pinned) {
+        fp.inst->uses[0] = LirOperand::mem(PReg::gpr(kPinnedTlsGpr), fp.offset, 8);
     }
     if (constants.empty()) return;
     for (const auto& block : fn.blocks) {

@@ -16,16 +16,20 @@ namespace brass::codegen {
 // Recorded as clobbers, so the post-RA scheduler and the peephole pass see
 // them: a spill reload into R11 that the scheduler once hoisted above a
 // Fabs64 was overwritten by the mask before its use.
-static void note_x64_emitter_scratch(LirInst& inst) {
+static void note_x64_emitter_scratch(LirInst& inst, bool x64_avx) {
     using namespace brass::x64;
     auto in_memory = [](const LirOperand& op) { return op.is_mem() || op.is_spill_slot(); };
-    if (inst.opcode == LirOpcode::Fabs32 || inst.opcode == LirOpcode::Fabs64) {
+    if (!x64_avx &&
+        (inst.opcode == LirOpcode::Fabs32 || inst.opcode == LirOpcode::Fabs64 ||
+         inst.opcode == LirOpcode::Fneg || inst.opcode == LirOpcode::Fneg32)) {
         inst.clobbered_gprs |= reg_mask(GPR::R11);
         inst.clobbered_xmms |= reg_mask(XMM::XMM14) | reg_mask(XMM::XMM15);
         return;
     }
     if (!inst.defs.empty() && !inst.uses.empty() && in_memory(inst.defs[0]) && in_memory(inst.uses[0])) {
         inst.clobbered_gprs |= reg_mask(GPR::R11);
+        inst.clobbered_xmms |= reg_mask(XMM::XMM15);
+    } else if (!inst.defs.empty() && !inst.uses.empty() && in_memory(inst.defs[0]) && inst.uses[0].is_imm_float()) {
         inst.clobbered_xmms |= reg_mask(XMM::XMM15);
     }
 }
@@ -194,6 +198,8 @@ static bool is_xmm_opcode(LirOpcode op) {
         case LirOpcode::Round64:
         case LirOpcode::Fabs32:
         case LirOpcode::Fabs64:
+        case LirOpcode::Fneg32:
+        case LirOpcode::Fneg:
         case LirOpcode::Minss:
         case LirOpcode::Minsd:
         case LirOpcode::Maxss:
@@ -844,7 +850,7 @@ void LinearScanAllocator::rewrite_instructions() {
             }
 
             if (is_aarch64) note_aarch64_emitter_scratch(*inst);
-            else note_x64_emitter_scratch(*inst);
+            else note_x64_emitter_scratch(*inst, fn_.x64_avx);
             rewritten.push_back(std::move(inst));
 
             // Write back to spill slot if def was spilled

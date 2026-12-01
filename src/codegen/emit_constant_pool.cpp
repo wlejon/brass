@@ -70,6 +70,9 @@ bool EmitContext::mov_pinned_constant(GPR dst, int64_t imm) {
 void EmitContext::begin_constant_pool() {
     pool_labels_.clear();
     pinned_slots_.clear();
+    extra_pool_16_.clear();
+    extra_pool_8_.clear();
+    extra_pool_4_.clear();
     for (const auto& [slot, value] : frame_.constant_slots) {
         if (const std::optional<int32_t> off = pinned_constant(static_cast<uint64_t>(value))) {
             pinned_slots_[slot] = *off;
@@ -79,15 +82,68 @@ void EmitContext::begin_constant_pool() {
     }
 }
 
+MemAddress EmitContext::pool_u128(uint64_t lo, uint64_t hi) {
+    for (const Pool128Entry& e : extra_pool_16_) {
+        if (e.lo == lo && e.hi == hi) return MemAddress::rip_label_ref(e.label.id);
+    }
+    Label lbl = buffer_.create_label();
+    extra_pool_16_.push_back(Pool128Entry{lo, hi, lbl});
+    return MemAddress::rip_label_ref(lbl.id);
+}
+
+MemAddress EmitContext::pool_u64(uint64_t value) {
+    if (const std::optional<int32_t> off = pinned_constant(value)) {
+        return ptr(kPinnedTlsGpr, *off);
+    }
+    for (const auto& [v, lbl] : extra_pool_8_) {
+        if (v == value) return MemAddress::rip_label_ref(lbl.id);
+    }
+    Label lbl = buffer_.create_label();
+    extra_pool_8_.emplace_back(value, lbl);
+    return MemAddress::rip_label_ref(lbl.id);
+}
+
+MemAddress EmitContext::pool_u32(uint32_t value) {
+    for (const auto& [v, lbl] : extra_pool_4_) {
+        if (v == value) return MemAddress::rip_label_ref(lbl.id);
+    }
+    Label lbl = buffer_.create_label();
+    extra_pool_4_.emplace_back(value, lbl);
+    return MemAddress::rip_label_ref(lbl.id);
+}
+
 void EmitContext::emit_constant_pool() {
-    if (pool_labels_.empty()) return;
+    if (pool_labels_.empty() && extra_pool_16_.empty() && extra_pool_8_.empty() && extra_pool_4_.empty()) {
+        return;
+    }
     // Never executed: the last block ends in a return, a jump or a trap.
-    while (buffer_.size() % 8 != 0) buffer_.emit8(0xCC);
-    for (const auto& [slot, value] : frame_.constant_slots) {
-        auto it = pool_labels_.find(slot);
-        if (it == pool_labels_.end()) continue;
-        buffer_.bind(it->second);
-        buffer_.emit64(static_cast<uint64_t>(value));
+    if (!extra_pool_16_.empty()) {
+        while (buffer_.size() % 16 != 0) buffer_.emit8(0xCC);
+        for (const Pool128Entry& e : extra_pool_16_) {
+            buffer_.bind(e.label);
+            buffer_.emit64(e.lo);
+            buffer_.emit64(e.hi);
+        }
+    }
+    if (!pool_labels_.empty() || !extra_pool_8_.empty()) {
+        while (buffer_.size() % 8 != 0) buffer_.emit8(0xCC);
+        for (const auto& [slot, value] : frame_.constant_slots) {
+            auto it = pool_labels_.find(slot);
+            if (it == pool_labels_.end()) continue;
+            buffer_.bind(it->second);
+            buffer_.emit64(static_cast<uint64_t>(value));
+        }
+        for (const auto& [val, lbl] : extra_pool_8_) {
+            buffer_.bind(lbl);
+            buffer_.emit64(val);
+        }
+    }
+    if (!extra_pool_4_.empty()) {
+        while (buffer_.size() % 4 != 0) buffer_.emit8(0xCC);
+        for (const auto& [val, lbl] : extra_pool_4_) {
+            buffer_.bind(lbl);
+            buffer_.emit32(val);
+        }
     }
 }
 

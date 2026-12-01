@@ -75,6 +75,14 @@ private:
     // FrameInfo::constant_slots: slot -> its pool entry's label
     // (emit_constant_pool.cpp).
     std::unordered_map<int32_t, x64::Label> pool_labels_;
+    struct Pool128Entry {
+        uint64_t lo;
+        uint64_t hi;
+        x64::Label label;
+    };
+    std::vector<Pool128Entry> extra_pool_16_;
+    std::vector<std::pair<uint64_t, x64::Label>> extra_pool_8_;
+    std::vector<std::pair<uint32_t, x64::Label>> extra_pool_4_;
     // The constant slots whose value the host keeps at the pinned register
     // (LirFunction::pinned_constants): slot -> offset; read there, never pooled.
     std::unordered_map<int32_t, int32_t> pinned_slots_;
@@ -157,6 +165,9 @@ private:
     void zero_tagged_locals();
     void begin_constant_pool();
     void emit_constant_pool();
+    x64::MemAddress pool_u128(uint64_t lo, uint64_t hi);
+    x64::MemAddress pool_u64(uint64_t value);
+    x64::MemAddress pool_u32(uint32_t value);
     // The offset from the pinned register of `value` when this function may
     // read it there (LirFunction::pinned_constants), else none.
     std::optional<int32_t> pinned_constant(uint64_t value) const;

@@ -731,6 +731,8 @@ void EmitContext::emit_instruction(const LirInst& inst, bool is_entry_block, boo
         case LirOpcode::Round64:
         case LirOpcode::Fabs32:
         case LirOpcode::Fabs64:
+        case LirOpcode::Fneg32:
+        case LirOpcode::Fneg:
         case LirOpcode::Minss:
         case LirOpcode::Minsd:
         case LirOpcode::Maxss:

@@ -7,7 +7,11 @@
 #include <brass/mir/gvn.hpp>
 #include <brass/mir/scalar_opt.hpp>
 #include <brass/mir/verifier.hpp>
+#include <brass/target/x64/x64_isel.hpp>
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -723,4 +727,115 @@ TEST_CASE("x64 linear_scan - Rule 3 DefStore hoists hot inner-loop spill past co
 
         CHECK_EQ(count_all_slot_stores(*outer), size_t{0});
     }
+}
+
+TEST_CASE("x64 AVX - Fneg Fabs and fconst emit pool/AVX without movabs") {
+    if (!Target::host_has_avx()) return;
+
+    Module mod("avx_fp_ops");
+
+    // 1. f64: fconst_f64 + neg + fabs (verify exact bits including -0.0 and NaN)
+    {
+        Function* fn = mod.create_function("f64_ops", Type::i64(), {Type::f64(), Type::i64()});
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* bb = b.append_block("entry");
+        Value* x = b.add_block_param(bb, Type::f64());
+        Value* mode = b.add_block_param(bb, Type::i64());
+        b.position_at_end(bb);
+
+        Value* neg_x = b.build_neg(x);
+        Value* abs_x = b.build_fabs_f64(x);
+        Value* c35 = b.build_fconst_f64(3.5);
+        Value* cm1 = b.build_fconst_f64(-1.0);
+        Value* sel1 = b.build_select(b.build_eq(mode, b.build_iconst_i64(0)), neg_x, abs_x);
+        Value* sel2 = b.build_select(b.build_eq(mode, b.build_iconst_i64(2)), c35, sel1);
+        Value* sel3 = b.build_select(b.build_eq(mode, b.build_iconst_i64(3)), cm1, sel2);
+        b.build_ret(b.build_bitcast_i64_f64(sel3));
+        fn->rebuild_cfg_predecessors();
+
+        brass::x64::X64ISel isel(Target::x64_linux(), CallingConvention::sysv64());
+        isel.set_avx(true);
+        auto lir = isel.lower(*fn);
+        REQUIRE(lir != nullptr);
+        bool saw_fneg = false, saw_fabs = false, saw_imm_float = false, saw_movabs = false;
+        for (const auto& blk : lir->blocks) {
+            for (const auto& inst : blk->instructions) {
+                if (inst->opcode == LirOpcode::Fneg) saw_fneg = true;
+                if (inst->opcode == LirOpcode::Fabs64) saw_fabs = true;
+                if (inst->opcode == LirOpcode::Movsd && !inst->uses.empty() && inst->uses[0].is_imm_float()) {
+                    saw_imm_float = true;
+                }
+                if (inst->opcode == LirOpcode::Movabs) saw_movabs = true;
+            }
+        }
+        CHECK(saw_fneg);
+        CHECK(saw_fabs);
+        CHECK(saw_imm_float);
+        CHECK(!saw_movabs);
+    }
+
+    // 2. f32: fconst_f32 + neg + fabs
+    {
+        Function* fn = mod.create_function("f32_ops", Type::i32(), {Type::f32(), Type::i64()});
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* bb = b.append_block("entry");
+        Value* x = b.add_block_param(bb, Type::f32());
+        Value* mode = b.add_block_param(bb, Type::i64());
+        b.position_at_end(bb);
+
+        Value* neg_x = b.build_neg(x);
+        Value* abs_x = b.build_fabs_f32(x);
+        Value* c25 = b.build_fconst_f32(2.5f);
+        Value* sel1 = b.build_select(b.build_eq(mode, b.build_iconst_i64(0)), neg_x, abs_x);
+        Value* sel2 = b.build_select(b.build_eq(mode, b.build_iconst_i64(2)), c25, sel1);
+        b.build_ret(b.build_bitcast_i32_f32(sel2));
+        fn->rebuild_cfg_predecessors();
+
+        brass::x64::X64ISel isel(Target::x64_linux(), CallingConvention::sysv64());
+        isel.set_avx(true);
+        auto lir = isel.lower(*fn);
+        REQUIRE(lir != nullptr);
+        bool saw_fneg32 = false, saw_fabs32 = false, saw_imm_f32 = false;
+        for (const auto& blk : lir->blocks) {
+            for (const auto& inst : blk->instructions) {
+                if (inst->opcode == LirOpcode::Fneg32) saw_fneg32 = true;
+                if (inst->opcode == LirOpcode::Fabs32) saw_fabs32 = true;
+                if (inst->opcode == LirOpcode::Movss && !inst->uses.empty() && inst->uses[0].is_imm_float()) {
+                    saw_imm_f32 = true;
+                }
+            }
+        }
+        CHECK(saw_fneg32);
+        CHECK(saw_fabs32);
+        CHECK(saw_imm_f32);
+    }
+
+    JitExecutionEngine jit;
+    REQUIRE(jit.compile_and_load(mod));
+    auto f64_fn = jit.get_function_ptr<uint64_t (*)(double, int64_t)>("f64_ops");
+    auto f32_fn = jit.get_function_ptr<uint32_t (*)(float, int64_t)>("f32_ops");
+    REQUIRE(f64_fn != nullptr);
+    REQUIRE(f32_fn != nullptr);
+
+    // f64 bit-exact IEEE-754 checks
+    CHECK_EQ(f64_fn(0.0, 0), uint64_t{0x8000000000000000ULL});   // neg(+0.0) == -0.0
+    CHECK_EQ(f64_fn(-0.0, 0), uint64_t{0x0000000000000000ULL});  // neg(-0.0) == +0.0
+    CHECK_EQ(f64_fn(3.5, 0), std::bit_cast<uint64_t>(-3.5));     // neg(3.5) == -3.5
+    CHECK_EQ(f64_fn(-0.0, 1), uint64_t{0x0000000000000000ULL});  // fabs(-0.0) == +0.0
+    CHECK_EQ(f64_fn(-3.5, 1), std::bit_cast<uint64_t>(3.5));     // fabs(-3.5) == 3.5
+    CHECK_EQ(f64_fn(0.0, 2), std::bit_cast<uint64_t>(3.5));      // fconst 3.5
+    CHECK_EQ(f64_fn(0.0, 3), std::bit_cast<uint64_t>(-1.0));     // fconst -1.0
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    CHECK(std::isnan(std::bit_cast<double>(f64_fn(qnan, 0))));
+    CHECK(std::isnan(std::bit_cast<double>(f64_fn(-qnan, 1))));
+    CHECK((f64_fn(-qnan, 1) >> 63) == 0);
+
+    // f32 bit-exact IEEE-754 checks
+    CHECK_EQ(f32_fn(0.0f, 0), uint32_t{0x80000000u});
+    CHECK_EQ(f32_fn(-0.0f, 0), uint32_t{0x00000000u});
+    CHECK_EQ(f32_fn(-0.0f, 1), uint32_t{0x00000000u});
+    CHECK_EQ(f32_fn(-3.5f, 1), std::bit_cast<uint32_t>(3.5f));
+    CHECK_EQ(f32_fn(0.0f, 2), std::bit_cast<uint32_t>(2.5f));
 }

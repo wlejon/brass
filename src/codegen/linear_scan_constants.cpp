@@ -38,6 +38,13 @@ bool reads_pool_operand(const LirInst& in) {
         case LirOpcode::Cmovcc:
         case LirOpcode::Movsd:
         case LirOpcode::Movq_gx:
+        case LirOpcode::Addsd:
+        case LirOpcode::Subsd:
+        case LirOpcode::Mulsd:
+        case LirOpcode::Divsd:
+        case LirOpcode::Ucomisd:
+        case LirOpcode::Minsd:
+        case LirOpcode::Maxsd:
             break;
         default:
             return false;
@@ -58,7 +65,7 @@ bool is_slot_store(const LirInst& in, int32_t slot, bool is_a64) {
     if (in.opcode == LirOpcode::Mov) {
         return in.uses[0].is_preg() || in.uses[0].is_imm_int();
     }
-    if (is_a64 && in.opcode == LirOpcode::Movsd) {
+    if (in.opcode == LirOpcode::Movsd) {
         return in.uses[0].is_preg() || in.uses[0].is_imm_float();
     }
     return false;
@@ -91,7 +98,7 @@ void LinearScanAllocator::collect_constant_vregs() {
                 in.defs[0].vreg_val.is_gpr() && !in.defs[0].vreg_val.is_gcref && in.uses[0].is_imm_int()) {
                 constant_vregs_[in.defs[0].vreg_val.id] = in.uses[0].imm_int;
             }
-            if (cc_.target().is_aarch64() && in.opcode == LirOpcode::Movsd && !in.is_patchable &&
+            if (in.opcode == LirOpcode::Movsd && !in.is_patchable &&
                 in.defs.size() == 1 && in.uses.size() == 1 && in.defs[0].is_vreg() && in.defs[0].size == 8 &&
                 in.defs[0].vreg_val.is_xmm() && in.uses[0].is_imm_float()) {
                 int64_t bits = 0;
@@ -138,7 +145,7 @@ void LinearScanAllocator::pool_constant_slots() {
                 if (!d.is_spill_slot() || !slots.count(d.spill_slot)) continue;
                 const bool ok = pcopy ? (d.size == 8 && k < in.uses.size() &&
                                          (in.uses[k].is_preg() || in.uses[k].is_imm_int() ||
-                                          (is_a64 && in.uses[k].is_imm_float()) ||
+                                          in.uses[k].is_imm_float() ||
                                           (in.uses[k].is_spill_slot() && in.uses[k].spill_slot == d.spill_slot)))
                                       : is_slot_store(in, d.spill_slot, is_a64);
                 if (!ok) refused.insert(d.spill_slot);
@@ -190,7 +197,7 @@ void LinearScanAllocator::pool_constant_slots() {
                 const LirInst& prev = *ins[i - 1];
                 const bool int_mat = (prev.opcode == LirOpcode::Movabs || prev.opcode == LirOpcode::Mov) &&
                                      prev.uses.size() == 1 && prev.uses[0].is_imm_int();
-                const bool fp_mat = is_a64 && prev.opcode == LirOpcode::Movsd &&
+                const bool fp_mat = prev.opcode == LirOpcode::Movsd &&
                                     prev.uses.size() == 1 && prev.uses[0].is_imm_float();
                 if ((int_mat || fp_mat) && prev.defs.size() == 1 &&
                     prev.defs[0].is_preg() && prev.defs[0].preg_val == in.uses[0].preg_val) {

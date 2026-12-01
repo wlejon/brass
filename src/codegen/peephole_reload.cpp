@@ -250,15 +250,17 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
         }
         // R11 and XMM15/XMM14 behind the LIR's back (see the audit above); the
         // rewriter notes most of these as clobbers, but not the resolution moves.
+        const bool is_fp_mask =
+            !fn_.x64_avx && (inst.opcode == LirOpcode::Fabs32 || inst.opcode == LirOpcode::Fabs64 ||
+                             inst.opcode == LirOpcode::Fneg || inst.opcode == LirOpcode::Fneg32);
         if (r11.is_valid() && !inst.defs.empty() && !inst.uses.empty() &&
-            ((in_memory(inst.defs[0]) && in_memory(inst.uses[0])) || inst.opcode == LirOpcode::Fabs32 ||
-             inst.opcode == LirOpcode::Fabs64)) {
-            const bool is_fabs = inst.opcode == LirOpcode::Fabs32 || inst.opcode == LirOpcode::Fabs64;
+            ((in_memory(inst.defs[0]) && (in_memory(inst.uses[0]) || inst.uses[0].is_imm_float())) ||
+             is_fp_mask)) {
             const PReg xmm15 = PReg::xmm(x64::XMM::XMM15);
             const PReg xmm14 = PReg::xmm(x64::XMM::XMM14);
             for (size_t k = 0; k < held.size(); ++k) {
                 Held& h = held[k];
-                if (h.reg == r11 || h.reg == xmm15 || (is_fabs && h.reg == xmm14)) {
+                if (h.reg == r11 || h.reg == xmm15 || (is_fp_mask && h.reg == xmm14)) {
                     h.slot = -1;
                     h.zero_ext32 = false;
                     last_zero_ext32[k] = false;

@@ -1,5 +1,6 @@
 #include <brass/target/x64/x64_isel.hpp>
 #include <brass/codegen/unsupported_operation.hpp>
+#include <cmath>
 #include <cstring>
 
 namespace brass::x64 {
@@ -12,28 +13,12 @@ void X64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
     }
 
     switch (inst.opcode()) {
-        case Opcode::vadd:
-        case Opcode::vsub:
-        case Opcode::vmul:
-        case Opcode::vdiv:
-        case Opcode::vneg:
-        case Opcode::vmin:
-        case Opcode::vmax:
-        case Opcode::vsqrt:
-        case Opcode::vand:
-        case Opcode::vor:
-        case Opcode::vxor:
-        case Opcode::vnot:
-        case Opcode::vload:
-        case Opcode::vstore:
-        case Opcode::vbroadcast:
-        case Opcode::vextract_lane:
-        case Opcode::vinsert_lane:
-        case Opcode::vshuffle:
-        case Opcode::vzero:
-        case Opcode::vfma:
-        case Opcode::fma_f32:
-        case Opcode::fma_f64:
+        case Opcode::vadd: case Opcode::vsub: case Opcode::vmul: case Opcode::vdiv:
+        case Opcode::vneg: case Opcode::vmin: case Opcode::vmax: case Opcode::vsqrt:
+        case Opcode::vand: case Opcode::vor: case Opcode::vxor: case Opcode::vnot:
+        case Opcode::vload: case Opcode::vstore: case Opcode::vbroadcast:
+        case Opcode::vextract_lane: case Opcode::vinsert_lane: case Opcode::vshuffle:
+        case Opcode::vzero: case Opcode::vfma: case Opcode::fma_f32: case Opcode::fma_f64:
             lower_vector_instruction(inst, lir_bb);
             break;
 
@@ -145,6 +130,14 @@ void X64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
                     lir_inst->add_use(LirOperand::vreg(dst, 4));
                     lir_inst->mir_origin = &inst;
                     lir_bb.append_inst(std::move(lir_inst));
+                } else if (!std::isnan(fval)) {
+                    auto ms = std::make_unique<LirInst>(LirOpcode::Movss);
+                    ms->add_def(LirOperand::vreg(dst, 4));
+                    LirOperand fimm = LirOperand::imm_f64(static_cast<double>(fval));
+                    fimm.size = 4;
+                    ms->add_use(fimm);
+                    ms->mir_origin = &inst;
+                    lir_bb.append_inst(std::move(ms));
                 } else {
                     VReg tmp = lir_fn_->allocate_vreg(RegClass::GPR, 4);
                     auto m32 = std::make_unique<LirInst>(LirOpcode::Mov32);
@@ -170,18 +163,11 @@ void X64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
                     lir_inst->mir_origin = &inst;
                     lir_bb.append_inst(std::move(lir_inst));
                 } else {
-                    VReg tmp = lir_fn_->allocate_vreg(RegClass::GPR, 8);
-
-                    auto mabs = std::make_unique<LirInst>(LirOpcode::Movabs);
-                    mabs->add_def(LirOperand::vreg(tmp, 8));
-                    mabs->add_use(LirOperand::imm(static_cast<int64_t>(raw_bits), 8));
-                    lir_bb.append_inst(std::move(mabs));
-
-                    auto mq = std::make_unique<LirInst>(LirOpcode::Movq_xg);
-                    mq->add_def(LirOperand::vreg(dst, 8));
-                    mq->add_use(LirOperand::vreg(tmp, 8));
-                    mq->mir_origin = &inst;
-                    lir_bb.append_inst(std::move(mq));
+                    auto ms = std::make_unique<LirInst>(LirOpcode::Movsd);
+                    ms->add_def(LirOperand::vreg(dst, 8));
+                    ms->add_use(LirOperand::imm_f64(val));
+                    ms->mir_origin = &inst;
+                    lir_bb.append_inst(std::move(ms));
                 }
             }
             break;
@@ -316,36 +302,44 @@ void X64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
             VReg src = get_vreg(inst.operand(0));
             uint8_t sz = dst.size;
             if (dst.is_xmm()) {
-                // The sign mask in an xmm; a double's is shared with the
-                // block's other negations (xmm_constant).
-                VReg tmp_xmm;
-                if (sz == 8) {
-                    tmp_xmm = xmm_constant(lir_bb, static_cast<int64_t>(0x8000000000000000ULL));
+                if (avx_) {
+                    auto neg_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Fneg32 : LirOpcode::Fneg);
+                    neg_inst->add_def(LirOperand::vreg(dst, sz));
+                    neg_inst->add_use(LirOperand::vreg(src, sz));
+                    neg_inst->mir_origin = &inst;
+                    lir_bb.append_inst(std::move(neg_inst));
                 } else {
-                    VReg tmp_gpr = lir_fn_->allocate_vreg(RegClass::GPR, 4);
-                    tmp_xmm = lir_fn_->allocate_vreg(RegClass::XMM, 4);
-                    auto mabs = std::make_unique<LirInst>(LirOpcode::Mov32);
-                    mabs->add_def(LirOperand::vreg(tmp_gpr, 4));
-                    mabs->add_use(LirOperand::imm(static_cast<int64_t>(0x80000000ULL), 4));
-                    lir_bb.append_inst(std::move(mabs));
-                    auto mq = std::make_unique<LirInst>(LirOpcode::Movd_xg);
-                    mq->add_def(LirOperand::vreg(tmp_xmm, 4));
-                    mq->add_use(LirOperand::vreg(tmp_gpr, 4));
-                    lir_bb.append_inst(std::move(mq));
+                    // The sign mask in an xmm; a double's is shared with the
+                    // block's other negations (xmm_constant).
+                    VReg tmp_xmm;
+                    if (sz == 8) {
+                        tmp_xmm = xmm_constant(lir_bb, static_cast<int64_t>(0x8000000000000000ULL));
+                    } else {
+                        VReg tmp_gpr = lir_fn_->allocate_vreg(RegClass::GPR, 4);
+                        tmp_xmm = lir_fn_->allocate_vreg(RegClass::XMM, 4);
+                        auto mabs = std::make_unique<LirInst>(LirOpcode::Mov32);
+                        mabs->add_def(LirOperand::vreg(tmp_gpr, 4));
+                        mabs->add_use(LirOperand::imm(static_cast<int64_t>(0x80000000ULL), 4));
+                        lir_bb.append_inst(std::move(mabs));
+                        auto mq = std::make_unique<LirInst>(LirOpcode::Movd_xg);
+                        mq->add_def(LirOperand::vreg(tmp_xmm, 4));
+                        mq->add_use(LirOperand::vreg(tmp_gpr, 4));
+                        lir_bb.append_inst(std::move(mq));
+                    }
+
+                    auto mov_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Movss : LirOpcode::Movsd);
+                    mov_inst->add_def(LirOperand::vreg(dst, sz));
+                    mov_inst->add_use(LirOperand::vreg(src, sz));
+                    lir_bb.append_inst(std::move(mov_inst));
+
+                    auto xor_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Xorps : LirOpcode::Xorpd);
+                    xor_inst->add_def(LirOperand::vreg(dst, sz));
+                    xor_inst->add_use(LirOperand::vreg(dst, sz));
+                    xor_inst->add_use(LirOperand::vreg(tmp_xmm, sz));
+                    xor_inst->mir_origin = &inst;
+                    lir_bb.append_inst(std::move(xor_inst));
+                    if (sz == 8) xmm_constants_[static_cast<int64_t>(0x8000000000000000ULL)].end = lir_bb.instructions.size();
                 }
-
-                auto mov_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Movss : LirOpcode::Movsd);
-                mov_inst->add_def(LirOperand::vreg(dst, sz));
-                mov_inst->add_use(LirOperand::vreg(src, sz));
-                lir_bb.append_inst(std::move(mov_inst));
-
-                auto xor_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Xorps : LirOpcode::Xorpd);
-                xor_inst->add_def(LirOperand::vreg(dst, sz));
-                xor_inst->add_use(LirOperand::vreg(dst, sz));
-                xor_inst->add_use(LirOperand::vreg(tmp_xmm, sz));
-                xor_inst->mir_origin = &inst;
-                lir_bb.append_inst(std::move(xor_inst));
-                if (sz == 8) xmm_constants_[static_cast<int64_t>(0x8000000000000000ULL)].end = lir_bb.instructions.size();
             } else {
                 auto mov_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Mov32 : LirOpcode::Mov);
                 mov_inst->add_def(LirOperand::vreg(dst, sz));

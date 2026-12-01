@@ -1,4 +1,5 @@
 #include <brass/codegen/emit_context.hpp>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,17 @@ void EmitContext::emit_sse_instruction(const LirInst& inst) {
             if (dst.is_preg() && src.is_preg() && dst.preg_val == src.preg_val) {
                 return; // Skip self-moves
             }
+            if (src.is_imm_float()) {
+                uint64_t bits = 0;
+                std::memcpy(&bits, &src.imm_float, sizeof(bits));
+                if (dst.is_preg()) {
+                    enc_.movsd(dst.preg_val.as_xmm(), pool_u64(bits));
+                } else {
+                    enc_.movsd(XMM::XMM15, pool_u64(bits));
+                    enc_.movsd(to_mem_address(dst), XMM::XMM15);
+                }
+                break;
+            }
             if (dst.is_preg()) {
                 XMM dst_x = dst.preg_val.as_xmm();
                 // A scalar copy (one use) goes out as movaps: movsd xmm, xmm
@@ -62,6 +74,18 @@ void EmitContext::emit_sse_instruction(const LirInst& inst) {
             const auto& src = inst.uses[0];
             if (dst.is_preg() && src.is_preg() && dst.preg_val == src.preg_val) {
                 return; // Skip self-moves
+            }
+            if (src.is_imm_float()) {
+                float fval = static_cast<float>(src.imm_float);
+                uint32_t bits = 0;
+                std::memcpy(&bits, &fval, sizeof(bits));
+                if (dst.is_preg()) {
+                    enc_.movss(dst.preg_val.as_xmm(), pool_u32(bits));
+                } else {
+                    enc_.movss(XMM::XMM15, pool_u32(bits));
+                    enc_.movss(to_mem_address(dst), XMM::XMM15);
+                }
+                break;
             }
             if (dst.is_preg()) {
                 XMM dst_x = dst.preg_val.as_xmm();
@@ -331,6 +355,13 @@ void EmitContext::emit_sse_instruction(const LirInst& inst) {
         case LirOpcode::Fabs32:
         case LirOpcode::Fabs64: {
             XMM dst = to_xmm(inst.defs[0]);
+            XMM src = to_xmm(inst.uses[0]);
+            if (fn_.x64_avx) {
+                if (inst.opcode == LirOpcode::Fabs32) enc_.vandps(dst, src, pool_u128(0x7FFFFFFFULL, 0));
+                else enc_.vandpd(dst, src, pool_u128(0x7FFFFFFFFFFFFFFFULL, 0));
+                break;
+            }
+            if (dst != src) enc_.movaps(dst, src);
             // XMM15 is also the register allocator's scratch for a spilled
             // definition: when the result is spilled, dst *is* XMM15, and
             // building the mask there made `andpd xmm15, xmm15` return the
@@ -341,6 +372,24 @@ void EmitContext::emit_sse_instruction(const LirInst& inst) {
             else enc_.mov64(GPR::R11, 0x7FFFFFFFFFFFFFFFULL);
             enc_.movq(mask, GPR::R11);
             enc_.andpd(dst, mask);
+            break;
+        }
+        case LirOpcode::Fneg32:
+        case LirOpcode::Fneg: {
+            XMM dst = to_xmm(inst.defs[0]);
+            XMM src = to_xmm(inst.uses[0]);
+            if (fn_.x64_avx) {
+                if (inst.opcode == LirOpcode::Fneg32) enc_.vxorps(dst, src, pool_u128(0x80000000ULL, 0));
+                else enc_.vxorpd(dst, src, pool_u128(0x8000000000000000ULL, 0));
+                break;
+            }
+            if (dst != src) enc_.movaps(dst, src);
+            const XMM mask = dst == XMM::XMM15 ? XMM::XMM14 : XMM::XMM15;
+            if (inst.opcode == LirOpcode::Fneg32) enc_.mov32(GPR::R11, 0x80000000ULL);
+            else enc_.mov64(GPR::R11, 0x8000000000000000ULL);
+            enc_.movq(mask, GPR::R11);
+            if (inst.opcode == LirOpcode::Fneg32) enc_.xorps(dst, mask);
+            else enc_.xorpd(dst, mask);
             break;
         }
         case LirOpcode::Minss: {

@@ -771,7 +771,9 @@ void LinearScanAllocator::allocate() {
             bool uses_xmm_scratch = false;
             for (const auto& block : fn_.blocks) {
                 for (const auto& inst : block->instructions) {
-                    if (inst->opcode == LirOpcode::Fabs32 || inst->opcode == LirOpcode::Fabs64) {
+                    if (!fn_.x64_avx &&
+                        (inst->opcode == LirOpcode::Fabs32 || inst->opcode == LirOpcode::Fabs64 ||
+                         inst->opcode == LirOpcode::Fneg32 || inst->opcode == LirOpcode::Fneg)) {
                         uses_xmm_scratch = true;
                         break;
                     }
@@ -779,7 +781,10 @@ void LinearScanAllocator::allocate() {
                         uses_xmm_scratch = true;
                         break;
                     }
-                    if (!inst->defs.empty() && !inst->uses.empty() && inst->defs[0].is_mem() && inst->uses[0].is_mem()) {
+                    if (!inst->defs.empty() && !inst->uses.empty() &&
+                        ((inst->defs[0].is_mem() && inst->uses[0].is_mem()) ||
+                         ((inst->defs[0].is_mem() || inst->defs[0].is_spill_slot()) &&
+                          inst->uses[0].is_imm_float()))) {
                         uses_xmm_scratch = true;
                         break;
                     }
