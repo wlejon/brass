@@ -38,18 +38,6 @@ int64_t stub_add_one(int64_t x) {
     return x + 1000;
 }
 
-uint16_t rd16(const uint8_t* p) {
-    uint16_t v = 0;
-    std::memcpy(&v, p, 2);
-    return v;
-}
-
-uint32_t rd32(const uint8_t* p) {
-    uint32_t v = 0;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-
 // Emits a cold block large enough (>128 B) to trigger function splitting,
 // exercising external calls, callee-saved register pressure, constant-pool
 // floats shared with hot code, and a branch back to a hot merge block.
@@ -397,9 +385,6 @@ TEST_CASE("x64 cold splitting - guard exit inside cold tail partitions stack adj
         // Cold path x=100 fails guard -> branches to twin(0, &sum) -> returns sum + 0
         CHECK(p(100) > 100);
     }
-
-    (void)rd16;
-    (void)rd32;
 }
 
 TEST_CASE("x64 cold splitting - multi-Jcc switch block stays hot when one arm is cold") {
