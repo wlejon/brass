@@ -25,6 +25,8 @@ void GcFreePaths::build() {
     }
     block_count_ = n;
     numbered_.assign(n, 0);
+    visit_stamp_.assign(n, 0);
+    stamp_ = 0;
     // The targets of a depth-first walk's back edges, which
     // interrupt_poll.cpp polls when the module asks for polls.
     if (!needs_interrupt_polls(fn)) return;
@@ -121,28 +123,45 @@ bool GcFreePaths::between(const Instruction* from, const Instruction* to) {
 // it), and the blocks the entry does not reach are what a forward walk from
 // `a` would have left out.
 bool GcFreePaths::blocks_between_gc_free(const BasicBlock* a, const BasicBlock* b) {
+    // Fast path: b's only predecessor is a (no blocks strictly between them).
+    const auto& b_preds = b->predecessors();
+    if (b_preds.size() == 1 && b_preds[0] == a) return true;
+
     const uint32_t na = number(a);
     const uint64_t key = (static_cast<uint64_t>(na) << 32) | number(b);
     if (const auto it = cache_.find(key); it != cache_.end()) return it->second;
 
-    std::vector<uint8_t> back(block_count_, 0);
-    std::vector<const BasicBlock*> work;
-    bool ok = true;
-    for (const BasicBlock* p : b->predecessors()) {
-        if (p && p != a && !back[number(p)]) {
-            back[number(p)] = 1;
-            work.push_back(p);
-        }
+    if (++stamp_ == 0) {
+        std::fill(visit_stamp_.begin(), visit_stamp_.end(), 0);
+        stamp_ = 1;
     }
-    while (!work.empty() && ok) {
-        const BasicBlock* c = work.back();
-        work.pop_back();
-        const uint32_t nc = number(c);
-        if ((info_[nc].has_gc || info_[nc].header) && dom_->is_reachable(c)) ok = false;
+    const uint32_t cur_stamp = stamp_;
+    work_.clear();
+    bool ok = true;
+    for (const BasicBlock* p : b_preds) {
+        if (!p || p == a) continue;
+        const uint32_t np = number(p);
+        if (visit_stamp_[np] == cur_stamp) continue;
+        if ((info_[np].has_gc || info_[np].header) && dom_->is_reachable(p)) {
+            ok = false;
+            break;
+        }
+        visit_stamp_[np] = cur_stamp;
+        work_.push_back(p);
+    }
+    while (!work_.empty() && ok) {
+        const BasicBlock* c = work_.back();
+        work_.pop_back();
         for (const BasicBlock* p : c->predecessors()) {
-            if (!p || p == a || back[number(p)]) continue;
-            back[number(p)] = 1;
-            work.push_back(p);
+            if (!p || p == a) continue;
+            const uint32_t np = number(p);
+            if (visit_stamp_[np] == cur_stamp) continue;
+            if ((info_[np].has_gc || info_[np].header) && dom_->is_reachable(p)) {
+                ok = false;
+                break;
+            }
+            visit_stamp_[np] = cur_stamp;
+            work_.push_back(p);
         }
     }
     cache_[key] = ok;

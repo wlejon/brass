@@ -346,3 +346,31 @@ TEST_CASE("Peephole - Redundant compare elimination across flag-preserving ops")
         CHECK_EQ(count_op(fn, LirOpcode::Cmp), 2u);
     }
 }
+
+TEST_CASE("x64_lower_select_int64_min_equality_f64") {
+    Module mod("sel_i64min");
+    const Type params[2] = {Type::f64(), Type::f64()};
+    Function* fn = mod.create_function("sel_neg_zero", Type::i64(), Span<const Type>(params, 2));
+    Builder b(*fn);
+    BasicBlock* entry = b.append_block("entry");
+    Value* x = b.add_block_param(entry, Type::f64());
+    Value* y = b.add_block_param(entry, Type::f64());
+    b.position_at_end(entry);
+    Value* is_neg_zero = b.build_eq(b.build_bitcast_i64_f64(x), b.build_iconst_i64(std::numeric_limits<int64_t>::min()));
+    Value* chosen = b.build_select(is_neg_zero, x, y);
+    b.build_ret(b.build_bitcast_i64_f64(chosen));
+
+#if defined(__x86_64__) || defined(_M_X64)
+    JitExecutionEngine jit(Target::host());
+    REQUIRE(jit.compile_and_load(mod));
+    using Fn = uint64_t (*)(double, double);
+    auto f = reinterpret_cast<Fn>(jit.get_symbol_address("sel_neg_zero"));
+    REQUIRE(f != nullptr);
+    const double neg_zero = std::bit_cast<double>(uint64_t{1} << 63);
+    const double pos_zero = 0.0;
+    CHECK_EQ(f(neg_zero, pos_zero), uint64_t{1} << 63);
+    CHECK_EQ(f(pos_zero, neg_zero), uint64_t{1} << 63);
+    CHECK_EQ(f(pos_zero, 3.5), std::bit_cast<uint64_t>(3.5));
+    CHECK_EQ(f(-1.5, 2.5), std::bit_cast<uint64_t>(2.5));
+#endif
+}

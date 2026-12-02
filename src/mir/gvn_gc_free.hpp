@@ -63,6 +63,9 @@ private:
     std::unordered_map<const Instruction*, uint32_t> index_;
     std::vector<uint8_t> numbered_;  // per block: its instructions are in index_
     std::unordered_map<uint64_t, bool> cache_;
+    std::vector<uint32_t> visit_stamp_;
+    std::vector<const BasicBlock*> work_;
+    uint32_t stamp_ = 0;
     DenseIdMap<BasicBlock, uint32_t> block_number_;
     uint32_t block_count_ = 0;
 };

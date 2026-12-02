@@ -355,6 +355,12 @@ void X64ISel::lower_select(const Instruction& inst, LirBlock& lir_bb) {
                 test_lir->add_use(LirOperand::vreg(get_vreg(rhs), cmp_sz));
                 lir_bb.append_inst(std::move(test_lir));
                 select_cond = swap_relational_condition(gpr_c);
+            } else if (const Value* x = int64_min_equality_operand(*cmp_inst)) {
+                select_cond = (cmp_op == Opcode::eq) ? Condition::O : Condition::NO;
+                auto cmp_lir = std::make_unique<LirInst>(LirOpcode::Cmp);
+                cmp_lir->add_use(LirOperand::vreg(get_vreg(x), 8));
+                cmp_lir->add_use(LirOperand::imm(1, 8));
+                lir_bb.append_inst(std::move(cmp_lir));
             } else if (rhs_imm.is_imm && rhs_imm.fits_i32) {
                 select_cond = gpr_c;
                 auto cmp_lir = std::make_unique<LirInst>(cmp_lir_op);
