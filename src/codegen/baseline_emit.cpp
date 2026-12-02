@@ -89,11 +89,6 @@ void check_x64_baseline_supported(const Function& fn, const Target& target, cons
                 if (stub && !fn.guard_exit_stub_matches(*inst, *stub, why)) {
                     throw_unsupported(kX64BaselineStage, why);
                 }
-                if (stub && stub->is_resume_twin()) {
-                    // A speculated function is optimized code's; the baseline
-                    // JIT runs the function it was speculated from.
-                    throw_unsupported(kX64BaselineStage, "guard exiting into a resume twin");
-                }
                 if (!stub && !fn.get_resume_target(inst->resume_id())) {
                     throw_unsupported(kX64BaselineStage, "guard with no exit stub or resume target");
                 }
@@ -119,10 +114,40 @@ void emit_guard(X64BaselineEmitter& em, const Instruction& inst) {
 
     // Guard failed: the same exits the interpreter takes, in its order.
     std::vector<const Value*> state(inst.state_map().begin(), inst.state_map().end());
-    if (em.fn.guard_exit_stub(inst)) {
-        // The exit stub finishes the function: its result is ours.
-        em.emit_call(inst.symbol(), nullptr, state, nullptr, inst.site_id());
-        em.emit_return();
+    if (const Function* stub = em.fn.guard_exit_stub(inst)) {
+        if (stub->is_resume_twin()) {
+            // A resume twin takes (resume_id: i32, state_slots: ptr) where each
+            // state value sits in an 8-byte slot at state_slots[i * 8].
+            const bool win = em.target.is_windows();
+            const int32_t shadow = win ? 32 : 0;
+            const int32_t alloc = static_cast<int32_t>((shadow + state.size() * 8 + 15) & ~size_t(15));
+            for (int32_t off = 4096; off < alloc; off += 4096) {
+                em.enc.mov(MemAddress::base_disp(GPR::RSP, -off), GPR::RAX);
+            }
+            if (alloc > 0) em.enc.sub(GPR::RSP, alloc);
+            for (size_t i = 0; i < state.size(); ++i) {
+                em.load_gpr(GPR::RAX, state[i]);
+                em.enc.mov(MemAddress::base_disp(GPR::RSP, shadow + static_cast<int32_t>(i * 8)), GPR::RAX);
+            }
+            em.enc.mov(win ? GPR::RCX : GPR::RDI, static_cast<int32_t>(inst.resume_id()));
+            em.enc.lea(win ? GPR::RDX : GPR::RSI, MemAddress::base_disp(GPR::RSP, shadow));
+            void* target_addr = em.resolve_sym(inst.symbol());
+            if (!target_addr) {
+                target_addr = em.resolve_or_stub(inst.symbol());
+                if (std::find(em.lazy_call_symbols.begin(), em.lazy_call_symbols.end(), inst.symbol()) ==
+                    em.lazy_call_symbols.end()) {
+                    em.lazy_call_symbols.emplace_back(inst.symbol());
+                }
+            }
+            em.call_abs(target_addr);
+            em.record_safepoint(inst.site_id());
+            if (alloc > 0) em.enc.add(GPR::RSP, alloc);
+            em.emit_return();
+        } else {
+            // The exit stub finishes the function: its result is ours.
+            em.emit_call(inst.symbol(), nullptr, state, nullptr, inst.site_id());
+            em.emit_return();
+        }
     } else {
         BranchTarget resume(em.fn.get_resume_target(inst.resume_id()), inst.state_map());
         em.copy_block_args(resume);

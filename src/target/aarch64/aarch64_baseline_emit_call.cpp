@@ -335,6 +335,15 @@ uint32_t a64_baseline_outgoing_bytes(const Function& fn, const Target& target) {
         (void)a64_assign_args(target, types, &bytes);
         most = std::max(most, bytes);
     });
+    for (const auto* bb : fn.blocks()) {
+        if (!bb) continue;
+        for (const auto* inst : *bb) {
+            if (!inst || inst->opcode() != Opcode::guard) continue;
+            if (const Function* stub = fn.guard_exit_stub(*inst); stub && stub->is_resume_twin()) {
+                most = std::max(most, static_cast<uint32_t>(inst->state_map().size() * 8));
+            }
+        }
+    }
     return (most + 15) & ~15u;
 }
 

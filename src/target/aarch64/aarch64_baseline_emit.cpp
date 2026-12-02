@@ -73,15 +73,12 @@ void check_supported(const Function& fn, const Target& target) {
             }
             check_aarch64_baseline_vector_inst(*inst, target);
             if (op == Opcode::guard) {
-                const Module* mod = fn.parent();
-                const Function* stub = mod && !inst->symbol().empty() ? mod->get_function(inst->symbol()) : nullptr;
-                const bool has_stub = stub != nullptr;
-                if (stub && stub->is_resume_twin()) {
-                    // A speculated function is optimized code's; the baseline
-                    // JIT runs the function it was speculated from.
-                    throw_unsupported(kA64BaselineStage, "guard exiting into a resume twin");
+                const Function* stub = fn.guard_exit_stub(*inst);
+                std::string why;
+                if (stub && !fn.guard_exit_stub_matches(*inst, *stub, why)) {
+                    throw_unsupported(kA64BaselineStage, why);
                 }
-                if (!has_stub && !fn.get_resume_target(inst->resume_id())) {
+                if (!stub && !fn.get_resume_target(inst->resume_id())) {
                     throw_unsupported(kA64BaselineStage, "guard with no exit stub or resume target");
                 }
             }
@@ -110,13 +107,34 @@ void emit_guard(AArch64BaselineEmitter& em, const Instruction& inst) {
     em.buffer.bind(fail);
 
     // Guard failed: the same exits the interpreter takes, in its order.
-    const Module* mod = em.fn.parent();
     std::vector<const Value*> state(inst.state_map().begin(), inst.state_map().end());
-    if (mod && !inst.symbol().empty() && mod->get_function(inst.symbol())) {
-        // The exit stub finishes the function: its result is ours.
-        const Value* result = nullptr;
-        em.emit_call(inst.symbol(), nullptr, state, result, inst.site_id());
-        em.emit_return();
+    if (const Function* stub = em.fn.guard_exit_stub(inst)) {
+        if (stub->is_resume_twin()) {
+            // A resume twin takes (resume_id: i32, state_slots: ptr); the
+            // outgoing stack area at SP already holds state.size() * 8 bytes.
+            for (size_t i = 0; i < state.size(); ++i) {
+                em.load_gpr(GPR::X9, state[i]);
+                em.enc.str(GPR::X9, em.based(GPR::SP, static_cast<int64_t>(i * 8), 8));
+            }
+            em.enc.mov(GPR::X0, static_cast<uint64_t>(inst.resume_id()));
+            em.enc.mov(GPR::X1, GPR::SP);
+            void* target_addr = em.resolve_sym(inst.symbol());
+            if (!target_addr) {
+                target_addr = em.resolve_or_stub(inst.symbol());
+                if (std::find(em.lazy_call_symbols.begin(), em.lazy_call_symbols.end(), inst.symbol()) ==
+                    em.lazy_call_symbols.end()) {
+                    em.lazy_call_symbols.emplace_back(inst.symbol());
+                }
+            }
+            em.call_abs(target_addr);
+            em.record_safepoint(inst.site_id());
+            em.emit_return();
+        } else {
+            // The exit stub finishes the function: its result is ours.
+            const Value* result = nullptr;
+            em.emit_call(inst.symbol(), nullptr, state, result, inst.site_id());
+            em.emit_return();
+        }
     } else {
         BranchTarget resume(em.fn.get_resume_target(inst.resume_id()), inst.state_map());
         em.copy_block_args(resume);

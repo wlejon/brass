@@ -437,3 +437,74 @@ TEST_CASE("MultiTierPipeline - Tier 0 to Tier 1 to Tier 2 progression") {
 
     pipeline.shutdown();
 }
+
+TEST_CASE("Baseline JIT - Guard exiting into resume_twin executes and cross-compiles") {
+    Module mod;
+    Function* twin = mod.create_function("bl_twin", Type::i64(), {Type::i32(), Type::ptr()});
+    twin->set_resume_twin(true);
+    {
+        Builder b(mod);
+        b.set_function(twin);
+        BasicBlock* entry = b.append_block("entry");
+        Value* rid = b.add_block_param(entry, Type::i32());
+        Value* slots = b.add_block_param(entry, Type::ptr());
+        Value* s0 = b.build_load(Type::i64(), slots, 0);
+        Value* s1 = b.build_load(Type::i32(), slots, 8);
+        Value* s2 = b.build_load(Type::f64(), slots, 16);
+        Value* rid64 = b.build_sext_i64(rid);
+        Value* s1_64 = b.build_sext_i64(s1);
+        Value* s2_i64 = b.build_fptosi_i64(s2);
+        Value* sum1 = b.build_add(s0, s1_64);
+        Value* sum2 = b.build_add(sum1, s2_i64);
+        Value* res = b.build_add(sum2, rid64);
+        b.build_ret(res);
+        twin->set_twin_state_types(9, {Type::i64(), Type::i32(), Type::f64()});
+    }
+
+    Function* fn = mod.create_function("bl_spec", Type::i64(), {Type::i64(), Type::i32(), Type::f64()});
+    {
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* entry = b.append_block("entry");
+        Value* a = b.add_block_param(entry, Type::i64());
+        Value* k = b.add_block_param(entry, Type::i32());
+        Value* x = b.add_block_param(entry, Type::f64());
+        Value* lim = b.build_iconst_i64(100);
+        Value* cond = b.build_slt(a, lim);
+        Instruction* g = b.build_guard(cond, "bl_twin", {a, k, x});
+        g->set_resume_id(9);
+        Value* one = b.build_iconst_i64(1);
+        b.build_ret(b.build_add(a, one));
+    }
+
+    twin->rebuild_cfg_predecessors();
+    fn->rebuild_cfg_predecessors();
+    REQUIRE(verify_module(mod));
+
+    BaselineJitCompiler compiler;
+    REQUIRE(compiler.passes_prescan(*twin, Target::host()));
+    REQUIRE(compiler.passes_prescan(*fn, Target::host()));
+    auto twin_cf = compiler.compile(*twin);
+    REQUIRE(twin_cf.is_valid());
+    compiler.register_external_symbol("bl_twin", twin_cf.entry_point());
+    auto fn_cf = compiler.compile(*fn);
+    REQUIRE(fn_cf.is_valid());
+
+    auto f = fn_cf.get_function_ptr<int64_t (*)(int64_t, int32_t, double)>();
+    REQUIRE(f != nullptr);
+    CHECK_EQ(f(10, 5, 3.0), 11);
+    CHECK_EQ(f(200, 5, 3.0), 217);  // 200 + 5 + 3 + resume_id(9)
+    CHECK_EQ(f(99, -2, 4.0), 100);
+    CHECK_EQ(f(100, -2, 4.0), 111); // 100 + (-2) + 4 + resume_id(9)
+
+    // Verify AArch64 baseline pre-scan and codegen also accept resume_twin guards.
+    BaselineJitCompiler a64_compiler(Target::aarch64_linux());
+    CHECK(a64_compiler.passes_prescan(*twin, Target::aarch64_linux()));
+    CHECK(a64_compiler.passes_prescan(*fn, Target::aarch64_linux()));
+    auto a64_twin = a64_compiler.compile(*twin, Target::aarch64_linux());
+    REQUIRE(a64_twin.is_valid());
+    a64_compiler.register_external_symbol("bl_twin", a64_twin.entry_point());
+    auto a64_cf = a64_compiler.compile(*fn, Target::aarch64_linux());
+    CHECK(a64_cf.is_valid());
+    CHECK(a64_cf.code_size() > 0);
+}
