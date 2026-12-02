@@ -538,6 +538,9 @@ void EmitContext::record_gc_point(const LirInst& inst, size_t return_offset, Saf
     map_rec.frame_size = static_cast<uint32_t>(frame_.total_frame_size);
     map_rec.safepoint_id = inst.safepoint_id;
 
+    size_t tagged_words = 0;
+    for (const auto& [start, bytes] : frame_.tagged_locals) tagged_words += bytes / 8;
+    map_rec.roots.reserve(inst.live_gcrefs.size() + tagged_words);
     for (const auto& v : inst.live_gcrefs) {
         const auto& info = fn_.get_vreg_info(v);
         const StackMapValueKind value = StackMapRootLocation::value_kind_of(info.vreg);
@@ -556,7 +559,7 @@ void EmitContext::record_gc_point(const LirInst& inst, size_t return_offset, Saf
     for (const auto& [start, bytes] : frame_.tagged_locals) {
         for (uint32_t off = 0; off + 8 <= bytes; off += 8) {
             const int32_t disp = X64FrameLayout::local_frame_address(static_cast<int32_t>(start + off), frame_).disp;
-            map_rec.add_root(StackMapRootLocation::frame_slot(disp, StackMapValueKind::Tagged));
+            map_rec.roots.push_back(StackMapRootLocation::frame_slot(disp, StackMapValueKind::Tagged));
         }
     }
     stack_map_records_.push_back(std::move(map_rec));

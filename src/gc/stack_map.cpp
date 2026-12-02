@@ -4,6 +4,7 @@
 #include <limits>
 #include <algorithm>
 #include <ostream>
+#include <unordered_map>
 
 namespace brass {
 
@@ -299,12 +300,123 @@ namespace {
 constexpr uint8_t kRecFrame = 1;
 constexpr uint8_t kRecSafepoint = 2;
 constexpr uint8_t kRecRoots = 4;
+constexpr uint8_t kRecRootsDelta = 8;
 constexpr uint8_t kRootKind = 1;
 constexpr uint8_t kRootTagged = 2;
 constexpr uint8_t kRootReg = 4;
 
 bool default_reg(const codegen::PReg& r) noexcept {
     return r.reg_class == codegen::PReg().reg_class && r.code == codegen::PReg().code;
+}
+
+uint64_t root_key(const StackMapRootLocation& r) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(r.offset_from_rbp)) << 24) |
+           (static_cast<uint64_t>(r.reg.code) << 16) |
+           (static_cast<uint64_t>(static_cast<uint8_t>(r.reg.reg_class)) << 8) |
+           (static_cast<uint64_t>(r.kind == StackMapRootKind::CalleeSavedReg ? 1u : 0u) << 1) |
+           static_cast<uint64_t>(r.value == StackMapValueKind::Tagged ? 1u : 0u);
+}
+
+void write_root(std::vector<uint8_t>& buf, const StackMapRootLocation& root, int64_t& prev_root) {
+    const bool reg = !default_reg(root.reg);
+    write_u8(buf, static_cast<uint8_t>((root.kind == StackMapRootKind::CalleeSavedReg ? kRootKind : 0) |
+                                       (root.value == StackMapValueKind::Tagged ? kRootTagged : 0) |
+                                       (reg ? kRootReg : 0)));
+    if (reg) {
+        write_u8(buf, static_cast<uint8_t>(root.reg.reg_class));
+        write_u8(buf, root.reg.code);
+    }
+    write_svar(buf, root.offset_from_rbp - prev_root);
+    prev_root = root.offset_from_rbp;
+}
+
+bool read_root(BinaryReader& reader, StackMapRootLocation& root, int64_t& root_offset) {
+    uint8_t tag = 0;
+    if (!reader.read_u8(tag) || tag > (kRootKind | kRootTagged | kRootReg)) return false;
+    root.kind = (tag & kRootKind) ? StackMapRootKind::CalleeSavedReg : StackMapRootKind::FrameSlot;
+    root.value = (tag & kRootTagged) ? StackMapValueKind::Tagged : StackMapValueKind::GcRef;
+    if (tag & kRootReg) {
+        uint8_t reg_class = 0;
+        if (!reader.read_u8(reg_class) || !reader.read_u8(root.reg.code)) return false;
+        root.reg.reg_class = static_cast<codegen::RegClass>(reg_class);
+    }
+    int64_t d = 0;
+    if (!reader.read_svar(d)) return false;
+    root_offset += d;
+    if (root_offset < INT32_MIN || root_offset > INT32_MAX) return false;
+    root.offset_from_rbp = static_cast<int32_t>(root_offset);
+    return true;
+}
+
+void encode_roots_delta(const std::vector<StackMapRootLocation>& prev,
+                        const std::vector<StackMapRootLocation>& cur,
+                        std::vector<uint8_t>& delta_buf) {
+    delta_buf.clear();
+    std::unordered_map<uint64_t, uint32_t> prev_map;
+    if (prev.size() > 8) {
+        prev_map.reserve(prev.size() * 2);
+        for (uint32_t i = 0; i < prev.size(); ++i) {
+            prev_map.emplace(root_key(prev[i]), i);
+        }
+    }
+    constexpr uint32_t kNoMatch = UINT32_MAX;
+    auto find_in_prev = [&](const StackMapRootLocation& r, uint32_t min_p) -> uint32_t {
+        if (prev.size() <= 8) {
+            for (uint32_t i = min_p; i < prev.size(); ++i) {
+                if (prev[i] == r) return i;
+            }
+            return kNoMatch;
+        }
+        auto it = prev_map.find(root_key(r));
+        if (it != prev_map.end() && it->second >= min_p && prev[it->second] == r) {
+            return it->second;
+        }
+        return kNoMatch;
+    };
+
+    struct Seg {
+        uint32_t skip = 0;
+        uint32_t copy = 0;
+        uint32_t ins_begin = 0;
+        uint32_t ins_len = 0;
+    };
+    std::vector<Seg> segs;
+    uint32_t p_idx = 0;
+    uint32_t c_idx = 0;
+    const uint32_t p_len = static_cast<uint32_t>(prev.size());
+    const uint32_t c_len = static_cast<uint32_t>(cur.size());
+    while (c_idx < c_len) {
+        Seg seg;
+        const uint32_t match_p = find_in_prev(cur[c_idx], p_idx);
+        if (match_p != kNoMatch) {
+            seg.skip = match_p - p_idx;
+            p_idx = match_p;
+            uint32_t copy = 1;
+            while (c_idx + copy < c_len && p_idx + copy < p_len && cur[c_idx + copy] == prev[p_idx + copy]) {
+                ++copy;
+            }
+            seg.copy = copy;
+            c_idx += copy;
+            p_idx += copy;
+        }
+        seg.ins_begin = c_idx;
+        while (c_idx < c_len && find_in_prev(cur[c_idx], p_idx) == kNoMatch) {
+            ++c_idx;
+        }
+        seg.ins_len = c_idx - seg.ins_begin;
+        segs.push_back(seg);
+    }
+
+    write_var(delta_buf, segs.size());
+    int64_t prev_root = 0;
+    for (const Seg& seg : segs) {
+        write_var(delta_buf, seg.skip);
+        write_var(delta_buf, seg.copy);
+        write_var(delta_buf, seg.ins_len);
+        for (uint32_t k = 0; k < seg.ins_len; ++k) {
+            write_root(delta_buf, cur[seg.ins_begin + k], prev_root);
+        }
+    }
 }
 } // namespace
 
@@ -314,6 +426,8 @@ std::vector<uint8_t> encode_stack_maps(const ModuleStackMap& stack_maps) {
     write_u32(out, STACK_MAP_MAGIC);
     write_u32(out, STACK_MAP_VERSION);
     write_var(out, stack_maps.functions().size());
+    std::vector<uint8_t> full_buf;
+    std::vector<uint8_t> delta_buf;
     for (const auto& fn : stack_maps.functions()) {
         write_var(out, fn.function_name.size());
         write_bytes(out, fn.function_name.data(), fn.function_name.size());
@@ -330,25 +444,27 @@ std::vector<uint8_t> encode_stack_maps(const ModuleStackMap& stack_maps) {
             if (rec.frame_size != prev_frame) flags |= kRecFrame;
             if (rec.safepoint_id != prev_safepoint + 1) flags |= kRecSafepoint;
             const bool same_roots = prev ? rec.roots == prev->roots : rec.roots.empty();
-            if (!same_roots) flags |= kRecRoots;
+            bool use_delta = false;
+            if (!same_roots) {
+                full_buf.clear();
+                write_var(full_buf, rec.roots.size());
+                int64_t prev_root = 0;
+                for (const auto& root : rec.roots) write_root(full_buf, root, prev_root);
+                if (prev && !prev->roots.empty() && !rec.roots.empty()) {
+                    encode_roots_delta(prev->roots, rec.roots, delta_buf);
+                    if (!delta_buf.empty() && delta_buf.size() < full_buf.size()) {
+                        use_delta = true;
+                    }
+                }
+                flags |= use_delta ? kRecRootsDelta : kRecRoots;
+            }
             write_u8(out, flags);
             if (flags & kRecFrame) write_var(out, rec.frame_size);
             if (flags & kRecSafepoint) write_var(out, rec.safepoint_id);
-            if (flags & kRecRoots) {
-                write_var(out, rec.roots.size());
-                int64_t prev_root = 0;
-                for (const auto& root : rec.roots) {
-                    const bool reg = !default_reg(root.reg);
-                    write_u8(out, static_cast<uint8_t>((root.kind == StackMapRootKind::CalleeSavedReg ? kRootKind : 0) |
-                                                       (root.value == StackMapValueKind::Tagged ? kRootTagged : 0) |
-                                                       (reg ? kRootReg : 0)));
-                    if (reg) {
-                        write_u8(out, static_cast<uint8_t>(root.reg.reg_class));
-                        write_u8(out, root.reg.code);
-                    }
-                    write_svar(out, root.offset_from_rbp - prev_root);
-                    prev_root = root.offset_from_rbp;
-                }
+            if (flags & kRecRootsDelta) {
+                write_bytes(out, delta_buf.data(), delta_buf.size());
+            } else if (flags & kRecRoots) {
+                write_bytes(out, full_buf.data(), full_buf.size());
             }
             prev = &rec;
             prev_offset = rec.instruction_offset;
@@ -387,6 +503,8 @@ bool decode_v3(BinaryReader& reader, ModuleStackMap& out, uintptr_t text_base_ad
             int64_t delta = 0;
             uint8_t flags = 0;
             if (!reader.read_svar(delta) || !reader.read_u8(flags)) return false;
+            if (flags > (kRecFrame | kRecSafepoint | kRecRoots | kRecRootsDelta)) return false;
+            if ((flags & (kRecRoots | kRecRootsDelta)) == (kRecRoots | kRecRootsDelta)) return false;
             offset += delta;
             if (offset < 0 || offset > UINT32_MAX) return false;
             rec.instruction_offset = static_cast<uint32_t>(offset);
@@ -402,21 +520,33 @@ bool decode_v3(BinaryReader& reader, ModuleStackMap& out, uintptr_t text_base_ad
                 int64_t root_offset = 0;
                 for (uint32_t k = 0; k < root_count; ++k) {
                     StackMapRootLocation root;
-                    uint8_t tag = 0;
-                    if (!reader.read_u8(tag) || tag > (kRootKind | kRootTagged | kRootReg)) return false;
-                    root.kind = (tag & kRootKind) ? StackMapRootKind::CalleeSavedReg : StackMapRootKind::FrameSlot;
-                    root.value = (tag & kRootTagged) ? StackMapValueKind::Tagged : StackMapValueKind::GcRef;
-                    if (tag & kRootReg) {
-                        uint8_t reg_class = 0;
-                        if (!reader.read_u8(reg_class) || !reader.read_u8(root.reg.code)) return false;
-                        root.reg.reg_class = static_cast<codegen::RegClass>(reg_class);
-                    }
-                    int64_t d = 0;
-                    if (!reader.read_svar(d)) return false;
-                    root_offset += d;
-                    if (root_offset < INT32_MIN || root_offset > INT32_MAX) return false;
-                    root.offset_from_rbp = static_cast<int32_t>(root_offset);
+                    if (!read_root(reader, root, root_offset)) return false;
                     rec.roots.push_back(root);
+                }
+            } else if (flags & kRecRootsDelta) {
+                if (fn_map.records.empty()) return false;
+                const auto& prev_roots = fn_map.records.back().roots;
+                uint32_t seg_count = 0;
+                if (!reader.read_var_as(seg_count) || seg_count > reader.remaining()) return false;
+                size_t p_idx = 0;
+                int64_t root_offset = 0;
+                for (uint32_t s = 0; s < seg_count; ++s) {
+                    uint32_t skip = 0, copy = 0, ins_len = 0;
+                    if (!reader.read_var_as(skip) || !reader.read_var_as(copy) || !reader.read_var_as(ins_len)) {
+                        return false;
+                    }
+                    if (skip > prev_roots.size() - p_idx) return false;
+                    p_idx += skip;
+                    if (copy > prev_roots.size() - p_idx) return false;
+                    if (ins_len > reader.remaining()) return false;
+                    rec.roots.insert(rec.roots.end(), prev_roots.begin() + p_idx,
+                                     prev_roots.begin() + p_idx + copy);
+                    p_idx += copy;
+                    for (uint32_t k = 0; k < ins_len; ++k) {
+                        StackMapRootLocation root;
+                        if (!read_root(reader, root, root_offset)) return false;
+                        rec.roots.push_back(root);
+                    }
                 }
             } else if (!fn_map.records.empty()) {
                 rec.roots = fn_map.records.back().roots;

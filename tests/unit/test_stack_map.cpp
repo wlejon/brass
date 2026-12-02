@@ -260,3 +260,58 @@ TEST_CASE("GC Stack Map - Binary Deserialization Robustness and Errors") {
     ModuleStackMap trunc_map = decode_stack_maps(truncated);
     CHECK(trunc_map.empty());
 }
+
+TEST_CASE("GC Stack Map - delta encoding compresses large incremental root sets losslessly") {
+    ModuleStackMap original;
+    FunctionStackMap fn;
+    fn.function_name = "big_init";
+    fn.code_offset = 0x100;
+    fn.code_size = 20000;
+    fn.slot_area_lo = -4096;
+    fn.slot_area_hi = -16;
+
+    std::vector<StackMapRootLocation> live;
+    for (int i = 0; i < 280; ++i) {
+        live.push_back(StackMapRootLocation::frame_slot(-16 - i * 8, StackMapValueKind::Tagged));
+    }
+    std::vector<StackMapRootLocation> tagged_tail;
+    for (int i = 0; i < 16; ++i) {
+        tagged_tail.push_back(StackMapRootLocation::frame_slot(-3200 - i * 8, StackMapValueKind::Tagged));
+    }
+
+    for (uint32_t r = 0; r < 40; ++r) {
+        StackMapRecord rec;
+        rec.instruction_offset = 32 + r * 48;
+        rec.frame_size = 4096;
+        rec.safepoint_id = r;
+        if (r > 0 && (r % 3 == 0) && !live.empty()) {
+            live.erase(live.begin() + static_cast<ptrdiff_t>(r % 17));
+        }
+        if (r > 0) {
+            live.push_back(StackMapRootLocation::frame_slot(-2400 - static_cast<int32_t>(r) * 8,
+                                                            StackMapValueKind::Tagged));
+        }
+        rec.roots = live;
+        if (r % 2 == 1) {
+            rec.roots.push_back(
+                StackMapRootLocation::callee_saved(-8, codegen::PReg::gpr(x64::GPR::RBX), StackMapValueKind::Tagged));
+        }
+        rec.roots.insert(rec.roots.end(), tagged_tail.begin(), tagged_tail.end());
+        fn.add_record(std::move(rec));
+    }
+    original.add_function(fn);
+
+    const std::vector<uint8_t> encoded = encode_stack_maps(original);
+    CHECK(encoded.size() < 4000);
+    const ModuleStackMap decoded = decode_stack_maps(encoded);
+    REQUIRE_EQ(decoded.size(), 1u);
+    const FunctionStackMap& dec = decoded.functions()[0];
+    REQUIRE_EQ(dec.records.size(), fn.records.size());
+    for (size_t r = 0; r < fn.records.size(); ++r) {
+        CHECK(dec.records[r] == fn.records[r]);
+    }
+    for (size_t n = 8; n < encoded.size(); ++n) {
+        ModuleStackMap out;
+        CHECK_FALSE(decode_stack_maps_into(std::span<const uint8_t>(encoded.data(), n), out));
+    }
+}
