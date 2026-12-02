@@ -138,13 +138,21 @@ RuntimeValue Interpreter::execute_function_from_block(const Function& fn, BasicB
 
     while (cur_bb != nullptr) {
         bool transitioned = false;
+        if (trace_observer_) [[unlikely]] {
+            trace_observer_->on_block_enter(*this, fn, *cur_bb, frame, call_depth_);
+        }
 
         for (Instruction* inst = cur_bb->head(); inst != nullptr; inst = inst->next()) {
             total_instructions_executed_++;
             if (max_instructions_ > 0 && total_instructions_executed_ > max_instructions_) {
                 throw InterpreterException("Maximum instruction execution count exceeded (" + std::to_string(max_instructions_) + ")");
             }
-            if (interp_narrow_step(*inst, frame)) continue;
+            if (interp_narrow_step(*inst, frame)) {
+                if (trace_observer_) [[unlikely]] {
+                    trace_observer_->on_inst_post(*this, fn, *cur_bb, *inst, frame, call_depth_);
+                }
+                continue;
+            }
 
             switch (inst->opcode()) {
                 case Opcode::iconst_i32: {
@@ -784,10 +792,13 @@ RuntimeValue Interpreter::execute_function_from_block(const Function& fn, BasicB
                 }
 
                 case Opcode::ret: {
-                    if (inst->operand_count() > 0 && inst->operand(0) != nullptr) {
-                        return frame.get_value(inst->operand(0));
+                    RuntimeValue rv = (inst->operand_count() > 0 && inst->operand(0) != nullptr)
+                        ? frame.get_value(inst->operand(0))
+                        : RuntimeValue::from_void();
+                    if (trace_observer_) [[unlikely]] {
+                        trace_observer_->on_function_return(*this, fn, *cur_bb, rv, frame, call_depth_);
                     }
-                    return RuntimeValue::from_void();
+                    return rv;
                 }
 
                 case Opcode::unreachable: {
@@ -928,6 +939,9 @@ RuntimeValue Interpreter::execute_function_from_block(const Function& fn, BasicB
 
             if (transitioned) {
                 break;
+            }
+            if (trace_observer_) [[unlikely]] {
+                trace_observer_->on_inst_post(*this, fn, *cur_bb, *inst, frame, call_depth_);
             }
         }
 

@@ -2,6 +2,7 @@
 
 #include <brass/interpreter/value.hpp>
 #include <brass/interpreter/frame.hpp>
+#include <brass/interpreter/trace_observer.hpp>
 #include <brass/gc/heap.hpp>
 #include <brass/mir/module.hpp>
 #include <brass/mir/function.hpp>
@@ -157,6 +158,8 @@ public:
     void set_max_instructions(uint64_t max_insts) noexcept { max_instructions_ = max_insts; }
     uint64_t instruction_count() const noexcept { return total_instructions_executed_; }
     void reset_instruction_count() noexcept { total_instructions_executed_ = 0; }
+    void set_trace_observer(StepTraceObserver* observer) noexcept { trace_observer_ = observer; }
+    StepTraceObserver* trace_observer() const noexcept { return trace_observer_; }
 
     // Frame inspection & roots
     InterpreterFrame* current_frame() noexcept { return current_frame_; }
@@ -224,6 +227,7 @@ private:
     DeoptResult last_deopt_;
     DeoptHandler deopt_handler_;
     RuntimeValue current_exception_;
+    StepTraceObserver* trace_observer_ = nullptr;
 };
 
 } // namespace brass
