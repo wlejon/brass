@@ -154,9 +154,12 @@ TEST_CASE("x64 cold splitting - hot bodies pack first, cold tails at end of text
     CHECK_EQ(sym_hot_alias->value, static_cast<uint64_t>(fa->text_offset));
 
     if (Target::host().is_x64()) {
+        // Compiled for the host: the Linux object takes its arguments as
+        // SysV passes them, which a Windows caller does not.
+        object::ObjectFile host_obj = compile_split(*mod, Target::host());
         codegen::JitExecutionEngine jit(Target::host());
         jit.register_external_symbol("cold_ext_add", reinterpret_cast<void*>(&cold_ext_add));
-        REQUIRE(jit.load_object(obj));
+        REQUIRE(jit.load_object(host_obj));
         auto pA = jit.get_function_ptr<int64_t (*)(int64_t)>("fnA");
         auto pB = jit.get_function_ptr<int64_t (*)(int64_t)>("fnB");
         REQUIRE(pA != nullptr);
@@ -291,10 +294,16 @@ TEST_CASE("x64 cold splitting - GC stack map and safepoints in cold tail align w
     }
 
     if (Target::host().is_x64()) {
+        // Compiled for the host: the Linux object takes its arguments as
+        // SysV passes them, which a Windows caller does not.
+        object::ObjectFile host_obj = compile_split(*mod, Target::host());
+        cfi_cold = find_cfi(host_obj, "gc_split_fn.cold");
+        REQUIRE(cfi_cold != nullptr);
+        REQUIRE(!cfi_cold->stack_map.records.empty());
         codegen::JitExecutionEngine jit(Target::host());
         jit.register_external_symbol("brass_gc_safepoint", reinterpret_cast<void*>(&noop_safepoint));
         jit.register_external_symbol("cold_ext_add", reinterpret_cast<void*>(&cold_ext_add));
-        REQUIRE(jit.load_object(obj));
+        REQUIRE(jit.load_object(host_obj));
 
         auto p = jit.get_function_ptr<int64_t (*)(const int64_t*, int64_t)>("gc_split_fn");
         REQUIRE(p != nullptr);
