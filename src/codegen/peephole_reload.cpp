@@ -928,7 +928,10 @@ bool PeepholeOptimizer::eliminate_redundant_compares() {
     SavedCmp last_cmp{};
     AluFlags alu_flags{};
     for (size_t bi = 0; bi < fn_.blocks.size(); ++bi) {
-        if (!inherits[bi]) {
+        // aarch64's branch fusion (plan_branch_fusions) turns a compare and
+        // its b.cond into a cbz/tbz that sets no flags, where nothing later
+        // in that block reads them: flags do not reach the next block there.
+        if (!inherits[bi] || a64) {
             last_cmp.valid = false;
             alu_flags.valid = false;
         }

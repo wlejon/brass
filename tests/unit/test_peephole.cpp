@@ -2,6 +2,7 @@
 #include <brass/codegen/peephole.hpp>
 #include <brass/codegen/lir.hpp>
 #include <brass/target/x64/x64_registers.hpp>
+#include <brass/target/aarch64/aarch64_registers.hpp>
 
 using namespace brass;
 using namespace brass::codegen;
@@ -986,5 +987,31 @@ TEST_CASE("Peephole - zext32 across Jcc, ALU-flag Test elimination, and spill-sl
         e->append_inst(mk_cmp()); e->append_inst(mk_jcc(Condition::NE, t)); e->append_inst(std::move(st));
         e->append_inst(mk_cmp()); e->append_inst(mk_jcc(Condition::E, t)); e->append_inst(mk_ret(GPR::RAX)); t->append_inst(mk_ret(GPR::RAX));
         CHECK(run_lir_peephole_optimizations(fn).arithmetic_simplified >= size_t(1)); CHECK_EQ(e->instructions.size(), size_t(5));
+    }
+}
+
+TEST_CASE("Peephole - a compare repeated in a fallthrough block is kept on aarch64 (its first may become a cbz)") {
+    auto add_succ = [](LirBlock* from, LirBlock* to) { from->successors.push_back(to); to->predecessors.push_back(from); };
+    // cmp r, 0; b.eq t | cmp r, 0; b.lt t; ret -- the first pair is a cbz on
+    // aarch64 (no flags set), so the second compare is what b.lt reads.
+    for (const bool a64 : {true, false}) {
+        LirFunction fn;
+        fn.calling_conv = a64 ? CallingConvention::apple_aapcs64() : CallingConvention::sysv64();
+        const PReg r = a64 ? PReg::aarch64_gpr(aarch64::GPR::X3) : PReg::gpr(GPR::RBX);
+        LirBlock *e = fn.create_block("e"), *c = fn.create_block("c"), *t = fn.create_block("t");
+        add_succ(e, t); add_succ(e, c); add_succ(c, t);
+        auto mk_cmp = [&] {
+            auto cp = std::make_unique<LirInst>(LirOpcode::Cmp);
+            cp->add_use(LirOperand::preg(r, 8)); cp->add_use(LirOperand::imm(0, 8)); return cp;
+        };
+        auto mk_jcc = [](Condition cc, LirBlock* to) {
+            auto j = std::make_unique<LirInst>(LirOpcode::Jcc); j->condition = cc; j->add_use(LirOperand::label(to->id)); return j;
+        };
+        auto mk_ret = [&] { auto rt = std::make_unique<LirInst>(LirOpcode::Ret); rt->add_use(LirOperand::preg(r, 8)); return rt; };
+        e->append_inst(mk_cmp()); e->append_inst(mk_jcc(Condition::E, t));
+        c->append_inst(mk_cmp()); c->append_inst(mk_jcc(Condition::L, t)); c->append_inst(mk_ret());
+        t->append_inst(mk_ret());
+        run_lir_peephole_optimizations(fn);
+        CHECK_EQ(c->instructions.size(), a64 ? size_t(3) : size_t(2));
     }
 }
