@@ -583,7 +583,8 @@ std::optional<detail::Tier1Link> MultiTierPipeline::open_tier1_node(std::string_
              (!def->built_before() ||
               (config_.enable_background_tier1 && (!callee_fb || callee_fb->invocation_count() == 0)))) ||
             (def->is_resume_twin() && config_.enable_background_tier1 &&
-             (!callee_fb || callee_fb->invocation_count() == 0));
+             (!callee_fb || callee_fb->invocation_count() == 0)) ||
+            (table_ && table_->osr().has_active_entry(sym));
         if (defer_cold_callee && !is_baseline_rejected(sym) && tier0_bridge_supported(*def)) {
             table_->get_or_create(sym, def);
             continue;
@@ -626,7 +627,8 @@ void* MultiTierPipeline::compile_tier1_on_demand(std::string_view name) {
     if (config_.max_tier < TierLevel::Tier1_Baseline) return tier0_bridge(name);
     // Tier 0 until the function is warm (TieringConfig::
     // native_call_requests_tier1): its invocation count asks for tier 1.
-    if (!config_.native_call_requests_tier1 && !handle->native_entry()) {
+    if ((!config_.native_call_requests_tier1 || (table_ && table_->osr().has_active_entry(name))) &&
+        !handle->native_entry()) {
         const Function* fn = handle->mir_function();
         if (fn && tier0_bridge_supported(*fn)) {
             if (void* bridge = tier0_bridge(name)) return bridge;
@@ -660,29 +662,36 @@ void MultiTierPipeline::install_tier1_group(const std::vector<detail::Tier1Node*
     // member's maps are registered and every stub filled before any member
     // becomes reachable through its handle, so no call can reach a stub of
     // a member not yet installed.
-    for (const Tier1Node* d : group) register_baseline_compiled(d->code);
-    for (const Tier1Node* d : group) {
-        // Baseline code is compiled from the handle's own Function, so its
-        // positions name the program module's inlined scopes.
+    std::vector<void*> osr_bridges(group.size(), nullptr);
+    for (size_t i = 0; i < group.size(); ++i) {
+        const Tier1Node* d = group[i];
+        if (d->handle->tier() != TierLevel::Tier2_Optimized && table_ && table_->osr().has_active_entry(d->name)) {
+            const Function* fn = d->handle->mir_function();
+            if (fn && tier0_bridge_supported(*fn)) osr_bridges[i] = tier0_bridge(d->name);
+        }
+        if (!osr_bridges[i]) register_baseline_compiled(d->code);
+    }
+    for (size_t i = 0; i < group.size(); ++i) {
+        if (osr_bridges[i]) continue;
+        const Tier1Node* d = group[i];
         const Function* fn = d->handle->mir_function();
         const DebugContext* debug = fn && fn->parent() ? &fn->parent()->debug_context() : nullptr;
         notify_code_installed({d->name, TierLevel::Tier1_Baseline, d->code->entry_point(), d->code->code_size(),
                                &d->code->line_table(), debug});
     }
-    for (const Tier1Node* d : group) {
-        void* entry = d->handle->tier() == TierLevel::Tier2_Optimized ? d->handle->native_entry() : nullptr;
+    for (size_t i = 0; i < group.size(); ++i) {
+        const Tier1Node* d = group[i];
+        void* entry = d->handle->tier() == TierLevel::Tier2_Optimized ? d->handle->native_entry() : osr_bridges[i];
         baseline_compiler_.lazy_symbols()->define(d->name, entry ? entry : d->code->entry_point());
     }
     if (tier1_install_hook_) {
-        for (const Tier1Node* d : group) tier1_install_hook_(d->name);
-    }
-    for (const Tier1Node* d : group) {
-        if (table_ && table_->osr().has_active_entry(d->name)) {
-            if (void* entry = d->handle->native_entry()) {
-                baseline_compiler_.lazy_symbols()->define(d->name, entry);
-            }
-            continue;
+        for (size_t i = 0; i < group.size(); ++i) {
+            if (!osr_bridges[i]) tier1_install_hook_(group[i]->name);
         }
+    }
+    for (size_t i = 0; i < group.size(); ++i) {
+        if (osr_bridges[i]) continue;
+        const Tier1Node* d = group[i];
         if (d->handle->publish_baseline(d->code)) {
             tiering().get_feedback(d->name).set_tier(TierLevel::Tier1_Baseline);
             if (d->handle->tier() == TierLevel::Tier2_Optimized) {
