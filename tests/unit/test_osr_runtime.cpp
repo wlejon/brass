@@ -208,4 +208,50 @@ TEST_CASE("OSR Runtime - First-Call OSR Promotes Function to Tier 2 Before Secon
     CHECK_EQ(prog.pipeline().execute(mod, "hot_first_call", {RuntimeValue::from_i64(n)}).as_i64(), sum_below(n));
 }
 
+TEST_CASE("OSR Runtime - Empty Fallthrough Exit Block Resumes & Blocks Tier-1 Demotion") {
+    Module mod("osr_empty_exit_mod");
+    Function* fn = mod.create_function("loop_empty_exit", Type::i64(), {Type::i64()});
+    Builder b(mod);
+    b.set_function(fn);
+    BasicBlock* b0 = b.append_block("entry");
+    BasicBlock* b1 = b.append_block("loop");
+    BasicBlock* b2 = b.append_block("body");
+    BasicBlock* b_empty_exit = b.append_block("empty_exit");
+    BasicBlock* b_ret = b.append_block("ret");
+
+    b.position_at_end(b0);
+    Value* n = b.add_param(Type::i64());
+    b.build_br(b1, {b.build_iconst_i64(0), b.build_iconst_i64(0)});
+
+    b.position_at_end(b1);
+    Value* i_val = b.add_param(Type::i64());
+    Value* acc = b.add_param(Type::i64());
+    b.build_br_if(b.build_slt(i_val, n), b2, {}, b_empty_exit, {});
+
+    b.position_at_end(b2);
+    Value* acc_next = b.build_add(acc, i_val);
+    Value* i_next = b.build_add(i_val, b.build_iconst_i64(1));
+    b.build_br(b1, {i_next, acc_next});
+
+    // Empty fallthrough exit block right before `b_ret` (0 bytecode emitted).
+    b.position_at_end(b_empty_exit);
+    b.build_br(b_ret, {});
+
+    b.position_at_end(b_ret);
+    b.build_ret(b.build_add(acc, b.build_iconst_i64(7)));
+
+    FunctionDispatchTable prog;
+    init_program(prog, true, 32);
+    FastInterpreter interp;
+    interp.set_dispatch_table(&prog);
+    interp.set_module(&mod);
+
+    CHECK_EQ(interp.run(*fn, {RuntimeValue::from_i64(500)}).as_i64(), sum_below(500) + 7);
+    CompilePool::shared().wait_owner(&prog.osr());
+    CHECK(prog.osr().has_active_entry("loop_empty_exit"));
+    CHECK_FALSE(prog.pipeline().request_tier1("loop_empty_exit"));
+    CHECK_EQ(interp.run(*fn, {RuntimeValue::from_i64(5000)}).as_i64(), sum_below(5000) + 7);
+    CHECK(prog.osr().total_osr_migrations() > 0);
+}
+
 #endif

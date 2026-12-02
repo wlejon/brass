@@ -194,6 +194,16 @@ bool OsrCoordinator::runs_program() const noexcept {
     return registry().dispatch_table().pipeline().is_initialized();
 }
 
+bool OsrCoordinator::has_active_entry(std::string_view fn_name) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [hdr, entry] : entries_) {
+        if (!entry || !hdr || !hdr->parent() || hdr->parent()->name() != fn_name) continue;
+        const Entry::State st = entry->state.load(std::memory_order_acquire);
+        if (st == Entry::State::Compiling || st == Entry::State::Ready) return true;
+    }
+    return false;
+}
+
 namespace {
 
 // Whether a frame at `from` can still come to `to`: a path of successors

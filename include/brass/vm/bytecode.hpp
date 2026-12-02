@@ -444,14 +444,14 @@ public:
     static constexpr uint32_t kNoBlock = UINT32_MAX;
 
     BcReg reg_of_ssa(uint32_t id) const noexcept { return id < ssa_to_reg.size() ? ssa_to_reg[id] : kNoReg; }
-    // The id of the block whose code starts at `pc`, or kNoBlock.
+    // The id of the last block whose code starts at `pc`, or kNoBlock.
     uint32_t block_at_pc(uint32_t pc) const noexcept {
         size_t lo = 0, hi = pc_block_map.size();
         while (lo < hi) {
             const size_t mid = (lo + hi) / 2;
-            if (pc_block_map[mid].first < pc) lo = mid + 1; else hi = mid;
+            if (pc_block_map[mid].first <= pc) lo = mid + 1; else hi = mid;
         }
-        return lo < pc_block_map.size() && pc_block_map[lo].first == pc ? pc_block_map[lo].second : kNoBlock;
+        return lo > 0 && pc_block_map[lo - 1].first == pc ? pc_block_map[lo - 1].second : kNoBlock;
     }
     // The registers live at each call, invoke and safepoint, by the pc of
     // its word (what FastFrame::pc holds while the frame is stopped there),

@@ -67,6 +67,9 @@ public:
 
     // Whether this program's loops can OSR: its MultiTierPipeline runs it.
     bool runs_program() const noexcept;
+    // Whether `fn_name` already has a Compiling or Ready OSR entry (used to
+    // keep Tier-1 Baseline from overwriting/demoting an OSR-accelerated loop).
+    bool has_active_entry(std::string_view fn_name) const;
 
     // A backedge of `frame` (running `fn`) to `loop_header`, past the
     // threshold. Asks for the header's OSR entry the first time; once the
@@ -116,7 +119,7 @@ private:
     void note_deopt(const std::shared_ptr<Entry>& e, uint32_t resume_id);
     bool enter(const Function& fn, FastFrame& frame, const Entry& e, RuntimeValue& out_result);
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable ready_cv_;
     bool released_ = false;
     std::unordered_map<const BasicBlock*, std::shared_ptr<Entry>> entries_;

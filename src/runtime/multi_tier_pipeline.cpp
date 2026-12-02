@@ -7,6 +7,7 @@
 #include <brass/mir/coro_transform.hpp>
 #include <brass/runtime/tier_timeline.hpp>
 #include <brass/runtime/compile_pool.hpp>
+#include <brass/runtime/osr_coordinator.hpp>
 #include <algorithm>
 #include <iostream>
 #include <iomanip>
@@ -366,8 +367,10 @@ bool MultiTierPipeline::is_tier1_requested(std::string_view fn_name) const {
 bool MultiTierPipeline::request_tier1(std::string_view fn_name) {
     std::string key(fn_name);
     // Tier 2 first means an OSR'd loop (multi_tier_pipeline.hpp says why
-    // tier 1 waits then).
+    // tier 1 waits then). Likewise never demote a function with an active
+    // OSR entry back into unoptimized Tier-1 Baseline (which has no OSR).
     if (config_.enable_background_compile && background_compiler().is_queued_or_compiling(fn_name)) return false;
+    if (table_ && table_->osr().has_active_entry(fn_name)) return false;
     {
         std::lock_guard<std::mutex> lock(compiling_mutex_);
         if (baseline_rejected_.count(key) || !tier1_requested_.insert(key).second) return false;
@@ -674,6 +677,12 @@ void MultiTierPipeline::install_tier1_group(const std::vector<detail::Tier1Node*
         for (const Tier1Node* d : group) tier1_install_hook_(d->name);
     }
     for (const Tier1Node* d : group) {
+        if (table_ && table_->osr().has_active_entry(d->name)) {
+            if (void* entry = d->handle->native_entry()) {
+                baseline_compiler_.lazy_symbols()->define(d->name, entry);
+            }
+            continue;
+        }
         if (d->handle->publish_baseline(d->code)) {
             tiering().get_feedback(d->name).set_tier(TierLevel::Tier1_Baseline);
             if (d->handle->tier() == TierLevel::Tier2_Optimized) {

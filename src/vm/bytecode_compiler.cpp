@@ -105,14 +105,12 @@ std::unique_ptr<BytecodeFunction> BytecodeCompiler::compile(const Function& fn) 
         ctx.next_block = bi + 1 < layout.order.size() ? layout.order[bi + 1] : nullptr;
         uint32_t b_pc = static_cast<uint32_t>(bfn->current_pc());
         ctx.block_pc_map.insert(bb, b_pc);
-        // Pcs only grow, so the list stays sorted; a block that emitted
-        // nothing shares its pc with the next and the later one wins, as a
-        // map's assignment did.
-        if (!bfn->pc_block_map.empty() && bfn->pc_block_map.back().first == b_pc) {
-            bfn->pc_block_map.back().second = bb->id();
-        } else {
-            bfn->pc_block_map.emplace_back(b_pc, bb->id());
-        }
+        // Pcs only grow, so the list stays sorted. Keep every block entry even
+        // when an empty fallthrough block shares its pc with the next block so
+        // OSR exit resume lookups (`OsrCoordinator::enter`) can find empty
+        // exit blocks by block_id, while `block_at_pc` returns the last block
+        // at that pc.
+        bfn->pc_block_map.emplace_back(b_pc, bb->id());
         // Falling off a block into its layout successor would be silent
         // misexecution; malformed blocks are rejected.
         if (!bb->terminator()) ctx.fail("block does not end in a terminator");
