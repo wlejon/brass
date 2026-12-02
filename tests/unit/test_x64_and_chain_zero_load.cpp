@@ -2,6 +2,7 @@
 #include <brass/brass.hpp>
 #include <brass/target/x64/x64_isel.hpp>
 #include <cstdint>
+#include <limits>
 
 // An and-chain leaf that compares a loaded value with zero, relationally:
 // `ult 0, len` is the bounds check of a constant index 0 (bronze emits it for
@@ -189,7 +190,7 @@ entry:
     CHECK_EQ(is_i32_guard(-0.0), -1);
     CHECK_EQ(is_i32_guard(1.5), -1);
     CHECK_EQ(is_i32_guard(1e20), -1);
-    CHECK_EQ(is_i32_guard(0.0 / 0.0), -1);
+    CHECK_EQ(is_i32_guard(std::numeric_limits<double>::quiet_NaN()), -1);
     CHECK_EQ(three_int_guard(5, 3, 9), 8);
     CHECK_EQ(three_int_guard(0, 3, 9), -1);
     CHECK_EQ(three_int_guard(5, 10, 9), -1);
