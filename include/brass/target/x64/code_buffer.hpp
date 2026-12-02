@@ -128,6 +128,9 @@ private:
     std::vector<uint8_t> bytes_;
     std::vector<Relocation> relocations_;
     std::vector<LabelFixup> pending_fixups_;
+    std::vector<uint32_t> pending_next_;     // intrusive per-label singly-linked list
+    std::vector<uint32_t> label_fixup_head_; // indexed by label id, UINT32_MAX if empty
+    size_t unresolved_fixup_count_ = 0;
     bool record_all_fixups_ = false;
     std::vector<LabelFixup> all_fixups_;
     bool collect_rel8_overflows_ = false;

@@ -102,10 +102,9 @@ uint32_t LinearScanAllocator::next_use(const AllocPiece& p, uint32_t pos, bool r
 // reload at every back edge, over a value idle until after the loop.
 uint32_t LinearScanAllocator::needed_again(const AllocPiece& h, uint32_t pos) const {
     const uint32_t u = next_use(h, pos, true);
-    auto it = std::upper_bound(spans_.begin(), spans_.end(), pos,
-        [](uint32_t v, const BlockSpan& s) { return v < s.start; });
-    if (it == spans_.begin()) return u;
-    const BlockSpan& s = *(it - 1);
+    const uint32_t si = span_at_or_before(pos);
+    if (si == kNever) return u;
+    const BlockSpan& s = spans_[si];
     if (s.depth == 0 || pos > s.loop_to) return u;
     if (u != kNever && u <= s.loop_to) return u;
     if (!piece_covers(h, s.loop_to)) return u;
@@ -259,13 +258,11 @@ uint32_t LinearScanAllocator::split_position(uint32_t lo, uint32_t hi) const {
     uint32_t best = hi;
     uint32_t best_depth = level_at(hi - 1);
     // Blocks starting in [lo + 1, hi + 1]: splitting at start - 1.
-    auto i0 = std::lower_bound(spans_.begin(), spans_.end(), lo + 1,
-        [](const BlockSpan& s, uint32_t v) { return s.start < v; });
-    auto i1 = std::upper_bound(spans_.begin(), spans_.end(), hi + 1,
-        [](uint32_t v, const BlockSpan& s) { return v < s.start; });
-    if (i0 < i1) {
-        const size_t a = static_cast<size_t>(i0 - spans_.begin());
-        const size_t b = static_cast<size_t>(i1 - spans_.begin());
+    const uint32_t p0 = span_at_or_before(lo);
+    const uint32_t p1 = span_at_or_before(hi + 1);
+    const size_t a = p0 == kNever ? 0u : static_cast<size_t>(p0) + 1;
+    const size_t b = p1 == kNever ? 0u : static_cast<size_t>(p1) + 1;
+    if (a < b) {
         const size_t k = static_cast<size_t>(std::bit_width(b - a) - 1);
         const uint32_t x = depth_rmq_[k][a];
         const uint32_t y = depth_rmq_[k][b - (size_t{1} << k)];
@@ -634,9 +631,8 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
     // A move at a split opening a block runs on the edges into it: the
     // depth of entering the block.
     auto weight_split = [&](uint32_t q) {
-        auto it = std::lower_bound(spans_.begin(), spans_.end(), q + 1,
-            [](const BlockSpan& s, uint32_t v) { return s.start < v; });
-        if (it != spans_.end() && it->start == q + 1) return level_weight(it->entry_level);
+        const uint32_t si = span_at_or_before(q + 1);
+        if (si != kNever && spans_[si].start == q + 1) return level_weight(spans_[si].entry_level);
         return weight(q);
     };
     // The block this piece starts in; a piece split off at a block boundary
@@ -645,11 +641,11 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
     uint32_t depth_here = 0;
     uint32_t loop_to = kNever; // the back edge of the loop it starts in
     {
-        auto it = std::upper_bound(spans_.begin(), spans_.end(), p.start,
-            [](uint32_t x, const BlockSpan& s) { return x < s.start; });
+        const uint32_t si = span_at_or_before(p.start);
         const BlockSpan* s = nullptr;
-        if (it != spans_.begin() && p.start <= (it - 1)->end) s = &*(it - 1);
-        else if (it != spans_.end()) s = &*it;
+        if (si != kNever && p.start <= spans_[si].end) s = &spans_[si];
+        else if (si == kNever && !spans_.empty()) s = &spans_[0];
+        else if (si != kNever && si + 1 < spans_.size()) s = &spans_[si + 1];
         if (s != nullptr) {
             depth_here = s->depth;
             if (s->depth > 0) loop_to = s->loop_to;
@@ -810,9 +806,8 @@ void LinearScanAllocator::settle_call_spanning(std::vector<uint32_t>& unhandled)
     for (size_t i = 0; i < constrained_ids_[0].size(); ++i) {
         if (!constraint_words_[0][i].call) continue;
         const uint32_t at = constrained_ids_[0][i];
-        auto sp = std::upper_bound(spans_.begin(), spans_.end(), at,
-                                   [](uint32_t x, const BlockSpan& b) { return x < b.start; });
-        if (sp != spans_.begin() && ((sp - 1)->block->cold || is_guard_exit((sp - 1)->block))) continue;
+        const uint32_t si = span_at_or_before(at);
+        if (si != kNever && (spans_[si].block->cold || is_guard_exit(spans_[si].block))) continue;
         calls.push_back(at);
         // One call in a loop is a call an iteration.
         if (liveness_.get_loop_depth_at(at) > 0) calls.push_back(at);

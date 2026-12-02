@@ -86,7 +86,10 @@ public:
     const LiveInterval* get_interval(VReg v) const;
 
     const BlockLiveness& block_liveness(const LirBlock* b) const;
-    uint32_t get_loop_depth_at(uint32_t inst_id) const;
+    uint32_t get_loop_depth_at(uint32_t inst_id) const {
+        if (inst_id < loop_depth_by_inst_.size()) return loop_depth_by_inst_[inst_id];
+        return get_loop_depth_at_slow(inst_id);
+    }
     // Guard exit blocks whose uses are counted at the Jcc entering them:
     // block id -> the block's GuardExit.
     const std::unordered_map<uint32_t, const LirInst*>& guard_exits() const noexcept { return guard_exits_; }
@@ -103,8 +106,11 @@ private:
     ScratchMap<const LirBlock*, BlockLiveness> block_liveness_;
     std::vector<uint32_t> call_inst_ids_;   // in id order
     std::vector<BlockRange> block_ranges_;  // non-empty blocks, by start id
+    std::vector<uint16_t> loop_depth_by_inst_; // dense O(1) lookup by inst_id
     // Guard exit blocks entered only by a Jcc: block id -> its GuardExit.
     std::unordered_map<uint32_t, const LirInst*> guard_exits_;
+
+    uint32_t get_loop_depth_at_slow(uint32_t inst_id) const;
 
     void find_guard_exits();
     // The GuardExit `inst` branches to when it is a Jcc to one of

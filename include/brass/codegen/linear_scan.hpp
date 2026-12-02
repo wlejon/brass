@@ -204,12 +204,23 @@ private:
         uint32_t loop_to = 0;
     };
     std::vector<BlockSpan> spans_;   // non-empty blocks, by start position
+    std::vector<uint32_t> level_by_pos_;
+    std::vector<uint32_t> span_before_pos_;
     // A cold block runs 8^kHotLevel times less often than a hot one of its
     // loop depth.
     static constexpr uint32_t kHotLevel = 2;
     // The level (BlockSpan::level) of the block holding position `pos`, or
     // of the next block when pos lies between two.
-    uint32_t level_at(uint32_t pos) const;
+    uint32_t level_at_slow(uint32_t pos) const;
+    uint32_t span_at_or_before_slow(uint32_t pos) const;
+    uint32_t level_at(uint32_t pos) const {
+        if (pos < level_by_pos_.size()) return level_by_pos_[pos];
+        return level_at_slow(pos);
+    }
+    uint32_t span_at_or_before(uint32_t pos) const {
+        if (pos < span_before_pos_.size()) return span_before_pos_[pos];
+        return span_at_or_before_slow(pos);
+    }
     // The relative frequency of a level: 1 for hot code outside loops.
     static double level_weight(uint32_t level) {
         return static_cast<double>(uint64_t{1} << (3 * std::min<uint32_t>(level, 8))) /

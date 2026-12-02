@@ -51,6 +51,7 @@ Label CodeBuffer::create_label() {
     uint32_t id = next_label_id_++;
     if (label_positions_.size() <= id) {
         label_positions_.resize(id + 1, static_cast<size_t>(-1));
+        label_fixup_head_.resize(id + 1, UINT32_MAX);
     }
     return Label{ id };
 }
@@ -66,32 +67,40 @@ void CodeBuffer::bind(Label label) {
     size_t target_offset = bytes_.size();
     label_positions_[label.id] = target_offset;
 
-    // Resolve any pending forward fixups for this label
-    for (auto it = pending_fixups_.begin(); it != pending_fixups_.end(); ) {
-        if (it->label_id == label.id) {
-            if (it->kind == FixupKind::Rel8) {
-                size_t next_off = it->patch_offset + 1;
-                int64_t disp = static_cast<int64_t>(target_offset) - static_cast<int64_t>(next_off);
-                if (disp < -128 || disp > 127) {
-                    if (!collect_rel8_overflows_) {
-                        throw std::runtime_error("CodeBuffer::bind: Rel8 branch displacement out of range [-128, 127]");
-                    }
-                    rel8_overflows_.push_back(it->patch_offset);
-                } else {
-                    patch8(it->patch_offset, static_cast<uint8_t>(static_cast<int8_t>(disp)));
+    // Resolve pending forward fixups for this label in O(k) without scanning unrelated labels.
+    uint32_t idx = label.id < label_fixup_head_.size() ? label_fixup_head_[label.id] : UINT32_MAX;
+    if (label.id < label_fixup_head_.size()) {
+        label_fixup_head_[label.id] = UINT32_MAX;
+    }
+    while (idx != UINT32_MAX) {
+        const uint32_t next_idx = pending_next_[idx];
+        LabelFixup& fix = pending_fixups_[idx];
+        fix.label_id = 0;
+        --unresolved_fixup_count_;
+        if (fix.kind == FixupKind::Rel8) {
+            size_t next_off = fix.patch_offset + 1;
+            int64_t disp = static_cast<int64_t>(target_offset) - static_cast<int64_t>(next_off);
+            if (disp < -128 || disp > 127) {
+                if (!collect_rel8_overflows_) {
+                    throw std::runtime_error("CodeBuffer::bind: Rel8 branch displacement out of range [-128, 127]");
                 }
-            } else if (it->kind == FixupKind::Rel32) {
-                size_t next_off = it->patch_offset + 4;
-                int64_t disp = static_cast<int64_t>(target_offset) - static_cast<int64_t>(next_off);
-                if (disp < INT32_MIN || disp > INT32_MAX) {
-                    throw std::runtime_error("CodeBuffer::bind: Rel32 branch displacement out of 32-bit range");
-                }
-                patch32(it->patch_offset, static_cast<uint32_t>(static_cast<int32_t>(disp)));
+                rel8_overflows_.push_back(fix.patch_offset);
+            } else {
+                patch8(fix.patch_offset, static_cast<uint8_t>(static_cast<int8_t>(disp)));
             }
-            it = pending_fixups_.erase(it);
-        } else {
-            ++it;
+        } else if (fix.kind == FixupKind::Rel32) {
+            size_t next_off = fix.patch_offset + 4;
+            int64_t disp = static_cast<int64_t>(target_offset) - static_cast<int64_t>(next_off);
+            if (disp < INT32_MIN || disp > INT32_MAX) {
+                throw std::runtime_error("CodeBuffer::bind: Rel32 branch displacement out of 32-bit range");
+            }
+            patch32(fix.patch_offset, static_cast<uint32_t>(static_cast<int32_t>(disp)));
         }
+        idx = next_idx;
+    }
+    if (unresolved_fixup_count_ == 0 && !pending_fixups_.empty()) {
+        pending_fixups_.clear();
+        pending_next_.clear();
     }
 }
 
@@ -135,16 +144,20 @@ void CodeBuffer::record_label_fixup(Label label, size_t patch_offset, FixupKind 
             patch32(patch_offset, static_cast<uint32_t>(static_cast<int32_t>(disp)));
         }
     } else {
+        if (label_fixup_head_.size() <= label.id) {
+            label_fixup_head_.resize(label.id + 1, UINT32_MAX);
+        }
+        const uint32_t idx = static_cast<uint32_t>(pending_fixups_.size());
         pending_fixups_.push_back(LabelFixup{ patch_offset, kind, label.id });
+        pending_next_.push_back(label_fixup_head_[label.id]);
+        label_fixup_head_[label.id] = idx;
+        ++unresolved_fixup_count_;
     }
 }
 
 bool CodeBuffer::has_pending_fixup(Label label) const noexcept {
-    if (!label.is_valid()) return false;
-    for (const auto& f : pending_fixups_) {
-        if (f.label_id == label.id) return true;
-    }
-    return false;
+    return label.is_valid() && label.id < label_fixup_head_.size() &&
+           label_fixup_head_[label.id] != UINT32_MAX;
 }
 
 void CodeBuffer::add_relocation(size_t offset, RelocationKind kind, std::string symbol_name, int64_t addend) {
@@ -194,6 +207,9 @@ void CodeBuffer::clear() {
     bytes_.clear();
     relocations_.clear();
     pending_fixups_.clear();
+    pending_next_.clear();
+    label_fixup_head_.clear();
+    unresolved_fixup_count_ = 0;
     all_fixups_.clear();
     rel8_overflows_.clear();
     label_positions_.clear();
@@ -201,12 +217,13 @@ void CodeBuffer::clear() {
 }
 
 bool CodeBuffer::has_unresolved_labels() const {
-    return !pending_fixups_.empty();
+    return unresolved_fixup_count_ > 0;
 }
 
 std::vector<uint32_t> CodeBuffer::unresolved_label_ids() const {
     std::vector<uint32_t> result;
     for (const auto& f : pending_fixups_) {
+        if (f.label_id == 0) continue;
         if (std::find(result.begin(), result.end(), f.label_id) == result.end()) {
             result.push_back(f.label_id);
         }

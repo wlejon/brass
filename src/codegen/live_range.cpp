@@ -520,7 +520,7 @@ const BlockLiveness& LivenessAnalysis::block_liveness(const LirBlock* b) const {
     return *empty;
 }
 
-uint32_t LivenessAnalysis::get_loop_depth_at(uint32_t inst_id) const {
+uint32_t LivenessAnalysis::get_loop_depth_at_slow(uint32_t inst_id) const {
     // block_ranges_ holds the non-empty blocks by start id; the one that
     // starts last at or before inst_id is the only one that can hold it.
     auto it = std::upper_bound(block_ranges_.begin(), block_ranges_.end(), inst_id,
@@ -532,6 +532,7 @@ uint32_t LivenessAnalysis::get_loop_depth_at(uint32_t inst_id) const {
 
 void LivenessAnalysis::compute_loop_depths() {
     block_ranges_.clear();
+    loop_depth_by_inst_.clear();
     fn_.loop_depths_computed = true;
     size_t n = fn_.blocks.size();
     if (n == 0) return;
@@ -687,6 +688,15 @@ void LivenessAnalysis::compute_loop_depths() {
         // an empty block owns no id and is left out.
         if (!blk->instructions.empty()) {
             block_ranges_.push_back(BlockRange{bl.start_id, bl.end_id, bl.loop_depth});
+        }
+    }
+    if (!block_ranges_.empty() && block_ranges_.back().end_id <= (1u << 22)) {
+        loop_depth_by_inst_.assign(static_cast<size_t>(block_ranges_.back().end_id) + 1, 0);
+        for (const BlockRange& r : block_ranges_) {
+            const uint16_t d = static_cast<uint16_t>(std::min<uint32_t>(r.loop_depth, UINT16_MAX));
+            if (d == 0) continue;
+            std::fill(loop_depth_by_inst_.begin() + r.start_id,
+                      loop_depth_by_inst_.begin() + r.end_id + 1, d);
         }
     }
 }
