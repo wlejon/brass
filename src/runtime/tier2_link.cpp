@@ -295,10 +295,31 @@ void link_coroutine_bodies(Module& mod, FunctionDispatchTable& table, codegen::J
     }
 }
 
+// A program function `mod` names: its handle, made now for one of the program's functions no
+// other code has named yet. (The module's write-barrier function, Module::write_barrier_symbol,
+// is called only by what write_barrier_lowering expands late, so no earlier tier's code names
+// it and it has no handle until a tier-2 copy calls it.)
+static FunctionHandle* program_function(FunctionDispatchTable& table, std::string_view name) {
+    if (FunctionHandle* h = table.find(name)) return h;
+    const Module* program = table.tiering().active_module();
+    const Function* def = program ? program->get_function(name) : nullptr;
+    return def && def->has_body() ? table.get_or_create(name, def) : nullptr;
+}
+
+// What `mod` names and may not define: its external symbols, and the write-barrier function its
+// codegen will call (write_barrier_lowering runs in compile_and_load, after the link, and
+// declares it only then).
+static std::vector<std::string_view> declared_names(const Module& mod) {
+    std::vector<std::string_view> names(mod.external_symbols().begin(), mod.external_symbols().end());
+    const std::string_view wb = mod.write_barrier_symbol();
+    if (!wb.empty() && std::find(names.begin(), names.end(), wb) == names.end()) names.push_back(wb);
+    return names;
+}
+
 void link_declared_functions(const Module& mod, FunctionDispatchTable& table, codegen::JitExecutionEngine& jit) {
-    for (std::string_view name : mod.external_symbols()) {
+    for (std::string_view name : declared_names(mod)) {
         if (mod.get_function(name)) continue;
-        const FunctionHandle* h = table.find(name);
+        const FunctionHandle* h = program_function(table, name);
         const Function* def = h ? h->mir_function() : nullptr;
         if (!def || !def->has_body()) continue;
         if (void* stub = table.pipeline().function_address(name, nullptr)) {
@@ -310,9 +331,9 @@ void link_declared_functions(const Module& mod, FunctionDispatchTable& table, co
 DeclaredLink check_declared_functions(const Module& mod, FunctionDispatchTable& table, std::string& why) {
     MultiTierPipeline& pipeline = table.pipeline();
     DeclaredLink result = DeclaredLink::Linkable;
-    for (std::string_view name : mod.external_symbols()) {
+    for (std::string_view name : declared_names(mod)) {
         if (mod.get_function(name)) continue;
-        FunctionHandle* h = table.find(name);
+        FunctionHandle* h = program_function(table, name);
         const Function* def = h ? h->mir_function() : nullptr;
         if (!def || !def->has_body() || h->has_native_entry()) continue;
         std::string no_bridge;
