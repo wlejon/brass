@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <initializer_list>
 
@@ -99,6 +100,12 @@ public:
     // symbols, for a module built to optimize or compile code cloned out of
     // `src`.
     void copy_declarations_from(const Module& src);
+
+    // Points read-only symbol/role/string-symbol queries at `src` (which must
+    // outlive this module) without copying `src`'s symbol tables, while copying
+    // the small O(1) runtime-contract fields (interrupt poll, young range,
+    // write barrier, tagged allocator, pinned constants).
+    void set_fallback_declarations(const Module* src);
 
     bool allow_fp_reassociation() const noexcept { return allow_fp_reassociation_; }
     void set_allow_fp_reassociation(bool allow) noexcept { allow_fp_reassociation_ = allow; }
@@ -298,9 +305,12 @@ private:
     std::vector<Function*> functions_;
     std::unordered_map<std::string_view, Function*> function_map_;
     std::vector<std::string_view> external_symbols_;
+    std::unordered_set<std::string_view> external_symbol_set_;
     // Bit i set: the symbol has role kAllSymbolRoles[i].
     std::unordered_map<std::string_view, uint32_t> symbol_roles_;
     std::vector<std::pair<std::string_view, std::string_view>> string_symbols_; // (sym, text), both interned
+    std::unordered_map<std::string_view, std::string_view> string_symbol_map_;
+    const Module* fallback_declarations_ = nullptr;
     bool allow_fp_reassociation_ = false;
     bool pinned_tls_register_ = false;
     bool precise_stack_roots_ = false;

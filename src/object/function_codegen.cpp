@@ -305,9 +305,10 @@ std::unique_ptr<Module> private_module(const Module& mod) {
     m->set_allow_fp_reassociation(mod.allow_fp_reassociation());
     m->set_pinned_tls_register(mod.pinned_tls_register());
     m->set_precise_stack_roots(mod.precise_stack_roots());
-    // Externs with their roles (passes rely on them: a Pure or Allocator
-    // callee, Data symbols) and the module's string data.
-    m->copy_declarations_from(mod);
+    // Share `mod`'s external declarations, roles, and string data read-only
+    // (`mod` outlives `m` for the duration of `compile_function`), avoiding
+    // copying thousands of symbols per function.
+    m->set_fallback_declarations(&mod);
     return m;
 }
 

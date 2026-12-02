@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #if !defined(_WIN32)
 #include <pthread.h>
@@ -15,6 +18,8 @@ namespace brass {
 
 namespace {
 
+thread_local bool t_in_pool_worker = false;
+
 #if !defined(_WIN32)
 // The workers run the same passes the calling thread would, on the module's
 // largest functions too, and some walks recurse with the size of a function
@@ -23,22 +28,18 @@ namespace {
 // on macOS). Reserved, not committed: untouched pages cost nothing.
 constexpr size_t kWorkerStackBytes = size_t{64} << 20;
 
-class Worker {
+class PersistentWorker {
 public:
-    explicit Worker(std::function<void()> fn) : fn_(std::make_unique<std::function<void()>>(std::move(fn))) {
+    explicit PersistentWorker(std::function<void()> fn)
+        : fn_(std::make_unique<std::function<void()>>(std::move(fn))) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, kWorkerStackBytes);
-        started_ = pthread_create(&thread_, &attr, &Worker::entry, fn_.get()) == 0;
+        started_ = pthread_create(&thread_, &attr, &PersistentWorker::entry, fn_.get()) == 0;
         pthread_attr_destroy(&attr);
-        // Without a thread of its own (resources exhausted), the work runs
-        // here: the result is the same, only slower.
-        if (!started_) (*fn_)();
+        if (started_) pthread_detach(thread_);
     }
-    void join() {
-        if (started_) pthread_join(thread_, nullptr);
-        started_ = false;
-    }
+    bool started() const noexcept { return started_; }
 
 private:
     static void* entry(void* arg) {
@@ -50,22 +51,115 @@ private:
     bool started_ = false;
 };
 #else
-class Worker {
+class PersistentWorker {
 public:
-    explicit Worker(std::function<void()> fn) : thread_(std::move(fn)) {}
-    void join() { thread_.join(); }
+    explicit PersistentWorker(std::function<void()> fn) : thread_(std::move(fn)) {
+        thread_.detach();
+        started_ = true;
+    }
+    bool started() const noexcept { return started_; }
 
 private:
     std::thread thread_;
+    bool started_ = false;
 };
 #endif
+
+// Persistent bounded worker pool reused across passes so large AOT builds do
+// not repeatedly create/join threads with 64 MB stacks. Allocated on the heap
+// intentionally so process teardown never races with idle workers.
+class ThreadPool {
+public:
+    static ThreadPool& instance() {
+        static auto* pool = new ThreadPool();
+        return *pool;
+    }
+
+    void run(size_t workers, const std::function<void()>& task) {
+        if (workers <= 1 || t_in_pool_worker) {
+            task();
+            return;
+        }
+        std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+        const size_t need_helpers = workers - 1;
+        ensure_workers(need_helpers);
+        const size_t active = std::min(need_helpers, workers_.size());
+        if (active == 0) {
+            task();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            current_task_ = &task;
+            active_workers_ = active;
+            remaining_workers_ = active;
+            ++generation_;
+        }
+        cv_start_.notify_all();
+        task();
+        {
+            std::unique_lock<std::mutex> lock(state_mutex_);
+            cv_done_.wait(lock, [&] { return remaining_workers_ == 0; });
+            current_task_ = nullptr;
+            active_workers_ = 0;
+        }
+    }
+
+private:
+    void ensure_workers(size_t needed) {
+        const uint64_t init_gen = generation_;
+        while (workers_.size() < needed) {
+            const size_t idx = workers_.size();
+            auto w = std::make_unique<PersistentWorker>([this, idx, init_gen] { worker_loop(idx, init_gen); });
+            if (!w->started()) break;
+            workers_.push_back(std::move(w));
+        }
+    }
+
+    void worker_loop(size_t idx, uint64_t seen_gen) {
+        t_in_pool_worker = true;
+        for (;;) {
+            const std::function<void()>* task = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(state_mutex_);
+                cv_start_.wait(lock, [&] { return generation_ != seen_gen; });
+                seen_gen = generation_;
+                if (idx < active_workers_) task = current_task_;
+            }
+            if (!task) continue;
+            (*task)();
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (--remaining_workers_ == 0) cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::mutex dispatch_mutex_;
+    std::mutex state_mutex_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    std::vector<std::unique_ptr<PersistentWorker>> workers_;
+    const std::function<void()>* current_task_ = nullptr;
+    size_t active_workers_ = 0;
+    size_t remaining_workers_ = 0;
+    uint64_t generation_ = 0;
+};
 
 } // namespace
 
 size_t resolve_thread_count(size_t requested) noexcept {
     if (requested > 0) return requested;
+    if (const char* env = std::getenv("BRO_COMPILE_JOBS"); env != nullptr && *env != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        if (end != env && parsed > 0) {
+            return std::clamp<size_t>(static_cast<size_t>(parsed), 1, 64);
+        }
+    }
     const unsigned hw = std::thread::hardware_concurrency();
-    return hw > 0 ? hw : 1;
+    const size_t avail = hw > 0 ? static_cast<size_t>(hw) : 1;
+    return std::min<size_t>(4, avail);
 }
 
 size_t threads_for_work(size_t requested, size_t items, size_t total_weight,
@@ -102,22 +196,18 @@ void parallel_for_each(const std::vector<size_t>& order, size_t threads,
     };
 
     const size_t workers = std::min(threads, order.size());
-    if (workers <= 1) {
+    if (workers <= 1 || t_in_pool_worker) {
         for (size_t item : order) run_one(item);
     } else {
         std::atomic<size_t> next{0};
-        auto loop = [&] {
+        const std::function<void()> loop = [&] {
             for (;;) {
                 const size_t k = next.fetch_add(1, std::memory_order_relaxed);
                 if (k >= order.size()) return;
                 run_one(order[k]);
             }
         };
-        std::vector<std::unique_ptr<Worker>> pool;
-        pool.reserve(workers - 1);
-        for (size_t t = 1; t < workers; ++t) pool.push_back(std::make_unique<Worker>(loop));
-        loop();
-        for (auto& w : pool) w->join();
+        ThreadPool::instance().run(workers, loop);
     }
     if (error) std::rethrow_exception(error);
 }

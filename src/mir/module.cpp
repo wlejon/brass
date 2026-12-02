@@ -74,8 +74,11 @@ Module::Module(Module&& other) noexcept
       functions_(std::move(other.functions_)),
       function_map_(std::move(other.function_map_)),
       external_symbols_(std::move(other.external_symbols_)),
+      external_symbol_set_(std::move(other.external_symbol_set_)),
       symbol_roles_(std::move(other.symbol_roles_)),
       string_symbols_(std::move(other.string_symbols_)),
+      string_symbol_map_(std::move(other.string_symbol_map_)),
+      fallback_declarations_(other.fallback_declarations_),
       allow_fp_reassociation_(other.allow_fp_reassociation_),
       pinned_tls_register_(other.pinned_tls_register_),
       precise_stack_roots_(other.precise_stack_roots_),
@@ -118,8 +121,11 @@ Module& Module::operator=(Module&& other) noexcept {
     functions_ = std::move(other.functions_);
     function_map_ = std::move(other.function_map_);
     external_symbols_ = std::move(other.external_symbols_);
+    external_symbol_set_ = std::move(other.external_symbol_set_);
     symbol_roles_ = std::move(other.symbol_roles_);
     string_symbols_ = std::move(other.string_symbols_);
+    string_symbol_map_ = std::move(other.string_symbol_map_);
+    fallback_declarations_ = other.fallback_declarations_;
     allow_fp_reassociation_ = other.allow_fp_reassociation_;
     pinned_tls_register_ = other.pinned_tls_register_;
     precise_stack_roots_ = other.precise_stack_roots_;
@@ -355,14 +361,16 @@ void Module::remove_function(Function* fn) {
 }
 
 void Module::add_external_symbol(std::string_view sym) {
+    if (external_symbol_set_.find(sym) != external_symbol_set_.end()) return;
+    if (fallback_declarations_ && fallback_declarations_->has_external_symbol(sym)) return;
     std::string_view interned_sym = string_pool_.intern(sym);
-    if (!has_external_symbol(interned_sym)) {
-        external_symbols_.push_back(interned_sym);
-    }
+    external_symbol_set_.insert(interned_sym);
+    external_symbols_.push_back(interned_sym);
 }
 
 bool Module::has_external_symbol(std::string_view sym) const noexcept {
-    return std::find(external_symbols_.begin(), external_symbols_.end(), sym) != external_symbols_.end();
+    if (external_symbol_set_.find(sym) != external_symbol_set_.end()) return true;
+    return fallback_declarations_ != nullptr && fallback_declarations_->has_external_symbol(sym);
 }
 
 namespace {
@@ -380,7 +388,8 @@ void Module::add_symbol_role(std::string_view sym, SymbolRole role) {
 
 bool Module::has_symbol_role(std::string_view sym, SymbolRole role) const noexcept {
     auto it = symbol_roles_.find(sym);
-    return it != symbol_roles_.end() && (it->second & role_bit(role)) != 0;
+    if (it != symbol_roles_.end() && (it->second & role_bit(role)) != 0) return true;
+    return fallback_declarations_ != nullptr && fallback_declarations_->has_symbol_role(sym, role);
 }
 
 std::vector<SymbolRole> Module::symbol_roles(std::string_view sym) const {
@@ -399,6 +408,10 @@ std::string_view Module::symbol_with_role(SymbolRole role) const noexcept {
         if ((bits & role_bit(role)) == 0) continue;
         if (best.empty() || sym < best) best = sym;
     }
+    if (fallback_declarations_) {
+        std::string_view fb = fallback_declarations_->symbol_with_role(role);
+        if (!fb.empty() && (best.empty() || fb < best)) best = fb;
+    }
     return best;
 }
 
@@ -411,9 +424,9 @@ bool Module::is_allocation_function(std::string_view sym) const noexcept {
 }
 
 void Module::define_string_symbol(std::string_view sym, std::string_view text) {
-    for (const auto& [s, t] : string_symbols_) {
-        if (s != sym) continue;
-        if (t != text) {
+    auto it = string_symbol_map_.find(sym);
+    if (it != string_symbol_map_.end()) {
+        if (it->second != text) {
             throw std::logic_error("Module::define_string_symbol: '" + std::string(sym) +
                                    "' is already defined with different text");
         }
@@ -421,14 +434,34 @@ void Module::define_string_symbol(std::string_view sym, std::string_view text) {
     }
     // intern() stores a NUL after the text, so the copy is a C string. An
     // empty string interns to a literal "", which is NUL-terminated too.
-    string_symbols_.emplace_back(string_pool_.intern(sym), string_pool_.intern(text));
+    std::string_view interned_sym = string_pool_.intern(sym);
+    std::string_view interned_text = string_pool_.intern(text);
+    string_symbol_map_.emplace(interned_sym, interned_text);
+    string_symbols_.emplace_back(interned_sym, interned_text);
 }
 
 const char* Module::string_symbol(std::string_view sym) const noexcept {
-    for (const auto& [s, t] : string_symbols_) {
-        if (s == sym) return t.data();
+    auto it = string_symbol_map_.find(sym);
+    if (it != string_symbol_map_.end()) return it->second.data();
+    return fallback_declarations_ != nullptr ? fallback_declarations_->string_symbol(sym) : nullptr;
+}
+
+void Module::set_fallback_declarations(const Module* src) {
+    fallback_declarations_ = src;
+    if (!src) return;
+    if (src->interrupt_poll()) {
+        interrupt_poll_.tls_offset = src->interrupt_poll().tls_offset;
+        interrupt_poll_.handler = string_pool_.intern(src->interrupt_poll().handler);
     }
-    return nullptr;
+    young_range_ = src->young_range();
+    if (!src->write_barrier_symbol().empty()) set_write_barrier_symbol(src->write_barrier_symbol());
+    if (const TaggedAllocator& a = src->tagged_allocator()) {
+        tagged_allocator_.symbol = string_pool_.intern(a.symbol);
+        tagged_allocator_.top_offset = a.top_offset;
+        tagged_allocator_.end_offset = a.end_offset;
+        tagged_allocator_.tag = a.tag;
+    }
+    pinned_constants_ = src->pinned_constants();
 }
 
 void Module::copy_declarations_from(const Module& src) {
