@@ -278,65 +278,73 @@ bool gvn_pre_function(Function& fn, const GvnPreOptions& options) {
         // both only from inside a cycle. A load is the exception, since a
         // must-alias store can make it available; that is filtered on the
         // store types the index recorded.
-        std::unordered_set<const BasicBlock*> cyclic_blocks;
+        const size_t n_blocks = index.blocks.size();
+        std::vector<uint8_t> is_cyclic(n_blocks, 0);
         {
-            std::unordered_map<const BasicBlock*, uint32_t> dfs_index;
-            std::unordered_map<const BasicBlock*, uint32_t> low_link;
-            std::unordered_set<const BasicBlock*> on_stack;
-            std::vector<const BasicBlock*> scc_stack;
+            constexpr uint32_t kUnvisited = ~uint32_t{0};
+            std::vector<uint32_t> dfs_index(n_blocks, kUnvisited);
+            std::vector<uint32_t> low_link(n_blocks, 0);
+            std::vector<uint8_t> on_stack(n_blocks, 0);
+            std::vector<uint32_t> scc_stack;
+            scc_stack.reserve(n_blocks);
             struct Frame {
-                const BasicBlock* block;
+                uint32_t ord;
+                SuccessorList succs;
                 size_t next_succ;
             };
             uint32_t next_index = 0;
-            for (const BasicBlock* root : fn.blocks()) {
-                if (!root || dfs_index.count(root)) continue;
-                std::vector<Frame> frames;
-                frames.push_back(Frame{root, 0});
+            std::vector<Frame> frames;
+            for (uint32_t root = 0; root < n_blocks; ++root) {
+                if (dfs_index[root] != kUnvisited) continue;
+                frames.clear();
+                frames.push_back(Frame{root, index.blocks[root]->successors(), 0});
                 dfs_index[root] = low_link[root] = next_index++;
                 scc_stack.push_back(root);
-                on_stack.insert(root);
+                on_stack[root] = 1;
                 while (!frames.empty()) {
                     Frame& frame = frames.back();
-                    const BasicBlock* bb = frame.block;
-                    auto succs = bb->successors();
-                    if (frame.next_succ < succs.size()) {
-                        const BasicBlock* succ = succs[frame.next_succ++];
+                    const uint32_t u = frame.ord;
+                    if (frame.next_succ < frame.succs.size()) {
+                        const BasicBlock* succ = frame.succs[frame.next_succ++];
                         if (!succ) continue;
-                        if (!dfs_index.count(succ)) {
-                            dfs_index[succ] = low_link[succ] = next_index++;
-                            scc_stack.push_back(succ);
-                            on_stack.insert(succ);
-                            frames.push_back(Frame{succ, 0});
-                        } else if (on_stack.count(succ)) {
-                            low_link[bb] = std::min(low_link[bb], dfs_index[succ]);
+                        const uint32_t v = index.block_ordinal.value_or(succ, kUnvisited);
+                        if (v == kUnvisited) continue;
+                        if (dfs_index[v] == kUnvisited) {
+                            dfs_index[v] = low_link[v] = next_index++;
+                            scc_stack.push_back(v);
+                            on_stack[v] = 1;
+                            frames.push_back(Frame{v, succ->successors(), 0});
+                        } else if (on_stack[v]) {
+                            low_link[u] = std::min(low_link[u], dfs_index[v]);
                         }
                         continue;
                     }
-                    if (low_link[bb] == dfs_index[bb]) {
-                        // bb is the root of an SCC: pop it. A component of
-                        // one block is a cycle only if the block loops to
-                        // itself.
-                        std::vector<const BasicBlock*> component;
-                        while (true) {
-                            const BasicBlock* member = scc_stack.back();
-                            scc_stack.pop_back();
-                            on_stack.erase(member);
-                            component.push_back(member);
-                            if (member == bb) break;
+                    if (low_link[u] == dfs_index[u]) {
+                        size_t comp_begin = scc_stack.size();
+                        while (comp_begin > 0) {
+                            --comp_begin;
+                            const uint32_t member = scc_stack[comp_begin];
+                            on_stack[member] = 0;
+                            if (member == u) break;
                         }
-                        bool cyclic = component.size() > 1;
+                        const size_t count = scc_stack.size() - comp_begin;
+                        bool cyclic = count > 1;
                         if (!cyclic) {
-                            for (const BasicBlock* succ : bb->successors()) {
-                                if (succ == bb) { cyclic = true; break; }
+                            for (const BasicBlock* succ : frame.succs) {
+                                if (succ == index.blocks[u]) { cyclic = true; break; }
                             }
                         }
-                        if (cyclic) cyclic_blocks.insert(component.begin(), component.end());
+                        if (cyclic) {
+                            for (size_t k = comp_begin; k < scc_stack.size(); ++k) {
+                                is_cyclic[scc_stack[k]] = 1;
+                            }
+                        }
+                        scc_stack.resize(comp_begin);
                     }
                     frames.pop_back();
                     if (!frames.empty()) {
-                        const BasicBlock* parent = frames.back().block;
-                        low_link[parent] = std::min(low_link[parent], low_link[bb]);
+                        const uint32_t parent = frames.back().ord;
+                        low_link[parent] = std::min(low_link[parent], low_link[u]);
                     }
                 }
             }
@@ -352,8 +360,8 @@ bool gvn_pre_function(Function& fn, const GvnPreOptions& options) {
                 // by a store of its type; anything else has nothing to gain
                 // from the dataflow, and skipping it is most of the pass on
                 // straight-line code.
-                const BasicBlock* eval_block = index.block_of(evals.front());
-                const bool in_cycle = eval_block && cyclic_blocks.count(eval_block) != 0;
+                const PreFunctionIndex::Position* pos = index.positions.find(evals.front());
+                const bool in_cycle = pos != nullptr && is_cyclic[pos->block] != 0;
                 const bool store_may_supply = expr.is_load() && index.has_store_of_type(expr.memory_type);
                 if (!in_cycle && !store_may_supply) continue;
             }

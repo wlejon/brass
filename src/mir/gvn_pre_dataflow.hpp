@@ -154,7 +154,7 @@ public:
 
 private:
     void compute_local_info(const PreExpression& expr, const Instruction* exemplar);
-    void compute_anticipation();
+    void compute_anticipation(const PreExpression& expr);
     void compute_availability();
 
     // The ordinal of a block, or `kNoBlock` for a block the index does not
@@ -210,6 +210,8 @@ private:
     // along rather than the predecessor lists availability uses.
     std::vector<std::vector<uint32_t>> succ_of_;
     std::vector<bool> pred_has_unknown_;  // a null predecessor: never all-same
+    std::vector<uint8_t> has_succ_;
+    std::vector<uint8_t> has_pred_;
     BlockLocalInfo default_local_info_;
 };
 

@@ -1,4 +1,5 @@
 #include <brass/mir/array_contraction.hpp>
+#include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/loop_fusion.hpp>
 #include <brass/mir/opcodes.hpp>
 #include <brass/mir/escape_analysis.hpp>
@@ -46,48 +47,77 @@ struct Access {
     bool is_store = false;
 };
 
-// Every use of the buffer, if every use is one contraction can account for:
-// element reads and writes inside the loop that address the buffer itself
-// (never store it or pass it on), and write barriers on it. Any other use —
-// another call, a branch argument, a select, a return, deopt state — lets the
-// buffer be observed outside the accesses being contracted.
-bool collect_accesses(const Function& fn, const LoopInfo& loop, const Value* buf, BufferKind kind,
-                      std::vector<Access>& accesses, std::vector<Instruction*>& barriers) {
+struct BufferCandidate {
+    Instruction* alloc = nullptr;
+    BufferKind kind = BufferKind::Raw;
+    std::vector<Access> accesses;
+    std::vector<Instruction*> barriers;
+    bool escaped = false;
+    bool contracted = false;
+};
+
+// Collect all candidate allocations and partition every use of each candidate
+// in a single O(|insts|) walk over the function. Any use other than an element
+// access (operand 0) or write barrier (operand 0) marks the buffer escaped.
+std::vector<BufferCandidate> collect_candidates(Function& fn) {
+    std::vector<BufferCandidate> cands;
+    DenseIdMap<Value, uint32_t> by_val(fn.current_next_value_id());
+    for (BasicBlock* bb : fn.blocks()) {
+        if (!bb) continue;
+        for (Instruction* inst : *bb) {
+            if (!inst || inst->opcode() != Opcode::call || !inst->result()) continue;
+            if (callee_has_role(*inst, SymbolRole::ArrayNew)) {
+                by_val.insert(inst->result(), static_cast<uint32_t>(cands.size()));
+                cands.push_back({inst, BufferKind::RuntimeArray, {}, {}, false, false});
+            } else if (is_allocation_call(inst)) {
+                by_val.insert(inst->result(), static_cast<uint32_t>(cands.size()));
+                cands.push_back({inst, BufferKind::Raw, {}, {}, false, false});
+            }
+        }
+    }
+    if (cands.empty()) return cands;
+
+    auto mark_escaped = [&](const Value* v) {
+        if (!v) return;
+        if (const uint32_t* idx = by_val.find(v)) cands[*idx].escaped = true;
+    };
+
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
         for (Instruction* inst : *bb) {
             if (!inst) continue;
-            bool uses_as_address = inst->operand_count() > 0 && inst->operand(0) == buf;
-            for (size_t i = 1; i < inst->operand_count(); ++i) {
-                if (inst->operand(i) == buf) return false;
+            const Instruction& cinst = *inst;
+            const auto& ops = cinst.operands();
+            for (size_t i = 1; i < ops.size(); ++i) mark_escaped(ops[i]);
+            if (cinst.has_extra()) {
+                for (const Value* sv : cinst.state_map()) mark_escaped(sv);
+                for (const Value* a : cinst.branch_target().args) mark_escaped(a);
+                for (const Value* a : cinst.true_target().args) mark_escaped(a);
+                for (const Value* a : cinst.false_target().args) mark_escaped(a);
+                for (const auto& sc : cinst.switch_cases()) {
+                    for (const Value* a : sc.target.args) mark_escaped(a);
+                }
             }
-            if (inst->has_extra()) {
-                auto passes = [&](const BranchTarget& bt) {
-                    for (const Value* a : bt.args) if (a == buf) return true;
-                    return false;
-                };
-                if (passes(inst->branch_target()) || passes(inst->true_target()) || passes(inst->false_target())) return false;
-                for (const auto& sc : inst->switch_cases()) if (passes(sc.target)) return false;
-                for (const Value* sv : inst->state_map()) if (sv == buf) return false;
-            }
-            if (!uses_as_address) continue;
-
-            const Opcode op = inst->opcode();
+            if (ops.empty() || !ops[0]) continue;
+            const uint32_t* idx = by_val.find(ops[0]);
+            if (!idx) continue;
+            BufferCandidate& cand = cands[*idx];
+            if (cand.escaped) continue;
+            const Opcode op = cinst.opcode();
             if (op == Opcode::write_barrier) {
-                barriers.push_back(inst);
-                continue;
-            }
-            if (!loop.contains(bb)) return false;
-            if (kind == BufferKind::Raw && (op == Opcode::store_indexed || op == Opcode::load_indexed)) {
-                accesses.push_back({inst, op == Opcode::store_indexed});
-            } else if (kind == BufferKind::RuntimeArray && (is_elem_set(inst) || is_elem_get(inst))) {
-                accesses.push_back({inst, is_elem_set(inst)});
+                cand.barriers.push_back(inst);
+            } else if (cand.kind == BufferKind::Raw &&
+                       (op == Opcode::store_indexed || op == Opcode::load_indexed)) {
+                cand.accesses.push_back({inst, op == Opcode::store_indexed});
+            } else if (cand.kind == BufferKind::RuntimeArray &&
+                       (is_elem_set(inst) || is_elem_get(inst))) {
+                cand.accesses.push_back({inst, is_elem_set(inst)});
             } else {
-                return false;
+                cand.escaped = true;
             }
         }
     }
-    return true;
+    return cands;
 }
 
 bool index_is_plain_element(const Value* idx, const BasicBlock* bb, const RangeAnalysis& ra) {
@@ -127,18 +157,17 @@ void forward_through_unbox(Function& fn, Value* loaded, Value* stored) {
     }
 }
 
-bool contract_buffer(Function& fn, const LoopInfo& loop, Instruction* alloc_inst, BufferKind kind,
+bool contract_buffer(Function& fn, const LoopInfo& loop, BufferCandidate& cand,
                      const RangeAnalysis& ra, const ArrayContractionOptions& options) {
-    Value* buf = alloc_inst->result();
-    if (!buf) return false;
-
-    std::vector<Access> accesses;
-    std::vector<Instruction*> barriers;
-    if (!collect_accesses(fn, loop, buf, kind, accesses, barriers)) return false;
+    if (cand.escaped || cand.contracted || !cand.alloc || !cand.alloc->result()) return false;
+    const BufferKind kind = cand.kind;
+    const auto& accesses = cand.accesses;
+    const auto& barriers = cand.barriers;
 
     bool has_store = false;
     bool has_load = false;
     for (const Access& a : accesses) {
+        if (!a.inst || !a.inst->parent() || !loop.contains(a.inst->parent())) return false;
         (a.is_store ? has_store : has_load) = true;
         if (kind == BufferKind::RuntimeArray && !index_is_plain_element(a.inst->operand(1), a.inst->parent(), ra)) {
             return false;
@@ -181,7 +210,8 @@ bool contract_buffer(Function& fn, const LoopInfo& loop, Instruction* alloc_inst
         if (options.stats) options.stats->stores_eliminated++;
     }
     for (Instruction* wb : barriers) wb->parent()->remove_instruction(wb);
-    alloc_inst->parent()->remove_instruction(alloc_inst);
+    cand.alloc->parent()->remove_instruction(cand.alloc);
+    cand.contracted = true;
     if (options.stats) {
         options.stats->allocations_eliminated++;
         options.stats->arrays_contracted++;
@@ -189,24 +219,11 @@ bool contract_buffer(Function& fn, const LoopInfo& loop, Instruction* alloc_inst
     return true;
 }
 
-bool contract_in_loop(Function& fn, const LoopInfo& loop, const RangeAnalysis& ra,
-                      const ArrayContractionOptions& options) {
-    std::vector<std::pair<Instruction*, BufferKind>> candidates;
-    for (BasicBlock* bb : fn.blocks()) {
-        if (!bb) continue;
-        for (Instruction* inst : *bb) {
-            if (!inst || inst->opcode() != Opcode::call || !inst->result()) continue;
-            if (callee_has_role(*inst, SymbolRole::ArrayNew)) {
-                candidates.emplace_back(inst, BufferKind::RuntimeArray);
-            } else if (is_allocation_call(inst)) {
-                candidates.emplace_back(inst, BufferKind::Raw);
-            }
-        }
-    }
-
+bool contract_in_loop(Function& fn, const LoopInfo& loop, std::vector<BufferCandidate>& candidates,
+                      const RangeAnalysis& ra, const ArrayContractionOptions& options) {
     bool any = false;
-    for (auto& [alloc_inst, kind] : candidates) {
-        any |= contract_buffer(fn, loop, alloc_inst, kind, ra, options);
+    for (BufferCandidate& cand : candidates) {
+        any |= contract_buffer(fn, loop, cand, ra, options);
     }
     return any;
 }
@@ -220,8 +237,14 @@ bool contract_arrays_in_loop(
     const ArrayContractionOptions& options
 ) {
     (void)dom;
+    auto candidates = collect_candidates(fn);
+    bool has_live = false;
+    for (const auto& c : candidates) {
+        if (!c.escaped && !c.accesses.empty()) { has_live = true; break; }
+    }
+    if (!has_live) return false;
     RangeAnalysis ra(fn);
-    return contract_in_loop(fn, loop, ra, options);
+    return contract_in_loop(fn, loop, candidates, ra, options);
 }
 
 bool array_contraction_pass(
@@ -236,6 +259,13 @@ bool array_contraction_pass(
         changed |= loop_fusion_pass(fn, dom, fusion_opts);
     }
 
+    auto candidates = collect_candidates(fn);
+    bool has_live = false;
+    for (const auto& c : candidates) {
+        if (!c.escaped && !c.accesses.empty()) { has_live = true; break; }
+    }
+    if (!has_live) return changed;
+
     fn.rebuild_cfg_predecessors();
     DominatorTree current_dom(fn);
     LoopAnalysis la(fn, current_dom);
@@ -243,7 +273,7 @@ bool array_contraction_pass(
 
     for (LoopInfo* loop : la.post_order_loops()) {
         if (!loop) continue;
-        if (contract_in_loop(fn, *loop, ra, options)) {
+        if (contract_in_loop(fn, *loop, candidates, ra, options)) {
             changed = true;
         }
     }

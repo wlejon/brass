@@ -157,6 +157,8 @@ private:
     std::unique_ptr<DominatorTree> dom_;
 };
 
+bool values_used_outside(ThreadingState& st, const BasicBlock* B);
+
 // Threading adds an edge into `dest` that skips B. A value B defines stays
 // dominated where it is used unless the use is reachable from `dest`; those
 // uses are allowed only inside dest's dominance region, where the caller
@@ -167,6 +169,7 @@ private:
 // mark blocks and values by id rather than in hash sets.
 bool collect_escaping_defs(ThreadingState& st, const BasicBlock* B, const BasicBlock* dest,
                            std::vector<Value*>& escaping) {
+    if (!values_used_outside(st, B)) return true;
     st.values.clear();
     for (const Value* p : B->params()) st.values.mark(p);
     for (const Instruction* inst : *B) {
@@ -175,9 +178,8 @@ bool collect_escaping_defs(ThreadingState& st, const BasicBlock* B, const BasicB
     st.blocks.clear();
     st.blocks.mark(dest);
     st.work.assign(1, dest);
-    while (!st.work.empty()) {
-        const BasicBlock* bb = st.work.back();
-        st.work.pop_back();
+    for (size_t wi = 0; wi < st.work.size(); ++wi) {
+        const BasicBlock* bb = st.work[wi];
         for (const BasicBlock* s : bb->successors()) {
             if (s && !st.blocks.has(s)) {
                 st.blocks.mark(s);
@@ -187,8 +189,8 @@ bool collect_escaping_defs(ThreadingState& st, const BasicBlock* B, const BasicB
     }
     std::vector<const Value*> seen;
     bool ok = true;
-    for (const BasicBlock* Z : st.fn.blocks()) {
-        if (!Z || Z == B || !st.blocks.has(Z)) continue;
+    for (const BasicBlock* Z : st.work) {
+        if (!Z || Z == B) continue;
         int in_region = -1;  // asked of the dominator tree at the first use
         for (const Instruction* inst : *Z) {
             if (!inst) continue;
@@ -348,6 +350,11 @@ bool try_thread_edge(ThreadingState& st, BasicBlock* B, BasicBlock* P) {
     ir::ValueMap thread_val_map;
     for (size_t p_i = 0; p_i < B->param_count(); ++p_i) {
         thread_val_map[B->param(p_i)] = incoming_args[p_i];
+    }
+    if (st.outside_built) {
+        for (Value* inc : incoming_args) {
+            if (inc) st.outside.mark(inc);
+        }
     }
     const ir::BlockMap no_blocks;
     for (Instruction* inst : *B) {
@@ -509,6 +516,9 @@ bool run_jump_threading(Function& fn, const JumpThreadingOptions& opts, JumpThre
     // change recomputes the predecessors and dominators the next decision
     // reads, so a function with many joins is not limited to a few edges.
     ThreadingState st(fn);
+    constexpr size_t kHugeFnBlocks = 1500;
+    constexpr size_t kMaxHugeFnRebuilds = 64;
+    size_t huge_rebuilds = 0;
     for (size_t iter = 0; iter < opts.max_iterations; ++iter) {
         fn.rebuild_cfg_predecessors();
         st.dom_changed();
@@ -535,6 +545,9 @@ bool run_jump_threading(Function& fn, const JumpThreadingOptions& opts, JumpThre
                     // The CFG changed: dominators and predecessors are recomputed.
                     fn.rebuild_cfg_predecessors();
                     st.dom_changed();
+                    if (fn.block_count() > kHugeFnBlocks && ++huge_rebuilds >= kMaxHugeFnRebuilds) {
+                        return changed;
+                    }
                     break;
                 }
             }

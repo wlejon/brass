@@ -911,63 +911,68 @@ void LinearScanAllocator::mark_callee_saved(PReg reg) {
 }
 
 void LinearScanAllocator::record_live_gcrefs() {
-    // Backward walk over each block from its live-out set: at a site the
-    // running set is exactly what is live after it. The site's own defs (a
-    // call's result) are not live across it and uses that end at the site
-    // (arguments) are not live after it. Interval position alone cannot
-    // answer this: blocks are not in dominance order, so a loop body placed
-    // after its exit would see the value's last use before the site.
+    // Backward walk over each block from its live-out set using a sparse active set.
     const size_t num_vregs = fn_.vreg_table.size();
     auto is_gcref = [&](VReg v) {
         return v.is_valid() && v.id < num_vregs && fn_.vreg_table[v.id].vreg.is_gcref;
     };
-    std::vector<uint32_t> gcref_ids;
-    for (uint32_t id = 0; id < num_vregs; ++id) {
-        if (is_gcref(fn_.vreg_table[id].vreg)) gcref_ids.push_back(id);
-    }
-    std::vector<char> live(num_vregs, 0);
-    for (const auto& block : fn_.blocks) {
-        for (uint32_t id : gcref_ids) live[id] = 0;
-        for (VReg v : liveness_.block_liveness(block.get()).live_out) {
-            if (is_gcref(v)) live[v.id] = 1;
+    std::vector<uint32_t> pos_in_live(num_vregs, UINT32_MAX);
+    std::vector<uint32_t> active;
+    auto add_live = [&](VReg v) {
+        if (is_gcref(v) && pos_in_live[v.id] == UINT32_MAX) {
+            pos_in_live[v.id] = static_cast<uint32_t>(active.size());
+            active.push_back(v.id);
         }
+    };
+    auto rem_live = [&](VReg v) {
+        if (!is_gcref(v)) return;
+        const uint32_t p = pos_in_live[v.id];
+        if (p == UINT32_MAX) return;
+        const uint32_t back = active.back();
+        active[p] = back;
+        pos_in_live[back] = p;
+        active.pop_back();
+        pos_in_live[v.id] = UINT32_MAX;
+    };
+    for (const auto& block : fn_.blocks) {
+        for (uint32_t id : active) pos_in_live[id] = UINT32_MAX;
+        active.clear();
+        for (VReg v : liveness_.block_liveness(block.get()).live_out) add_live(v);
         for (auto it = block->instructions.rbegin(); it != block->instructions.rend(); ++it) {
             LirInst& inst = **it;
-            // A call that reaches no GC point has no stack map entry worth
-            // the name: nothing walks this frame while it runs, so its roots
-            // are none, and a reference held in a callee-saved register
-            // across it needs no designated slot.
             if (inst.is_call() || inst.opcode == LirOpcode::Safepoint) {
                 inst.live_gcrefs.clear();
-                for (uint32_t id : gcref_ids) {
-                    if (live[id] && !inst.no_gc_point) inst.live_gcrefs.push_back(fn_.vreg_table[id].vreg);
+                if (!inst.no_gc_point && !active.empty()) {
+                    inst.live_gcrefs.reserve(active.size());
+                    for (uint32_t id : active) inst.live_gcrefs.push_back(fn_.vreg_table[id].vreg);
+                    std::sort(inst.live_gcrefs.begin(), inst.live_gcrefs.end(),
+                              [](VReg a, VReg b) { return a.id < b.id; });
                 }
             }
             for (const auto& d : inst.defs) {
-                if (d.is_vreg() && is_gcref(d.vreg_val)) live[d.vreg_val.id] = 0;
+                if (d.is_vreg()) rem_live(d.vreg_val);
             }
             if (inst.ignores_uses()) continue;
-            auto mark_use = [&](VReg v) { if (is_gcref(v)) live[v.id] = 1; };
             for (const auto& d : inst.defs) {
                 if (d.is_mem()) {
-                    mark_use(d.mem_val.base_vreg);
-                    mark_use(d.mem_val.index_vreg);
+                    add_live(d.mem_val.base_vreg);
+                    add_live(d.mem_val.index_vreg);
                 }
             }
             for (const auto& u : inst.uses) {
                 if (u.is_vreg()) {
-                    mark_use(u.vreg_val);
+                    add_live(u.vreg_val);
                 } else if (u.is_mem()) {
-                    mark_use(u.mem_val.base_vreg);
-                    mark_use(u.mem_val.index_vreg);
+                    add_live(u.mem_val.base_vreg);
+                    add_live(u.mem_val.index_vreg);
                 } else if (u.is_label() && inst.opcode == LirOpcode::Jcc) {
                     const auto& exits = liveness_.guard_exits();
                     if (auto eit = exits.find(u.label_id); eit != exits.end()) {
                         for (const auto& gu : eit->second->uses) {
-                            if (gu.is_vreg()) mark_use(gu.vreg_val);
+                            if (gu.is_vreg()) add_live(gu.vreg_val);
                             else if (gu.is_mem()) {
-                                mark_use(gu.mem_val.base_vreg);
-                                mark_use(gu.mem_val.index_vreg);
+                                add_live(gu.mem_val.base_vreg);
+                                add_live(gu.mem_val.index_vreg);
                             }
                         }
                     }

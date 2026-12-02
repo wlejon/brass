@@ -280,14 +280,20 @@ PreDataflow::PreDataflow(
     succs_.resize(n);
     preds_.resize(n);
     pred_has_unknown_.assign(n, false);
+    has_succ_.assign(n, 0);
+    has_pred_.assign(n, 0);
     for (size_t i = 0; i < n; ++i) {
         const BasicBlock* bb = index_.blocks[i];
-        for (const BasicBlock* succ : bb->successors()) {
+        const auto bb_succs = bb->successors();
+        has_succ_[i] = bb_succs.empty() ? 0 : 1;
+        for (const BasicBlock* succ : bb_succs) {
             if (!succ) continue;  // skipped by the sweep, exactly as before
             const uint32_t o = ordinal(succ);
             if (o != kNoBlock) succs_[i].push_back(o);
         }
-        for (const BasicBlock* pred : bb->predecessors()) {
+        const auto& bb_preds = bb->predecessors();
+        has_pred_[i] = bb_preds.empty() ? 0 : 1;
+        for (const BasicBlock* pred : bb_preds) {
             const uint32_t o = pred ? ordinal(pred) : kNoBlock;
             if (o == kNoBlock) {
                 pred_has_unknown_[i] = true;
@@ -307,7 +313,7 @@ PreDataflow::PreDataflow(
     std::vector<uint8_t> reaches_exit(n, 0);
     std::vector<uint32_t> work;
     for (uint32_t i = 0; i < n; ++i) {
-        if (index_.blocks[i]->successors().empty()) {
+        if (!has_succ_[i]) {
             reaches_exit[i] = 1;
             work.push_back(i);
         }
@@ -342,7 +348,7 @@ void PreDataflow::analyze_expression(const PreExpression& expr, const Instructio
     opacity_set_.clear();
 
     compute_local_info(expr, exemplar);
-    compute_anticipation();
+    compute_anticipation(expr);
     compute_availability();
 }
 
@@ -515,13 +521,38 @@ void PreDataflow::compute_local_info(const PreExpression& expr, const Instructio
 // loop), which the walk may miss; those are `no_exit_blocks_`, added outright.
 // Every block outside the superset is false, exactly as the dense sweep found
 // it, and inside it the fixpoint runs as before, from true downwards.
-void PreDataflow::compute_anticipation() {
+void PreDataflow::compute_anticipation(const PreExpression& expr) {
     for (uint32_t o : ant_set_) ant_in_[o] = 0;
     ant_set_.clear();
 
+    const BasicBlock* def_bbs[3] = {};
+    size_t n_def_bbs = 0;
+    for (const Value* op : {expr.op0, expr.op1, expr.op2}) {
+        if (!op) continue;
+        const BasicBlock* def_bb = nullptr;
+        if (op->is_block_param()) {
+            def_bb = op->defining_block();
+        } else if (op->is_instruction()) {
+            const Instruction* di = op->defining_instruction();
+            if (di && di->opcode() != Opcode::iconst_i32 &&
+                di->opcode() != Opcode::iconst_i64 &&
+                di->opcode() != Opcode::fconst_f64) {
+                def_bb = di->parent();
+            }
+        }
+        if (def_bb) def_bbs[n_def_bbs++] = def_bb;
+    }
+    auto operands_dominate = [&](uint32_t o) {
+        const BasicBlock* bb = index_.blocks[o];
+        for (size_t i = 0; i < n_def_bbs; ++i) {
+            if (!dom_.dominates(def_bbs[i], bb)) return false;
+        }
+        return true;
+    };
+
     std::vector<uint32_t> work;
     auto admit = [&](uint32_t o) {
-        if (ant_in_[o]) return;
+        if (ant_in_[o] || !operands_dominate(o)) return;
         ant_in_[o] = 1;
         ant_set_.push_back(o);
         work.push_back(o);
@@ -548,7 +579,7 @@ void PreDataflow::compute_anticipation() {
         const uint32_t b = work.back();
         work.pop_back();
         if (!ant_in_[b] || local_info_[b].ant_loc) continue;
-        bool out = !index_.blocks[b]->successors().empty();
+        bool out = has_succ_[b] != 0;
         for (uint32_t s : succs_[b]) {
             if (!out) break;
             out = ant_in_[s] != 0;
@@ -588,7 +619,7 @@ void PreDataflow::compute_availability() {
         work.pop_back();
         if (local_info_[i].avail_loc) continue;
         if (!transparent(i)) continue;
-        if (index_.blocks[i]->predecessors().empty()) continue;
+        if (!has_pred_[i]) continue;
         if (pred_has_unknown_[i]) continue;
 
         Value* common_val = nullptr;
@@ -644,7 +675,7 @@ bool PreDataflow::is_anticipated_at_entry(const BasicBlock* bb) const {
 
 bool PreDataflow::is_anticipated_at_exit(const BasicBlock* bb) const {
     const uint32_t o = ordinal(bb);
-    if (o == kNoBlock || index_.blocks[o]->successors().empty()) return false;
+    if (o == kNoBlock || !has_succ_[o]) return false;
     for (uint32_t s : succs_[o]) {
         if (!ant_in_[s]) return false;
     }
