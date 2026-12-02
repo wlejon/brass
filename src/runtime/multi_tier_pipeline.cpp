@@ -575,9 +575,13 @@ std::optional<detail::Tier1Link> MultiTierPipeline::open_tier1_node(std::string_
         // instead, as for a func_addr target, when a Tier-0 bridge can stand
         // in. (One released since it ran is compiled as any other.)
         const TieringFeedback* callee_fb = config_.enable_background_tier1 ? tiering().find_feedback(sym) : nullptr;
-        if (def->is_lazy() &&
-            (!def->built_before() || (config_.enable_background_tier1 && (!callee_fb || callee_fb->invocation_count() == 0))) &&
-            !is_baseline_rejected(sym) && tier0_bridge_supported(*def)) {
+        const bool defer_cold_callee =
+            (def->is_lazy() &&
+             (!def->built_before() ||
+              (config_.enable_background_tier1 && (!callee_fb || callee_fb->invocation_count() == 0)))) ||
+            (def->is_resume_twin() && config_.enable_background_tier1 &&
+             (!callee_fb || callee_fb->invocation_count() == 0));
+        if (defer_cold_callee && !is_baseline_rejected(sym) && tier0_bridge_supported(*def)) {
             table_->get_or_create(sym, def);
             continue;
         }
