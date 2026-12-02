@@ -166,7 +166,6 @@ void LinearScanAllocator::pool_constant_slots() {
     }
     for (int32_t s : refused) slots.erase(s);
     if (slots.empty()) return;
-    const bool is_a64 = cc_.target().is_aarch64();
     for (auto& block : fn_.blocks) {
         auto& ins = block->instructions;
         for (size_t i = 0; i < ins.size(); ++i) {
