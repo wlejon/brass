@@ -226,6 +226,14 @@ private:
     std::vector<std::string> uf_symbols_;
     std::unordered_map<std::string, uint64_t> uf_symbol_ids_;
     std::vector<std::vector<BVNodeId>> uf_arg_lists_;
+    struct ArgListHasher {
+        size_t operator()(const std::vector<BVNodeId>& v) const noexcept {
+            uint64_t h = 1469598103934665603ULL ^ v.size();
+            for (BVNodeId x : v) h = (h ^ x) * 1099511628211ULL;
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<std::vector<BVNodeId>, uint32_t, ArgListHasher> uf_arg_ids_;
     std::unordered_map<BVNode, BVNodeId, BVNodeHasher> memo_;
     std::unordered_map<uint64_t, BVNodeId> extract_memo_;
     mutable BVCone scratch_cone_;

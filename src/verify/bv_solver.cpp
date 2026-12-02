@@ -908,16 +908,9 @@ BVNodeId BVContext::make_uf(std::string_view sym, const std::vector<BVNodeId>& a
         uf_symbol_ids_.emplace(key, sym_id);
         uf_symbols_.push_back(std::move(key));
     }
-    uint32_t call_id = static_cast<uint32_t>(uf_arg_lists_.size());
-    for (uint32_t i = 0; i < static_cast<uint32_t>(uf_arg_lists_.size()); ++i) {
-        if (uf_arg_lists_[i] == args) {
-            call_id = i;
-            break;
-        }
-    }
-    if (call_id == uf_arg_lists_.size()) {
-        uf_arg_lists_.push_back(args);
-    }
+    auto [ait, fresh] = uf_arg_ids_.try_emplace(args, static_cast<uint32_t>(uf_arg_lists_.size()));
+    const uint32_t call_id = ait->second;
+    if (fresh) uf_arg_lists_.push_back(args);
     BVNode n;
     n.op = BVOp::UF;
     n.width = res_width;
