@@ -61,7 +61,7 @@ size_t CompilePool::default_thread_count() {
         }
     }
     const size_t hw = std::thread::hardware_concurrency();
-    return std::clamp<size_t>(hw / 2, 2, 4);
+    return std::clamp<size_t>(hw / 4, 2, 8);
 }
 
 CompilePool& CompilePool::shared() {
