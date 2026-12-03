@@ -394,6 +394,8 @@ bool index_bounded_by_its_guard(const Function& fn, const DominatorTree& dom, co
         sign_extended = true;
     } else if (const Instruction* ext = def_of(index, Opcode::zext_i64)) {
         x = ext->operand(0);
+    } else if (index->type().size_in_bytes() < 8) {
+        sign_extended = true;   // however the access widens it
     }
     for (const BasicBlock* d = inst->parent(); d; d = dom.immediate_dominator(d)) {
         if (d->predecessors().size() != 1) continue;

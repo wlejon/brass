@@ -218,7 +218,16 @@ namespace {
 // if (tid <u grid_w) { acc = 0; for (k = 0; k < n; ++k) acc += S[guard(tid + k)]; OUT[tid] = acc; }
 // where guard(x) = select(x <u S_len, x, fallback): a loop with no bound on
 // its trips, so the SMT proof is cut short and proves nothing in it.
-Function* build_guarded_loop_kernel(Module& mod, int64_t fallback) {
+// The variants break one guard each.
+enum class GuardVariant {
+    Bounds,
+    FalseEdge,    // the loop runs where tid >=u grid_w
+    WrongParam,   // tid <u n, which says nothing of OUT
+    Bypassed,     // in_grid has a second way in that skips the grid guard
+    LoadScale2,   // S is read at index * 2, not its element size
+};
+
+Function* build_guarded_loop_kernel(Module& mod, int64_t fallback, GuardVariant variant = GuardVariant::Bounds) {
     Function* fn = mod.create_function("guarded_loop", Type::void_type(),
                                        {Type::ptr(), Type::i64(), Type::ptr(), Type::i64(), Type::i32(), Type::i32()});
     Builder b(mod);
@@ -229,6 +238,7 @@ Function* build_guarded_loop_kernel(Module& mod, int64_t fallback) {
     BasicBlock* body = b.append_block("body");
     BasicBlock* exit = b.append_block("exit");
     BasicBlock* done = b.append_block("done");
+    BasicBlock* other = variant == GuardVariant::Bypassed ? b.append_block("other") : nullptr;
 
     b.position_at_end(entry);
     Value* s = b.add_block_param(entry, Type::ptr());
@@ -238,7 +248,16 @@ Function* build_guarded_loop_kernel(Module& mod, int64_t fallback) {
     Value* n = b.add_block_param(entry, Type::i32());
     Value* grid_w = b.add_block_param(entry, Type::i32());
     Value* tid = b.build_call("gpu_global_tid_x", Type::i32());
-    b.build_br_if(b.build_ult(tid, grid_w), in_grid, {}, done, {});
+    Value* in_range = b.build_ult(tid, variant == GuardVariant::WrongParam ? n : grid_w);
+    if (variant == GuardVariant::FalseEdge) {
+        b.build_br_if(in_range, done, {}, in_grid, {});
+    } else if (variant == GuardVariant::Bypassed) {
+        b.build_br_if(in_range, in_grid, {}, other, {});
+        b.position_at_end(other);
+        b.build_br(in_grid);
+    } else {
+        b.build_br_if(in_range, in_grid, {}, done, {});
+    }
 
     b.position_at_end(in_grid);
     b.build_br(head, {b.build_iconst_i32(0), b.build_fconst_f32(0.0f)});
@@ -251,7 +270,7 @@ Function* build_guarded_loop_kernel(Module& mod, int64_t fallback) {
     b.position_at_end(body);
     Value* x = b.build_sext_i64(b.build_add(tid, k));
     Value* idx = b.build_select(b.build_ult(x, s_len), x, b.build_iconst_i64(fallback));
-    Value* v = b.build_load_indexed(Type::f32(), s, idx, 4);
+    Value* v = b.build_load_indexed(Type::f32(), s, idx, variant == GuardVariant::LoadScale2 ? 2 : 4);
     b.build_br(head, {b.build_add(k, b.build_iconst_i32(1)), b.build_fadd(acc, v)});
 
     b.position_at_end(exit);
@@ -326,6 +345,32 @@ TEST_CASE("GpuSandboxHarden - A Guard That Does Not Bound The Index Leaves It Cl
     CHECK(cr.skipped_proven_accesses == 0);
     CHECK(cr.clamped_global_loads == 1);
     CHECK(cr.clamped_global_stores == 1);
+}
+
+TEST_CASE("GpuSandboxHarden - A Grid Guard That Does Not Hold At The Store Leaves It Clamped") {
+    // The false edge, a guard on the wrong parameter, and a block with a way
+    // in around the guard: OUT[tid] is clamped, the guarded S read is not.
+    for (const GuardVariant variant : {GuardVariant::FalseEdge, GuardVariant::WrongParam, GuardVariant::Bypassed}) {
+        Module mod("broken_grid_guard_gpu");
+        Function* fn = build_guarded_loop_kernel(mod, 0, variant);
+        GpuProverOptions popts = guarded_loop_options(true).sandbox_opts.prover_opts;
+        popts.enable_inductive_loops = false;
+        const GpuClampResult cr = instrument_unproven_gpu_accesses(*fn, popts);
+        CHECK(cr.ok);
+        CHECK(cr.clamped_global_stores == 1);
+        CHECK(cr.clamped_global_loads == 0);
+    }
+}
+
+TEST_CASE("GpuSandboxHarden - A Guarded Index At Another Scale Than Its Element Is Clamped") {
+    Module mod("scaled_guard_gpu");
+    Function* fn = build_guarded_loop_kernel(mod, 0, GuardVariant::LoadScale2);
+    GpuProverOptions popts = guarded_loop_options(true).sandbox_opts.prover_opts;
+    popts.enable_inductive_loops = false;
+    const GpuClampResult cr = instrument_unproven_gpu_accesses(*fn, popts);
+    CHECK(cr.ok);
+    CHECK(cr.clamped_global_loads == 1);
+    CHECK(cr.clamped_global_stores == 0);
 }
 
 TEST_CASE("GpuSandboxHarden - Data-Dependent Shared Memory Indices Are Clamped") {
