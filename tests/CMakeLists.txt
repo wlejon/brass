@@ -528,6 +528,8 @@ if(TARGET brass_shared)
     target_compile_definitions(brass_unit_tests PRIVATE
         BRASS_TEST_SHARED_LIB="$<TARGET_FILE:brass_shared>")
 endif()
+# Tests that read files under tests/ find them from any working directory.
+target_compile_definitions(brass_unit_tests PRIVATE BRASS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 # brass_windows_h_first: <brass/brass.hpp> compiles after <windows.h>
 # (without NOMINMAX); it once failed on the COFF/PE writers' IMAGE_*

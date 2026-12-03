@@ -364,9 +364,8 @@ TEST_CASE("TV Corpus - CLI & AOT .mir File Translation Validation Sweep") {
 
     for (const std::string& rel_path : mir_files) {
         std::ifstream ifs(rel_path);
-        if (!ifs.is_open()) ifs.open("/home/j/projects/brass/" + rel_path);
-        if (!ifs.is_open()) ifs.open("../" + rel_path);
-        if (!ifs.is_open()) continue;
+        if (!ifs.is_open()) ifs.open(std::string(BRASS_SOURCE_DIR) + "/" + rel_path);
+        REQUIRE(ifs.is_open());
         std::ostringstream ss;
         ss << ifs.rdbuf();
 
