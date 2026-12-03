@@ -1,4 +1,5 @@
 #include <brass/verify/bv_egraph.hpp>
+#include "bv_solver.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -106,9 +107,9 @@ std::optional<uint64_t> eval_const_unary_or_bin(
     uint64_t am = width_mask(arg_w);
     va &= am;
     vb &= am;
-    uint32_t sm = (w >= 64) ? 63u : (w - 1u);
-    auto udiv_safe = [&](uint64_t x, uint64_t y) -> uint64_t { return y == 0 ? 0 : (x / y); };
-    (void)udiv_safe;
+    // Shift amounts as eval_concrete takes them: masked to the next power of
+    // two above the width, so a 24-bit shift by 25 is 0, not a shift by 1.
+    const uint64_t sm = shift_mask(w);
     switch (op) {
         case BVOp::Not: return (~va) & m;
         case BVOp::Neg: return (0ULL - va) & m;
@@ -119,15 +120,15 @@ std::optional<uint64_t> eval_const_unary_or_bin(
         case BVOp::Sub: return (va - vb) & m;
         case BVOp::Mul: return (va * vb) & m;
         case BVOp::Shl: {
-            uint64_t sh = (w == 64 || (w & (w - 1)) == 0) ? (vb & sm) : (vb % w);
+            const uint64_t sh = vb & sm;
             return (sh >= w) ? 0ULL : ((va << sh) & m);
         }
         case BVOp::LShr: {
-            uint64_t sh = (w == 64 || (w & (w - 1)) == 0) ? (vb & sm) : (vb % w);
+            const uint64_t sh = vb & sm;
             return (sh >= w) ? 0ULL : ((va >> sh) & m);
         }
         case BVOp::AShr: {
-            uint64_t sh = (w == 64 || (w & (w - 1)) == 0) ? (vb & sm) : (vb % w);
+            const uint64_t sh = vb & sm;
             int64_t sa = sign_extend_bits(va, w);
             return (sh >= w) ? ((sa < 0) ? m : 0ULL) : (static_cast<uint64_t>(sa >> sh) & m);
         }

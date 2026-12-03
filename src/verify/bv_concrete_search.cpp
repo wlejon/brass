@@ -446,12 +446,49 @@ void debug_verify_unsat_samples(const BVContext& ctx, BVNodeId bad_cond) {
         return rng * 0x2545F4914F6CDD1DULL;
     };
     constexpr size_t kNumSamples = sizeof(kSamples) / sizeof(kSamples[0]);
+    // A float variable's edge cases, by kind; the NaNs have distinct payloads
+    // and signs, since where two NaNs meet is where the semantics are subtle.
+    static constexpr uint32_t kF32Specials[] = {
+        0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7FC00001u,
+        0xFFC00002u, 0x7F800003u, 0x00000001u, 0x007FFFFFu, 0x7F7FFFFFu, 0x3F800000u, 0xBF800000u};
+    static constexpr uint64_t kF64Specials[] = {
+        0x0000000000000000ULL, 0x8000000000000000ULL, 0x7FF0000000000000ULL, 0xFFF0000000000000ULL,
+        0x7FF8000000000000ULL, 0x7FF8000000000001ULL, 0xFFF8000000000002ULL, 0x7FF0000000000003ULL,
+        0x0000000000000001ULL, 0x000FFFFFFFFFFFFFULL, 0x7FEFFFFFFFFFFFFFULL, 0x3FF0000000000000ULL,
+        0xBFF0000000000000ULL};
+    constexpr size_t kNumSpecials = sizeof(kF32Specials) / sizeof(kF32Specials[0]);
+    static_assert(kNumSpecials == sizeof(kF64Specials) / sizeof(kF64Specials[0]));
+    auto special = [](uint32_t w, size_t i) -> uint64_t {
+        return (w == 32) ? kF32Specials[i % kNumSpecials] : kF64Specials[i % kNumSpecials];
+    };
+    auto is_fp = [&](uint32_t vi) { return vars[vi].is_float && (vars[vi].width == 32 || vars[vi].width == 64); };
+    // First the patterned rounds: every float a different NaN, then signed
+    // zeros alternating, then infinities alternating.
+    for (uint32_t round = 0; round < 3; ++round) {
+        bool any = false;
+        for (size_t k = 0; k < cone_vars.size(); ++k) {
+            const uint32_t vi = cone_vars[k];
+            if (!is_fp(vi)) continue;
+            any = true;
+            const uint32_t w = vars[vi].width;
+            uint64_t v = 0;
+            if (round == 0) v = (w == 32) ? (0x7FC00000u | (k + 1)) : (0x7FF8000000000000ULL | (k + 1));
+            else if (round == 1) v = special(w, k & 1);
+            else v = special(w, 2 + (k & 1));
+            model[vi] = v;
+        }
+        if (!any) break;
+        check_unsat();
+    }
     for (uint32_t iter = 0; iter < 32; ++iter) {
         for (uint32_t vi : cone_vars) {
             uint64_t r = next_rng();
-            uint64_t val = ((r & 1ULL) != 0)
-                ? kSamples[static_cast<size_t>((r >> 8) % kNumSamples)]
-                : next_rng();
+            uint64_t val = 0;
+            if (is_fp(vi) && (r & 2ULL) != 0) {
+                val = special(vars[vi].width, static_cast<size_t>((r >> 8) % kNumSpecials));
+            } else {
+                val = ((r & 1ULL) != 0) ? kSamples[static_cast<size_t>((r >> 8) % kNumSamples)] : next_rng();
+            }
             model[vi] = val & width_mask(vars[vi].width);
         }
         check_unsat();
