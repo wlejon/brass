@@ -347,7 +347,7 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
         // left in the frame's loop (tests/tier_ratchet osr_leave, bronze).
         // Such a loop's next call goes through this OSR entry instead.
         MultiTierPipeline& pipeline = registry().dispatch_table().pipeline();
-        if (!e->plan.leave_check && pipeline.config().enable_background_compile &&
+        if (pipeline.config().enable_background_compile &&
             fn.name().find("__bronze_dyn_entry_") == std::string_view::npos) {
             pipeline.enqueue_tier2(fn.name(), fn.parent(), handle, CompilePriority::High);
         }
@@ -571,8 +571,11 @@ bool OsrCoordinator::enter(const Function& fn, FastFrame& frame, const Entry& e,
         // tier 1 back meanwhile), at no cost to the mutator.
         MultiTierPipeline& pipeline = registry().dispatch_table().pipeline();
         const FunctionHandle* handle = registry().dispatch_table().find(fn.name());
+        const TieringFeedback* fb = registry().find_feedback(fn.name());
+        const bool tier1_eligible =
+            fb && fb->invocation_count() >= pipeline.config().invocation_tier1_threshold;
         const bool baseline_next = (handle && handle->tier() == TierLevel::Tier1_Baseline) ||
-                                   pipeline.is_tier1_requested(fn.name());
+                                   pipeline.is_tier1_requested(fn.name()) || tier1_eligible;
         if (baseline_next && !process_exiting() && pipeline.config().enable_background_compile &&
             pipeline.background_compiler().is_queued_or_compiling(fn.name())) {
             pipeline.background_compiler().wait_for_function(fn.name(), std::chrono::milliseconds(50));

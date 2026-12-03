@@ -673,6 +673,11 @@ struct FastModuleRestore {
 void FastInterpreter::restore_module_after_native(const Module* mod) { use_module(mod); }
 
 RuntimeValue FastInterpreter::call_from_native(const Function& fn, const std::vector<RuntimeValue>& args) {
+    if (dispatch_table_) {
+        if (auto* h = dispatch_table_->find(fn.name()); h && h->has_native_entry()) {
+            return h->call_native(args);
+        }
+    }
     FastModuleRestore restore{*this, module_};
     if (fn.parent()) use_module(fn.parent());
     const BytecodeFunction* bfn = get_or_compile(fn);

@@ -1,6 +1,7 @@
 #include <brass/runtime/tiering.hpp>
 #include <brass/runtime/background_compiler.hpp>
 #include <brass/runtime/code_installer.hpp>
+#include <brass/runtime/osr_coordinator.hpp>
 #include <brass/runtime/type_feedback.hpp>
 #include <brass/runtime/multi_tier_pipeline.hpp>
 #include <algorithm>
@@ -73,7 +74,7 @@ void TieringFeedback::attempt_tier_up(uint64_t n) noexcept {
         if (n < at || !tierup_check_at_.compare_exchange_strong(at, UINT64_MAX, std::memory_order_acq_rel)) return;
         if (!tier1_rejected()) tier1_retries_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (tier1_rejected()) {
+    if (tier1_rejected() || registry().dispatch_table().osr().has_active_entry(fn_name_)) {
         check_tier0_promotion(n);
         return;
     }

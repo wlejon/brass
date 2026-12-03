@@ -53,8 +53,15 @@ int mutator_cpu_for_submit() noexcept {
 } // namespace
 
 size_t CompilePool::default_thread_count() {
+    if (const char* env = std::getenv("BRO_COMPILE_JOBS")) {
+        char* end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        if (end && end != env && parsed >= 1 && parsed <= 16) {
+            return static_cast<size_t>(parsed);
+        }
+    }
     const size_t hw = std::thread::hardware_concurrency();
-    return std::clamp<size_t>(hw / 4, 1, 8);
+    return std::clamp<size_t>(hw / 2, 2, 4);
 }
 
 CompilePool& CompilePool::shared() {

@@ -620,43 +620,6 @@ std::optional<detail::Tier1Link> MultiTierPipeline::open_tier1_node(std::string_
     return std::nullopt;
 }
 
-void* MultiTierPipeline::compile_tier1_on_demand(std::string_view name) {
-    FunctionHandle* handle = table_->find(name);
-    if (!handle) return nullptr;
-    // Nothing of the program is compiled: the call runs it in Tier 0.
-    if (config_.max_tier < TierLevel::Tier1_Baseline) return tier0_bridge(name);
-    // Tier 0 until the function is warm (TieringConfig::
-    // native_call_requests_tier1): its invocation count asks for tier 1.
-    if ((!config_.native_call_requests_tier1 || (table_ && table_->osr().has_active_entry(name))) &&
-        !handle->native_entry()) {
-        const Function* fn = handle->mir_function();
-        if (fn && tier0_bridge_supported(*fn)) {
-            if (void* bridge = tier0_bridge(name)) return bridge;
-        }
-    }
-    // In the background: this call and the ones after it run in Tier 0
-    // through the bridge until the worker installs the code, which points
-    // the stub at it (install_tier1_group). The stub keeps whichever of the
-    // two reaches it first, so an install that wins is never overwritten.
-    if (config_.enable_background_tier1 && !handle->native_entry()) {
-        const Function* fn = handle->mir_function();
-        if (fn && !is_baseline_rejected(name) && tier0_bridge_supported(*fn)) {
-            request_tier1(name);
-            if (void* bridge = tier0_bridge(name)) return bridge;
-        }
-    }
-    for (;;) {
-        if (void* entry = handle->native_entry()) return entry;
-        if (compile_and_install_tier1(name)) continue;
-        // The baseline tier rejects it (or a function it calls): the call
-        // runs it in Tier 0.
-        if (is_baseline_rejected(name)) return tier0_bridge(name);
-        // It, or a function it calls, is being compiled on another thread,
-        // which publishes it or gives it up without waiting on this one.
-        std::this_thread::yield();
-    }
-}
-
 void MultiTierPipeline::install_tier1_group(const std::vector<detail::Tier1Node*>& group) {
     // The group's code calls within the group through lazy stubs. Every
     // member's maps are registered and every stub filled before any member
@@ -811,24 +774,6 @@ void MultiTierPipeline::on_invocation(std::string_view fn_name) {
 
 void MultiTierPipeline::on_invocation(TieringFeedback& fb) {
     tier_invocation(fb, fb.function_name(), nullptr);
-}
-
-void MultiTierPipeline::tier_invocation(TieringFeedback& fb, std::string_view fn_name, FunctionHandle* handle) {
-    TierLevel tier = fb.current_tier();
-    uint64_t count = fb.record_invocation();
-
-    if (tier == TierLevel::Tier0_Interpreter) {
-        stats_.tier0_invocations.fetch_add(1, std::memory_order_relaxed);
-        if (count >= config_.invocation_tier1_threshold && !fb.is_bailout_set()) {
-            if (config_.enable_background_tier1) request_tier1(fn_name);
-            else compile_and_install_tier1(fn_name);
-        }
-    } else if (tier == TierLevel::Tier1_Baseline) {
-        stats_.tier1_invocations.fetch_add(1, std::memory_order_relaxed);
-        if (count >= config_.invocation_tier2_threshold) promote_tier1(fb, fn_name, handle);
-    } else if (tier == TierLevel::Tier2_Optimized) {
-        stats_.tier2_invocations.fetch_add(1, std::memory_order_relaxed);
-    }
 }
 
 void MultiTierPipeline::promote_tier1(TieringFeedback& fb, std::string_view fn_name, FunctionHandle* handle) {

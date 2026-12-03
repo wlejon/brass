@@ -96,7 +96,8 @@ bool links_through_stub(FunctionDispatchTable& table, std::string_view name) {
     const Function* def = h ? h->mir_function() : nullptr;
     if (!def || !def->has_body()) return false;
     if (h->has_native_entry()) return true;
-    return pipeline.is_tier1_requested(name) && MultiTierPipeline::tier0_bridge_supported(*def);
+    return (!pipeline.config().native_call_requests_tier1 || pipeline.is_tier1_requested(name)) &&
+           MultiTierPipeline::tier0_bridge_supported(*def);
 }
 
 // A callee's size as the inliners measure it: its instructions outside cold
