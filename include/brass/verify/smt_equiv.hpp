@@ -48,6 +48,9 @@ struct EquivOptions {
     uint32_t loop_unroll_bound = 4;
     uint32_t max_paths = 64;
     uint32_t max_sat_conflicts = 10000;
+    // Term nodes a GPU symbolic execution may grow its BVContext to before it
+    // gives up (the trace unsupported, so the proof unknown); 0: no limit.
+    uint32_t max_term_nodes = 2'000'000;
     bool check_guards = true;
     bool check_memory = true;
     bool assume_calls_pure = false;

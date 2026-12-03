@@ -199,6 +199,11 @@ GpuExecTrace execute_gpu_mir(
         };
 
         for (const Instruction* inst : *cur.bb) {
+            if (gpu_term_budget_exceeded(ctx, opts)) {
+                trace.supported = false;
+                trace.error_msg = kGpuTermBudgetMsg;
+                return trace;
+            }
             Opcode op = inst->opcode();
             uint32_t rw = gpu_type_bv_width(inst->type());
             if (rw == 0) rw = 32;

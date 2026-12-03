@@ -275,6 +275,11 @@ bool execute_spirv_function_body(
         };
 
         for (const auto& inst : bb.insts) {
+            if (gpu_term_budget_exceeded(ctx, sc.opts)) {
+                trace.supported = false;
+                trace.error_msg = kGpuTermBudgetMsg;
+                return false;
+            }
             if (inst.result && inst.type) minfo.value_types[inst.result] = inst.type;
             if (inst.op == spv::OpPhi || inst.op == spv::OpSelectionMerge || inst.op == spv::OpLoopMerge) {
                 continue;

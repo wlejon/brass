@@ -175,6 +175,43 @@ TEST_CASE("GpuSandboxHarden - Indirect Gather/Scatter Clamping + Runtime OOB Che
     CHECK(out_backing[7] == -777);
 }
 
+TEST_CASE("GpuSandboxHarden - Term Budget Exhausted Leaves Accesses Clamped") {
+    // The saxpy kernel is proven at tier 1 with the default budget; with too
+    // few term nodes for any trace, nothing is proven and every access clamps.
+    Module mod("budget_gpu");
+    Function* fn = build_safe_saxpy_kernel(mod, "budget_saxpy");
+
+    GpuHardenOptions hopts;
+    hopts.sandbox_opts.verify_spirv = true;
+    hopts.sandbox_opts.run_smt_prover = true;
+    hopts.sandbox_opts.prover_opts.local_size_x = 16;
+    hopts.sandbox_opts.prover_opts.grid_size_x = 4;
+    hopts.sandbox_opts.prover_opts.max_term_nodes = 8;
+    GpuBufferSpec b0{};
+    b0.param_index = 0;
+    b0.length_param_index = 2;
+    b0.elem_bytes = 4;
+    GpuBufferSpec b1{};
+    b1.param_index = 1;
+    b1.length_param_index = 2;
+    b1.elem_bytes = 4;
+    hopts.sandbox_opts.prover_opts.buffers = {b0, b1};
+
+    const GpuMemorySafetyResult mir = verify_gpu_memory_safety(*fn, hopts.sandbox_opts.prover_opts);
+    CHECK(!mir.is_safe());
+    CHECK(mir.diagnostic.find("term-node budget") != std::string::npos);
+
+    const GpuHardenResult hr = harden_and_verify_gpu_sandbox(*fn, hopts);
+    CHECK(hr.passed());
+#if BRASS_WITH_SPIRV
+    CHECK(!hr.initial_sandbox.global_bounds_proven);
+    CHECK(hr.tier == HardeningTier::HybridSmtClamped);
+    CHECK(hr.clamp.skipped_proven_accesses == 0);
+    CHECK(hr.clamp.clamped_global_loads == 1);
+    CHECK(hr.clamp.clamped_global_stores == 1);
+#endif
+}
+
 TEST_CASE("GpuSandboxHarden - Untraceable SPIR-V Leaves Global Accesses Unproven") {
     // atan2 lowers to GLSL.std.450 Atan2, which the SPIR-V tracer does not
     // model, so the SMT run cannot check the data-dependent global accesses.

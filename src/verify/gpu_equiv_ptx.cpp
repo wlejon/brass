@@ -318,6 +318,11 @@ GpuExecTrace execute_gpu_ptx(
 
         bool terminated = false;
         for (const auto& inst : bb.insts) {
+            if (gpu_term_budget_exceeded(ctx, opts)) {
+                trace.supported = false;
+                trace.error_msg = kGpuTermBudgetMsg;
+                return trace;
+            }
             if (bv_node(ctx, cur.cond).op == BVOp::Const && bv_node(ctx, cur.cond).imm == 0) {
                 terminated = true;
                 break;

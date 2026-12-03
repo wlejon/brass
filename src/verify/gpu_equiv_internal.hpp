@@ -126,6 +126,12 @@ inline BVNode bv_node(const BVContext& ctx, BVNodeId id) noexcept { return ctx.n
 inline BVNodeId bv_true(BVContext& ctx) { return ctx.make_const(1, 1); }
 inline BVNodeId bv_false(BVContext& ctx) { return ctx.make_const(0, 1); }
 inline BVNodeId bv_const(BVContext& ctx, uint32_t w, uint64_t v) { return ctx.make_const(v, w); }
+// A tracer checks this before each instruction and gives the trace up when it
+// holds (EquivOptions::max_term_nodes).
+inline bool gpu_term_budget_exceeded(const BVContext& ctx, const EquivOptions& opts) noexcept {
+    return opts.max_term_nodes != 0 && ctx.nodes().size() > opts.max_term_nodes;
+}
+inline constexpr const char* kGpuTermBudgetMsg = "GPU symbolic execution exceeded its term-node budget";
 inline BVNodeId bv_bin(BVContext& ctx, BVOp op, uint32_t w, BVNodeId a, BVNodeId b) { return ctx.make_binary(op, a, b, w); }
 inline BVNodeId bv_un(BVContext& ctx, BVOp op, uint32_t w, BVNodeId a) { return ctx.make_unary(op, a, w); }
 inline BVNodeId bv_ite(BVContext& ctx, uint32_t /*w*/, BVNodeId c, BVNodeId t, BVNodeId f) { return ctx.make_ite(c, t, f); }

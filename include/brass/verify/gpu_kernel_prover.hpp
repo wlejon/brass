@@ -52,6 +52,7 @@ struct GpuProverOptions {
     uint32_t loop_unroll_bound = 4;
     uint32_t max_paths = 64;
     uint32_t max_sat_conflicts = 10000;
+    uint32_t max_term_nodes = 2'000'000; // EquivOptions::max_term_nodes
     bool check_global_bounds = true;
     bool enable_inductive_loops = true;
     std::vector<GpuBufferSpec> buffers;
