@@ -212,6 +212,122 @@ TEST_CASE("GpuSandboxHarden - Term Budget Exhausted Leaves Accesses Clamped") {
 #endif
 }
 
+namespace {
+
+// params: (S ptr, S_len i64, OUT ptr, OUT_len i64, n i32, grid_w i32).
+// if (tid <u grid_w) { acc = 0; for (k = 0; k < n; ++k) acc += S[guard(tid + k)]; OUT[tid] = acc; }
+// where guard(x) = select(x <u S_len, x, fallback): a loop with no bound on
+// its trips, so the SMT proof is cut short and proves nothing in it.
+Function* build_guarded_loop_kernel(Module& mod, int64_t fallback) {
+    Function* fn = mod.create_function("guarded_loop", Type::void_type(),
+                                       {Type::ptr(), Type::i64(), Type::ptr(), Type::i64(), Type::i32(), Type::i32()});
+    Builder b(mod);
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    BasicBlock* in_grid = b.append_block("in_grid");
+    BasicBlock* head = b.append_block("head");
+    BasicBlock* body = b.append_block("body");
+    BasicBlock* exit = b.append_block("exit");
+    BasicBlock* done = b.append_block("done");
+
+    b.position_at_end(entry);
+    Value* s = b.add_block_param(entry, Type::ptr());
+    Value* s_len = b.add_block_param(entry, Type::i64());
+    Value* out = b.add_block_param(entry, Type::ptr());
+    b.add_block_param(entry, Type::i64());
+    Value* n = b.add_block_param(entry, Type::i32());
+    Value* grid_w = b.add_block_param(entry, Type::i32());
+    Value* tid = b.build_call("gpu_global_tid_x", Type::i32());
+    b.build_br_if(b.build_ult(tid, grid_w), in_grid, {}, done, {});
+
+    b.position_at_end(in_grid);
+    b.build_br(head, {b.build_iconst_i32(0), b.build_fconst_f32(0.0f)});
+
+    b.position_at_end(head);
+    Value* k = b.add_block_param(head, Type::i32());
+    Value* acc = b.add_block_param(head, Type::f32());
+    b.build_br_if(b.build_slt(k, n), body, {}, exit, {});
+
+    b.position_at_end(body);
+    Value* x = b.build_sext_i64(b.build_add(tid, k));
+    Value* idx = b.build_select(b.build_ult(x, s_len), x, b.build_iconst_i64(fallback));
+    Value* v = b.build_load_indexed(Type::f32(), s, idx, 4);
+    b.build_br(head, {b.build_add(k, b.build_iconst_i32(1)), b.build_fadd(acc, v)});
+
+    b.position_at_end(exit);
+    b.build_store_indexed(Type::f32(), out, b.build_sext_i64(tid), 4, acc);
+    b.build_br(done);
+
+    b.position_at_end(done);
+    b.build_ret_void();
+    fn->rebuild_cfg_predecessors();
+    return fn;
+}
+
+GpuHardenOptions guarded_loop_options(bool grid_covers_out) {
+    GpuHardenOptions hopts;
+    hopts.sandbox_opts.verify_spirv = true;
+    hopts.sandbox_opts.run_smt_prover = true;
+    hopts.sandbox_opts.prover_opts.local_size_x = 8;
+    hopts.sandbox_opts.prover_opts.grid_size_x = 1;
+    GpuBufferSpec bs{};
+    bs.param_index = 0;
+    bs.length_param_index = 1;
+    bs.elem_bytes = 4;
+    GpuBufferSpec bo{};
+    bo.param_index = 2;
+    bo.length_param_index = 3;
+    bo.elem_bytes = 4;
+    hopts.sandbox_opts.prover_opts.buffers = {bs, bo};
+    GpuParamConstraint s_min{};
+    s_min.param_index = 1;
+    s_min.min_val = 1;
+    GpuParamConstraint o_min{};
+    o_min.param_index = 3;
+    o_min.min_val = 1;
+    hopts.sandbox_opts.prover_opts.param_constraints = {s_min, o_min};
+    if (grid_covers_out) {
+        GpuParamConstraint cover{};
+        cover.param_index = 5;
+        cover.rhs_param_index = 3;
+        cover.min_val = 1;
+        cover.max_val = 0x3FFFFFFFu;
+        hopts.sandbox_opts.prover_opts.param_constraints.push_back(cover);
+    }
+    return hopts;
+}
+
+} // namespace
+
+TEST_CASE("GpuSandboxHarden - An Index Its Own Guard Bounds Is Not Clamped In A Loop") {
+    // Without induction over the loop the SMT proof stops at its unroll bound
+    // and proves neither access; both are bounded by their guards all the same.
+    Module mod("guarded_loop_gpu");
+    Function* fn = build_guarded_loop_kernel(mod, 0);
+    GpuProverOptions popts = guarded_loop_options(true).sandbox_opts.prover_opts;
+    popts.enable_inductive_loops = false;
+    CHECK(!verify_gpu_memory_safety(*fn, popts).is_safe());
+    const GpuClampResult cr = instrument_unproven_gpu_accesses(*fn, popts);
+    CHECK(cr.ok);
+    CHECK(cr.skipped_proven_accesses == 2);
+    CHECK(cr.clamped_global_loads == 0);
+    CHECK(cr.clamped_global_stores == 0);
+}
+
+TEST_CASE("GpuSandboxHarden - A Guard That Does Not Bound The Index Leaves It Clamped") {
+    // A fallback of 1 may be past a one-element S; without the contract's
+    // grid_w <= OUT_len the grid guard says nothing of OUT.
+    Module mod("unguarded_loop_gpu");
+    Function* fn = build_guarded_loop_kernel(mod, 1);
+    GpuProverOptions popts = guarded_loop_options(false).sandbox_opts.prover_opts;
+    popts.enable_inductive_loops = false;
+    const GpuClampResult cr = instrument_unproven_gpu_accesses(*fn, popts);
+    CHECK(cr.ok);
+    CHECK(cr.skipped_proven_accesses == 0);
+    CHECK(cr.clamped_global_loads == 1);
+    CHECK(cr.clamped_global_stores == 1);
+}
+
 TEST_CASE("GpuSandboxHarden - Data-Dependent Shared Memory Indices Are Clamped") {
     // shared s: [i32; 8]. j = idx[tid]; s[j] = 1; atomic_add(&s[j], 2); out[tid] = s[j].
     // j comes from memory, so no access to `s` is provable: each is guarded

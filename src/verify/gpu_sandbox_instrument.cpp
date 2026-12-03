@@ -320,6 +320,98 @@ Value* build_shared_in_bounds(Builder& b, Instruction* inst, SharedAccessKind ki
     return b.build_ule(byte_off, b.build_iconst_i64(static_cast<int64_t>(cap - access)));
 }
 
+const Instruction* def_of(const Value* v, Opcode op) noexcept {
+    if (!v || !v->is_instruction()) return nullptr;
+    const Instruction* d = v->defining_instruction();
+    return (d && d->opcode() == op) ? d : nullptr;
+}
+
+bool param_has_min(const GpuProverOptions& popts, uint32_t param, uint64_t min) noexcept {
+    for (const auto& c : popts.param_constraints) {
+        if (c.param_index == param && c.min_val >= min) return true;
+    }
+    return false;
+}
+
+bool param_has_max(const GpuProverOptions& popts, uint32_t param, uint64_t max) noexcept {
+    for (const auto& c : popts.param_constraints) {
+        if (c.param_index == param && c.max_val > 0 && c.max_val <= max) return true;
+    }
+    return false;
+}
+
+bool param_at_most_param(const GpuProverOptions& popts, uint32_t param, uint32_t rhs) noexcept {
+    if (param == rhs) return true;
+    for (const auto& c : popts.param_constraints) {
+        if (c.param_index == param && c.rhs_param_index == rhs) return true;
+    }
+    return false;
+}
+
+std::optional<uint32_t> entry_param_index(const Function& fn, const Value* v) noexcept {
+    const BasicBlock* entry = fn.entry_block();
+    if (!entry || !v) return std::nullopt;
+    for (size_t i = 0; i < entry->param_count(); ++i) {
+        if (entry->param(i) == v) return static_cast<uint32_t>(i);
+    }
+    return std::nullopt;
+}
+
+// True when an indexed access straight off a buffer parameter is in bounds by
+// the shape of its index alone, on every path and every iteration of any loop
+// around it, so a proof the loops cut short need not be redone at run time:
+//  - `select(ult(x, L), x, 0)`, L the buffer's length and at least 1 (the
+//    bound a kernel language puts on an access it cannot prove), or
+//  - x (or its extension) inside a branch on `ult(x, G)` that dominates the
+//    access, G a parameter the contract holds at most L (a grid that its
+//    stores cover).
+bool index_bounded_by_its_guard(const Function& fn, const DominatorTree& dom, const Instruction* inst,
+                                Value* index, uint8_t scale, int32_t offset, uint32_t access_bytes,
+                                const GpuBufferSpec& spec, const GpuProverOptions& popts) {
+    if (!index || offset != 0 || spec.static_byte_size != 0 || spec.length_param_index < 0 ||
+        spec.length_param_index2 >= 0 || spec.length_param_index3 >= 0 || spec.elem_scale > 1 ||
+        spec.elem_offset != 0 || scale != spec.elem_bytes || access_bytes > spec.elem_bytes) {
+        return false;
+    }
+    const uint32_t len_param = static_cast<uint32_t>(spec.length_param_index);
+
+    if (const Instruction* sel = def_of(index, Opcode::select)) {
+        const Instruction* cmp = def_of(sel->operand(0), Opcode::ult);
+        int64_t fallback = -1;
+        if (cmp && cmp->operand(0) == sel->operand(1) && get_const_i64(sel->operand(2), fallback) &&
+            fallback == 0 && entry_param_index(fn, cmp->operand(1)) == len_param &&
+            param_has_min(popts, len_param, 1)) {
+            return true;
+        }
+        return false;
+    }
+
+    // x <u G with G below 2^31 keeps a sign-extended x non-negative.
+    const Value* x = index;
+    bool sign_extended = false;
+    if (const Instruction* ext = def_of(index, Opcode::sext_i64)) {
+        x = ext->operand(0);
+        sign_extended = true;
+    } else if (const Instruction* ext = def_of(index, Opcode::zext_i64)) {
+        x = ext->operand(0);
+    }
+    for (const BasicBlock* d = inst->parent(); d; d = dom.immediate_dominator(d)) {
+        if (d->predecessors().size() != 1) continue;
+        const Instruction* term = d->predecessors().front()->terminator();
+        if (!term || term->opcode() != Opcode::br_if || term->true_target().block != d ||
+            term->false_target().block == d) {
+            continue;
+        }
+        const Instruction* cmp = def_of(term->operand(0), Opcode::ult);
+        if (!cmp || cmp->operand(0) != x) continue;
+        const std::optional<uint32_t> g = entry_param_index(fn, cmp->operand(1));
+        if (!g || !param_at_most_param(popts, *g, len_param)) continue;
+        if (sign_extended && !param_has_max(popts, *g, 0x7FFFFFFFu)) continue;
+        return true;
+    }
+    return false;
+}
+
 bool is_barrier_call(const Instruction* inst) noexcept {
     if (!inst || inst->opcode() != Opcode::call) return false;
     const std::string_view sym = target::canonical_gpu_intrinsic(inst->symbol());
@@ -481,6 +573,26 @@ GpuClampResult instrument_unproven_gpu_accesses(
         }
         for (const Instruction* u : mir_mem.unproven_mir_accesses) {
             if (u) proven_set.erase(u);
+        }
+        // What the SMT proof left (a loop's trip count cut it short) but the
+        // index's own guard bounds: decided before any block is split.
+        fn.rebuild_cfg_predecessors();
+        const DominatorTree dom(fn);
+        for (Instruction* inst : access_insts) {
+            if (proven_set.count(inst)) continue;
+            const Opcode op = inst->opcode();
+            if (op != Opcode::load_indexed && op != Opcode::store_indexed) continue;
+            const PtrChain chain = trace_ptr_chain(fn, inst->operand(0));
+            if (chain.kind != PtrRootKind::Param || !chain.addend_offsets.empty()) continue;
+            const GpuBufferSpec* bspec = find_buffer_spec(prover_opts, chain.param_index);
+            if (!bspec) continue;
+            const Value* stored = (op == Opcode::store_indexed) ? inst->operand(2) : nullptr;
+            const uint32_t access_bytes = static_cast<uint32_t>(std::max<size_t>(
+                1, (stored ? stored->type() : inst->type()).size_in_bytes()));
+            if (index_bounded_by_its_guard(fn, dom, inst, inst->operand(1), inst->scale(), inst->offset(),
+                                           access_bytes, *bspec, prover_opts)) {
+                proven_set.insert(inst);
+            }
         }
     }
 
