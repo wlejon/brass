@@ -1,4 +1,5 @@
 #include <brass/runtime/compile_pool.hpp>
+#include <brass/core/env.hpp>
 #include <brass/runtime/tier_timeline.hpp>
 
 #include "cache_domains.hpp"
@@ -53,7 +54,8 @@ int mutator_cpu_for_submit() noexcept {
 } // namespace
 
 size_t CompilePool::default_thread_count() {
-    if (const char* env = std::getenv("BRO_COMPILE_JOBS")) {
+    if (const std::string value = env_value("BRO_COMPILE_JOBS"); !value.empty()) {
+        const char* env = value.c_str();
         char* end = nullptr;
         const long parsed = std::strtol(env, &end, 10);
         if (end && end != env && parsed >= 1 && parsed <= 16) {

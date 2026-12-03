@@ -1,4 +1,5 @@
 #include "test_framework.hpp"
+#include <brass/core/env.hpp>
 #include <brass/verify/bv_incremental.hpp>
 #include <brass/verify/bv_maxsmt.hpp>
 #include <brass/verify/bv_preprocess.hpp>
@@ -26,8 +27,8 @@ namespace {
 
 // The z3 to run: BRASS_Z3_BIN (as the solver's oracle takes it), else z3 on PATH.
 std::string z3_command() {
-    const char* bin = std::getenv("BRASS_Z3_BIN");
-    return (bin && *bin) ? std::string(bin) : std::string("z3");
+    std::string bin = brass::env_value("BRASS_Z3_BIN");
+    return bin.empty() ? std::string("z3") : bin;
 }
 
 int run_z3_smt2(const std::string& smt2, std::string& out_status) {

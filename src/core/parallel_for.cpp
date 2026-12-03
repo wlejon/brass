@@ -1,4 +1,5 @@
 #include <brass/core/parallel_for.hpp>
+#include <brass/core/env.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -150,7 +151,8 @@ private:
 
 size_t resolve_thread_count(size_t requested) noexcept {
     if (requested > 0) return requested;
-    if (const char* env = std::getenv("BRO_COMPILE_JOBS"); env != nullptr && *env != '\0') {
+    if (const std::string value = env_value("BRO_COMPILE_JOBS"); !value.empty()) {
+        const char* env = value.c_str();
         char* end = nullptr;
         const long parsed = std::strtol(env, &end, 10);
         if (end != env && parsed > 0) {

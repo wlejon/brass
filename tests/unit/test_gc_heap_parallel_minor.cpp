@@ -473,12 +473,15 @@ TEST_CASE("gc::Heap parallel minor - the automatic policy copies small collectio
     }
     CHECK_EQ(h.stats().parallel_evacuations, uint64_t{0});
     // Collections that copy most of what they collect: once the first has
-    // shown the survival rate, they go parallel.
+    // shown the survival rate, they go parallel. At least the next two do;
+    // the rest stay parallel only where those two measured no worse than
+    // twice the serial rate per byte, which a 3-core CI machine running 4
+    // threads does not always give (2 runs in 8 there).
     for (int i = 0; i < 6; ++i) {
         for (uint64_t& r : keep) r = h.allocate(48, words_layout());
         h.collect(CollectionKind::Minor);
     }
-    CHECK(h.stats().parallel_evacuations >= 4);
+    CHECK(h.stats().parallel_evacuations >= 2);
     // A collection after which nothing survives again goes back to one thread.
     std::fill(keep.begin(), keep.end(), 0);
     h.collect(CollectionKind::Minor);
