@@ -32,6 +32,22 @@ std::string join_messages(const std::vector<std::string>& msgs) {
     return oss.str();
 }
 
+// Verifies `fn` after a pass rewrote it; when it is invalid, records `what`
+// followed by the verifier's first error.
+bool verify_rewritten(const Function& fn, const char* what, std::vector<std::string>& violations) {
+    DiagnosticReporter diag;
+    if (verify_function(fn, &diag)) return true;
+    std::string msg = what;
+    for (const auto& d : diag.diagnostics()) {
+        if (d.severity == DiagnosticSeverity::Error || d.severity == DiagnosticSeverity::Fatal) {
+            msg += ": " + d.message;
+            break;
+        }
+    }
+    violations.push_back(std::move(msg));
+    return false;
+}
+
 std::string with_loc(const DebugContext* dbg, DebugLoc loc, std::string msg) {
     if (!dbg) return msg;
     const std::string f = format_debug_loc(*dbg, loc);
@@ -554,9 +570,8 @@ GpuClampResult instrument_unproven_gpu_accesses(
 
     b.clear_current_loc();
     fn.rebuild_cfg_predecessors();
-    if (!verify_function(fn)) {
+    if (!verify_rewritten(fn, "instrument_unproven_gpu_accesses produced invalid MIR", res.violations)) {
         res.ok = false;
-        res.violations.push_back("instrument_unproven_gpu_accesses produced invalid MIR");
     }
     res.diagnostic = res.violations.empty() ? "gpu global access clamping completed" : join_messages(res.violations);
     return res;
@@ -644,6 +659,38 @@ GpuLoopFuelResult instrument_gpu_loop_fuel(Function& fn, const GpuLoopFuelOption
             }
         }
 
+        // Without the header controlling the exit, the fuel check sits at the
+        // top of the header and leaves the loop before any of its blocks runs,
+        // so a loop exit reached that way is no longer dominated by them: when
+        // a value defined in the loop is used outside it, a thread out of fuel
+        // returns instead of leaving through the exit.
+        bool loop_value_escapes = false;
+        if (!header_controls_exit) {
+            std::unordered_set<const Value*> loop_defs;
+            for (BasicBlock* lbb : loop->blocks()) {
+                if (!lbb) continue;
+                for (const Instruction* inst : *lbb) {
+                    if (inst && inst->produces_value()) loop_defs.insert(inst->result());
+                }
+            }
+            for (BasicBlock* obb : fn.blocks()) {
+                if (!obb || loop->contains(obb) || loop_value_escapes) continue;
+                for (const Instruction* inst : *obb) {
+                    for_each_use(*inst, [&](const Value* v) {
+                        if (loop_defs.count(v)) loop_value_escapes = true;
+                    });
+                    if (loop_value_escapes) break;
+                }
+            }
+            if (loop_value_escapes && !fn.return_type().is_void()) {
+                res.ok = false;
+                res.violations.push_back(with_loc(opts.debug_ctx, header_term->loc(),
+                                                  "unbounded loop whose values are used after it, in a function "
+                                                  "returning a value, unsupported for structured fuel injection"));
+                continue;
+            }
+        }
+
         Value* fuel_param = b.add_block_param(header, Type::i32());
 
         // Pass initial fuel on every outside edge entering `header`.
@@ -683,7 +730,7 @@ GpuLoopFuelResult instrument_gpu_loop_fuel(Function& fn, const GpuLoopFuelOption
                 : b.build_or(orig_cond, b.build_eq(fuel_to_check, zero));
             header_term->set_operand(0, new_cond);
         } else {
-            BasicBlock* exit_bb = ext_exits.empty() ? nullptr : ext_exits.front();
+            BasicBlock* exit_bb = (ext_exits.empty() || loop_value_escapes) ? nullptr : ext_exits.front();
             if (!exit_bb) {
                 exit_bb = b.append_block(std::string(header->name()) + ".fuel_exit");
                 b.position_at_end(exit_bb);
@@ -717,9 +764,8 @@ GpuLoopFuelResult instrument_gpu_loop_fuel(Function& fn, const GpuLoopFuelOption
 
     b.clear_current_loc();
     fn.rebuild_cfg_predecessors();
-    if (res.ok && !verify_function(fn)) {
+    if (res.ok && !verify_rewritten(fn, "instrument_gpu_loop_fuel produced invalid MIR", res.violations)) {
         res.ok = false;
-        res.violations.push_back("instrument_gpu_loop_fuel produced invalid MIR");
     }
     res.diagnostic = res.violations.empty() ? "gpu loop fuel check completed" : join_messages(res.violations);
     return res;

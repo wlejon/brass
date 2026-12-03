@@ -314,6 +314,58 @@ TEST_CASE("GpuSandboxHarden - Loop Fuel Bounds Unbounded Loop + Terminates") {
     CHECK(out_val == 25);
 }
 
+TEST_CASE("GpuSandboxHarden - Loop Fuel When The Header Does Not Exit And A Loop Value Outlives It") {
+    // header: x = cnt + 1; br body. body: out[0] = x; br_if true, header(x), exit.
+    // exit: out[1] = x. The header does not control the exit, and x, defined
+    // in the loop, is used after it, so a fuel check at the header cannot
+    // branch to `exit`: out of fuel the thread returns.
+    Module mod("fuel_escape_gpu");
+    Function* fn = mod.create_function("escaping_loop", Type::void_type(), {Type::ptr()});
+    {
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* header = b.append_block("header");
+        BasicBlock* body = b.append_block("body");
+        BasicBlock* exit = b.append_block("exit");
+
+        b.position_at_end(entry);
+        Value* out = b.add_block_param(entry, Type::ptr());
+        b.build_br(header, {b.build_iconst_i32(0)});
+
+        b.position_at_end(header);
+        Value* cnt = b.add_block_param(header, Type::i32());
+        Value* x = b.build_add(cnt, b.build_iconst_i32(1));
+        b.build_br(body);
+
+        b.position_at_end(body);
+        b.build_store_indexed(Type::i32(), out, b.build_iconst_i32(0), 4, x);
+        b.build_br_if(b.build_iconst_i32(1), header, {x}, exit, {});
+
+        b.position_at_end(exit);
+        b.build_store_indexed(Type::i32(), out, b.build_iconst_i32(1), 4, x);
+        b.build_ret_void();
+    }
+    fn->rebuild_cfg_predecessors();
+
+    GpuHardenOptions hopts;
+    hopts.fuel_opts.max_loop_iterations = 25;
+    GpuBufferSpec b0{0, 16, -1, 4};
+    hopts.sandbox_opts.prover_opts.buffers = {b0};
+
+    const GpuHardenResult hr = harden_and_verify_gpu_sandbox(*fn, hopts);
+    CHECK(hr.passed());
+    CHECK(hr.fuel.ok);
+    CHECK(hr.fuel.loops_fuel_instrumented == 1);
+
+    int32_t out_vals[2] = {0, -1};
+    Interpreter interp;
+    interp.set_module(&mod);
+    interp.run(*fn, {RuntimeValue::from_ptr(out_vals)});
+    CHECK(out_vals[0] == 25);
+    CHECK(out_vals[1] == -1);
+}
+
 TEST_CASE("GpuSandboxHarden - Reject Untracked Pointer and Divergent Unbounded Barrier Loop") {
     // 1. Untracked derived pointer loaded from buffer `ptrs[0]`
     {
