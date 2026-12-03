@@ -118,6 +118,17 @@ void setup_two_thread_envs(
     env_b.subgroup_size = sg_size;
 }
 
+// Uninterpreted calls (float arithmetic, transcendentals, memory read before
+// any store) each give a fresh value, shared between the two threads only for
+// syntactically equal arguments. Encoding full congruence instead compares
+// every call with every earlier one of its symbol, which is quadratic in the
+// kernel's float operations; and without it a proof can only be lost (a
+// divergence becomes unknown or a spurious counterexample), never gained.
+void abstract_uninterpreted_calls(GpuSymEnv& env_a, GpuSymEnv& env_b) {
+    env_a.abstract_uf = true;
+    env_b.abstract_uf = true;
+}
+
 BarrierUniformityResult check_traces_barrier_uniformity(
     BVContext& ctx,
     const GpuSymEnv& env_a,
@@ -337,6 +348,7 @@ BarrierUniformityResult verify_gpu_barrier_uniformity(
     GpuSymEnv env_a, env_b;
     BVNodeId same_sg = 0;
     setup_two_thread_envs(ctx, env_a, env_b, mir_fn.param_types(), opts, same_sg);
+    abstract_uninterpreted_calls(env_a, env_b);
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
@@ -363,6 +375,7 @@ BarrierUniformityResult verify_spirv_barrier_uniformity(
     GpuSymEnv env_a, env_b;
     BVNodeId same_sg = 0;
     setup_two_thread_envs(ctx, env_a, env_b, {}, opts, same_sg);
+    abstract_uninterpreted_calls(env_a, env_b);
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
