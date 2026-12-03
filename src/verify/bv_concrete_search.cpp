@@ -681,21 +681,81 @@ uint64_t BVContext::eval_concrete(BVNodeId root, const std::vector<uint64_t>& va
     return (root < node_vals.size()) ? node_vals[root] : 0;
 }
 
+std::string smt2_symbol(std::string_view name) {
+    std::string s = "|";
+    for (char ch : name) s += (ch == '|' || ch == '\\') ? '_' : ch;
+    s += '|';
+    return s;
+}
+
+std::string smt2_var_symbol(const BVContext& ctx, uint32_t vi) {
+    // Two variables may share a name (one per GPU dimension, made twice);
+    // a later one is told apart by its index.
+    const auto& vars = ctx.vars();
+    for (uint32_t j = 0; j < vi; ++j) {
+        if (vars[j].name == vars[vi].name) return smt2_symbol(vars[vi].name + "~" + std::to_string(vi));
+    }
+    return smt2_symbol(vars[vi].name);
+}
+
 std::string BVContext::export_smt2(BVNodeId bad_cond, std::string_view comment) const {
     std::ostringstream os;
     os << "; Brass Symbolic Bitvector Equivalence Query\n";
     if (!comment.empty()) os << "; " << comment << "\n";
-    bool has_arrays_or_uf = !array_vars_.empty();
-    for (const auto& nd : nodes_) {
-        if (nd.op == BVOp::ArrayVar || nd.op == BVOp::Select || nd.op == BVOp::Store || nd.op == BVOp::UF) {
-            has_arrays_or_uf = true;
-            break;
+    // Only the nodes bad_cond reaches: a context is shared by many queries,
+    // and every other node is noise to the reader and to the solver.
+    std::vector<BVNodeId> cone;
+    std::vector<uint32_t> cone_vars;
+    compute_cone(bad_cond, cone, cone_vars);
+    // Floating-point ops on binary32 / binary64 go out in SMT-LIB's FP theory,
+    // over the bit patterns: ((_ to_fp e s) bits) reads one, fp.to_ieee_bv
+    // (a Z3 extension) writes one. A NaN result's payload is the solver's
+    // choice there, not the operand's as eval_concrete has it, so a float
+    // query is checked, not exported exactly. FMin/FMax go out bit for bit as
+    // eval_ieee_fmin_fmax has them; FpToSi, whose out-of-range results follow
+    // the host, stays a free value.
+    auto fp_sort = [](uint32_t w) -> const char* {
+        return w == 32 ? "8 24" : (w == 64 ? "11 53" : nullptr);
+    };
+    auto node_is_fp = [&](const BVNode& n) -> bool {
+        const uint32_t aw = (n.a < nodes_.size()) ? nodes_[n.a].width : 0;
+        switch (n.op) {
+            case BVOp::FAdd: case BVOp::FSub: case BVOp::FMul: case BVOp::FDiv: case BVOp::FFma:
+            case BVOp::FSqrt: case BVOp::FFloor: case BVOp::FCeil: case BVOp::FRound:
+            case BVOp::FTrunc: case BVOp::FNearbyInt:
+                return fp_sort(n.width) != nullptr;
+            case BVOp::FEq: case BVOp::FNe: case BVOp::FLt: case BVOp::FLe: case BVOp::FGt: case BVOp::FGe:
+                return fp_sort(aw) != nullptr;
+            case BVOp::SiToFp:
+                return fp_sort(n.width) != nullptr && aw >= 1 && aw <= 64;
+            case BVOp::FpExt:
+                return aw == 32 && n.width == 64;
+            case BVOp::FpTrunc:
+                return aw == 64 && n.width == 32;
+            case BVOp::FAbs: case BVOp::FNeg:
+            case BVOp::FMin: case BVOp::FMax:
+                return n.width == 32 || n.width == 64;  // bit-level, as eval_concrete has them
+            default:
+                return false;
         }
+    };
+    bool has_arrays_or_uf = false;
+    bool has_fp = false;
+    for (BVNodeId id : cone) {
+        const BVOp op = nodes_[id].op;
+        if (op == BVOp::ArrayVar || op == BVOp::Select || op == BVOp::Store || op == BVOp::UF) {
+            has_arrays_or_uf = true;
+        }
+        if (node_is_fp(nodes_[id])) has_fp = true;
     }
-    os << (has_arrays_or_uf ? "(set-logic QF_AUFBV)\n" : "(set-logic QF_BV)\n");
-    for (const auto& v : vars_) os << "(declare-fun " << v.name << " () (_ BitVec " << v.width << "))\n";
-    for (const auto& av : array_vars_) {
-        os << "(declare-fun " << av.name << " () (Array (_ BitVec " << av.idx_width
+    os << (has_fp ? "(set-logic ALL)\n" : has_arrays_or_uf ? "(set-logic QF_AUFBV)\n" : "(set-logic QF_BV)\n");
+    for (uint32_t vi : cone_vars) {
+        os << "(declare-fun " << smt2_var_symbol(*this, vi) << " () (_ BitVec " << vars_[vi].width << "))\n";
+    }
+    for (BVNodeId id : cone) {
+        if (nodes_[id].op != BVOp::ArrayVar) continue;
+        const auto& av = array_vars_[static_cast<size_t>(nodes_[id].imm)];
+        os << "(declare-fun " << smt2_symbol(av.name) << " () (Array (_ BitVec " << av.idx_width
            << ") (_ BitVec " << av.elem_width << ")))\n";
     }
     auto is_smt2_supported = [](BVOp op) noexcept {
@@ -717,23 +777,84 @@ std::string BVContext::export_smt2(BVNodeId bad_cond, std::string_view comment) 
                 return false;
         }
     };
-    for (size_t i = 0; i < nodes_.size(); ++i) {
-        if (!is_smt2_supported(nodes_[i].op)) {
+    for (BVNodeId i : cone) {
+        if (!is_smt2_supported(nodes_[i].op) && !node_is_fp(nodes_[i])) {
             os << "(declare-fun uninterp_t" << i << " () (_ BitVec " << nodes_[i].width << "))\n";
         }
     }
-    for (size_t i = 0; i < nodes_.size(); ++i) {
+    for (BVNodeId i : cone) {
         const BVNode& n = nodes_[i];
         if (n.op == BVOp::ArrayVar || n.op == BVOp::Store) {
             continue;
         }
         os << "(define-fun t" << i << " () (_ BitVec " << n.width << ") ";
+        if (node_is_fp(n)) {
+            const uint32_t aw = nodes_[n.a].width;
+            auto f = [&](BVNodeId id) {
+                return std::string("((_ to_fp ") + fp_sort(nodes_[id].width) + ") t" + std::to_string(id) + ")";
+            };
+            auto bits = [](const std::string& fp) { return "(fp.to_ieee_bv " + fp + ")"; };
+            auto cmp = [&](const char* op) {
+                return std::string("(ite (") + op + " " + f(n.a) + " " + f(n.b) + ") #b1 #b0)";
+            };
+            const uint64_t sign = 1ULL << (n.width - 1);
+            switch (n.op) {
+                case BVOp::FAdd: os << bits("(fp.add RNE " + f(n.a) + " " + f(n.b) + ")"); break;
+                case BVOp::FSub: os << bits("(fp.sub RNE " + f(n.a) + " " + f(n.b) + ")"); break;
+                case BVOp::FMul: os << bits("(fp.mul RNE " + f(n.a) + " " + f(n.b) + ")"); break;
+                case BVOp::FDiv: os << bits("(fp.div RNE " + f(n.a) + " " + f(n.b) + ")"); break;
+                case BVOp::FFma: os << bits("(fp.fma RNE " + f(n.a) + " " + f(n.b) + " " + f(n.c) + ")"); break;
+                case BVOp::FSqrt: os << bits("(fp.sqrt RNE " + f(n.a) + ")"); break;
+                case BVOp::FFloor: os << bits("(fp.roundToIntegral RTN " + f(n.a) + ")"); break;
+                case BVOp::FCeil: os << bits("(fp.roundToIntegral RTP " + f(n.a) + ")"); break;
+                case BVOp::FTrunc: os << bits("(fp.roundToIntegral RTZ " + f(n.a) + ")"); break;
+                case BVOp::FRound: os << bits("(fp.roundToIntegral RNA " + f(n.a) + ")"); break;
+                case BVOp::FNearbyInt: os << bits("(fp.roundToIntegral RNE " + f(n.a) + ")"); break;
+                case BVOp::FEq: os << cmp("fp.eq"); break;
+                case BVOp::FNe: os << "(ite (fp.eq " << f(n.a) << " " << f(n.b) << ") #b0 #b1)"; break;
+                case BVOp::FLt: os << cmp("fp.lt"); break;
+                case BVOp::FLe: os << cmp("fp.leq"); break;
+                case BVOp::FGt: os << cmp("fp.gt"); break;
+                case BVOp::FGe: os << cmp("fp.geq"); break;
+                case BVOp::SiToFp:
+                    os << bits(std::string("((_ to_fp ") + fp_sort(n.width) + ") RNE t" + std::to_string(n.a) + ")");
+                    break;
+                case BVOp::FpExt: os << bits("((_ to_fp 11 53) RNE " + f(n.a) + ")"); break;
+                case BVOp::FpTrunc: os << bits("((_ to_fp 8 24) RNE " + f(n.a) + ")"); break;
+                case BVOp::FAbs: os << "(bvand t" << n.a << " (_ bv" << (width_mask(n.width) & ~sign) << " " << n.width << "))"; break;
+                case BVOp::FNeg: os << "(bvxor t" << n.a << " (_ bv" << sign << " " << n.width << "))"; break;
+                case BVOp::FMin:
+                case BVOp::FMax: {
+                    // eval_ieee_fmin_fmax: both NaN -> a quieted; one NaN -> the other;
+                    // two zeros -> by sign; else the smaller (larger), b on a tie.
+                    const bool mx = n.op == BVOp::FMax;
+                    const std::string ta = "t" + std::to_string(n.a), tb = "t" + std::to_string(n.b);
+                    const std::string wz = std::to_string(n.width);
+                    const uint64_t quiet = 1ULL << (n.width == 32 ? 22 : 51);
+                    auto is_nan = [&](BVNodeId id) { return "(fp.isNaN " + f(id) + ")"; };
+                    auto is_zero = [&](const std::string& t) {
+                        return "(= (bvand " + t + " (_ bv" + std::to_string(width_mask(n.width) & ~sign) + " " + wz +
+                               ")) (_ bv0 " + wz + "))";
+                    };
+                    os << "(ite (and " << is_nan(n.a) << " " << is_nan(n.b) << ") (bvor " << ta << " (_ bv" << quiet
+                       << " " << wz << ")) (ite " << is_nan(n.a) << " " << tb << " (ite " << is_nan(n.b) << " " << ta
+                       << " (ite (and " << is_zero(ta) << " " << is_zero(tb) << ") (" << (mx ? "bvand " : "bvor ")
+                       << ta << " " << tb << ") (ite (" << (mx ? "fp.gt " : "fp.lt ") << f(n.a) << " " << f(n.b)
+                       << ") " << ta << " " << tb << ")))))";
+                    break;
+                }
+                default: break;
+            }
+            (void)aw;
+            os << ")\n";
+            continue;
+        }
         auto r = [&](BVNodeId id) {
             if (id < nodes_.size() && (nodes_[id].op == BVOp::ArrayVar || nodes_[id].op == BVOp::Store)) {
                 auto fmt = [&](auto& self, BVNodeId sid) -> std::string {
                     if (sid >= nodes_.size()) return "t" + std::to_string(sid);
                     const auto& sn = nodes_[sid];
-                    if (sn.op == BVOp::ArrayVar) return array_vars_[static_cast<size_t>(sn.imm)].name;
+                    if (sn.op == BVOp::ArrayVar) return smt2_symbol(array_vars_[static_cast<size_t>(sn.imm)].name);
                     if (sn.op == BVOp::Store) {
                         return "(store " + self(self, sn.a) + " t" + std::to_string(sn.b) +
                                " t" + std::to_string(sn.c) + ")";
@@ -746,7 +867,7 @@ std::string BVContext::export_smt2(BVNodeId bad_cond, std::string_view comment) 
         };
         switch (n.op) {
             case BVOp::Const:   os << "(_ bv" << (n.imm & width_mask(n.width)) << " " << n.width << ")"; break;
-            case BVOp::Var:     os << vars_[static_cast<size_t>(n.imm)].name; break;
+            case BVOp::Var:     os << smt2_var_symbol(*this, static_cast<uint32_t>(n.imm)); break;
             case BVOp::Extract: os << "((_ extract " << n.imm << " " << n.extra << ") " << r(n.a) << ")"; break;
             case BVOp::Concat:  os << "(concat " << r(n.a) << " " << r(n.b) << ")"; break;
             case BVOp::ZExt:    os << "((_ zero_extend " << n.extra << ") " << r(n.a) << ")"; break;

@@ -23,6 +23,16 @@ bool try_concrete_search(
 // equal for every input. False says nothing.
 bool ring_proves_equal(const BVContext& ctx, BVNodeId a, BVNodeId b);
 
+// `|name|`, with any `|` or `\` replaced: a symbol SMT-LIB accepts.
+std::string smt2_symbol(std::string_view name);
+// Variable vi's symbol in export_smt2: its name, with its index added when
+// an earlier variable has the same name.
+std::string smt2_var_symbol(const BVContext& ctx, uint32_t vi);
+
+// The Z3 differential check (bv_z3_oracle.cpp): a no-op unless
+// BRASS_Z3_ORACLE names a log file.
+void z3_oracle_check(const BVContext& ctx, BVNodeId bad_cond, const SolveOutcome& out);
+
 void debug_verify_unsat_samples(
     const BVContext& ctx,
     BVNodeId bad_cond

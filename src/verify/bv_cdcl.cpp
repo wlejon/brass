@@ -963,6 +963,7 @@ SolveOutcome solve_nonzero(
     uint32_t max_sat_conflicts
 ) {
     SolveOutcome out = solve_nonzero_impl(ctx, bad_cond, max_sat_conflicts, true);
+    z3_oracle_check(ctx, bad_cond, out);
     if (out.status == SolveOutcome::Unsat) {
         if (!cone_has_arrays_or_uf(ctx, bad_cond)) {
             debug_verify_unsat_samples(ctx, bad_cond);
