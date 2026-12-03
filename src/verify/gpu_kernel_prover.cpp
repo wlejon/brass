@@ -348,6 +348,12 @@ BarrierUniformityResult verify_gpu_barrier_uniformity(
 BarrierUniformityResult verify_spirv_barrier_uniformity(
     const spirv::Module& spv_mod,
     const GpuProverOptions& opts) {
+    // With no barrier or collective there is nothing to diverge on: the
+    // two-thread execution below would find no barrier to compare and skip the
+    // truncation check, yet costs two full symbolic runs of the kernel.
+    if (!spirv_has_barriers_or_collectives(spv_mod)) {
+        return BarrierUniformityResult{};
+    }
     BVContext ctx;
     GpuSymEnv env_a, env_b;
     BVNodeId same_sg = 0;
