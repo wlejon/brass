@@ -147,12 +147,12 @@ GpuMemorySafetyResult check_trace_memory_safety(
         }
         BVNodeId guard_domain = bv_bin(ctx, BVOp::And, 1, light_domain, acc.guard);
         if (bv_node(ctx, guard_domain).op == BVOp::Const && bv_node(ctx, guard_domain).imm == 0) {
-            if (!acc.is_shared) record_inst_outcome(acc, true);
+            record_inst_outcome(acc, true);
             continue;
         }
         BVNodeId active = bv_bin(ctx, BVOp::And, 1, full_domain, acc.guard);
         if (bv_node(ctx, active).op == BVOp::Const && bv_node(ctx, active).imm == 0) {
-            if (!acc.is_shared) record_inst_outcome(acc, true);
+            record_inst_outcome(acc, true);
             continue;
         }
 
@@ -231,7 +231,17 @@ GpuMemorySafetyResult check_trace_memory_safety(
 
         // 2. Check bounds
         if (acc.is_shared) {
-            uint32_t count = acc.shared_elem_count ? acc.shared_elem_count : 256u;
+            const uint32_t count = acc.shared_elem_count;
+            if (count == 0) {
+                // The array's length is unknown (not a constant, or no
+                // allocation the access resolves to): nothing to prove against.
+                if (res.status == EquivStatus::ProvenEquivalent) {
+                    res.status = EquivStatus::Unknown;
+                    if (res.diagnostic.empty()) res.diagnostic = "Shared memory access to an array of unknown length";
+                }
+                record_inst_outcome(acc, false);
+                continue;
+            }
             BVNodeId oob = bv_bin(ctx, BVOp::Uge, 1, acc.elem_index_32, bv_const(ctx, 32, count));
             SolveOutcome out = solve_cached(
                 bv_bin(ctx, BVOp::And, 1, light_domain, oob));
@@ -271,6 +281,7 @@ GpuMemorySafetyResult check_trace_memory_safety(
             } else if (res.status == EquivStatus::ProvenEquivalent) {
                 res.status = EquivStatus::Unknown;
             }
+            record_inst_outcome(acc, align_ok && out.status == SolveOutcome::Unsat);
         } else {
             if (!acc.addr_resolved) {
                 if (opts.check_global_bounds && res.status == EquivStatus::ProvenEquivalent) {

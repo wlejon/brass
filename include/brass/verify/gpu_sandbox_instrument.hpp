@@ -24,6 +24,8 @@ struct GpuClampResult {
     bool ok = true;
     size_t clamped_global_loads = 0;
     size_t clamped_global_stores = 0;
+    size_t clamped_shared_loads = 0;  // atomics included
+    size_t clamped_shared_stores = 0;
     size_t skipped_proven_accesses = 0;
     size_t untracked_accesses = 0;
     std::vector<std::string> violations;
@@ -31,10 +33,13 @@ struct GpuClampResult {
 };
 
 /// Guards global memory accesses in `fn` against the buffer capacities
-/// declared in `prover_opts.buffers`. When `smt_result` proves full SMT
-/// global memory safety and `!opts.force_clamp_all`, returns immediately with
-/// zero overhead. Otherwise splits out-of-bounds loads (returning 0) and
-/// stores (safe no-op) while rejecting untracked pointers if enabled.
+/// declared in `prover_opts.buffers`, and workgroup shared-memory indexed
+/// loads, stores and atomics against their array's constant length. When
+/// `smt_result` proves full SMT global memory safety and
+/// `!opts.force_clamp_all`, returns immediately with zero overhead. Otherwise
+/// splits out-of-bounds loads and atomics (returning 0) and stores (safe
+/// no-op) while rejecting untracked pointers if enabled; a shared access whose
+/// array has no constant length is rejected.
 GpuClampResult instrument_unproven_gpu_accesses(
     Function& fn,
     const GpuProverOptions& prover_opts,

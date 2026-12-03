@@ -212,6 +212,64 @@ TEST_CASE("GpuSandboxHarden - Term Budget Exhausted Leaves Accesses Clamped") {
 #endif
 }
 
+TEST_CASE("GpuSandboxHarden - Data-Dependent Shared Memory Indices Are Clamped") {
+    // shared s: [i32; 8]. j = idx[tid]; s[j] = 1; atomic_add(&s[j], 2); out[tid] = s[j].
+    // j comes from memory, so no access to `s` is provable: each is guarded
+    // against the array's length and the kernel passes the sandbox instead of
+    // being rejected for a dynamic shared index.
+    Module mod("shared_gpu");
+    Function* fn = mod.create_function("shared_scatter", Type::void_type(),
+                                       {Type::ptr(), Type::ptr(), Type::i32()});
+    {
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* work = b.append_block("work");
+        BasicBlock* done = b.append_block("done");
+
+        b.position_at_end(entry);
+        Value* out = b.add_block_param(entry, Type::ptr());
+        Value* idx_buf = b.add_block_param(entry, Type::ptr());
+        Value* n = b.add_block_param(entry, Type::i32());
+        Value* smem = b.build_call("ptx_shared_alloc_i32", Type::ptr(), {b.build_iconst_i32(8)});
+        Value* tid = b.build_call("gpu_global_tid_x", Type::i32());
+        Value* ok = b.build_and(b.build_sge(tid, b.build_iconst_i32(0)), b.build_slt(tid, n));
+        b.build_br_if(ok, work, {}, done, {});
+
+        b.position_at_end(work);
+        Value* j = b.build_load_indexed(Type::i32(), idx_buf, tid, 4);
+        b.build_call("ptx_shared_store_i32_indexed", Type::void_type(), {smem, j, b.build_iconst_i32(1)});
+        Value* addr = b.build_add(smem, b.build_mul(b.build_sext_i64(j), b.build_iconst_i64(4)));
+        b.build_call("ptx_atom_shared_add_u32", Type::i32(), {addr, b.build_iconst_i32(2)});
+        Value* v = b.build_call("ptx_shared_load_i32_indexed", Type::i32(), {smem, j});
+        b.build_store_indexed(Type::i32(), out, tid, 4, v);
+        b.build_br(done);
+
+        b.position_at_end(done);
+        b.build_ret_void();
+    }
+    fn->rebuild_cfg_predecessors();
+
+    GpuHardenOptions hopts;
+    hopts.sandbox_opts.verify_spirv = true;
+    hopts.sandbox_opts.run_smt_prover = true;
+    hopts.sandbox_opts.prover_opts.local_size_x = 8;
+    hopts.sandbox_opts.prover_opts.grid_size_x = 1;
+    GpuBufferSpec bout{0, 0, 2, 4};
+    GpuBufferSpec bidx{1, 0, 2, 4};
+    hopts.sandbox_opts.prover_opts.buffers = {bout, bidx};
+
+    const GpuHardenResult hr = harden_and_verify_gpu_sandbox(*fn, hopts);
+    CHECK(hr.passed());
+    CHECK(hr.clamp.ok);
+    CHECK(hr.clamp.clamped_shared_stores == 1);
+    CHECK(hr.clamp.clamped_shared_loads == 2);
+#if BRASS_WITH_SPIRV
+    CHECK(hr.tier == HardeningTier::HybridSmtClamped);
+    CHECK(hr.final_sandbox.spirv_compiled);
+#endif
+}
+
 TEST_CASE("GpuSandboxHarden - Untraceable SPIR-V Leaves Global Accesses Unproven") {
     // atan2 lowers to GLSL.std.450 Atan2, which the SPIR-V tracer does not
     // model, so the SMT run cannot check the data-dependent global accesses.

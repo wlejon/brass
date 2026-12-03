@@ -450,10 +450,12 @@ void record_shared_access(
     uint32_t array_idx,
     BVNodeId elem_idx_32,
     uint32_t access_bytes,
-    BVNodeId raw_byte_off_64) {
+    BVNodeId raw_byte_off_64,
+    const Instruction* source_inst) {
     GpuSymAccess acc;
     acc.guard = guard;
     acc.is_shared = true;
+    acc.source_inst = source_inst;
     acc.is_store = is_store;
     acc.addr_resolved = true;
     acc.region_index = array_idx;

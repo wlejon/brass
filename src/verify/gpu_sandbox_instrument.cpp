@@ -14,6 +14,8 @@
 #include <brass/target/gpu_intrinsics.hpp>
 
 #include <algorithm>
+#include <climits>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -248,6 +250,76 @@ bool is_global_mem_intrinsic(std::string_view raw_sym, bool& is_load, uint32_t& 
     return false;
 }
 
+// A workgroup shared-memory access the clamp pass can bound: an indexed load
+// or store (`ptx_shared_{load,store}_*_indexed(array, index)`, the index in
+// the array's elements) or an atomic (`ptx_atom_shared_*(address, value)`, the
+// address the array plus a byte offset). Atomics return the old value, so
+// they are clamped as loads.
+enum class SharedAccessKind { None, IndexedLoad, IndexedStore, Atomic };
+
+SharedAccessKind shared_access_kind(std::string_view raw_sym) noexcept {
+    const std::string_view sym = target::canonical_gpu_intrinsic(raw_sym);
+    const bool indexed = sym.size() > 8 && sym.compare(sym.size() - 8, 8, "_indexed") == 0;
+    if (indexed && sym.rfind("ptx_shared_load_", 0) == 0) return SharedAccessKind::IndexedLoad;
+    if (indexed && sym.rfind("ptx_shared_store_", 0) == 0) return SharedAccessKind::IndexedStore;
+    if (sym.rfind("ptx_atom_shared_", 0) == 0) return SharedAccessKind::Atomic;
+    return SharedAccessKind::None;
+}
+
+struct SharedArray {
+    Value* base = nullptr;
+    uint32_t count = 0;      // elements
+    uint32_t elem_bytes = 4;
+};
+
+// The `ptx_shared_alloc_*(count)` that made `v`, when its length is a constant.
+std::optional<SharedArray> shared_array_of(Value* v) noexcept {
+    if (!v || !v->is_instruction()) return std::nullopt;
+    const Instruction* def = v->defining_instruction();
+    if (!def || def->opcode() != Opcode::call || def->operand_count() < 1) return std::nullopt;
+    const std::string_view sym = target::canonical_gpu_intrinsic(def->symbol());
+    if (sym.rfind("ptx_shared_alloc_", 0) != 0) return std::nullopt;
+    int64_t count = 0;
+    if (!get_const_i64(def->operand(0), count) || count <= 0 || count > INT32_MAX) return std::nullopt;
+    SharedArray a;
+    a.base = v;
+    a.count = static_cast<uint32_t>(count);
+    const std::string_view kind = sym.substr(sizeof("ptx_shared_alloc_") - 1);
+    a.elem_bytes = (kind == "f64" || kind == "i64") ? 8 : (kind == "i32x4") ? 16 : (kind == "u16") ? 2 : 4;
+    return a;
+}
+
+// Builds, before `inst`, whether its shared-memory access lies in its array;
+// null when the array or the offset into it cannot be found.
+Value* build_shared_in_bounds(Builder& b, Instruction* inst, SharedAccessKind kind) {
+    if (inst->operand_count() < 2) return nullptr;
+    b.position_before(inst);
+    b.set_current_loc(inst->loc());
+    if (kind == SharedAccessKind::IndexedLoad || kind == SharedAccessKind::IndexedStore) {
+        const std::optional<SharedArray> arr = shared_array_of(inst->operand(0));
+        if (!arr) return nullptr;
+        Value* idx = coerce_to_i64(b, inst->operand(1), true);
+        return b.build_ult(idx, b.build_iconst_i64(static_cast<int64_t>(arr->count)));
+    }
+    Value* addr = inst->operand(0);
+    std::optional<SharedArray> arr = shared_array_of(addr);
+    Value* byte_off = nullptr;
+    if (arr) {
+        byte_off = b.build_iconst_i64(0);
+    } else if (addr && addr->is_instruction() && addr->defining_instruction()->opcode() == Opcode::add) {
+        const Instruction* add = addr->defining_instruction();
+        for (size_t i = 0; i < 2 && !arr; ++i) {
+            arr = shared_array_of(add->operand(i));
+            if (arr) byte_off = coerce_to_i64(b, add->operand(1 - i), false);
+        }
+    }
+    if (!arr) return nullptr;
+    const uint64_t cap = static_cast<uint64_t>(arr->count) * arr->elem_bytes;
+    const uint64_t access = std::max<size_t>(1, inst->type().size_in_bytes());
+    if (cap < access) return nullptr;
+    return b.build_ule(byte_off, b.build_iconst_i64(static_cast<int64_t>(cap - access)));
+}
+
 bool is_barrier_call(const Instruction* inst) noexcept {
     if (!inst || inst->opcode() != Opcode::call) return false;
     const std::string_view sym = target::canonical_gpu_intrinsic(inst->symbol());
@@ -393,7 +465,8 @@ GpuClampResult instrument_unproven_gpu_accesses(
             } else if (op == Opcode::call && !inst->symbol().empty()) {
                 bool is_ld = true;
                 uint32_t sz = 0;
-                if (is_global_mem_intrinsic(inst->symbol(), is_ld, sz)) {
+                if (is_global_mem_intrinsic(inst->symbol(), is_ld, sz) ||
+                    shared_access_kind(inst->symbol()) != SharedAccessKind::None) {
                     access_insts.push_back(inst);
                 }
             }
@@ -415,11 +488,91 @@ GpuClampResult instrument_unproven_gpu_accesses(
     Builder b(mod);
     b.set_function(&fn);
 
+    // Splits `inst`'s block around it so that it runs only when `in_bounds`
+    // holds: a load (or atomic) otherwise gives zero, a store does nothing.
+    auto guard_access = [&](Instruction* inst, Value* in_bounds, bool is_load) -> bool {
+        BasicBlock* cur_bb = inst->parent();
+        BasicBlock* cont_bb = b.append_block(std::string(cur_bb->name()) + ".sb_cont");
+        cont_bb->set_cold(cur_bb->is_cold());
+
+        std::vector<Instruction*> tail_insts;
+        for (Instruction* t = inst->next(); t != nullptr; t = t->next()) {
+            tail_insts.push_back(t);
+        }
+        for (Instruction* t : tail_insts) {
+            cur_bb->remove_instruction(t);
+            cont_bb->append_instruction(t);
+        }
+
+        Value* old_res = inst->produces_value() ? inst->result() : nullptr;
+        if (old_res) {
+            Value* merged_param = b.add_block_param(cont_bb, old_res->type());
+            replace_all_value_uses(fn, old_res, merged_param);
+        }
+
+        BasicBlock* safe_bb = b.append_block(std::string(cur_bb->name()) + ".sb_ok");
+        safe_bb->set_cold(cur_bb->is_cold());
+        cur_bb->remove_instruction(inst);
+        safe_bb->append_instruction(inst);
+
+        if (is_load) {
+            BasicBlock* oob_bb = b.append_block(std::string(cur_bb->name()) + ".sb_oob");
+            oob_bb->set_cold(true);
+
+            b.position_at_end(cur_bb);
+            b.build_br_if(in_bounds, safe_bb, {}, oob_bb, {});
+
+            b.position_at_end(safe_bb);
+            if (old_res) {
+                b.build_br(cont_bb, {old_res});
+            } else {
+                b.build_br(cont_bb);
+            }
+
+            b.position_at_end(oob_bb);
+            if (old_res) {
+                Value* zero_v = build_zero_value(b, old_res->type());
+                if (!zero_v) {
+                    res.ok = false;
+                    res.violations.push_back(with_loc(opts.debug_ctx, inst->loc(), "unsupported OOB zero type"));
+                    return false;
+                }
+                b.build_br(cont_bb, {zero_v});
+            } else {
+                b.build_br(cont_bb);
+            }
+        } else {
+            b.position_at_end(cur_bb);
+            b.build_br_if(in_bounds, safe_bb, {}, cont_bb, {});
+
+            b.position_at_end(safe_bb);
+            b.build_br(cont_bb);
+        }
+        return true;
+    };
+
     for (Instruction* inst : access_insts) {
         BasicBlock* cur_bb = inst ? inst->parent() : nullptr;
         if (!cur_bb || cur_bb->parent() != &fn) continue;
         if (proven_set.count(inst)) {
             ++res.skipped_proven_accesses;
+            continue;
+        }
+
+        const SharedAccessKind shared_kind = (inst->opcode() == Opcode::call)
+            ? shared_access_kind(inst->symbol()) : SharedAccessKind::None;
+        if (shared_kind != SharedAccessKind::None) {
+            Value* in_bounds = build_shared_in_bounds(b, inst, shared_kind);
+            if (!in_bounds) {
+                res.ok = false;
+                res.violations.push_back(with_loc(opts.debug_ctx, inst->loc(),
+                    "shared memory access to an array without a constant length, or at an address not the "
+                    "array plus an offset, cannot be sandboxed"));
+                continue;
+            }
+            const bool is_load = (shared_kind != SharedAccessKind::IndexedStore);
+            if (!guard_access(inst, in_bounds, is_load)) continue;
+            ++(is_load ? res.clamped_shared_loads : res.clamped_shared_stores);
             continue;
         }
 
@@ -504,68 +657,8 @@ GpuClampResult instrument_unproven_gpu_accesses(
         Value* can_fit = b.build_uge(cap_bytes, acc_bytes);
         Value* max_off = b.build_sub(cap_bytes, acc_bytes);
         Value* in_bounds = b.build_and(can_fit, b.build_ule(byte_off, max_off));
-
-        // Split `cur_bb` around `inst`: tail instructions move to `cont_bb`.
-        BasicBlock* cont_bb = b.append_block(std::string(cur_bb->name()) + ".sb_cont");
-        cont_bb->set_cold(cur_bb->is_cold());
-
-        std::vector<Instruction*> tail_insts;
-        for (Instruction* t = inst->next(); t != nullptr; t = t->next()) {
-            tail_insts.push_back(t);
-        }
-        for (Instruction* t : tail_insts) {
-            cur_bb->remove_instruction(t);
-            cont_bb->append_instruction(t);
-        }
-
-        Value* old_res = inst->produces_value() ? inst->result() : nullptr;
-        Value* merged_param = nullptr;
-        if (old_res) {
-            merged_param = b.add_block_param(cont_bb, old_res->type());
-            replace_all_value_uses(fn, old_res, merged_param);
-        }
-
-        BasicBlock* safe_bb = b.append_block(std::string(cur_bb->name()) + ".sb_ok");
-        safe_bb->set_cold(cur_bb->is_cold());
-        cur_bb->remove_instruction(inst);
-        safe_bb->append_instruction(inst);
-
-        if (item.is_load) {
-            ++res.clamped_global_loads;
-            BasicBlock* oob_bb = b.append_block(std::string(cur_bb->name()) + ".sb_oob");
-            oob_bb->set_cold(true);
-
-            b.position_at_end(cur_bb);
-            b.build_br_if(in_bounds, safe_bb, {}, oob_bb, {});
-
-            b.position_at_end(safe_bb);
-            if (old_res) {
-                b.build_br(cont_bb, {old_res});
-            } else {
-                b.build_br(cont_bb);
-            }
-
-            b.position_at_end(oob_bb);
-            if (old_res) {
-                Value* zero_v = opts.zero_oob_loads ? build_zero_value(b, old_res->type()) : nullptr;
-                if (!zero_v) zero_v = build_zero_value(b, old_res->type());
-                if (!zero_v) {
-                    res.ok = false;
-                    res.violations.push_back(with_loc(opts.debug_ctx, inst->loc(), "unsupported OOB zero type"));
-                    continue;
-                }
-                b.build_br(cont_bb, {zero_v});
-            } else {
-                b.build_br(cont_bb);
-            }
-        } else {
-            ++res.clamped_global_stores;
-            b.position_at_end(cur_bb);
-            b.build_br_if(in_bounds, safe_bb, {}, cont_bb, {});
-
-            b.position_at_end(safe_bb);
-            b.build_br(cont_bb);
-        }
+        if (!guard_access(inst, in_bounds, item.is_load)) continue;
+        ++(item.is_load ? res.clamped_global_loads : res.clamped_global_stores);
     }
 
     b.clear_current_loc();

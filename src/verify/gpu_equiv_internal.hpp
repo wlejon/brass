@@ -161,7 +161,8 @@ void record_shared_access(
     uint32_t array_idx,
     BVNodeId elem_idx_32,
     uint32_t access_bytes,
-    BVNodeId raw_byte_off_64 = 0);
+    BVNodeId raw_byte_off_64 = 0,
+    const Instruction* source_inst = nullptr);
 
 void init_gpu_sym_env(
     BVContext& ctx,
