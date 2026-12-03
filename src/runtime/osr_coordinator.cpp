@@ -345,14 +345,11 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
             ready_cv_.notify_all();
             return;
         }
-        // The whole function's Tier-2 code too, so the next call runs it
-        // rather than the baseline (which has no OSR) — unless the loop
-        // calls out: that code has no leave check, and a callee it carries
-        // that starts failing a guard would fail it on every iteration
-        // left in the frame's loop (tests/tier_ratchet osr_leave, bronze).
-        // Such a loop's next call goes through this OSR entry instead.
+        // Enqueue the whole function's Tier-2 code alongside the OSR compile
+        // so subsequent invocations enter Tier-2 directly rather than
+        // triggering repeated OSR compiles across sibling loops.
         MultiTierPipeline& pipeline = registry().dispatch_table().pipeline();
-        if (!e->plan.leave_check && pipeline.config().enable_background_compile &&
+        if (pipeline.config().enable_background_compile &&
             fn.name().find("__bronze_dyn_entry_") == std::string_view::npos) {
             pipeline.enqueue_tier2(fn.name(), fn.parent(), handle, CompilePriority::High);
         }
