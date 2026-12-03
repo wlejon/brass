@@ -240,6 +240,10 @@ bool optimize_gpu_function(Function& fn, Module& mod, const GpuOptOptions& opts)
     fn.rebuild_cfg_predecessors();
 
     if (opts.enable_fold_constants) {
+        // The constants a branch establishes (`x == C` on the edge into a
+        // block), for fold to finish: nearly all of what the superoptimizer
+        // rewrote in the engine's shaders was this.
+        changed |= pt.run("breq", [&] { return propagate_branch_equalities(fn); });
         changed |= pt.run("fold", [&] { return fold_constants(fn); });
     }
     if (opts.enable_cse) {

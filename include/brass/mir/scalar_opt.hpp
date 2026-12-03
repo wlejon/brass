@@ -14,6 +14,11 @@ namespace brass {
 // (x + 0, x * 1, x - x, ...), and selects on a constant condition.
 bool fold_constants(Function& fn);
 
+// Where a branch on an integer `x == C` (or `x != C`) enters a block that has
+// no other way in, `x` is C in every block that block dominates: uses of `x`
+// there read the constant.
+bool propagate_branch_equalities(Function& fn);
+
 // Replaces a pure instruction by an identical one that dominates it.
 bool dominator_cse(Function& fn);
 

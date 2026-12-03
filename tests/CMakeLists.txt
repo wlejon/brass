@@ -315,6 +315,7 @@ add_executable(brass_unit_tests
     unit/test_gpu_intrinsics.cpp
     unit/test_gpu_sandbox_and_bundle.cpp
     unit/test_gpu_sandbox_harden.cpp
+    unit/test_branch_equality.cpp
     unit/test_cross_module_fusion.cpp
     unit/test_ml_fusion.cpp
     unit/test_gpu_execution.cpp
