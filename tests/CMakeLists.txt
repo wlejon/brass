@@ -441,7 +441,7 @@ target_link_libraries(test_artifact_cache PRIVATE brass)
 target_include_directories(test_artifact_cache PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
 
 add_executable(test_tv_corpus unit/test_tv_corpus.cpp differential/fuzz_generator.cpp)
-target_compile_definitions(test_tv_corpus PRIVATE BRASS_STANDALONE_TEST)
+target_compile_definitions(test_tv_corpus PRIVATE BRASS_STANDALONE_TEST BRASS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(test_tv_corpus PRIVATE brass)
 target_include_directories(test_tv_corpus PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${CMAKE_CURRENT_SOURCE_DIR}/differential" "${BRASS_INCLUDE_DIR}")
 

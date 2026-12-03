@@ -352,7 +352,7 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
         // left in the frame's loop (tests/tier_ratchet osr_leave, bronze).
         // Such a loop's next call goes through this OSR entry instead.
         MultiTierPipeline& pipeline = registry().dispatch_table().pipeline();
-        if (pipeline.config().enable_background_compile &&
+        if (!e->plan.leave_check && pipeline.config().enable_background_compile &&
             fn.name().find("__bronze_dyn_entry_") == std::string_view::npos) {
             pipeline.enqueue_tier2(fn.name(), fn.parent(), handle, CompilePriority::High);
         }
