@@ -87,6 +87,19 @@ public:
         size_ = 0;
     }
 
+    bool erase(const Key* k) {
+        const uint32_t id = k->id();
+        if (id < owner_.size() && owner_[id] == k) {
+            owner_[id] = nullptr;
+            --size_;
+            return true;
+        }
+        if (spill_.empty()) return false;
+        const size_t removed = spill_.erase(k);
+        size_ -= removed;
+        return removed != 0;
+    }
+
     // Every (key, payload) pair, in no particular order.
     template <typename Fn>
     void for_each(Fn&& fn) const {
@@ -94,6 +107,14 @@ public:
             if (owner_[i]) fn(owner_[i], vals_[i]);
         }
         for (const auto& [k, v] : spill_) fn(k, v);
+    }
+
+    template <typename Fn>
+    void for_each_mut(Fn&& fn) {
+        for (size_t i = 0; i < owner_.size(); ++i) {
+            if (owner_[i]) fn(owner_[i], vals_[i]);
+        }
+        for (auto& [k, v] : spill_) fn(k, v);
     }
 
 private:

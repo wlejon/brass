@@ -193,9 +193,8 @@ ValueRange RangeAnalysis::get_range(const Value* v) const {
     if (get_const_int(v, c)) {
         return ValueRange::constant(c);
     }
-    auto it = global_ranges_.find(v);
-    if (it != global_ranges_.end()) {
-        return it->second;
+    if (const ValueRange* r = global_ranges_.find(v)) {
+        return *r;
     }
     if (v->type() == Type::i32()) {
         return ValueRange::range(INT32_MIN, INT32_MAX);
@@ -228,8 +227,7 @@ ValueRange RangeAnalysis::get_range_at(const Value* v, const BasicBlock* bb) con
                     at = e.enclosing;
                 }
             }
-            auto s_it = pass3_initial_ranges_.find(v);
-            if (s_it != pass3_initial_ranges_.end()) return s_it->second;
+            if (const ValueRange* sr = pass3_initial_ranges_.find(v)) return *sr;
             return get_range(v);
         }
         auto b_it = block_ranges_.find(bb);
@@ -245,23 +243,22 @@ ValueRange RangeAnalysis::get_range_at(const Value* v, const BasicBlock* bb) con
 
 ValueRange RangeAnalysis::get_context_range(
     const Value* v,
-    const std::unordered_map<const Value*, ValueRange>& context_ranges
+    const DenseIdMap<Value, ValueRange>& context_ranges
 ) const {
     if (!v) return ValueRange::full();
     int64_t c = 0;
     if (get_const_int(v, c)) {
         return ValueRange::constant(c);
     }
-    auto it = context_ranges.find(v);
-    if (it != context_ranges.end()) {
-        return it->second;
+    if (const ValueRange* r = context_ranges.find(v)) {
+        return *r;
     }
     return get_range(v);
 }
 
 ValueRange RangeAnalysis::evaluate_instruction(
     const Instruction* inst,
-    const std::unordered_map<const Value*, ValueRange>& context_ranges
+    const DenseIdMap<Value, ValueRange>& context_ranges
 ) const {
     if (!inst) return ValueRange::full();
     Opcode op = inst->opcode();
@@ -364,7 +361,7 @@ ValueRange RangeAnalysis::evaluate_instruction(
 void RangeAnalysis::apply_branch_condition(
     const Value* cond,
     bool is_true_edge,
-    std::unordered_map<const Value*, ValueRange>& ranges,
+    DenseIdMap<Value, ValueRange>& ranges,
     std::vector<std::pair<const Value*, std::optional<ValueRange>>>& rollback
 ) {
     if (!cond || !cond->is_instruction()) return;
@@ -388,9 +385,13 @@ void RangeAnalysis::apply_branch_condition(
     auto set_val_range = [&](const Value* val, const ValueRange& r) {
         int64_t c = 0;
         if (get_const_int(val, c)) return;
-        auto it = ranges.find(val);
-        rollback.emplace_back(val, it != ranges.end() ? std::optional<ValueRange>(it->second) : std::nullopt);
-        ranges[val] = r;
+        if (ValueRange* cur = ranges.find(val)) {
+            rollback.emplace_back(val, *cur);
+            *cur = r;
+        } else {
+            rollback.emplace_back(val, std::nullopt);
+            ranges.insert(val, r);
+        }
     };
 
     // A comparison yields 0 or 1, so the edge taken fixes its value.
@@ -646,12 +647,13 @@ void RangeAnalysis::infer_loop_induction_variables(const LoopAnalysis& loops) {
                 ValueRange header_r = ValueRange::range(init_r.min_val, std::max(init_r.max_val, after_step_max));
                 ValueRange body_r = ValueRange::range(init_r.min_val, body_max);
 
-                auto global_it = global_ranges_.find(param);
-                if (global_it != global_ranges_.end()) {
-                    header_r.intersect_with(global_it->second);
-                    body_r.intersect_with(global_it->second);
+                if (ValueRange* gr = global_ranges_.find(param)) {
+                    header_r.intersect_with(*gr);
+                    body_r.intersect_with(*gr);
+                    *gr = header_r;
+                } else {
+                    global_ranges_.insert(param, header_r);
                 }
-                global_ranges_[param] = header_r;
                 for (BasicBlock* lbb : loop->blocks()) {
                     block_ranges_[lbb][param] = (lbb == header) ? header_r : body_r;
                 }
@@ -668,7 +670,7 @@ void RangeAnalysis::visit_dominator_block(
     const BasicBlock* root,
     const BasicBlock* root_idom,
     const DominatorTree& dom,
-    std::unordered_map<const Value*, ValueRange>& current_ranges
+    DenseIdMap<Value, ValueRange>& current_ranges
 ) {
     using Rollback = std::vector<std::pair<const Value*, std::optional<ValueRange>>>;
     std::vector<Rollback> rollbacks;
@@ -701,17 +703,16 @@ void RangeAnalysis::visit_dominator_block(
 void RangeAnalysis::enter_dominator_block(
     const BasicBlock* bb,
     const BasicBlock* idom,
-    std::unordered_map<const Value*, ValueRange>& current_ranges,
+    DenseIdMap<Value, ValueRange>& current_ranges,
     std::vector<std::pair<const Value*, std::optional<ValueRange>>>& rollback
 ) {
     auto set_range = [&](const Value* val, const ValueRange& r) {
-        auto it = current_ranges.find(val);
-        if (it != current_ranges.end()) {
-            rollback.emplace_back(val, it->second);
-            it->second = r;
+        if (ValueRange* cur = current_ranges.find(val)) {
+            rollback.emplace_back(val, *cur);
+            *cur = r;
         } else {
             rollback.emplace_back(val, std::nullopt);
-            current_ranges[val] = r;
+            current_ranges.insert(val, r);
         }
     };
 
@@ -746,11 +747,10 @@ void RangeAnalysis::enter_dominator_block(
             ValueRange r = fit_to_type(evaluate_instruction(inst, current_ranges), inst->type());
             set_range(inst->result(), r);
 
-            auto it = global_ranges_.find(inst->result());
-            if (it != global_ranges_.end()) {
-                it->second.union_with(r);
+            if (ValueRange* gr = global_ranges_.find(inst->result())) {
+                gr->union_with(r);
             } else {
-                global_ranges_[inst->result()] = r;
+                global_ranges_.insert(inst->result(), r);
             }
         }
     }
@@ -761,8 +761,9 @@ void RangeAnalysis::enter_dominator_block(
     (void)idom;
     const uint32_t block = *visit_.find(bb);
     for (const auto& entry : rollback) {
-        auto it = current_ranges.find(entry.first);
-        if (it != current_ranges.end()) stage_write(entry.first, block, it->second);
+        if (const ValueRange* cur = current_ranges.find(entry.first)) {
+            stage_write(entry.first, block, *cur);
+        }
     }
 }
 
@@ -823,12 +824,44 @@ void RangeAnalysis::run_analysis(Function& fn, const DominatorTree& dom, const L
     last_staged_.clear();
     pass3_initial_ranges_.clear();
 
-    // Pass 1: Forward evaluation of instructions and block parameters. The
-    // iteration starts optimistic, so its ranges are sound only once nothing
-    // changes. From the fifth round on, a range may only grow, and a bound
-    // that moves jumps straight to its type's limit, so every value settles
-    // within a few more rounds; should the cap still be hit, every range
-    // falls back to "anything of its type".
+    global_ranges_.reserve(fn.current_next_value_id());
+
+    // Build Reverse Post-Order once so forward range propagation settles acyclic
+    // chains in 1-2 passes even when blocks were appended out of CFG order.
+    std::vector<const BasicBlock*> rpo;
+    rpo.reserve(fn.blocks().size());
+    {
+        DenseIdMap<BasicBlock, uint8_t> seen(fn.current_next_block_id());
+        struct Frame {
+            const BasicBlock* bb;
+            std::vector<BasicBlock*> succs;
+            size_t next;
+        };
+        std::vector<Frame> stack;
+        auto push = [&](const BasicBlock* b) {
+            if (b && seen.insert(b, 1)) stack.push_back({b, b->successors(), 0});
+        };
+        auto walk = [&](const BasicBlock* root) {
+            const size_t base = rpo.size();
+            push(root);
+            while (!stack.empty()) {
+                Frame& f = stack.back();
+                if (f.next == f.succs.size()) {
+                    rpo.push_back(f.bb);
+                    stack.pop_back();
+                } else {
+                    push(f.succs[f.next++]);
+                }
+            }
+            std::reverse(rpo.begin() + static_cast<ptrdiff_t>(base), rpo.end());
+        };
+        if (const BasicBlock* entry = fn.entry_block()) walk(entry);
+        for (const BasicBlock* bb : fn.blocks()) {
+            if (bb && !seen.contains(bb)) walk(bb);
+        }
+    }
+
+    // Pass 1: Forward evaluation of instructions and block parameters in RPO.
     constexpr size_t kWidenAfter = 4;
     constexpr size_t kMaxIterations = 64;
     auto widen = [](ValueRange next, const ValueRange& prev, Type t) {
@@ -838,62 +871,59 @@ void RangeAnalysis::run_analysis(Function& fn, const DominatorTree& dom, const L
         if (next.min_val < prev.min_val) next.min_val = limits.min_val;
         return next;
     };
+    std::vector<ValueRange> param_ranges;
     bool converged = false;
     for (size_t iter = 0; iter < kMaxIterations; ++iter) {
         bool changed = false;
-        for (const BasicBlock* bb : fn.blocks()) {
-            if (!bb) continue;
-
-            // Block params
+        for (const BasicBlock* bb : rpo) {
+            const size_t nparams = bb->param_count();
             if (bb == fn.entry_block()) {
-                for (size_t i = 0; i < bb->param_count(); ++i) {
+                for (size_t i = 0; i < nparams; ++i) {
                     Value* p = bb->param(i);
-                    if (p && global_ranges_.find(p) == global_ranges_.end()) {
+                    if (p && !global_ranges_.contains(p)) {
                         ValueRange r = (p->type() == Type::i32()) ? ValueRange::range(INT32_MIN, INT32_MAX) : ValueRange::full();
-                        global_ranges_[p] = r;
+                        global_ranges_.insert(p, r);
                         changed = true;
                     }
                 }
-            } else {
-                for (size_t i = 0; i < bb->param_count(); ++i) {
-                    Value* p = bb->param(i);
-                    if (!p) continue;
-                    ValueRange param_r = ValueRange::empty();
-                    for (const BasicBlock* pred : bb->predecessors()) {
-                        if (!pred) continue;
-                        const Instruction* term = pred->terminator();
-                        if (!term) continue;
-                        auto add_arg = [&](const Value* arg) {
-                            if (!arg) return;
+            } else if (nparams > 0) {
+                param_ranges.assign(nparams, ValueRange::empty());
+                for (const BasicBlock* pred : bb->predecessors()) {
+                    if (!pred) continue;
+                    const Instruction* term = pred->terminator();
+                    if (!term) continue;
+                    auto from_target = [&](const BranchTarget& bt) {
+                        if (bt.block != bb) return;
+                        const size_t n = (std::min)(nparams, bt.args.size());
+                        for (size_t i = 0; i < n; ++i) {
+                            const Value* arg = bt.args[i];
+                            if (!arg) continue;
                             int64_t c = 0;
                             if (get_const_int(arg, c)) {
-                                param_r.union_with(ValueRange::constant(c));
-                            } else {
-                                auto git = global_ranges_.find(arg);
-                                if (git != global_ranges_.end()) {
-                                    param_r.union_with(git->second);
-                                }
+                                param_ranges[i].union_with(ValueRange::constant(c));
+                            } else if (const ValueRange* gr = global_ranges_.find(arg)) {
+                                param_ranges[i].union_with(*gr);
                             }
-                        };
-                        // Any edge kind may pass the argument: br, br_if,
-                        // switch cases and default, invoke.
-                        auto from_target = [&](const BranchTarget& bt) {
-                            if (bt.block == bb && i < bt.args.size()) add_arg(bt.args[i]);
-                        };
-                        from_target(term->branch_target());
-                        from_target(term->true_target());
-                        from_target(term->false_target());
-                        for (const auto& sc : term->switch_cases()) from_target(sc.target);
-                    }
-                    param_r = fit_to_type(param_r, p->type());
+                        }
+                    };
+                    from_target(term->branch_target());
+                    from_target(term->true_target());
+                    from_target(term->false_target());
+                    for (const auto& sc : term->switch_cases()) from_target(sc.target);
+                }
+                for (size_t i = 0; i < nparams; ++i) {
+                    Value* p = bb->param(i);
+                    if (!p) continue;
+                    ValueRange param_r = fit_to_type(param_ranges[i], p->type());
                     if (!param_r.is_empty()) {
-                        auto it = global_ranges_.find(p);
-                        if (it == global_ranges_.end() || it->second != param_r) {
-                            if (iter >= kWidenAfter && it != global_ranges_.end()) {
-                                param_r = widen(param_r, it->second, p->type());
-                            }
-                            if (it == global_ranges_.end() || it->second != param_r) {
-                                global_ranges_[p] = param_r;
+                        ValueRange* cur = global_ranges_.find(p);
+                        if (!cur) {
+                            global_ranges_.insert(p, param_r);
+                            changed = true;
+                        } else if (*cur != param_r) {
+                            if (iter >= kWidenAfter) param_r = widen(param_r, *cur, p->type());
+                            if (*cur != param_r) {
+                                *cur = param_r;
                                 changed = true;
                             }
                         }
@@ -904,13 +934,14 @@ void RangeAnalysis::run_analysis(Function& fn, const DominatorTree& dom, const L
             for (const Instruction* inst : *bb) {
                 if (!inst || !inst->produces_value()) continue;
                 ValueRange r = fit_to_type(evaluate_instruction(inst, global_ranges_), inst->type());
-                auto it = global_ranges_.find(inst->result());
-                if (it == global_ranges_.end() || it->second != r) {
-                    if (iter >= kWidenAfter && it != global_ranges_.end()) {
-                        r = widen(r, it->second, inst->type());
-                    }
-                    if (it == global_ranges_.end() || it->second != r) {
-                        global_ranges_[inst->result()] = r;
+                ValueRange* cur = global_ranges_.find(inst->result());
+                if (!cur) {
+                    global_ranges_.insert(inst->result(), r);
+                    changed = true;
+                } else if (*cur != r) {
+                    if (iter >= kWidenAfter) r = widen(r, *cur, inst->type());
+                    if (*cur != r) {
+                        *cur = r;
                         changed = true;
                     }
                 }
@@ -922,18 +953,15 @@ void RangeAnalysis::run_analysis(Function& fn, const DominatorTree& dom, const L
         }
     }
     if (!converged) {
-        for (auto& [val, r] : global_ranges_) {
+        global_ranges_.for_each_mut([](const Value* val, ValueRange& r) {
             r = full_range_of(val->type());
-        }
+        });
     }
 
     // Pass 2: Loop induction variable inference
     infer_loop_induction_variables(loops);
 
-    // Pass 3: Path-sensitive refinement across dominator tree. The walk
-    // works on the snapshot itself: every write it makes is rolled back on
-    // the way out, so the map is the starting snapshot again when it returns,
-    // and get_range_at reads it as such.
+    // Pass 3: Path-sensitive refinement across dominator tree.
     if (fn.entry_block()) {
         pass3_initial_ranges_ = global_ranges_;
         visit_.reserve(fn.current_next_block_id());
@@ -945,11 +973,9 @@ void RangeAnalysis::run_analysis(Function& fn, const DominatorTree& dom, const L
 
 void RangeAnalysis::dump(std::ostream& os) const {
     os << "=== Value Range Analysis Dump ===\n";
-    for (const auto& [val, r] : global_ranges_) {
-        if (val) {
-            os << "  v" << val->id() << " : " << r << "\n";
-        }
-    }
+    global_ranges_.for_each([&](const Value* val, const ValueRange& r) {
+        if (val) os << "  v" << val->id() << " : " << r << "\n";
+    });
 }
 
 } // namespace brass

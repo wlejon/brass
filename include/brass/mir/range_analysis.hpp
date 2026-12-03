@@ -118,7 +118,7 @@ public:
         return bb ? get_range_at(v, bb) : get_range(v);
     }
 
-    [[nodiscard]] const std::unordered_map<const Value*, ValueRange>& all_ranges() const noexcept {
+    [[nodiscard]] const DenseIdMap<Value, ValueRange>& all_ranges() const noexcept {
         return global_ranges_;
     }
 
@@ -132,32 +132,32 @@ private:
         const BasicBlock* root,
         const BasicBlock* root_idom,
         const DominatorTree& dom,
-        std::unordered_map<const Value*, ValueRange>& current_ranges
+        DenseIdMap<Value, ValueRange>& current_ranges
     );
     void enter_dominator_block(
         const BasicBlock* bb,
         const BasicBlock* idom,
-        std::unordered_map<const Value*, ValueRange>& current_ranges,
+        DenseIdMap<Value, ValueRange>& current_ranges,
         std::vector<std::pair<const Value*, std::optional<ValueRange>>>& rollback
     );
     void apply_branch_condition(
         const Value* cond,
         bool is_true_edge,
-        std::unordered_map<const Value*, ValueRange>& ranges,
+        DenseIdMap<Value, ValueRange>& ranges,
         std::vector<std::pair<const Value*, std::optional<ValueRange>>>& rollback
     );
 
     ValueRange evaluate_instruction(
         const Instruction* inst,
-        const std::unordered_map<const Value*, ValueRange>& context_ranges
+        const DenseIdMap<Value, ValueRange>& context_ranges
     ) const;
 
     ValueRange get_context_range(
         const Value* v,
-        const std::unordered_map<const Value*, ValueRange>& context_ranges
+        const DenseIdMap<Value, ValueRange>& context_ranges
     ) const;
 
-    std::unordered_map<const Value*, ValueRange> global_ranges_;
+    DenseIdMap<Value, ValueRange> global_ranges_;
 
     // The loop-induction ranges pass 2 records for a block's parameters. Pass
     // 3 loads them when it reaches the block; for a block it never reaches
@@ -199,7 +199,7 @@ private:
     DenseIdMap<Value, int32_t> last_staged_;
     void stage_write(const Value* v, uint32_t block, const ValueRange& r);
     void index_writes();
-    std::unordered_map<const Value*, ValueRange> pass3_initial_ranges_;
+    DenseIdMap<Value, ValueRange> pass3_initial_ranges_;
 };
 
 } // namespace brass
