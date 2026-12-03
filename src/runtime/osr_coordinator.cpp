@@ -77,7 +77,7 @@ private:
     FastFrame* saved_;
 };
 
-constexpr uint8_t kOsrPriority = 255;
+constexpr uint8_t kOsrPriority = 120;
 constexpr uint32_t kWaitPolls = 256;
 
 static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t) && std::atomic<uint64_t>::is_always_lock_free,
@@ -333,6 +333,11 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
     auto job = [this, &fn, hdr = &header, e, handle, targets = detail::speculated_call_targets(table, fn.name())] {
         std::unique_ptr<Module> mod = copy_entry(fn, *hdr, e, targets);
         if (!mod) {
+            MultiTierPipeline& pipeline = registry().dispatch_table().pipeline();
+            if (pipeline.config().enable_background_compile &&
+                fn.name().find("__bronze_dyn_entry_") == std::string_view::npos) {
+                pipeline.enqueue_tier2(fn.name(), fn.parent(), handle, CompilePriority::High);
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 e->state.store(Entry::State::Failed, std::memory_order_release);
