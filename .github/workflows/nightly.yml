@@ -133,6 +133,49 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The solver's every answer in the unit suite cross-checked against Z3, and
+  # a mutation run showing the check catches a wrong Unsat
+  # (scripts/z3-oracle-gate.sh, docs/semantics.md "Solver Cross-Check
+  # Against Z3"). Not a gate on the release: a solver disagreement is a bug
+  # to look at, not a broken build.
+  z3-oracle:
+    name: z3 oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build z3
+
+      - name: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: "v0.19.0"
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+
+      - name: Build
+        run: cmake --build build --target brass_unit_tests --parallel 4
+
+      - name: Cross-check against Z3
+        run: scripts/z3-oracle-gate.sh build/tests/brass_unit_tests
+
+      - name: Disagreeing queries
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: z3-oracle-queries
+          path: ${{ runner.temp }}/brass-z3-oracle
+          retention-days: 14
+
   publish:
     name: Publish rolling nightly
     needs: build

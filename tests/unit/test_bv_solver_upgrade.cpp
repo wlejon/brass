@@ -24,6 +24,12 @@ using namespace brass::verify;
 
 namespace {
 
+// The z3 to run: BRASS_Z3_BIN (as the solver's oracle takes it), else z3 on PATH.
+std::string z3_command() {
+    const char* bin = std::getenv("BRASS_Z3_BIN");
+    return (bin && *bin) ? std::string(bin) : std::string("z3");
+}
+
 int run_z3_smt2(const std::string& smt2, std::string& out_status) {
     static int counter = 0;
     std::filesystem::path tmp = std::filesystem::temp_directory_path() /
@@ -32,7 +38,7 @@ int run_z3_smt2(const std::string& smt2, std::string& out_status) {
         std::ofstream ofs(tmp);
         ofs << smt2 << "\n(get-info :reason-unknown)\n";
     }
-    std::string cmd = "/opt/homebrew/bin/z3 -T:5 " + tmp.string() + " 2>/dev/null";
+    std::string cmd = z3_command() + " -T:5 " + tmp.string() + " 2>/dev/null";
     FILE* pipe = popen(cmd.c_str(), "r");
     if (!pipe) {
         std::filesystem::remove(tmp);
@@ -50,7 +56,15 @@ int run_z3_smt2(const std::string& smt2, std::string& out_status) {
 }
 
 bool z3_available() {
-    return std::filesystem::exists("/opt/homebrew/bin/z3");
+    static const bool available = [] {
+        std::string out;
+        FILE* pipe = popen((z3_command() + " -version 2>/dev/null").c_str(), "r");
+        if (!pipe) return false;
+        char buf[128];
+        while (fgets(buf, sizeof(buf), pipe)) out += buf;
+        return pclose(pipe) == 0 && out.rfind("Z3", 0) == 0;
+    }();
+    return available;
 }
 
 } // namespace
