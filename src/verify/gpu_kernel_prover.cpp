@@ -294,6 +294,11 @@ GpuMemorySafetyResult verify_spirv_memory_safety(
         }
         if (!res.violations.empty()) {
             res.diagnostic = res.violations.front().description;
+        } else {
+            // The audit checks shared-memory indices only: with no trace, the
+            // global accesses are unchecked, so nothing here is a proof.
+            res.status = EquivStatus::Unknown;
+            res.diagnostic = trace.error_msg;
         }
         return res;
     }

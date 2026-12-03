@@ -175,6 +175,61 @@ TEST_CASE("GpuSandboxHarden - Indirect Gather/Scatter Clamping + Runtime OOB Che
     CHECK(out_backing[7] == -777);
 }
 
+TEST_CASE("GpuSandboxHarden - Untraceable SPIR-V Leaves Global Accesses Unproven") {
+    // atan2 lowers to GLSL.std.450 Atan2, which the SPIR-V tracer does not
+    // model, so the SMT run cannot check the data-dependent global accesses.
+    // They must be clamped, not taken as proven.
+    Module mod("untraceable_gpu");
+    Function* fn = mod.create_function("gather_atan2", Type::void_type(),
+                                       {Type::ptr(), Type::ptr(), Type::ptr(), Type::i32()});
+    {
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* work = b.append_block("work");
+        BasicBlock* done = b.append_block("done");
+
+        b.position_at_end(entry);
+        Value* out = b.add_block_param(entry, Type::ptr());
+        Value* in = b.add_block_param(entry, Type::ptr());
+        Value* idx_buf = b.add_block_param(entry, Type::ptr());
+        Value* n = b.add_block_param(entry, Type::i32());
+        Value* tid = b.build_call("gpu_global_tid_x", Type::i32());
+        Value* ok = b.build_and(b.build_sge(tid, b.build_iconst_i32(0)), b.build_slt(tid, n));
+        b.build_br_if(ok, work, {}, done, {});
+
+        b.position_at_end(work);
+        Value* target_i = b.build_load_indexed(Type::i32(), idx_buf, tid, 4);
+        Value* x = b.build_load_indexed(Type::f32(), in, target_i, 4);
+        Value* y = b.build_call("atan2f", Type::f32(), {x, b.build_fconst_f32(1.0f)});
+        b.build_store_indexed(Type::f32(), out, target_i, 4, y);
+        b.build_br(done);
+
+        b.position_at_end(done);
+        b.build_ret_void();
+    }
+    fn->rebuild_cfg_predecessors();
+
+    GpuHardenOptions hopts;
+    hopts.sandbox_opts.verify_spirv = true;
+    hopts.sandbox_opts.run_smt_prover = true;
+    hopts.sandbox_opts.prover_opts.local_size_x = 8;
+    hopts.sandbox_opts.prover_opts.grid_size_x = 1;
+    GpuBufferSpec bout{0, 0, 3, 4};
+    GpuBufferSpec bin{1, 0, 3, 4};
+    GpuBufferSpec bidx{2, 0, 3, 4};
+    hopts.sandbox_opts.prover_opts.buffers = {bout, bin, bidx};
+
+    const GpuHardenResult hr = harden_and_verify_gpu_sandbox(*fn, hopts);
+    CHECK(hr.passed());
+#if BRASS_WITH_SPIRV
+    CHECK(!hr.initial_sandbox.global_bounds_proven);
+    CHECK(hr.tier == HardeningTier::HybridSmtClamped);
+    CHECK(hr.clamp.clamped_global_loads == 1);
+    CHECK(hr.clamp.clamped_global_stores == 1);
+#endif
+}
+
 TEST_CASE("GpuSandboxHarden - Loop Fuel Bounds Unbounded Loop + Terminates") {
     Module mod("fuel_gpu");
     // Kernel with an unbounded loop (`while (true) { acc++; }`) that stores result to out[0]
