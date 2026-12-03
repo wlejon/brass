@@ -609,3 +609,38 @@ TEST_CASE("BVSolver - ring identities over multiplies are Unsat, not Unknown") {
                                                  ctx.make_const(0xFFFFFFFFu, 32), 1), 1000).status,
              SolveOutcome::Unsat);
 }
+
+TEST_CASE("BVSolver - two different NaNs give the canonical NaN, so float add and mul commute in bits") {
+    // Which NaN two different NaNs give is unspecified; the solver holds it
+    // to the canonical quiet NaN. The e-graph proves bits(x + y) == bits(y + x),
+    // and the evaluator must agree on the inputs where the host does not.
+    for (BVOp op : {BVOp::FAdd, BVOp::FMul}) {
+        for (uint32_t w : {32u, 64u}) {
+            BVContext ctx;
+            BVNodeId x = ctx.make_var("x", w, true), y = ctx.make_var("y", w, true);
+            BVNodeId xy = ctx.make_binary(op, x, y, w);
+            BVNodeId bad = ctx.make_binary(BVOp::Ne, xy, ctx.make_binary(op, y, x, w), 1);
+            CHECK_EQ(solve_nonzero(ctx, bad, 10000).status, SolveOutcome::Unsat);
+            const bool f32 = (w == 32);
+            const std::vector<uint64_t> nans = f32
+                ? std::vector<uint64_t>{0x7fc00001u, 0x7fc00002u}
+                : std::vector<uint64_t>{0x7ff8000000000001ull, 0x7ff8000000000002ull};
+            CHECK_EQ(ctx.eval_concrete(bad, nans), 0u);
+            CHECK_EQ(ctx.eval_concrete(xy, nans), f32 ? 0x7fc00000ull : 0x7ff8000000000000ull);
+
+            // One NaN comes out quieted, payload kept, from either side.
+            const uint64_t snan = f32 ? 0x7f800005u : 0x7ff0000000000005ull;
+            const uint64_t three = f32 ? 0x40400000u : 0x4008000000000000ull;
+            const uint64_t quiet = f32 ? 0x7fc00005u : 0x7ff8000000000005ull;
+            CHECK_EQ(ctx.eval_concrete(xy, {snan, three}), quiet);
+            CHECK_EQ(ctx.eval_concrete(xy, {three, snan}), quiet);
+        }
+    }
+
+    // x + x and 2 * x stay one value: the same NaN twice is not two different NaNs.
+    BVContext ctx;
+    BVNodeId x = ctx.make_var("x", 32, true);
+    BVNodeId sum = ctx.make_binary(BVOp::FAdd, x, x, 32);
+    BVNodeId dbl = ctx.make_binary(BVOp::FMul, ctx.make_const(0x40000000u, 32), x, 32);
+    CHECK_EQ(ctx.eval_concrete(sum, {0x7fc00007u}), ctx.eval_concrete(dbl, {0x7fc00007u}));
+}

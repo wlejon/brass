@@ -38,6 +38,20 @@ float bits_to_f32(uint64_t b) noexcept {
 uint64_t f64_to_bits(double d) noexcept { uint64_t u = 0; std::memcpy(&u, &d, sizeof(double)); return u; }
 double bits_to_f64(uint64_t b) noexcept { double d = 0.0; std::memcpy(&d, &b, sizeof(double)); return d; }
 
+// True when va and vb are both NaNs with different bits; sets `out` to the
+// canonical quiet NaN (positive, quiet bit only) of width w (32, else 64).
+bool two_different_nans(uint64_t va, uint64_t vb, uint32_t w, uint64_t& out) noexcept {
+    if (va == vb) return false;
+    if (w == 32) {
+        if (!std::isnan(bits_to_f32(va)) || !std::isnan(bits_to_f32(vb))) return false;
+        out = 0x7FC00000ULL;
+        return true;
+    }
+    if (!std::isnan(bits_to_f64(va)) || !std::isnan(bits_to_f64(vb))) return false;
+    out = 0x7FF8000000000000ULL;
+    return true;
+}
+
 uint64_t eval_ieee_fmin_fmax(uint64_t va, uint64_t vb, uint32_t w, bool is_max) noexcept {
     const uint32_t mant_bits = (w == 32) ? 23u : 52u;
     const uint64_t exp_mask = (w == 32) ? 0xFFULL : 0x7FFULL;
@@ -537,10 +551,21 @@ uint64_t BVContext::eval_node_concrete(const BVNode& n, uint64_t va, uint64_t vb
             }
             return 0;
         }
-        case BVOp::FAdd: return (w == 32) ? f32_to_bits(fparith::add(bits_to_f32(va), bits_to_f32(vb))) : f64_to_bits(fparith::add(bits_to_f64(va), bits_to_f64(vb)));
-        case BVOp::FSub: return (w == 32) ? f32_to_bits(fparith::sub(bits_to_f32(va), bits_to_f32(vb))) : f64_to_bits(fparith::sub(bits_to_f64(va), bits_to_f64(vb)));
-        case BVOp::FMul: return (w == 32) ? f32_to_bits(fparith::mul(bits_to_f32(va), bits_to_f32(vb))) : f64_to_bits(fparith::mul(bits_to_f64(va), bits_to_f64(vb)));
-        case BVOp::FDiv: return (w == 32) ? f32_to_bits(fparith::div(bits_to_f32(va), bits_to_f32(vb))) : f64_to_bits(fparith::div(bits_to_f64(va), bits_to_f64(vb)));
+        case BVOp::FAdd:
+        case BVOp::FSub:
+        case BVOp::FMul:
+        case BVOp::FDiv: {
+            // Two different NaNs in: which NaN comes out is unspecified (the
+            // host keeps the first, a GPU what it likes), and the solver holds
+            // it to the canonical quiet NaN, so x + y and y + x are one value.
+            // One NaN, or the same NaN twice, comes out quieted as the host has it.
+            uint64_t canonical = 0;
+            if (two_different_nans(va, vb, w, canonical)) return canonical;
+            if (n.op == BVOp::FAdd) return (w == 32) ? f32_to_bits(fparith::add(bits_to_f32(va), bits_to_f32(vb))) : f64_to_bits(fparith::add(bits_to_f64(va), bits_to_f64(vb)));
+            if (n.op == BVOp::FSub) return (w == 32) ? f32_to_bits(fparith::sub(bits_to_f32(va), bits_to_f32(vb))) : f64_to_bits(fparith::sub(bits_to_f64(va), bits_to_f64(vb)));
+            if (n.op == BVOp::FMul) return (w == 32) ? f32_to_bits(fparith::mul(bits_to_f32(va), bits_to_f32(vb))) : f64_to_bits(fparith::mul(bits_to_f64(va), bits_to_f64(vb)));
+            return (w == 32) ? f32_to_bits(fparith::div(bits_to_f32(va), bits_to_f32(vb))) : f64_to_bits(fparith::div(bits_to_f64(va), bits_to_f64(vb)));
+        }
         case BVOp::FSqrt: return (w == 32) ? f32_to_bits(std::sqrt(bits_to_f32(va))) : f64_to_bits(std::sqrt(bits_to_f64(va)));
         case BVOp::FAbs:  return (w == 32) ? f32_to_bits(std::fabs(bits_to_f32(va))) : f64_to_bits(std::fabs(bits_to_f64(va)));
         case BVOp::FNeg:  return (w == 32) ? f32_to_bits(-bits_to_f32(va)) : f64_to_bits(-bits_to_f64(va));

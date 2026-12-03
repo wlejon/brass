@@ -536,7 +536,10 @@ private:
         auto ca = classes_[a].const_val;
         auto cb = classes_[b].const_val;
 
-        // Commutativity (note: FAdd/FMul are IEEE-754 commutative in value; no FAdd/FMul associativity)
+        // Commutativity. FAdd/FMul commute in bits too: given two different
+        // NaNs the result is the canonical NaN (eval_concrete's two_different_nans),
+        // and given one NaN it is that NaN quieted, whichever side it is on.
+        // No FAdd/FMul associativity.
         if (n.op == BVOp::Add || n.op == BVOp::Mul || n.op == BVOp::And ||
             n.op == BVOp::Or || n.op == BVOp::Xor || n.op == BVOp::Eq || n.op == BVOp::Ne ||
             n.op == BVOp::FAdd || n.op == BVOp::FMul || n.op == BVOp::FEq || n.op == BVOp::FNe) {
