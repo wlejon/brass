@@ -744,15 +744,34 @@ private:
     void build_name_maps() {
         size_t next_v_id = 0;
 
+        // A block's label is its name, or bb<index> without one. Lowerings
+        // name blocks by their role (if_then, if_merge), so one function can
+        // have several of a name: the second and later take a _<n> suffix no
+        // other block's label has, so branches name one block each and the
+        // text parses back to the same graph.
+        std::unordered_map<std::string, size_t> base_counts;
+        for (size_t b_idx = 0; b_idx < fn_.block_count(); ++b_idx) {
+            const BasicBlock* bb = fn_.blocks()[b_idx];
+            if (!bb) continue;
+            base_counts[bb->name().empty() ? "bb" + std::to_string(b_idx) : std::string(bb->name())]++;
+        }
+        std::unordered_map<std::string, size_t> used;
+
         for (size_t b_idx = 0; b_idx < fn_.block_count(); ++b_idx) {
             const BasicBlock* bb = fn_.blocks()[b_idx];
             if (!bb) continue;
 
-            if (!bb->name().empty()) {
-                bb_names_[bb] = std::string(bb->name());
-            } else {
-                bb_names_[bb] = "bb" + std::to_string(b_idx);
+            std::string label = bb->name().empty() ? "bb" + std::to_string(b_idx) : std::string(bb->name());
+            if (used.count(label)) {
+                const std::string base = label;
+                size_t n = used[base];
+                do {
+                    label = base + "_" + std::to_string(n++);
+                } while (used.count(label) || base_counts.count(label));
+                used[base] = n;
             }
+            used.emplace(label, 1);
+            bb_names_[bb] = std::move(label);
 
             for (const Value* param : bb->params()) {
                 if (param && val_names_.find(param) == val_names_.end()) {

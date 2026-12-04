@@ -166,6 +166,48 @@ static void test_roundtrip(const std::string& mir_text) {
     CHECK_EQ(printed2, printed1);
 }
 
+TEST_CASE("Printer gives blocks sharing a name labels of their own") {
+    // Two diamonds whose blocks a lowering named by role, and a block whose
+    // own name is what a suffix would make: every label names one block.
+    Module mod("dup_names");
+    Function* fn = mod.create_function("f", Type::i32(), {Type::i32(), Type::i32()});
+    Builder b(mod);
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    Value* a = b.add_block_param(entry, Type::i32());
+    Value* c = b.add_block_param(entry, Type::i32());
+    BasicBlock* t1 = b.append_block("then");
+    BasicBlock* e1 = b.append_block("else");
+    BasicBlock* m1 = b.append_block("merge");
+    BasicBlock* t2 = b.append_block("then");
+    BasicBlock* e2 = b.append_block("then_1");
+    BasicBlock* m2 = b.append_block("merge");
+    b.position_at_end(entry);
+    Value* lt = b.build_slt(a, c);
+    b.build_br_if(lt, t1, e1);
+    b.position_at_end(t1); b.build_br(m1);
+    b.position_at_end(e1); b.build_br(m1);
+    b.position_at_end(m1); b.build_br_if(lt, t2, e2);
+    b.position_at_end(t2); b.build_br(m2);
+    b.position_at_end(e2); b.build_br(m2);
+    b.position_at_end(m2); b.build_ret(a);
+    fn->rebuild_cfg_predecessors();
+
+    const std::string printed = to_string(mod);
+    CHECK(printed.find("\nthen_2:") != std::string::npos);
+    CHECK(printed.find("\nthen_1:") != std::string::npos);
+    CHECK(printed.find("\nmerge_1:") != std::string::npos);
+    CHECK(printed.find("br_if %2, then_2, then_1") != std::string::npos);
+
+    DiagnosticReporter diag;
+    auto parsed = parse_module(printed, &diag);
+    REQUIRE(parsed != nullptr);
+    REQUIRE(!diag.has_errors());
+    DiagnosticReporter ver;
+    REQUIRE(verify_module(*parsed, &ver));
+    CHECK_EQ(to_string(*parsed), printed);
+}
+
 TEST_CASE("Roundtrip Golden 1: Fibonacci and recursive calls") {
     std::string text = "module @fib_module\n\n"
                        "func @fibonacci(%0: i32) -> i32 {\n"
