@@ -6,9 +6,13 @@
 #include <brass/object/object_writer.hpp>
 #include <brass/target/elf_so_writer.hpp>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <string>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 
 using namespace brass;
 using namespace brass::target;
@@ -416,4 +420,108 @@ bad:
     CHECK(contains("zR"));
     CHECK(contains("zPLR"));
     CHECK(contains("brass_sysv_personality"));
+}
+
+TEST_CASE("ELF SO Writer - splits zero-filled .data tail into SHT_NOBITS .bss") {
+    const char* src = R"(module @so_bss
+func @bss_thrower(%x: i64) -> i64 {
+b0:
+  throw %x
+}
+func @bss_catcher(%x: i64) -> i64 {
+b0:
+  %v = invoke.i64 @bss_thrower(%x), ok, bad
+ok:
+  ret %v
+bad:
+  %e = landing_pad.i64
+  ret %e
+}
+)";
+    DiagnosticReporter diag;
+    auto mod = parse_module(src, &diag);
+    REQUIRE(mod != nullptr);
+    REQUIRE(verify_module(*mod, &diag));
+    object::ObjectFile obj = object::compile_module_to_object(*mod, Target::x64_linux());
+
+    auto& data = obj.get_or_create_section(".data", object::SectionKind::Data,
+                                           object::SectionFlags::Read | object::SectionFlags::Write |
+                                               object::SectionFlags::Alloc, 16);
+    data.emit64(0x1122334455667788ULL);
+    constexpr size_t kZeroTail = 512 * 1024;
+    data.data.resize(8 + kZeroTail, 0);
+
+    object::ObjectSymbol tail_sym;
+    tail_sym.name = "zero_tail_sym";
+    tail_sym.section_index = obj.get_section_index(".data");
+    tail_sym.value = 64;
+    tail_sym.size = 64;
+    tail_sym.binding = object::SymbolBinding::Global;
+    tail_sym.type = object::SymbolType::Object;
+    obj.add_symbol(tail_sym);
+
+    ImportLibrary rt{"libbrass_rt.so", {"brass_sysv_personality"}};
+    for (const auto& s : obj.symbols) {
+        if (s.section_index == object::SECTION_UNDEF) rt.symbols.push_back(s.name);
+    }
+    ElfSoOptions opts;
+    opts.imports.push_back(rt);
+    opts.explicit_exports = {"zero_tail_sym"};
+    std::string err;
+    std::vector<uint8_t> so = ElfSoWriter::emit(obj, opts, &err);
+    CHECK_EQ(err, std::string());
+    REQUIRE(!so.empty());
+    // File must be dramatically smaller than the 512 KiB zero-filled tail even
+    // when DWARF CFI folds its personality pointer into .rodata (RELRO).
+    CHECK(so.size() < 64 * 1024);
+
+    const uint64_t shoff = read_u64(so.data() + 40);
+    const uint16_t shentsize = read_u16(so.data() + 58);
+    const uint16_t shnum = read_u16(so.data() + 60);
+    bool found_bss = false;
+    for (uint16_t i = 0; i < shnum; ++i) {
+        const size_t off = static_cast<size_t>(shoff + i * shentsize);
+        const uint32_t sh_type = read_u32(so.data() + off + 4);
+        const uint64_t sh_size = read_u64(so.data() + off + 32);
+        if (sh_type == elf64::SHT_NOBITS && sh_size == kZeroTail) found_bss = true;
+    }
+    CHECK(found_bss);
+
+#if defined(__linux__) && defined(__x86_64__)
+    // Also verify dlopen/dlsym of a standalone zero-tailed .so without runtime imports.
+    object::ObjectFile plain_obj;
+    plain_obj.target = Target::x64_linux();
+    auto& text = plain_obj.get_or_create_section(".text", object::SectionKind::Text,
+                                                 object::SectionFlags::Read | object::SectionFlags::Execute |
+                                                     object::SectionFlags::Alloc, 16);
+    text.emit8(0xC3);
+    object::ObjectSymbol fn_sym;
+    fn_sym.name = "noop_fn";
+    fn_sym.section_index = plain_obj.get_section_index(".text");
+    fn_sym.value = 0;
+    fn_sym.size = 1;
+    fn_sym.binding = object::SymbolBinding::Global;
+    fn_sym.type = object::SymbolType::Function;
+    plain_obj.add_symbol(fn_sym);
+    auto& pdata = plain_obj.get_or_create_section(".data", object::SectionKind::Data,
+                                                  object::SectionFlags::Read | object::SectionFlags::Write |
+                                                      object::SectionFlags::Alloc, 16);
+    pdata.emit64(0x1122334455667788ULL);
+    pdata.data.resize(8 + kZeroTail, 0);
+    object::ObjectSymbol psym = tail_sym;
+    psym.section_index = plain_obj.get_section_index(".data");
+    plain_obj.add_symbol(psym);
+    ElfSoOptions plain_opts;
+    plain_opts.explicit_exports = {"zero_tail_sym"};
+    const std::string path = "/tmp/brass_test_bss_tail.so";
+    REQUIRE(ElfSoWriter(plain_obj, plain_opts).write_to_file(path));
+    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != nullptr);
+    auto* ptr = static_cast<const uint64_t*>(dlsym(handle, "zero_tail_sym"));
+    REQUIRE(ptr != nullptr);
+    CHECK_EQ(ptr[0], 0ULL);
+    CHECK_EQ(ptr[1024], 0ULL);
+    dlclose(handle);
+    std::remove(path.c_str());
+#endif
 }

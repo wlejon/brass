@@ -173,8 +173,8 @@ std::vector<uint8_t> ElfSoWriter::write() {
                                             object::SectionKind::RoData,
                                             object::SectionFlags::Read | object::SectionFlags::Alloc);
         object::ElfCfiBuilder::fold_section(
-            working_obj, object::ElfCfiBuilder::kPersonalitySection, ".data", object::SectionKind::Data,
-            object::SectionFlags::Read | object::SectionFlags::Write | object::SectionFlags::Alloc);
+            working_obj, object::ElfCfiBuilder::kPersonalitySection, ro_name, object::SectionKind::RoData,
+            object::SectionFlags::Read | object::SectionFlags::Alloc);
     }
     const auto* eh_src = working_obj.get_section(".eh_frame");
     const bool has_eh = eh_src != nullptr && !eh_src->data.empty();
@@ -349,10 +349,35 @@ std::vector<uint8_t> ElfSoWriter::write() {
     const uint32_t dynamic_idx = add(".dynamic", elf64::SHT_DYNAMIC, elf64::SHF_ALLOC | elf64::SHF_WRITE, 8, 16,
                                      std::vector<uint8_t>(dynamic_count * 16, 0));
     uint32_t data_idx = 0;
+    uint32_t bss_idx = 0;
+    uint64_t data_split = 0;
+    uint64_t bss_size = 0;
     if (const auto* ds = working_obj.get_section(".data")) {
-        data_idx = add(".data", elf64::SHT_PROGBITS, elf64::SHF_ALLOC | elf64::SHF_WRITE, 16, 0, ds->data);
+        size_t keep = 0;
+        for (size_t i = ds->data.size(); i > 0; --i) {
+            if (ds->data[i - 1] != 0) {
+                keep = i;
+                break;
+            }
+        }
+        for (const auto& r : ds->relocations) {
+            const size_t rel_end = static_cast<size_t>(r.offset) + (r.kind == object::RelocKind::Abs64 ? 8u : 4u);
+            if (rel_end > keep) keep = rel_end;
+        }
+        keep = static_cast<size_t>(align_up(keep, 8));
+        if (keep > ds->data.size()) keep = ds->data.size();
+        const bool split_bss = (ds->data.size() - keep) >= 64;
+        std::vector<uint8_t> prog_data =
+            split_bss ? std::vector<uint8_t>(ds->data.begin(), ds->data.begin() + static_cast<std::ptrdiff_t>(keep))
+                      : ds->data;
+        data_idx = add(".data", elf64::SHT_PROGBITS, elf64::SHF_ALLOC | elf64::SHF_WRITE, 16, 0, std::move(prog_data));
         sections[data_idx].relocations = ds->relocations;
         sections[data_idx].source = ".data";
+        if (split_bss) {
+            data_split = keep;
+            bss_size = ds->data.size() - keep;
+            bss_idx = add(".bss", elf64::SHT_NOBITS, elf64::SHF_ALLOC | elf64::SHF_WRITE, 8, 0, {});
+        }
     }
     // A .symtab naming every function of .text, so a profiler or debugger
     // reading the file (perf, gdb) names the image's code. Non-alloc: the
@@ -403,6 +428,12 @@ std::vector<uint8_t> ElfSoWriter::write() {
     if (data_idx) {
         cur = relro_end;
         place(data_idx);
+        if (bss_idx) {
+            ElfShdr& b = sections[bss_idx];
+            b.sh_offset = cur;
+            b.sh_addr = cur;
+            b.sh_size = bss_size;
+        }
     }
     const uint64_t seg_rw_end = cur;
 
@@ -428,7 +459,9 @@ std::vector<uint8_t> ElfSoWriter::write() {
             error_ = "cannot export '" + ds.name + "': its section " + src_sec.name + " is not placed in the image";
             return {};
         }
-        ds.st_shndx = placed_index_for(src_sec.name);
+        ds.st_shndx = (bss_idx && src_sec.name == ".data" && sym->value >= data_split)
+                          ? static_cast<uint16_t>(bss_idx)
+                          : placed_index_for(src_sec.name);
         ds.st_value = placed->sh_addr + sym->value;
     }
     std::vector<uint8_t>& dynsym_buf = sections[dynsym_idx].data;
@@ -688,7 +721,7 @@ std::vector<uint8_t> ElfSoWriter::write() {
     // AArch64 max page) would mprotect pages nothing maps: dlopen fails with
     // "cannot apply additional memory protection after relocation". The
     // segment's zero-filled tail covers the whole RELRO range.
-    const uint64_t seg_rw_mem_end = std::max(seg_rw_end, relro_end);
+    const uint64_t seg_rw_mem_end = std::max(seg_rw_end + bss_size, relro_end);
     write_phdr(elf64::PT_LOAD, elf64::PF_R | elf64::PF_W, seg_rw_start, seg_rw_start,
                seg_rw_end - seg_rw_start, seg_rw_mem_end - seg_rw_start, page_size);
     write_phdr(elf64::PT_DYNAMIC, elf64::PF_R | elf64::PF_W, sections[dynamic_idx].sh_offset,
@@ -703,6 +736,7 @@ std::vector<uint8_t> ElfSoWriter::write() {
 
     for (size_t i = 1; i < sections.size(); ++i) {
         const auto& s = sections[i];
+        if (s.sh_type == elf64::SHT_NOBITS) continue;
         if (out.size() < s.sh_offset) out.resize(static_cast<size_t>(s.sh_offset), 0);
         write_bytes(out, s.data.data(), s.data.size());
     }
