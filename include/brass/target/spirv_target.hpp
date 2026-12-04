@@ -62,13 +62,15 @@ struct SpirvDescriptorBinding {
     SpirvImageDim dim = SpirvImageDim::D2;
     bool arrayed = false;
     bool depth = false;                       // compared against (a shadow map)
+    bool multisampled = false;                // a 2D image of several samples a texel, fetched by sample
     SpirvImageScalar scalar = SpirvImageScalar::F32;
     uint32_t format = 0;                      // a storage image's spv::ImageFormat; 0 (Unknown) when sampled
     uint32_t bytes = 0;                       // a uniform buffer's block size (a storage buffer's is unbounded)
 
     bool operator==(const SpirvDescriptorBinding& o) const noexcept {
         return set == o.set && binding == o.binding && kind == o.kind && dim == o.dim && arrayed == o.arrayed &&
-               depth == o.depth && scalar == o.scalar && format == o.format && bytes == o.bytes;
+               depth == o.depth && multisampled == o.multisampled && scalar == o.scalar && format == o.format &&
+               bytes == o.bytes;
     }
 };
 

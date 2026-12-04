@@ -133,7 +133,8 @@ std::vector<uint8_t> serialize_spirv_kernel(const SpirvKernel& kernel) {
         write_u32(out, d.binding);
         write_u8(out, static_cast<uint8_t>(d.kind));
         write_u8(out, static_cast<uint8_t>(d.dim));
-        write_u8(out, d.arrayed ? 1u : 0u);
+        // (Multisampled in bit 1 of the arrayed byte.)
+        write_u8(out, static_cast<uint8_t>((d.arrayed ? 1u : 0u) | (d.multisampled ? 2u : 0u)));
         write_u8(out, d.depth ? 1u : 0u);
         write_u8(out, static_cast<uint8_t>(d.scalar));
         write_u32(out, d.format);
@@ -211,7 +212,9 @@ bool deserialize_spirv_kernel(std::span<const uint8_t> bytes,
         d.binding = r.u32();
         uint8_t kind = r.u8();
         uint8_t dim = r.u8();
-        d.arrayed = r.boolean();
+        const uint8_t shape = r.u8();
+        d.arrayed = (shape & 1u) != 0;
+        d.multisampled = (shape & 2u) != 0;
         d.depth = r.boolean();
         uint8_t scalar = r.u8();
         if (kind > static_cast<uint8_t>(SpirvDescriptorKind::StorageBuffer) ||

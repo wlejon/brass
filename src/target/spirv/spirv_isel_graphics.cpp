@@ -128,6 +128,10 @@ SpirvISel::Intrinsics::ImageCall SpirvISel::Intrinsics::image_call(SpirvISel& is
     c.depth = (desc & 8) != 0;
     c.scalar = static_cast<target::SpirvImageScalar>((desc >> 4) & 3);
     c.format = static_cast<uint32_t>((desc >> 8) & 0xff);
+    c.multisampled = (desc & 64) != 0;
+    if (c.multisampled && (storage || c.dim != target::SpirvImageDim::D2 || c.arrayed || c.depth)) {
+        isel.fail(std::string(inst.symbol()) + ": a multisampled image is a sampled 2D image, not arrayed or compared");
+    }
     if (c.scalar == target::SpirvImageScalar::I32) isel.fail(std::string(inst.symbol()) + ": i32 images are not supported");
     if (storage && c.format == 0) isel.fail(std::string(inst.symbol()) + " requires a storage image format");
     if (storage && (c.depth || c.dim == target::SpirvImageDim::Cube)) {
@@ -151,7 +155,8 @@ SpirvISel::Intrinsics::ImageCall SpirvISel::Intrinsics::image_call(SpirvISel& is
     }
     c.texel_scalar = c.scalar == target::SpirvImageScalar::F32 ? isel.t_f32() : isel.t_u32();
     c.texel_type = m.t_vector(c.texel_scalar, 4);
-    c.image_type = m.t_image(c.texel_scalar, dim, c.depth ? 1 : 0, c.arrayed ? 1 : 0, 0, storage ? 2 : 1,
+    c.image_type = m.t_image(c.texel_scalar, dim, c.depth ? 1 : 0, c.arrayed ? 1 : 0, c.multisampled ? 1 : 0,
+                             storage ? 2 : 1,
                              static_cast<spv::ImageFormat>(storage ? c.format : 0));
 
     target::SpirvDescriptorBinding db;
@@ -160,6 +165,7 @@ SpirvISel::Intrinsics::ImageCall SpirvISel::Intrinsics::image_call(SpirvISel& is
     db.dim = c.dim;
     db.arrayed = c.arrayed;
     db.depth = c.depth;
+    db.multisampled = c.multisampled;
     db.scalar = c.scalar;
     db.format = storage ? c.format : 0;
     if (storage) {
@@ -284,17 +290,19 @@ template void SpirvISel::Intrinsics::tex_sample<2 | SpirvISel::Intrinsics::kOffs
 template void SpirvISel::Intrinsics::tex_sample<0 | SpirvISel::Intrinsics::kDrefBit>(SpirvISel&, const brass::Instruction&);
 template void SpirvISel::Intrinsics::tex_sample<1 | SpirvISel::Intrinsics::kDrefBit>(SpirvISel&, const brass::Instruction&);
 
-// spirv_tex_fetch(img, icoords..., lod): one texel, unfiltered.
+// spirv_tex_fetch(img, icoords..., lod): one texel, unfiltered (of a
+// multisampled image: its `lod` is the sample).
 void SpirvISel::Intrinsics::tex_fetch(SpirvISel& isel, const brass::Instruction& inst) {
     ImageCall c = image_call(isel, inst, false, 0);
     if (c.dim == target::SpirvImageDim::Cube) isel.fail(std::string(inst.symbol()) + ": a cube is not fetched");
     uint32_t n = c.coords();
     if (inst.operand_count() != 5 + n + 1) isel.malformed(inst, "wrong operand count for the image's shape");
     Id coord = image_coord(isel, inst, 5, n, true);
-    Id lod = isel.as_u32(inst.operand(5 + n), "lod");
+    Id lod = isel.as_u32(inst.operand(5 + n), c.multisampled ? "sample" : "lod");
     Id r = isel.m_.new_id();
+    const auto operand = c.multisampled ? spv::ImageOperandsSampleMask : spv::ImageOperandsLodMask;
     isel.emit(Inst(spv::OpImageFetch, c.texel_type, r).id(c.image).id(coord)
-                  .lit(static_cast<uint32_t>(spv::ImageOperandsLodMask)).id(lod));
+                  .lit(static_cast<uint32_t>(operand)).id(lod));
     isel.define(inst.result(), r);
 }
 

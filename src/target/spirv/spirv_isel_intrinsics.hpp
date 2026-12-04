@@ -121,7 +121,7 @@ struct SpirvISel::Intrinsics {
     struct ImageCall {
         uint32_t set = 0, binding = 0;
         target::SpirvImageDim dim = target::SpirvImageDim::D2;
-        bool arrayed = false, depth = false;
+        bool arrayed = false, depth = false, multisampled = false;
         target::SpirvImageScalar scalar = target::SpirvImageScalar::F32;
         uint32_t format = 0;
         Id texel_scalar = 0, texel_type = 0, image_type = 0;

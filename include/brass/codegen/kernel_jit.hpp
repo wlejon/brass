@@ -489,6 +489,8 @@ public:
         target::SpirvImageDim dim = target::SpirvImageDim::D2;
         bool arrayed = false;
         bool depth = false;   // a depth image: sampled by comparison
+        // Several samples a texel (2D only): fetched, its `lod` the sample.
+        bool multisampled = false;
         target::SpirvImageScalar scalar = target::SpirvImageScalar::F32;
         uint32_t format = 0;
         int32_t sampler_set = -1, sampler_binding = -1;

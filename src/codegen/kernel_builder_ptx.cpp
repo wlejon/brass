@@ -352,7 +352,8 @@ namespace {
 // image_call reads them back).
 std::vector<Value*> image_operands(KernelBuilder& kb, const KernelBuilder::ImageRef& img) {
     int32_t desc = static_cast<int32_t>(img.dim) | (img.arrayed ? 4 : 0) | (img.depth ? 8 : 0) |
-                   (static_cast<int32_t>(img.scalar) << 4) | static_cast<int32_t>((img.format & 0xff) << 8);
+                   (static_cast<int32_t>(img.scalar) << 4) | (img.multisampled ? 64 : 0) |
+                   static_cast<int32_t>((img.format & 0xff) << 8);
     return {kb.const_i32(static_cast<int32_t>(img.set)), kb.const_i32(static_cast<int32_t>(img.binding)),
             kb.const_i32(desc), kb.const_i32(img.sampler_set), kb.const_i32(img.sampler_binding)};
 }
