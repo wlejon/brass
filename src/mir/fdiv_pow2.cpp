@@ -4,6 +4,7 @@
 #include <brass/mir/uses.hpp>
 #include <cmath>
 #include <cstdlib>
+#include <unordered_map>
 #include <vector>
 
 namespace brass {
@@ -71,15 +72,31 @@ size_t rewrite_fdiv_pow2(Function& fn) {
         }
     }
     if (sites.empty()) return 0;
+    // Every multiply first, then one walk rewriting every division's uses
+    // (a multiply reading another division's result included), then the
+    // divisions out: one rewrite per site was a walk of the function each,
+    // quadratic in a long kernel.
     Builder b(fn);
+    std::unordered_map<const Value*, Value*> to;
+    to.reserve(sites.size());
     for (const Site& s : sites) {
         b.position_before(s.div);
         const bool f32 = s.div->type() == Type::f32();
         Value* k = f32 ? b.build_fconst_f32(static_cast<float>(s.recip)) : b.build_fconst_f64(s.recip);
-        Value* m = b.build_mul(s.div->operand(0), k);
-        replace_all_uses(fn, s.div->result(), m);
-        s.div->parent()->remove_instruction(s.div);
+        to.emplace(s.div->result(), b.build_mul(s.div->operand(0), k));
     }
+    for (BasicBlock* bb : fn.blocks()) {
+        if (!bb) continue;
+        for (Instruction* inst : *bb) {
+            if (!inst) continue;
+            for_each_use_slot(*inst, [&](Value*& v) {
+                if (!v) return;
+                auto it = to.find(v);
+                if (it != to.end()) v = it->second;
+            });
+        }
+    }
+    for (const Site& s : sites) s.div->parent()->remove_instruction(s.div);
     return sites.size();
 }
 

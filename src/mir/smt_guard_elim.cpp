@@ -539,16 +539,76 @@ bool run_smt_guard_elimination(
     bool changed = false;
     bool branches_folded = false;
 
+    // Each block's place in the function and its guards, found once: a
+    // block's strict dominators are its immediate-dominator chain, put in
+    // the function's block order, and their guards are read from here (less
+    // any this pass has removed) rather than by scanning every block of the
+    // function, and every instruction of each dominator, for every block.
+    // Long straight-line kernels (a knob gradient of a generator: one JVP per
+    // knob) made that quadratic: minutes in this pass alone.
+    std::unordered_map<const BasicBlock*, size_t> block_index;
+    std::vector<std::vector<const Instruction*>> block_guards(fn.blocks().size());
+    for (size_t i = 0; i < fn.blocks().size(); ++i) {
+        const BasicBlock* b = fn.blocks()[i];
+        if (!b) continue;
+        block_index.emplace(b, i);
+        for (const Instruction* inst : *b) {
+            if (inst && inst->opcode() == Opcode::guard && inst->operand(0)) block_guards[i].push_back(inst);
+        }
+    }
+    std::unordered_set<const Instruction*> removed_guards;
+
+    // Each value's users, found once, so a comparison folded to a constant
+    // rewrites its own users rather than every instruction of the function
+    // (the same rewrite: the only instructions this pass makes are constants,
+    // which read nothing).
+    std::unordered_map<const Value*, std::vector<Instruction*>> users;
+    for (BasicBlock* b : fn.blocks()) {
+        if (!b) continue;
+        for (Instruction* inst : *b) {
+            if (inst) for_each_use(*inst, [&](const Value* v) { users[v].push_back(inst); });
+        }
+    }
+    auto replace_uses = [&](const Value* old_val, Value* new_val) {
+        auto it = users.find(old_val);
+        if (it == users.end()) return;
+        for (Instruction* inst : it->second) {
+            if (!removed_guards.count(inst)) replace_uses_in(*inst, old_val, new_val);
+        }
+    };
+
+    // Whether the walk below would look at an instruction (the same tests it makes).
+    auto examined = [&](const Instruction* cur, const Instruction* next) {
+        if (cur->opcode() == Opcode::guard && cur->operand(0)) return true;
+        if (opts.fold_implied_comparisons && cur->produces_value() &&
+            is_comparison(cur->opcode()) && cur->operand_count() == 2 &&
+            cur->operand(0) && !cur->operand(0)->type().is_float() &&
+            !(next && (next->opcode() == Opcode::guard || next->opcode() == Opcode::br_if) &&
+              next->operand_count() > 0 && next->operand(0) == cur->result())) {
+            return true;
+        }
+        return opts.fold_branches && cur->opcode() == Opcode::br_if && cur->operand(0);
+    };
+
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
 
-        // Collect all strict dominators of `bb`
-        std::vector<const BasicBlock*> dom_chain;
-        for (const BasicBlock* d : fn.blocks()) {
-            if (d && d != bb && dom.dominates(d, bb)) {
-                dom_chain.push_back(d);
-            }
+        // A block with nothing to prove asks nothing of the solver.
+        bool any = false;
+        for (const Instruction* cur = bb->head(); cur && !any; cur = cur->next()) {
+            any = examined(cur, cur->next());
         }
+        if (!any) continue;
+
+        // The strict dominators of `bb`, in block order.
+        std::vector<const BasicBlock*> dom_chain;
+        for (const BasicBlock* d = dom.immediate_dominator(bb); d && d != bb; d = dom.immediate_dominator(d)) {
+            dom_chain.push_back(d);
+            if (dom_chain.size() > fn.blocks().size()) break;
+        }
+        std::sort(dom_chain.begin(), dom_chain.end(), [&](const BasicBlock* a, const BasicBlock* b) {
+            return block_index[a] < block_index[b];
+        });
 
         BVContext ctx;
         SliceEncoder enc{ctx, ra, bb, opts.max_slice_depth, {}, {}};
@@ -558,12 +618,11 @@ bool run_smt_guard_elimination(
 
         // 1. Dominating guards & dominating branch edge conditions
         for (const BasicBlock* dbb : dom_chain) {
-            for (const Instruction* inst : *dbb) {
-                if (inst && inst->opcode() == Opcode::guard && inst->operand(0)) {
-                    dom_guard_conds.push_back(inst->operand(0));
-                    BVNodeId g_bit = enc.encode_bool(inst->operand(0));
-                    if (g_bit != kInvalidBV) assumptions.push_back(g_bit);
-                }
+            for (const Instruction* inst : block_guards[block_index[dbb]]) {
+                if (removed_guards.count(inst)) continue;
+                dom_guard_conds.push_back(inst->operand(0));
+                BVNodeId g_bit = enc.encode_bool(inst->operand(0));
+                if (g_bit != kInvalidBV) assumptions.push_back(g_bit);
             }
         }
 
@@ -698,6 +757,7 @@ bool run_smt_guard_elimination(
                         cert.witness_inst_or_val_id = 0;
                         fn.add_guard_elim_cert(cert);
 
+                        removed_guards.insert(cur);
                         bb->remove_instruction(cur);
                         if (opts.stats) opts.stats->guards_proven_eliminated++;
                         changed = true;
@@ -727,7 +787,7 @@ bool run_smt_guard_elimination(
                         b.position_before(cur);
                         Value* one = b.build_iconst_i32(1);
                         fn.retarget_guard_elim_witness(cur->result(), nullptr);
-                        replace_all_uses(fn, cur->result(), one);
+                        replace_uses(cur->result(), one);
                         if (opts.stats) opts.stats->comparisons_proven_true++;
                         changed = true;
                     } else if (is_proven_true(ctx, path_cond, ctx.make_unary(BVOp::Not, cmp_bit, 1),
@@ -737,7 +797,7 @@ bool run_smt_guard_elimination(
                         b.position_before(cur);
                         Value* zero = b.build_iconst_i32(0);
                         fn.retarget_guard_elim_witness(cur->result(), nullptr);
-                        replace_all_uses(fn, cur->result(), zero);
+                        replace_uses(cur->result(), zero);
                         if (opts.stats) opts.stats->comparisons_proven_false++;
                         changed = true;
                     }
@@ -782,24 +842,34 @@ bool run_smt_guard_elimination(
         fn.rebuild_cfg_predecessors();
     }
 
-    // Remove dead pure comparison instructions whose uses were folded
+    // Remove dead pure comparison instructions whose uses were folded, and
+    // what only they read: a worklist from one count of the uses (the same
+    // fixpoint as recounting the function after each layer is removed).
     if (changed) {
-        bool dce_progress = true;
-        while (dce_progress) {
-            dce_progress = false;
-            auto uses = compute_use_counts(fn);
-            for (BasicBlock* bb : fn.blocks()) {
-                if (!bb) continue;
-                Instruction* cur = bb->head();
-                while (cur) {
-                    Instruction* next = cur->next();
-                    if (!cur->has_side_effects() && cur->produces_value() && uses[cur->result()] == 0) {
-                        bb->remove_instruction(cur);
-                        dce_progress = true;
-                    }
-                    cur = next;
-                }
+        auto uses = compute_use_counts(fn);
+        auto dead = [&](const Instruction* inst) {
+            return !inst->has_side_effects() && inst->produces_value() && uses[inst->result()] == 0;
+        };
+        std::vector<Instruction*> work;
+        std::unordered_set<const Instruction*> queued;
+        for (BasicBlock* bb : fn.blocks()) {
+            if (!bb) continue;
+            for (Instruction* inst : *bb) {
+                if (inst && dead(inst) && queued.insert(inst).second) work.push_back(inst);
             }
+        }
+        while (!work.empty()) {
+            Instruction* inst = work.back();
+            work.pop_back();
+            for_each_use(*inst, [&](const Value* v) {
+                if (uses[v] > 0) --uses[v];
+                Instruction* def = v->defining_instruction();
+                if (def && !queued.count(def) && dead(def)) {
+                    queued.insert(def);
+                    work.push_back(def);
+                }
+            });
+            inst->parent()->remove_instruction(inst);
         }
         fn.reconcile_guard_elim_certs();
     }
