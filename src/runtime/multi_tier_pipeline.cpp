@@ -38,7 +38,7 @@ extern "C" void brass_tier1_backedges_fb(void* feedback) {
     if (!feedback) return;
     using brass::runtime::TieringFeedback;
     auto& fb = *static_cast<TieringFeedback*>(feedback);
-    const int64_t spent = TieringFeedback::kTier1BackedgeBudget;
+    const int64_t spent = static_cast<int64_t>(fb.config().tier1_backedge_threshold);
     fb.tier1_backedge_budget()->store(TieringFeedback::kTier1BackedgeRearm, std::memory_order_relaxed);
     fb.add_backedges(static_cast<uint64_t>(spent));
     brass::runtime::MultiTierPipeline& pipeline = fb.registry().pipeline();

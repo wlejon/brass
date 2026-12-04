@@ -49,11 +49,12 @@ void bump_registry_generation() noexcept {
 }
 
 TieringFeedback::TieringFeedback(const TieringConfig& config)
-    : config_(config) {}
+    : config_(config), tier1_backedge_budget_(static_cast<int64_t>(config.tier1_backedge_threshold)) {}
 
 TieringFeedback::TieringFeedback(std::string_view fn_name, const TieringConfig& config,
                                  TieringRegistry* registry)
-    : fn_name_(fn_name), registry_(registry), config_(config) {}
+    : fn_name_(fn_name), registry_(registry), config_(config),
+      tier1_backedge_budget_(static_cast<int64_t>(config.tier1_backedge_threshold)) {}
 
 TieringRegistry& TieringFeedback::registry() const noexcept {
     return registry_ ? *registry_ : TieringRegistry::instance();
@@ -108,7 +109,7 @@ void TieringFeedback::check_tier0_promotion(uint64_t n) noexcept {
     // As hot as tier-1 code is when it asks for Tier 2: the invocation
     // threshold, or a backedge budget's worth of iterations.
     const uint64_t loops = backedge_count() - backedges_at_rejection_.load(std::memory_order_relaxed);
-    if (n >= config_.invocation_tier2_threshold || loops >= static_cast<uint64_t>(kTier1BackedgeBudget)) {
+    if (n >= config_.invocation_tier2_threshold || loops >= config_.tier1_backedge_threshold) {
         if (registry().pipeline().promote_tier0(*this)) return;
     }
     // Next at the interval, or at the invocation threshold if that comes
@@ -203,7 +204,7 @@ void TieringFeedback::reset() noexcept {
     invocations_.store(0, std::memory_order_relaxed);
     total_backedges_.store(0, std::memory_order_relaxed);
     unkeyed_backedges_.store(0, std::memory_order_relaxed);
-    tier1_backedge_budget_.store(kTier1BackedgeBudget, std::memory_order_relaxed);
+    tier1_backedge_budget_.store(static_cast<int64_t>(config_.tier1_backedge_threshold), std::memory_order_relaxed);
     deopt_count_.store(0, std::memory_order_relaxed);
     tierup_check_at_.store(UINT64_MAX, std::memory_order_relaxed);
     tier1_retries_.store(0, std::memory_order_relaxed);

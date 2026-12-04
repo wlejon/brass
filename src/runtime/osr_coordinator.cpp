@@ -328,11 +328,16 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
     // (before submitting the OSR worker job) so a Tier2ModuleProvider can
     // snapshot live runtime ICs and slow-site counters on the mutator thread
     // rather than falling back to static-only specialization on a worker.
+    // Skip 1-shot top-level entry/segment functions and enqueue at Normal
+    // priority so OSR loop entries and genuinely hot functions compile first.
     {
         MultiTierPipeline& pipeline = table.pipeline();
-        if (pipeline.config().enable_background_compile &&
-            fn.name().find("__bronze_dyn_entry_") == std::string_view::npos) {
-            pipeline.enqueue_tier2(fn.name(), fn.parent(), handle, CompilePriority::High);
+        const std::string_view name = fn.name();
+        const bool isOneShotEntry = name == "main" ||
+                                    name.rfind("main.seg", 0) == 0 ||
+                                    name.find("__bronze_dyn_entry_") != std::string_view::npos;
+        if (pipeline.config().enable_background_compile && !isOneShotEntry) {
+            pipeline.enqueue_tier2(name, fn.parent(), handle, CompilePriority::Normal);
         }
     }
 

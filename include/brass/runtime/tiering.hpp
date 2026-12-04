@@ -51,6 +51,7 @@ struct TieringConfig {
     uint64_t invocation_tier1_threshold = INVOCATION_TIER1_THRESHOLD;
     uint64_t invocation_tier2_threshold = INVOCATION_TIER2_THRESHOLD;
     uint64_t backedge_osr_threshold = BACKEDGE_OSR_THRESHOLD;
+    uint32_t tier1_backedge_threshold = 2000;
     uint64_t deopt_threshold = DEOPT_THRESHOLD;
     bool enable_osr = true;
     // Tier 2 compiles run on the process's CompilePool::shared(), sized for
@@ -238,7 +239,12 @@ public:
     void set_deopt_threshold(uint64_t val) noexcept { config_.deopt_threshold = val; }
 
     const TieringConfig& config() const noexcept { return config_; }
-    void set_config(const TieringConfig& c) noexcept { config_ = c; }
+    void set_config(const TieringConfig& c) noexcept {
+        config_ = c;
+        if (tier1_backedge_budget_.load(std::memory_order_relaxed) == kTier1BackedgeBudget) {
+            tier1_backedge_budget_.store(static_cast<int64_t>(c.tier1_backedge_threshold), std::memory_order_relaxed);
+        }
+    }
 
     // Snapshots for introspection (backedges per loop header id; id 0 is
     // the unkeyed count).
