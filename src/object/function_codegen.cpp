@@ -392,6 +392,7 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         cold.loop_pipes[0] = cold.loop_pipes[1] = nullptr;
         cold.sched.enable_post_ra = false;
         cold.sched.enable_software_pipelining = false;
+        cold.sched.enable_lir_superopt = false;
         cold.enable_trace_layout = false;
         cold.enable_cold_splitting = false;
     }

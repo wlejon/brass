@@ -324,6 +324,18 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
         return fail("a coroutine body: its next resume runs the body's Tier-2 code");
     }
 
+    // Enqueue the whole function's Tier-2 code HERE on the mutator thread
+    // (before submitting the OSR worker job) so a Tier2ModuleProvider can
+    // snapshot live runtime ICs and slow-site counters on the mutator thread
+    // rather than falling back to static-only specialization on a worker.
+    {
+        MultiTierPipeline& pipeline = table.pipeline();
+        if (pipeline.config().enable_background_compile &&
+            fn.name().find("__bronze_dyn_entry_") == std::string_view::npos) {
+            pipeline.enqueue_tier2(fn.name(), fn.parent(), handle, CompilePriority::High);
+        }
+    }
+
     // Only the call targets are read here, on the interpreter's thread: its
     // type feedback grows as it runs. Planning the entry and copying it
     // with its callees read the program's MIR, which running it does not
@@ -333,25 +345,12 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
     auto job = [this, &fn, hdr = &header, e, handle, targets = detail::speculated_call_targets(table, fn.name())] {
         std::unique_ptr<Module> mod = copy_entry(fn, *hdr, e, targets);
         if (!mod) {
-            MultiTierPipeline& pipeline = registry().dispatch_table().pipeline();
-            if (pipeline.config().enable_background_compile &&
-                fn.name().find("__bronze_dyn_entry_") == std::string_view::npos) {
-                pipeline.enqueue_tier2(fn.name(), fn.parent(), handle, CompilePriority::High);
-            }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 e->state.store(Entry::State::Failed, std::memory_order_release);
             }
             ready_cv_.notify_all();
             return;
-        }
-        // Enqueue the whole function's Tier-2 code alongside the OSR compile
-        // so subsequent invocations enter Tier-2 directly rather than
-        // triggering repeated OSR compiles across sibling loops.
-        MultiTierPipeline& pipeline = registry().dispatch_table().pipeline();
-        if (pipeline.config().enable_background_compile &&
-            fn.name().find("__bronze_dyn_entry_") == std::string_view::npos) {
-            pipeline.enqueue_tier2(fn.name(), fn.parent(), handle, CompilePriority::High);
         }
         compile_entry(fn, *mod, e);
     };
