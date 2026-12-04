@@ -31,9 +31,10 @@ namespace {
 // (from the type feedback of the program being compiled for), then the
 // program's own passes when it set them, else the scalar and CFG passes,
 // the default loop stage and write-barrier elimination.
-Pipeline tier2_pipeline(const FeedbackRegistry& feedback, const std::optional<PassPipelineOptions>& passes) {
+Pipeline tier2_pipeline(const FeedbackRegistry& feedback, const std::optional<PassPipelineOptions>& passes,
+                        bool allow_spec_devirt) {
     Pipeline p;
-    p.add(passes::speculative_devirtualization(feedback));
+    if (allow_spec_devirt) p.add(passes::speculative_devirtualization(feedback));
     if (passes) {
         p.append(pass_pipeline(*passes));
         return p;
@@ -181,12 +182,13 @@ void drop_carried_bodies(Module& mod, FunctionDispatchTable& table, std::string_
 }
 
 bool run_tier2_optimization_pipeline(Module& mod, FunctionDispatchTable& table, std::string_view target,
-                                     std::string& errors) {
+                                     std::string& errors, bool allow_spec_devirt) {
     if (MultiTierPipeline::Tier2FrontPass front = table.pipeline().tier2_front_pass()) {
         TierEventScope timed(TierEventKind::FrontPass, mod.name());
         front(mod);
     }
-    const Pipeline pipeline = tier2_pipeline(table.tiering().type_feedback(), table.pipeline().tier2_passes());
+    const Pipeline pipeline =
+        tier2_pipeline(table.tiering().type_feedback(), table.pipeline().tier2_passes(), allow_spec_devirt);
     // The carried callee bodies are there for the inliner (clone_callee_
     // closure): once it and the scalar replacement of what it brought in
     // have run, what is left of them would only be optimized and compiled

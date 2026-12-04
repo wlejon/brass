@@ -293,6 +293,27 @@ void BaselineJitCompiler::register_external_symbol(std::string_view name, void* 
     lazy_->define(name, addr);
 }
 
+void BaselineJitCompiler::register_external_symbols(const std::vector<std::pair<std::string_view, void*>>& symbols) {
+    if (symbols.empty()) return;
+    std::vector<std::pair<std::string_view, void*>> to_define;
+    {
+        std::lock_guard<std::mutex> lock(symbols_mutex_);
+        symbols_.reserve(symbols_.size() + symbols.size());
+        const bool has_owned = !module_owned_.empty();
+        to_define.reserve(symbols.size());
+        for (const auto& [name, addr] : symbols) {
+            std::string key(name);
+            symbols_[key] = addr;
+            if (!has_owned || !module_owned_.count(key)) {
+                to_define.emplace_back(name, addr);
+            }
+        }
+    }
+    for (const auto& [name, addr] : to_define) {
+        lazy_->define(name, addr);
+    }
+}
+
 void BaselineJitCompiler::set_symbol_resolver(BaselineSymbolResolver resolver) {
     std::lock_guard<std::mutex> lock(symbols_mutex_);
     custom_resolver_ = std::move(resolver);

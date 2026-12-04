@@ -119,6 +119,12 @@ bool FunctionHandle::publish_optimized(std::shared_ptr<codegen::JitExecutionEngi
     return true;
 }
 
+void FunctionHandle::retain_resource(std::shared_ptr<void> resource) {
+    if (!resource) return;
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    retained_resources_.push_back(std::move(resource));
+}
+
 void FunctionHandle::mark_tier2_rejected() {
     std::lock_guard<std::mutex> lock(engine_mutex_);
     tier2_rejected_ = true;
@@ -178,6 +184,7 @@ void FunctionHandle::retire() noexcept {
     deopt_entries_.clear();
     jit_engine_.reset();
     baseline_function_.reset();
+    retained_resources_.clear();
 }
 
 void FunctionHandle::invalidate_optimized() {

@@ -287,6 +287,17 @@ void MultiTierPipeline::register_external_symbol(std::string_view name, void* ad
     ++symbols_gen_;
 }
 
+void MultiTierPipeline::register_external_symbols(const std::vector<std::pair<std::string_view, void*>>& symbols) {
+    if (symbols.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    external_symbols_.reserve(external_symbols_.size() + symbols.size());
+    for (const auto& [name, addr] : symbols) {
+        external_symbols_[std::string(name)] = addr;
+    }
+    baseline_compiler_.register_external_symbols(symbols);
+    ++symbols_gen_;
+}
+
 void MultiTierPipeline::install_external_symbols(codegen::JitExecutionEngine& jit) const {
     std::lock_guard<std::mutex> lock(mutex_);
     jit.set_shared_symbols(shared_symbols_locked());
@@ -318,6 +329,16 @@ void MultiTierPipeline::set_tier2_front_pass(Tier2FrontPass pass) {
 MultiTierPipeline::Tier2FrontPass MultiTierPipeline::tier2_front_pass() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return tier2_front_pass_;
+}
+
+void MultiTierPipeline::set_tier2_module_provider(Tier2ModuleProvider provider) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    tier2_module_provider_ = std::move(provider);
+}
+
+MultiTierPipeline::Tier2ModuleProvider MultiTierPipeline::tier2_module_provider() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tier2_module_provider_;
 }
 
 void MultiTierPipeline::register_external_function(std::string_view name, FastHostFn fn) {

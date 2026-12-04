@@ -146,6 +146,9 @@ bool BackgroundCompiler::enqueue(
     task->bindings.target = target;
     task->copy_source = &module;
     task->copy_targets = detail::speculated_call_targets(table, fn_name);
+    if (auto provider = table.pipeline().tier2_module_provider(); provider.snapshot_on_mutator) {
+        task->provider_snapshot = provider.snapshot_on_mutator(fn_name);
+    }
     return submit_task(std::move(task));
 }
 
@@ -304,11 +307,30 @@ void BackgroundCompiler::run_task(CompileTask& task) {
     // on its lower tier rather than terminating the process.
     CodeInstallResult res;
     try {
-        if (task.copy_source && !take_deferred_copy(task)) {
-            res = {false, nullptr, "Tier-2 copy of the function could not be taken", 0};
-        } else {
-            res = installer_.install_tier2(*task.handle, std::move(task.module_copy), task.function_name,
-                                           task.bindings);
+        bool installed_via_provider = false;
+        if (task.provider_snapshot.has_value()) {
+            FunctionDispatchTable& table = installer_.dispatch_table();
+            auto provider = table.pipeline().tier2_module_provider();
+            if (provider.build_on_worker) {
+                auto built = provider.build_on_worker(task.function_name, std::move(task.provider_snapshot));
+                if (built.module) {
+                    if (task.copy_source) {
+                        detail::bind_declared_handles(table, *built.module, *task.copy_source);
+                    }
+                    res = installer_.install_tier2(*task.handle, std::move(built.module), task.function_name,
+                                                   task.bindings, built.extra_symbols, std::move(built.resource_owner),
+                                                   built.self_contained_resumes);
+                    installed_via_provider = true;
+                }
+            }
+        }
+        if (!installed_via_provider) {
+            if (task.copy_source && !take_deferred_copy(task)) {
+                res = {false, nullptr, "Tier-2 copy of the function could not be taken", 0};
+            } else {
+                res = installer_.install_tier2(*task.handle, std::move(task.module_copy), task.function_name,
+                                               task.bindings);
+            }
         }
     } catch (const std::exception& e) {
         res = {false, nullptr, std::string("Tier-2 compilation threw: ") + e.what(), 0};

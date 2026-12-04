@@ -445,7 +445,10 @@ CodeInstallResult CodeInstaller::install_tier2(
     FunctionHandle& handle,
     std::unique_ptr<Module> module,
     std::string_view fn_name,
-    const Tier2Bindings& bindings
+    const Tier2Bindings& bindings,
+    const std::vector<std::pair<std::string, void*>>& extra_symbols,
+    std::shared_ptr<void> resource_owner,
+    bool self_contained_resumes
 ) {
     if (!module) {
         return {false, nullptr, "Module is null", 0};
@@ -485,13 +488,16 @@ CodeInstallResult CodeInstaller::install_tier2(
     std::shared_ptr<codegen::JitExecutionEngine> jit;
     try {
     // 1. Run full Tier-2 optimization passes
-    if (std::string errors; !detail::run_tier2_optimization_pipeline(*module, *table_, fn_name, errors)) {
+    if (std::string errors;
+        !detail::run_tier2_optimization_pipeline(*module, *table_, fn_name, errors,
+                                                 /*allow_spec_devirt=*/!self_contained_resumes)) {
         return reject("Tier-2 optimization pipeline failed or invalidated module: " + errors);
     }
 
     // Every guard of the optimized code must have somewhere to deoptimize
-    // to in the function the lower tiers run.
-    {
+    // to in the function the lower tiers run (unless the module carries its
+    // own self-contained resume twins).
+    if (!self_contained_resumes) {
         std::string why;
         if (!deopt_targets_valid(*target_fn, bound, why)) {
             return reject("Tier-2 code for '" + std::string(fn_name) + "' cannot deoptimize: " + why);
@@ -514,10 +520,12 @@ CodeInstallResult CodeInstaller::install_tier2(
     // The runtime's, the host's and the program's symbols, then any given
     // this installer.
     jit = detail::make_tier2_engine(*table_, target_);
+    if (self_contained_resumes) jit->set_lower_tier_resumes(false);
     {
         std::lock_guard<std::mutex> lock(symbols_mutex_);
         for (const auto& [name, addr] : external_symbols_) jit->register_external_symbol(name, addr);
     }
+    for (const auto& [name, addr] : extra_symbols) jit->register_external_symbol(name, addr);
 
     // Function pointers this code makes are the ones the lower tiers make.
     // Only in a program whose pipeline runs them: its stubs compile a
@@ -605,30 +613,33 @@ CodeInstallResult CodeInstaller::install_tier2(
         const Function* compiled_from;
     };
     std::vector<SiblingCopy> sibling_copies;
-    for (const Function* fn : module->functions()) {
-        // A declaration has no code here (its name links to its stub).
-        if (!fn || fn->name() == fn_name || fn->block_count() == 0) continue;
-        auto recorded = bindings.siblings.find(std::string(fn->name()));
-        if (recorded == bindings.siblings.end()) continue;
-        FunctionHandle* other_handle = table_->find(fn->name());
-        void* other_ptr = jit->get_symbol_address(fn->name());
-        const Function* other_fn = recorded->second;
-        if (!other_handle || !other_ptr) continue;
-        MultiTierPipeline* pipeline = &table_->pipeline();
-        FunctionHandle* owner = &handle;
-        detail::register_tier2_resumer(*table_, *other_handle, other_ptr, other_fn,
-                                       [pipeline, owner, bound, native_code_ptr](const DeoptFrame& frame) {
-                                           pipeline->note_carried_deopt(*owner, bound, native_code_ptr,
-                                                                        frame.resume_id);
-                                       });
-        sibling_copies.push_back({other_handle, other_ptr, fn, other_fn});
+    if (!self_contained_resumes) {
+        for (const Function* fn : module->functions()) {
+            // A declaration has no code here (its name links to its stub).
+            if (!fn || fn->name() == fn_name || fn->block_count() == 0) continue;
+            auto recorded = bindings.siblings.find(std::string(fn->name()));
+            if (recorded == bindings.siblings.end()) continue;
+            FunctionHandle* other_handle = table_->find(fn->name());
+            void* other_ptr = jit->get_symbol_address(fn->name());
+            const Function* other_fn = recorded->second;
+            if (!other_handle || !other_ptr) continue;
+            MultiTierPipeline* pipeline = &table_->pipeline();
+            FunctionHandle* owner = &handle;
+            detail::register_tier2_resumer(*table_, *other_handle, other_ptr, other_fn,
+                                           [pipeline, owner, bound, native_code_ptr](const DeoptFrame& frame) {
+                                               pipeline->note_carried_deopt(*owner, bound, native_code_ptr,
+                                                                            frame.resume_id);
+                                           });
+            sibling_copies.push_back({other_handle, other_ptr, fn, other_fn});
+        }
     }
 
     // The resumer is registered before the entry is published (a guard can
     // fail on the first call). If the handle was rebound, detached or
     // retired while this compiled, nothing is published: the code is
     // unreachable and kept alive with the handle.
-    register_resumer(handle, native_code_ptr, bound);
+    if (resource_owner) handle.retain_resource(std::move(resource_owner));
+    if (!self_contained_resumes) register_resumer(handle, native_code_ptr, bound);
     if (!handle.publish_optimized(jit, native_code_ptr, bound, target_fn->return_type(), target_fn->param_types(),
                                   /*require_no_entry=*/false)) {
         return {false, nullptr,

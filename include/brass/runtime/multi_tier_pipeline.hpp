@@ -19,6 +19,7 @@
 #include <mutex>
 #include <unordered_set>
 #include <atomic>
+#include <any>
 #include <iosfwd>
 #include <cstdint>
 #include <deque>
@@ -244,6 +245,27 @@ public:
     void set_tier2_front_pass(Tier2FrontPass pass);
     Tier2FrontPass tier2_front_pass() const;
 
+    // Optional front-end Tier-2 module provider: snapshots live front-end type
+    // feedback synchronously on the mutator thread at enqueue, then builds a
+    // specialized MIR module (plus optional private data symbols + lifetime
+    // owner) off-thread on a CompilePool worker. Returning an empty snapshot or
+    // null module falls back to brass's default clone_function_module.
+    struct Tier2BuiltModule {
+        std::unique_ptr<Module> module;
+        std::vector<std::pair<std::string, void*>> extra_symbols;
+        std::shared_ptr<void> resource_owner;
+        // True when the module carries its own resume twins (e.g. Bronze
+        // `$generic_t2__twin` targets) rather than deoptimizing into Brass's
+        // Tier-0 interpreter.
+        bool self_contained_resumes = false;
+    };
+    struct Tier2ModuleProvider {
+        std::function<std::any(std::string_view fn_name)> snapshot_on_mutator;
+        std::function<Tier2BuiltModule(std::string_view fn_name, std::any snapshot)> build_on_worker;
+    };
+    void set_tier2_module_provider(Tier2ModuleProvider provider);
+    Tier2ModuleProvider tier2_module_provider() const;
+
     // Tells `observer` of every function's native code this program installs
     // from now on (Tier 1 and Tier 2, not the native-to-Tier-0 bridges): a
     // host that maps code addresses back to its functions, e.g. for stack
@@ -358,6 +380,7 @@ public:
     void dump_stats(std::ostream& os) const;
 
     void register_external_symbol(std::string_view name, void* addr);
+    void register_external_symbols(const std::vector<std::pair<std::string_view, void*>>& symbols);
     void register_external_function(std::string_view name, FastHostFn fn);
     // The symbols registered with this pipeline, into a Tier-2 engine
     // compiling one of its program's functions (CodeInstaller::install_tier2),
@@ -496,6 +519,7 @@ private:
     InvalidationObserver invalidation_observer_;
     std::optional<PassPipelineOptions> tier2_passes_; // under mutex_
     Tier2FrontPass tier2_front_pass_;                  // under mutex_
+    Tier2ModuleProvider tier2_module_provider_;        // under mutex_
     // Testing only (set_tier1_compile_hook, set_tier1_install_hook).
     std::function<void(std::string_view)> tier1_compile_hook_;
     std::function<void(std::string_view)> tier1_install_hook_;

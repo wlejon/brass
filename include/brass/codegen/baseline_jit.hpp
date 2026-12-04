@@ -116,6 +116,7 @@ public:
     // Also fills the lazy-link cell of `name` if compiled code already
     // references it (see below).
     void register_external_symbol(std::string_view name, void* addr);
+    void register_external_symbols(const std::vector<std::pair<std::string_view, void*>>& symbols);
     void set_symbol_resolver(BaselineSymbolResolver resolver);
     // Called by a lazy stub of a module function (one whose address code
     // took) that has no native entry when first called through: compiles

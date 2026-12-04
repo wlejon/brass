@@ -6,6 +6,7 @@
 #include <brass/runtime/code_installer.hpp>
 #include <brass/runtime/compile_pool.hpp>
 #include <memory>
+#include <any>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -56,6 +57,7 @@ struct CompileTask {
     // `bindings.target` is filled until then.
     const Module* copy_source = nullptr;
     std::vector<std::string> copy_targets;
+    std::any provider_snapshot;
     std::string error_message;
     std::chrono::high_resolution_clock::time_point enqueue_time;
     std::chrono::high_resolution_clock::time_point finish_time;

@@ -120,6 +120,7 @@ public:
     bool publish_optimized(std::shared_ptr<codegen::JitExecutionEngine> engine, void* entry,
                            const Function* compiled_from, Type ret, std::vector<Type> params,
                            bool require_no_entry);
+    void retain_resource(std::shared_ptr<void> resource);
     // Tier 2 rejected the handle's current Function (UnsupportedOperation,
     // a failed pass, a guard with no deopt target): automatic tier-up does
     // not try it again until the handle is bound to another Function.
@@ -194,6 +195,8 @@ private:
     std::shared_ptr<codegen::JitExecutionEngine> jit_engine_;
     std::shared_ptr<codegen::BaselineCompiledFunction> baseline_function_;
     std::vector<std::shared_ptr<codegen::JitExecutionEngine>> retired_engines_;
+    // Auxiliary heap resources backing Tier-2 private tables; released only on retire/dtor.
+    std::vector<std::shared_ptr<void>> retained_resources_;
     // Baseline code of functions the handle was rebound away from.
     std::vector<std::shared_ptr<codegen::BaselineCompiledFunction>> retired_baselines_;
     struct DeoptEntry {
@@ -414,7 +417,10 @@ public:
         FunctionHandle& handle,
         std::unique_ptr<Module> module,
         std::string_view fn_name,
-        const Tier2Bindings& bindings
+        const Tier2Bindings& bindings,
+        const std::vector<std::pair<std::string, void*>>& extra_symbols = {},
+        std::shared_ptr<void> resource_owner = nullptr,
+        bool self_contained_resumes = false
     );
 
     // Records what `handle` and the handles of `module`'s other functions

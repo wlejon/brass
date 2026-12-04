@@ -53,7 +53,7 @@ void drop_carried_bodies(Module& mod, FunctionDispatchTable& table, std::string_
 // bodies the copy carries are dropped once the inliner has used them
 // (drop_carried_bodies).
 bool run_tier2_optimization_pipeline(Module& mod, FunctionDispatchTable& table, std::string_view target,
-                                     std::string& errors);
+                                     std::string& errors, bool allow_spec_devirt = true);
 
 // An engine for `target` that resolves the runtime's GC and feedback
 // symbols, the host's, and the program's own (its data tables).
