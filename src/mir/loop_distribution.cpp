@@ -121,9 +121,12 @@ bool is_pure_computation(const Instruction& inst) {
 // the caller may be optimized while the callee is, on another thread.
 bool is_pure_leaf_call(const Function& fn, const Instruction& inst, const PureLeafFunctions* leaves) {
     if (inst.opcode() != Opcode::call || !fn.parent()) return false;
+    if (leaves && (leaves->module == fn.parent() || fn.parent()->fallback_declarations() == leaves->module)) {
+        if (inst.symbol() == fn.name()) return false;
+        return leaves->names.count(inst.symbol()) != 0;
+    }
     const Function* callee = fn.parent()->get_function(inst.symbol());
     if (!callee || callee == &fn) return false;
-    if (leaves && leaves->module == fn.parent()) return leaves->functions.count(callee) != 0;
     return pure_leaf_function(*callee);
 }
 
@@ -420,8 +423,12 @@ bool pure_leaf_function(const Function& fn) {
 void PureLeafFunctions::record(const Module& mod) {
     module = &mod;
     functions.clear();
+    names.clear();
     for (const Function* fn : mod.functions()) {
-        if (fn && pure_leaf_function(*fn)) functions.insert(fn);
+        if (fn && pure_leaf_function(*fn)) {
+            functions.insert(fn);
+            names.insert(fn->name());
+        }
     }
 }
 

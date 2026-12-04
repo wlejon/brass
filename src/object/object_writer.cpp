@@ -1,7 +1,10 @@
 #include <brass/object/object_writer.hpp>
 #include <brass/core/parallel_for.hpp>
 #include <brass/object/aarch64_reloc.hpp>
+#include <brass/mir/loop_distribution.hpp>
 #include <brass/mir/loop_opt.hpp>
+#include <brass/mir/pass_manager.hpp>
+#include "cache/function_cache.hpp"
 #include "function_codegen.hpp"
 #include <algorithm>
 #include <memory>
@@ -138,8 +141,22 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     cfg.enable_cold_splitting = enable_cold_splitting_;
     cfg.x64_avx = x64_avx_;
     cfg.dump = dump_opts_;
+    cfg.mir_pipe = mir_pipe_;
+    cfg.mir_pipeline_tag = mir_pipeline_tag_;
+
+    PureLeafFunctions pure_leaves;
+    const PureLeafFunctions* pure_leaves_ptr = nullptr;
+    if (mir_pipe_) {
+        for (const PassStep& step : mir_pipe_->steps()) {
+            if (step.prepare) step.prepare(const_cast<Module&>(mod));
+        }
+        pure_leaves.record(mod);
+        pure_leaves_ptr = &pure_leaves;
+    }
+
     std::unique_ptr<Pipeline> loop_pipes[2];
-    if (enable_mir_opts_ && !mod.has_loop_optimizations()) {
+    const bool mir_pipe_covers_loops = mir_pipe_ && mir_pipe_->marks_loop_optimized();
+    if (enable_mir_opts_ && !mod.has_loop_optimizations() && !mir_pipe_covers_loops) {
         for (int reassoc = 0; reassoc < 2; ++reassoc) {
             LoopOptOptions loop_opts;
             loop_opts.enable_f64_demote = false;
@@ -167,8 +184,35 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     std::vector<detail::EmittedFunction> emitted(fns.size());
     const size_t threads = threads_for_work(threads_, fns.size(), total_weight, min_blocks_per_thread_);
     parallel_for_each(heaviest_first(weights), threads, [&](size_t i) {
-        emitted[i] = detail::compile_function(mod, *fns[i], cfg);
+        const Function& fn = *fns[i];
+        if (function_cache_) {
+            std::string wrap_callee;
+            const cache::CacheKey key =
+                cache::compute_function_cache_key(mod, fn, cfg, pure_leaves_ptr, &wrap_callee);
+            if (key.valid) {
+                if (auto art = function_cache_->get(key)) {
+                    if (auto decoded = cache::decode_emitted_function(
+                            art->bytes("fn"), cfg.cc, fn.name(), wrap_callee)) {
+                        emitted[i] = std::move(*decoded);
+                        return;
+                    }
+                }
+                emitted[i] = detail::compile_function(mod, fn, cfg);
+                if (emitted[i].emitted) {
+                    const std::vector<uint8_t> blob =
+                        cache::encode_emitted_function(emitted[i], mod.debug_context(), fn.name(), wrap_callee);
+                    function_cache_->put(key, {cache::BlobRef("fn", blob)});
+                }
+                return;
+            }
+        }
+        emitted[i] = detail::compile_function(mod, fn, cfg);
     });
+
+    // Initialize debug context before place_function so cached entries can
+    // remap function-local file and inlined-scope IDs into it.
+    obj.debug_context = mod.debug_context();
+    obj.module_name = std::string(mod.name());
 
     // Stack maps appended by name without add_function's linear search for
     // an existing map (quadratic over a large module); a repeated name still
@@ -223,10 +267,8 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     }
 
     // Emit compact binary debug line section (.brass_dbg)
-    obj.debug_context = mod.debug_context();
-    obj.module_name = std::string(mod.name());
-    if (!obj.debug_tables.empty() && mod.debug_context().file_count() > 0) {
-        std::vector<uint8_t> dbg_bytes = serialize_debug_section(mod.debug_context(), obj.debug_tables);
+    if (!obj.debug_tables.empty() && obj.debug_context.file_count() > 0) {
+        std::vector<uint8_t> dbg_bytes = serialize_debug_section(obj.debug_context, obj.debug_tables);
         if (!dbg_bytes.empty()) {
             Section& dbg_sec = obj.get_or_create_section(
                 ".brass_dbg",

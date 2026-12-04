@@ -48,6 +48,40 @@ bool is_entry_filename(const std::string& name) {
     return true;
 }
 
+bool is_shard_dir(const std::string& name) {
+    if (name.size() != 2) return false;
+    for (char c : name) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+template <typename Fn>
+void for_each_entry_file(const std::filesystem::path& dir, bool sharded, Fn&& fn) {
+    auto scan = [&](const std::filesystem::path& d) {
+        std::error_code ec;
+        std::filesystem::directory_iterator it(d, ec);
+        const std::filesystem::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec)) {
+            std::error_code e2;
+            if (!it->is_regular_file(e2) || e2) continue;
+            if (is_entry_filename(it->path().filename().string())) fn(it->path());
+        }
+    };
+    if (sharded) {
+        std::error_code ec;
+        std::filesystem::directory_iterator it(dir, ec);
+        const std::filesystem::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec)) {
+            std::error_code e2;
+            if (!it->is_directory(e2) || e2) continue;
+            if (is_shard_dir(it->path().filename().string())) scan(it->path());
+        }
+    } else {
+        scan(dir);
+    }
+}
+
 void set_err(std::string* err, std::string msg) {
     if (err) *err = std::move(msg);
 }
@@ -56,19 +90,12 @@ void set_err(std::string* err, std::string msg) {
 
 std::vector<CacheKey> ArtifactCache::list_keys() const {
     std::vector<CacheKey> keys;
-    std::error_code ec;
-    std::filesystem::directory_iterator it(dir_, ec);
-    const std::filesystem::directory_iterator end;
-    for (; !ec && it != end; it.increment(ec)) {
-        std::error_code e2;
-        if (!it->is_regular_file(e2) || e2) continue;
-        const std::string name = it->path().filename().string();
-        if (!is_entry_filename(name)) continue;
+    for_each_entry_file(dir_, shard_subdirs_, [&](const std::filesystem::path& p) {
         CacheKey key;
-        if (ArtifactCodec::read_any(it->path(), key, nullptr).has_value() && key.valid) {
+        if (ArtifactCodec::read_any(p, key, nullptr).has_value() && key.valid) {
             keys.push_back(key);
         }
-    }
+    });
     std::sort(keys.begin(), keys.end(), [](const CacheKey& a, const CacheKey& b) {
         if (a.id.hi != b.id.hi) return a.id.hi < b.id.hi;
         if (a.id.lo != b.id.lo) return a.id.lo < b.id.lo;
@@ -88,15 +115,9 @@ bool ArtifactCache::export_bundle(
 
     std::vector<std::filesystem::path> entry_paths;
     std::error_code ec;
-    std::filesystem::directory_iterator it(dir_, ec);
-    const std::filesystem::directory_iterator end;
-    for (; !ec && it != end; it.increment(ec)) {
-        std::error_code e2;
-        if (!it->is_regular_file(e2) || e2) continue;
-        if (is_entry_filename(it->path().filename().string())) {
-            entry_paths.push_back(it->path());
-        }
-    }
+    for_each_entry_file(dir_, shard_subdirs_, [&](const std::filesystem::path& p) {
+        entry_paths.push_back(p);
+    });
     std::sort(entry_paths.begin(), entry_paths.end());
 
     struct VerifiedEntry {
@@ -238,6 +259,7 @@ bool ArtifactCache::import_bundle(
             ++st.entries_skipped;
             continue;
         }
+        std::filesystem::create_directories(dst.parent_path(), ec);
         if (!detail::write_file_atomically(dst, rec.raw, error)) {
             return false;
         }

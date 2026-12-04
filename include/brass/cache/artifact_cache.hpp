@@ -223,8 +223,9 @@ public:
 
     // `dir` is created on the first store. `max_bytes` bounds what the
     // directory's entries take on disk (counted in whole 4 KiB units); 0
-    // leaves it unbounded.
-    ArtifactCache(std::filesystem::path dir, uint64_t max_bytes);
+    // leaves it unbounded. When `shard_subdirs` is true, entries are stored in
+    // 256 two-hex-character subdirectories (`dir/ab/<hex>.bac`).
+    ArtifactCache(std::filesystem::path dir, uint64_t max_bytes, bool shard_subdirs = false);
     // Waits for a trim in progress.
     ~ArtifactCache();
     ArtifactCache(const ArtifactCache&) = delete;
@@ -287,8 +288,11 @@ private:
     uint64_t walk();
     bool is_protected(const std::string& hex) const;
 
+    std::filesystem::path entry_path_for_hex(std::string_view hex) const;
+
     std::filesystem::path dir_;
     uint64_t max_bytes_;
+    bool shard_subdirs_ = false;
 
     std::mutex walk_mutex_;               // one walk at a time per instance
     mutable std::mutex mutex_;

@@ -29,6 +29,10 @@ struct FunctionCodegenConfig {
     bool enable_cold_splitting = false;
     bool x64_avx = false;
     codegen::FunctionDumpOptions dump;
+    // Optional per-function MIR optimization pipeline (run before ISel on non-cold
+    // functions, superseding loop_pipes when marks_loop_optimized() is true).
+    const Pipeline* mir_pipe = nullptr;
+    std::string_view mir_pipeline_tag;
     // The loop pipeline per FP-reassociation setting, or null for none (no
     // MIR optimization here: off, or the module's loops are optimized).
     const Pipeline* loop_pipes[2] = {nullptr, nullptr};
@@ -51,6 +55,10 @@ struct EmittedFunction {
     // relative to the function until place_function moves them.
     CompiledFunctionInfo info;
     FunctionDebugTable debug_table;
+    // Self-contained debug file/inlined-scope tables carried by cached entries;
+    // remapped into obj.debug_context by place_function when non-empty.
+    std::vector<std::string> local_debug_files;
+    std::vector<InlinedScope> local_inlined_scopes;
     // Split cold tail placed at the end of .text after hot/normal functions.
     std::unique_ptr<EmittedFunction> cold_part;
     // BRASS_BLOCK_MAP's lines for the function, when that diagnostic is on.

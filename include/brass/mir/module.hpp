@@ -106,6 +106,7 @@ public:
     // the small O(1) runtime-contract fields (interrupt poll, young range,
     // write barrier, tagged allocator, pinned constants).
     void set_fallback_declarations(const Module* src);
+    const Module* fallback_declarations() const noexcept { return fallback_declarations_; }
 
     bool allow_fp_reassociation() const noexcept { return allow_fp_reassociation_; }
     void set_allow_fp_reassociation(bool allow) noexcept { allow_fp_reassociation_ = allow; }

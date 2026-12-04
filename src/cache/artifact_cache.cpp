@@ -22,6 +22,18 @@ namespace {
 // rename) is deleted by the next walk; a younger one is a write in progress.
 constexpr auto kAbandonedAfter = std::chrono::minutes(10);
 
+// Only refresh mtime on cache hits once an entry's mtime is older than this,
+// avoiding thousands of redundant metadata writes on warm builds.
+constexpr auto kMtimeTouchInterval = std::chrono::minutes(30);
+
+bool is_shard_dir_name(const std::string& name) {
+    if (name.size() != 2) return false;
+    for (char c : name) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 using KeyName = std::array<char, 32>;
 
 // The key of an entry named `<32 lowercase hex digits>.bac`, or false for a
@@ -39,8 +51,8 @@ bool key_of_name(const std::string& name, KeyName& key) {
 
 } // namespace
 
-ArtifactCache::ArtifactCache(std::filesystem::path dir, uint64_t max_bytes)
-    : dir_(std::move(dir)), max_bytes_(max_bytes) {}
+ArtifactCache::ArtifactCache(std::filesystem::path dir, uint64_t max_bytes, bool shard_subdirs)
+    : dir_(std::move(dir)), max_bytes_(max_bytes), shard_subdirs_(shard_subdirs) {}
 
 ArtifactCache::~ArtifactCache() {
     {
@@ -51,8 +63,15 @@ ArtifactCache::~ArtifactCache() {
     if (thread_.joinable()) thread_.join();
 }
 
+std::filesystem::path ArtifactCache::entry_path_for_hex(std::string_view hex) const {
+    if (shard_subdirs_ && hex.size() >= 2) {
+        return dir_ / std::string(hex.substr(0, 2)) / (std::string(hex) + kEntryExt);
+    }
+    return dir_ / (std::string(hex) + kEntryExt);
+}
+
 std::filesystem::path ArtifactCache::path_for(const CacheKey& key) const {
-    return dir_ / (key.id.hex() + kEntryExt);
+    return entry_path_for_hex(key.id.hex());
 }
 
 std::optional<Artifact> ArtifactCache::get(const CacheKey& key, Miss* why) {
@@ -69,10 +88,19 @@ std::optional<Artifact> ArtifactCache::get(const CacheKey& key, Miss* why) {
         }
     }
     if (art) {
-        // Used now: the eviction orders by this. The entry may have been
-        // replaced or deleted since the read; either way nothing is lost.
+        // Used now: the eviction orders by this. In sharded high-volume caches,
+        // skip the write when the entry was already touched recently.
         std::error_code ec;
-        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+        const auto now = std::filesystem::file_time_type::clock::now();
+        if (!shard_subdirs_) {
+            std::filesystem::last_write_time(path, now, ec);
+        } else {
+            const auto old_mtime = std::filesystem::last_write_time(path, ec);
+            if (ec || (now - old_mtime) > kMtimeTouchInterval) {
+                ec.clear();
+                std::filesystem::last_write_time(path, now, ec);
+            }
+        }
     }
     return art;
 }
@@ -90,9 +118,10 @@ bool ArtifactCache::put(const CacheKey& key, std::span<const BlobRef> blobs, std
     const std::vector<uint8_t> bytes = ArtifactCodec::encode(key, blobs, error);
     if (bytes.empty()) return fail();
     // Each time: the directory may have been deleted behind the cache's back.
+    const std::filesystem::path dst = path_for(key);
     std::error_code ec;
-    std::filesystem::create_directories(dir_, ec);
-    if (!detail::write_file_atomically(path_for(key), bytes, error)) return fail();
+    std::filesystem::create_directories(dst.parent_path(), ec);
+    if (!detail::write_file_atomically(dst, bytes, error)) return fail();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.stores;
@@ -187,30 +216,46 @@ uint64_t ArtifactCache::walk() {
     std::vector<Item> items;
     uint64_t total = 0;
     const auto now = std::filesystem::file_time_type::clock::now();
-    std::error_code ec;
-    std::filesystem::directory_iterator it(dir_, ec);
-    const std::filesystem::directory_iterator end;
-    for (; !ec && it != end; it.increment(ec)) {
-        // Any of these may fail for a file deleted under the walk: skip it.
-        std::error_code e2;
-        if (!it->is_regular_file(e2) || e2) continue;
-        const std::string name = it->path().filename().string();
-        const auto mtime = it->last_write_time(e2);
-        if (e2) continue;
-        const uint64_t size = it->file_size(e2);
-        if (e2) continue;
-        if (name.find(kTmpMarker) != std::string::npos) {
-            if (now - mtime > kAbandonedAfter) {
-                std::filesystem::remove(it->path(), e2);
-            } else {
-                total += disk_bytes(size);
+    auto scan_dir = [&](const std::filesystem::path& scan_path) {
+        std::error_code ec;
+        std::filesystem::directory_iterator it(scan_path, ec);
+        const std::filesystem::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec)) {
+            // Any of these may fail for a file deleted under the walk: skip it.
+            std::error_code e2;
+            if (!it->is_regular_file(e2) || e2) continue;
+            const std::string name = it->path().filename().string();
+            const auto mtime = it->last_write_time(e2);
+            if (e2) continue;
+            const uint64_t size = it->file_size(e2);
+            if (e2) continue;
+            if (name.find(kTmpMarker) != std::string::npos) {
+                if (now - mtime > kAbandonedAfter) {
+                    std::filesystem::remove(it->path(), e2);
+                } else {
+                    total += disk_bytes(size);
+                }
+                continue;
             }
-            continue;
+            KeyName key;
+            if (!key_of_name(name, key)) continue;   // not the cache's: left alone, not counted
+            items.push_back({key, disk_bytes(size), mtime});
+            total += disk_bytes(size);
         }
-        KeyName key;
-        if (!key_of_name(name, key)) continue;   // not the cache's: left alone, not counted
-        items.push_back({key, disk_bytes(size), mtime});
-        total += disk_bytes(size);
+    };
+    if (shard_subdirs_) {
+        std::error_code ec;
+        std::filesystem::directory_iterator it(dir_, ec);
+        const std::filesystem::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec)) {
+            std::error_code e2;
+            if (!it->is_directory(e2) || e2) continue;
+            if (is_shard_dir_name(it->path().filename().string())) {
+                scan_dir(it->path());
+            }
+        }
+    } else {
+        scan_dir(dir_);
     }
 
     uint64_t evicted = 0;
@@ -222,7 +267,7 @@ uint64_t ArtifactCache::walk() {
             const std::string hex(item.key.data(), item.key.size());
             if (is_protected(hex)) continue;
             std::error_code e2;
-            const std::filesystem::path entry = dir_ / (hex + kEntryExt);
+            const std::filesystem::path entry = entry_path_for_hex(hex);
             // Stored or read again since the listing, by this process or
             // another: it is no longer among the oldest, and removing it by
             // the time the listing saw would throw away what was just made.

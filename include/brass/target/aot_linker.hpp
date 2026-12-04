@@ -46,6 +46,10 @@ public:
                                      std::string* error_out);
     static std::vector<uint8_t> link(const object::ObjectFile& obj, const LinkerOptions& options);
     static std::vector<uint8_t> link(const object::ObjectFile& obj);
+    static std::vector<uint8_t> link(object::ObjectFile&& obj, const LinkerOptions& options,
+                                     std::string* error_out);
+    static std::vector<uint8_t> link(object::ObjectFile&& obj, const LinkerOptions& options);
+    static std::vector<uint8_t> link(object::ObjectFile&& obj);
 
     static std::vector<uint8_t> link(const Module& mod, const Target& target, const LinkerOptions& options);
     static std::vector<uint8_t> link(const Module& mod, const Target& target);
@@ -56,6 +60,10 @@ public:
                              std::string* error_out);
     static bool link_to_file(const object::ObjectFile& obj, const std::string& path, const LinkerOptions& options);
     static bool link_to_file(const object::ObjectFile& obj, const std::string& path);
+    static bool link_to_file(object::ObjectFile&& obj, const std::string& path, const LinkerOptions& options,
+                             std::string* error_out);
+    static bool link_to_file(object::ObjectFile&& obj, const std::string& path, const LinkerOptions& options);
+    static bool link_to_file(object::ObjectFile&& obj, const std::string& path);
 
     static bool link_to_file(const Module& mod, const std::string& path, const Target& target, const LinkerOptions& options);
     static bool link_to_file(const Module& mod, const std::string& path, const Target& target);

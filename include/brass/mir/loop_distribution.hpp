@@ -26,6 +26,7 @@ struct LoopDistributionStats {
 struct PureLeafFunctions {
     const Module* module = nullptr;
     std::unordered_set<const Function*> functions;
+    std::unordered_set<std::string_view> names;
     void record(const Module& mod);
 };
 

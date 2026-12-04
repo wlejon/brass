@@ -146,9 +146,19 @@ ElfSoWriter::ElfSoWriter(const object::ObjectFile& obj, const ElfSoOptions& opti
 ElfSoWriter::ElfSoWriter(const object::ObjectFile& obj)
     : obj_(obj), options_(ElfSoOptions()) {}
 
+ElfSoWriter::ElfSoWriter(object::ObjectFile&& obj, const ElfSoOptions& options)
+    : obj_(std::move(obj)), options_(options) {}
+
+ElfSoWriter::ElfSoWriter(object::ObjectFile&& obj)
+    : obj_(std::move(obj)), options_(ElfSoOptions()) {}
+
 std::vector<uint8_t> ElfSoWriter::write() {
-    error_.clear();
     object::ObjectFile working_obj = obj_;
+    return write_from(working_obj);
+}
+
+std::vector<uint8_t> ElfSoWriter::write_from(object::ObjectFile& working_obj) {
+    error_.clear();
     const bool aarch64 = working_obj.target.is_aarch64();
     const uint64_t page_size = options_.page_size != 0 ? options_.page_size : (aarch64 ? 0x10000ULL : 0x1000ULL);
     // Loads of the object's own symbols become `lea`s; what is left loads
@@ -776,6 +786,22 @@ std::vector<uint8_t> ElfSoWriter::emit(const object::ObjectFile& obj, const ElfS
 
 std::vector<uint8_t> ElfSoWriter::emit(const object::ObjectFile& obj) {
     return emit(obj, ElfSoOptions(), nullptr);
+}
+
+std::vector<uint8_t> ElfSoWriter::emit(object::ObjectFile&& obj, const ElfSoOptions& options,
+                                       std::string* error_out) {
+    ElfSoWriter writer(std::move(obj), options);
+    std::vector<uint8_t> out = writer.write_from(writer.obj_);
+    if (error_out) *error_out = writer.error();
+    return out;
+}
+
+std::vector<uint8_t> ElfSoWriter::emit(object::ObjectFile&& obj, const ElfSoOptions& options) {
+    return emit(std::move(obj), options, nullptr);
+}
+
+std::vector<uint8_t> ElfSoWriter::emit(object::ObjectFile&& obj) {
+    return emit(std::move(obj), ElfSoOptions(), nullptr);
 }
 
 } // namespace brass::target

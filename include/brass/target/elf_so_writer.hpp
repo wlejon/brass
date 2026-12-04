@@ -108,6 +108,8 @@ class ElfSoWriter {
 public:
     ElfSoWriter(const object::ObjectFile& obj, const ElfSoOptions& options);
     explicit ElfSoWriter(const object::ObjectFile& obj);
+    ElfSoWriter(object::ObjectFile&& obj, const ElfSoOptions& options);
+    explicit ElfSoWriter(object::ObjectFile&& obj);
 
     // Empty on failure, with `error()` saying why.
     std::vector<uint8_t> write();
@@ -118,8 +120,14 @@ public:
     static std::vector<uint8_t> emit(const object::ObjectFile& obj, const ElfSoOptions& options,
                                      std::string* error_out);
     static std::vector<uint8_t> emit(const object::ObjectFile& obj);
+    static std::vector<uint8_t> emit(object::ObjectFile&& obj, const ElfSoOptions& options);
+    static std::vector<uint8_t> emit(object::ObjectFile&& obj, const ElfSoOptions& options,
+                                     std::string* error_out);
+    static std::vector<uint8_t> emit(object::ObjectFile&& obj);
 
 private:
+    std::vector<uint8_t> write_from(object::ObjectFile& working_obj);
+
     object::ObjectFile obj_;
     ElfSoOptions options_;
     std::string error_;

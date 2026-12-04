@@ -389,6 +389,8 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
     FunctionCodegenConfig cold;
     if (fn.is_cold()) {
         cold = config;
+        cold.mir_pipe = nullptr;
+        cold.mir_pipeline_tag = {};
         cold.loop_pipes[0] = cold.loop_pipes[1] = nullptr;
         cold.sched.enable_post_ra = false;
         cold.sched.enable_software_pipelining = false;
@@ -403,7 +405,21 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
     const Function* fn_to_lower = &fn;
     Function* opt_fn_mut = nullptr;
     std::unique_ptr<Module> opt_mod;
-    if (const Pipeline* loops = cfg.loop_pipes[reassoc ? 1 : 0]) {
+    if (cfg.mir_pipe) {
+        opt_mod = private_module(mod);
+        Function* opt_fn = clone_function(fn, *opt_mod);
+        run_pipeline(*opt_fn, *cfg.mir_pipe);
+        opt_fn->rebuild_cfg_predecessors();
+        opt_fn->sort_blocks_rpo();
+        opt_fn->rebuild_cfg_predecessors();
+        DiagnosticReporter diag;
+        if (!verify_certificates(*opt_fn, &diag)) {
+            throw std::runtime_error("MIR optimization failed certificate verification for '" +
+                                     std::string(fn.name()) + "':\n" + diag.format_all());
+        }
+        fn_to_lower = opt_fn;
+        opt_fn_mut = opt_fn;
+    } else if (const Pipeline* loops = cfg.loop_pipes[reassoc ? 1 : 0]) {
         opt_mod = private_module(mod);
         Function* opt_fn = clone_function(fn, *opt_mod);
         // The optimizer's guarantees hold only for well-formed input; IR the
@@ -668,6 +684,40 @@ void place_function(ObjectPlacement& at, EmittedFunction&& fn) {
         alias_sym.binding = SymbolBinding::Local;
         alias_sym.type = SymbolType::Function;
         obj.add_symbol(std::move(alias_sym));
+    }
+
+    if (!fn.local_debug_files.empty() || !fn.local_inlined_scopes.empty()) {
+        std::vector<uint32_t> file_ids(fn.local_debug_files.size() + 1, 0);
+        for (size_t i = 0; i < fn.local_debug_files.size(); ++i) {
+            file_ids[i + 1] = obj.debug_context.get_or_add_file(fn.local_debug_files[i]);
+        }
+        std::vector<uint32_t> scope_ids(fn.local_inlined_scopes.size() + 1, 0);
+        auto map_file = [&](uint32_t id) -> uint32_t {
+            return (id > 0 && id < file_ids.size()) ? file_ids[id] : 0;
+        };
+        auto map_scope = [&](uint32_t id) -> uint32_t {
+            return (id > 0 && id < scope_ids.size()) ? scope_ids[id] : 0;
+        };
+        for (size_t i = 0; i < fn.local_inlined_scopes.size(); ++i) {
+            const InlinedScope& sc = fn.local_inlined_scopes[i];
+            DebugLoc cs = sc.callsite_loc;
+            cs.file_id = map_file(cs.file_id);
+            cs.inlined_at_id = map_scope(cs.inlined_at_id);
+            scope_ids[i + 1] = obj.debug_context.record_inlined_scope(
+                sc.callee_name, cs, map_scope(sc.parent_inlined_at_id));
+        }
+        if (fn.debug_table.decl_file() > 0 && fn.debug_table.decl_file() < file_ids.size()) {
+            fn.debug_table.set_decl_file(file_ids[fn.debug_table.decl_file()]);
+        }
+        std::vector<DebugLineEntry> remapped = fn.debug_table.line_entries();
+        for (DebugLineEntry& le : remapped) {
+            le.loc.file_id = map_file(le.loc.file_id);
+            le.loc.inlined_at_id = map_scope(le.loc.inlined_at_id);
+        }
+        fn.debug_table.set_line_entries(std::move(remapped));
+        for (DebugVariable& dv : fn.debug_table.variables()) {
+            dv.decl_file = map_file(dv.decl_file);
+        }
     }
 
     obj.functions.push_back(std::move(cfi));

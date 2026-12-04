@@ -269,7 +269,7 @@ add_executable(brass_unit_tests
     unit/test_fuzz_pipelines.cpp
     unit/test_mir_roundtrip_all.cpp
     unit/test_pass_manager.cpp
-    unit/test_parallel_build.cpp
+    unit/test_parallel_build.cpp unit/test_function_cache.cpp
     unit/test_function_placement.cpp
     unit/test_branch_islands.cpp
     unit/test_mir_uses.cpp
@@ -997,4 +997,3 @@ if(APPLE)
         COMMENT "Ad-hoc code signing brass_benchmarks"
     )
 endif()
-

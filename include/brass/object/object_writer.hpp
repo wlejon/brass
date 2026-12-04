@@ -22,6 +22,13 @@
 #include <unordered_map>
 #include <utility>
 
+namespace brass {
+class Pipeline;
+namespace cache {
+class ArtifactCache;
+}
+} // namespace brass
+
 namespace brass::object {
 
 enum class SectionKind : uint8_t {
@@ -294,6 +301,18 @@ public:
     void set_dump_options(codegen::FunctionDumpOptions opts) { dump_opts_ = std::move(opts); }
     const codegen::FunctionDumpOptions& dump_options() const noexcept { return dump_opts_; }
 
+    // Optional per-function MIR optimization pipeline (must contain only
+    // PassScope::Function steps). When paired with `set_function_cache`, a
+    // cache hit skips both this pipeline and all backend codegen stages.
+    void set_mir_pipeline(const Pipeline* pipe, std::string tag = {}) {
+        mir_pipe_ = pipe;
+        mir_pipeline_tag_ = std::move(tag);
+    }
+
+    // Optional on-disk per-function codegen cache (not owned; must outlive
+    // compile()). Safe for concurrent worker threads inside compile().
+    void set_function_cache(cache::ArtifactCache* cache) { function_cache_ = cache; }
+
     ObjectFile compile(const Module& mod);
 
 private:
@@ -303,6 +322,9 @@ private:
     DeoptStressPlan deopt_stress_;
     FunctionPlacement placement_;
     codegen::FunctionDumpOptions dump_opts_;
+    const Pipeline* mir_pipe_ = nullptr;
+    std::string mir_pipeline_tag_;
+    cache::ArtifactCache* function_cache_ = nullptr;
     size_t threads_ = 0;
     size_t min_blocks_per_thread_ = 2000;
     uint64_t branch_reach_ = uint64_t{1} << 27;
