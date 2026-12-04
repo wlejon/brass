@@ -549,9 +549,9 @@ TEST_CASE("SpirvKernel Serialization - Round-Trip and Corrupt Input Rejection") 
     };
     src.descriptors = {
         {0u, 0u, brass::target::SpirvDescriptorKind::StorageBuffer, brass::target::SpirvImageDim::D1, false, false,
-         brass::target::SpirvImageScalar::F32, 0u, 64u},
+         false, brass::target::SpirvImageScalar::F32, 0u, 64u},
         {1u, 3u, brass::target::SpirvDescriptorKind::CombinedImageSampler, brass::target::SpirvImageDim::D2, true, true,
-         brass::target::SpirvImageScalar::U32, 0x20u, 0u},
+         false, brass::target::SpirvImageScalar::U32, 0x20u, 0u},
     };
     src.push_constant_bytes = 8u;
     src.param_buffer_bytes = 256u;
