@@ -2,7 +2,9 @@ name: Nightly
 
 # Builds brass for Windows x64, Linux x64, and macOS arm64 every night, runs
 # the unit & differential test suites, packages the CLI tools and SDK libraries,
-# smoke-tests the package layout, and publishes to a rolling "nightly" release.
+# smoke-tests the package layout, and publishes to a rolling "nightly" release,
+# made again at each run's commit, whose zips keep fixed names:
+# /releases/latest/download/brass-<platform>.zip.
 
 on:
   schedule:
@@ -97,7 +99,9 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          VERSION="nightly-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)"
+          # The commit's date, not the clock's: every job of the run names its
+          # zip alike even when the jobs finish on either side of midnight UTC.
+          VERSION="nightly-$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d)-$(git rev-parse --short HEAD)"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           PKG="brass-$VERSION-${{ matrix.name }}"
           echo "PKG=$PKG" >> "$GITHUB_ENV"
@@ -189,17 +193,14 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # The release is made again at this run's commit, its zips under fixed
+      # names (brass-linux-x64.zip ...); scripts/ci/publish-nightly.sh (kept
+      # identical to bro's by bro's scripts/sync-deps.sh) says why.
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release delete nightly --yes --cleanup-tag 2>/dev/null || true
-          NOTES="Automated nightly build from \`${GITHUB_SHA::7}\` on $(date -u +%Y-%m-%d), verified against the unit and differential correctness suite (performance targets are not checked).
+          NIGHTLY_NOTES: |-
+            Verified against the unit and differential correctness suite (performance targets are not checked).
 
-          Each package contains the Brass compiler CLI tools (\`brass-opt\`, \`brass-fuzz\`), the static and shared libraries (\`libbrass\`), and the C-API / C++ SDK headers under \`include/\`."
-          gh release create nightly \
-            --target "$GITHUB_SHA" \
-            --title "Nightly ($(date -u +%Y-%m-%d))" \
-            --notes "$NOTES" \
-            --latest \
-            artifacts/*.zip
+            Each package contains the Brass compiler CLI tools (`brass-opt`, `brass-fuzz`), the static and shared libraries (`libbrass`), and the C-API / C++ SDK headers under `include/`.
+        run: scripts/ci/publish-nightly.sh artifacts
