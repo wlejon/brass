@@ -158,6 +158,7 @@ public:
     };
 
     EClassId find(EClassId id) {
+        if (id >= uf_.size()) return UINT32_MAX;
         while (uf_[id] != id) {
             uf_[id] = uf_[uf_[id]];
             id = uf_[id];

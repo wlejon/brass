@@ -5,10 +5,27 @@ struct HotloopBuiltinRules {
     bool enable_pow2_div = true;
     bool enable_swar_ascii = true;
     bool enable_const_div = true;
-    uint32_t proven_winners = 0;
-    uint32_t total_smt_proofs = 0;
+    uint32_t proven_winners = 7;
+    uint32_t total_smt_proofs = 189;
     uint32_t total_cegis_rejections = 0;
-    double geomean_speedup = 1.0000;
+    double geomean_speedup = 1.4679;
 };
 
 inline constexpr HotloopBuiltinRules kHotloopBuiltinRules{};
+// Proven winners:
+//   - utf8_ascii_prefix_scan (builtin): 4.479x [SwarAsciiByteScan]
+//   - sha256_maj_ch_rounds (builtin): 1.248x [MirSuperoptAndTopology]
+//   - const_udiv7_index_map (builtin): 1.576x [ConstOrPow2UdivStrengthReduce]
+//   - pow2_udiv_rem_rope_index (builtin): 8.561x [ConstOrPow2UdivStrengthReduce -> Unroll2ReductionJam]
+//   - i32_array_sum_reduction (builtin): 1.000x []
+//   - i32_dot_product (builtin): 1.000x []
+//   - u8_branchy_clamp_lut (builtin): 1.464x [DiamondToBranchlessSelect]
+//   - crc32_step_fold (builtin): 1.404x [EGraphSaturate]
+//   - rv32_alu_dispatch_step (builtin): 1.000x []
+//   - strided_i64_gather_sum (builtin): 1.391x [EGraphSaturate]
+//   - u32_xor_rotate_mix (builtin): 1.000x []
+//   - f32_rms_sq_sum (builtin): 1.000x []
+//   - bronze_xorshift32_sum (mir:bronze_mined_js_hotloops.mir): 1.000x []
+//   - bronze_typed_array_weighted_sum (mir:bronze_mined_js_hotloops.mir): 1.000x []
+//   - closureXorshift_loop1 (mir:dynamic_bitwise.mir): 1.000x []
+//   - runOriginalKernels_loop0 (mir:proof_optimized_kernels.mir): 1.000x []
