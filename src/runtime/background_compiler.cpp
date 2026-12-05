@@ -148,13 +148,6 @@ bool BackgroundCompiler::enqueue(
     task->copy_targets = detail::speculated_call_targets(table, fn_name);
     if (auto provider = table.pipeline().tier2_module_provider(); provider.snapshot_on_mutator) {
         task->provider_snapshot = provider.snapshot_on_mutator(fn_name);
-        if (!task->provider_snapshot.has_value()) {
-            const Function* f = target ? target : module.get_function(fn_name);
-            if (f && f->blocks().size() > 2000) {
-                handle->mark_tier2_rejected(target);
-                return false;
-            }
-        }
     }
     return submit_task(std::move(task));
 }
@@ -167,13 +160,6 @@ bool BackgroundCompiler::take_deferred_copy(CompileTask& task) {
     std::unique_ptr<Module> copy =
         clone_function_module(src, task.function_name, task.copy_targets, detail::uninlinable_callees(table));
     if (!copy) return false;
-    if (table.pipeline().tier2_module_provider().build_on_worker) {
-        const Function* root = copy->get_function(task.function_name);
-        if (root && root->blocks().size() > 2000) {
-            task.handle->mark_tier2_rejected(task.bindings.target);
-            return false;
-        }
-    }
     detail::bind_declared_handles(table, *copy, src);
     Tier2Bindings bindings = installer_.capture_tier2_bindings(*task.handle, *copy, task.function_name, &src);
     // Rebound since the enqueue: the code this copy makes is no longer the
