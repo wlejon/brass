@@ -101,6 +101,7 @@ bool prove_eq_pair(const BVContext& ctx, BVNodeId x, BVNodeId y, uint32_t* egrap
         if (egraph_budget) {
             if (*egraph_budget == 0) return false;
             --(*egraph_budget);
+            return egraph_prove_equiv(ctx, a, b, EGraphOptions{512, 5});
         }
         return egraph_prove_equiv(ctx, a, b);
     };
@@ -122,7 +123,7 @@ bool prove_eq_pair(const BVContext& ctx, BVNodeId x, BVNodeId y, uint32_t* egrap
 struct BoolBranchRefuter {
     const BVContext& ctx;
     uint32_t branch_budget = 32;
-    uint32_t egraph_budget = 8;
+    uint32_t egraph_budget = 4;
 
     bool check_disjunctive_unsat(const std::vector<BVNodeId>& pending,
                                  std::vector<BVNodeId>& pos_lits,

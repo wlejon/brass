@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -148,7 +149,8 @@ std::optional<uint64_t> eval_const_unary_or_bin(
 
 class EGraph {
 public:
-    explicit EGraph(uint32_t max_nodes) : max_nodes_(max_nodes) {}
+    explicit EGraph(uint32_t max_nodes)
+        : max_nodes_(max_nodes), max_add_ops_(std::max(max_nodes * 6u, 512u)) {}
 
     struct EClass {
         std::vector<ENode> nodes;
@@ -167,6 +169,8 @@ public:
     }
 
     EClassId add(ENode n) {
+        if (add_ops_ >= max_add_ops_) return UINT32_MAX;
+        ++add_ops_;
         for (EClassId c : n.ch) {
             if (c >= uf_.size()) return UINT32_MAX;
         }
@@ -308,11 +312,11 @@ public:
             std::vector<PendingUnion> unions;
             const size_t ncls = classes_.size();
             for (EClassId cid = 0; cid < static_cast<EClassId>(ncls); ++cid) {
-                if (total_nodes_ >= max_nodes_) break;
+                if (total_nodes_ >= max_nodes_ || add_ops_ >= max_add_ops_) break;
                 if (uf_[cid] != cid) continue;
                 const auto nodes_copy = classes_[cid].nodes;
                 for (const ENode& n : nodes_copy) {
-                    if (total_nodes_ >= max_nodes_) break;
+                    if (total_nodes_ >= max_nodes_ || add_ops_ >= max_add_ops_) break;
                     apply_rules(cid, n, unions);
                 }
             }
@@ -438,6 +442,19 @@ private:
     }
 
     void repair(EClassId cid) {
+        // Canonicalize & deduplicate e-nodes in this class so AC merges cannot
+        // accumulate duplicate entries and trigger cubic apply_rules scans.
+        if (classes_[cid].nodes.size() > 1) {
+            std::unordered_set<ENode, ENodeHash> uniq;
+            uniq.reserve(classes_[cid].nodes.size());
+            std::vector<ENode> dedup;
+            dedup.reserve(classes_[cid].nodes.size());
+            for (ENode nd : classes_[cid].nodes) {
+                canonicalize(nd);
+                if (uniq.insert(nd).second) dedup.push_back(std::move(nd));
+            }
+            classes_[cid].nodes = std::move(dedup);
+        }
         auto parents = std::move(classes_[cid].parents);
         classes_[cid].parents.clear();
         std::unordered_map<ENode, EClassId, ENodeHash> seen;
@@ -463,6 +480,8 @@ private:
 
     template <typename Vec>
     void apply_rules(EClassId cid, const ENode& n, Vec& unions) {
+        if (total_nodes_ >= max_nodes_ || add_ops_ >= max_add_ops_) return;
+        constexpr size_t kMaxClassScan = 32;
         const uint32_t w = n.width;
         const uint64_t m = width_mask(w);
         auto emit = [&](EClassId target) {
@@ -560,24 +579,31 @@ private:
         // Associativity + absorption + identities
         if (n.op == BVOp::Add || n.op == BVOp::Mul || n.op == BVOp::And ||
             n.op == BVOp::Or || n.op == BVOp::Xor) {
-            for (const auto& an : classes_[a].nodes) {
+            const size_t lim_a = std::min(classes_[a].nodes.size(), kMaxClassScan);
+            for (size_t ia = 0; ia < lim_a && add_ops_ < max_add_ops_; ++ia) {
+                const auto& an = classes_[a].nodes[ia];
                 if (an.op == n.op && an.ch.size() == 2) {
                     emit(make_bin(n.op, w, an.ch[0], make_bin(n.op, w, an.ch[1], b)));
                 }
             }
-            for (const auto& bn : classes_[b].nodes) {
+            const size_t lim_b = std::min(classes_[b].nodes.size(), kMaxClassScan);
+            for (size_t ib = 0; ib < lim_b && add_ops_ < max_add_ops_; ++ib) {
+                const auto& bn = classes_[b].nodes[ib];
                 if (bn.op == n.op && bn.ch.size() == 2) {
                     emit(make_bin(n.op, w, make_bin(n.op, w, a, bn.ch[0]), bn.ch[1]));
                 }
             }
         }
 
+        const size_t scan_a = std::min(classes_[a].nodes.size(), kMaxClassScan);
+        const size_t scan_b = std::min(classes_[b].nodes.size(), kMaxClassScan);
         switch (n.op) {
             case BVOp::Add: {
                 if (cb && *cb == 0) emit(a);
                 if (a == b && w > 1) emit(make_bin(BVOp::Shl, w, a, make_const(1, w)));
                 // (x * y) + (x * z) -> x * (y + z) and reverse factoring
-                for (const auto& an : classes_[a].nodes) {
+                for (size_t ia = 0; ia < scan_a && add_ops_ < max_add_ops_; ++ia) {
+                    const auto& an = classes_[a].nodes[ia];
                     if (an.op == BVOp::Not && an.ch[0] == b) {
                         emit(make_const(m, w)); // ~x + x == -1
                     }
@@ -586,14 +612,16 @@ private:
                     }
                     if (an.op == BVOp::Sub && an.ch[1] == b) emit(an.ch[0]); // (x-b)+b -> x
                     if (an.op == BVOp::Mul) {
-                        for (const auto& bn : classes_[b].nodes) {
+                        for (size_t ib = 0; ib < scan_b && add_ops_ < max_add_ops_; ++ib) {
+                            const auto& bn = classes_[b].nodes[ib];
                             if (bn.op == BVOp::Mul && an.ch[0] == bn.ch[0]) {
                                 emit(make_bin(BVOp::Mul, w, an.ch[0], make_bin(BVOp::Add, w, an.ch[1], bn.ch[1])));
                             }
                         }
                     }
                     if (an.op == BVOp::And) {
-                        for (const auto& bn : classes_[b].nodes) {
+                        for (size_t ib = 0; ib < scan_b && add_ops_ < max_add_ops_; ++ib) {
+                            const auto& bn = classes_[b].nodes[ib];
                             if (bn.op == BVOp::Or &&
                                 ((an.ch[0] == bn.ch[0] && an.ch[1] == bn.ch[1]) ||
                                  (an.ch[0] == bn.ch[1] && an.ch[1] == bn.ch[0]))) {
@@ -602,9 +630,13 @@ private:
                         }
                     }
                     if (an.op == BVOp::Xor) {
-                        for (const auto& bn : classes_[b].nodes) {
+                        for (size_t ib = 0; ib < scan_b && add_ops_ < max_add_ops_; ++ib) {
+                            const auto& bn = classes_[b].nodes[ib];
                             if (bn.op == BVOp::Shl && classes_[find(bn.ch[1])].const_val == std::optional<uint64_t>{1}) {
-                                for (const auto& sn : classes_[find(bn.ch[0])].nodes) {
+                                const auto& sn_vec = classes_[find(bn.ch[0])].nodes;
+                                const size_t scan_s = std::min(sn_vec.size(), kMaxClassScan);
+                                for (size_t is = 0; is < scan_s && add_ops_ < max_add_ops_; ++is) {
+                                    const auto& sn = sn_vec[is];
                                     if (sn.op == BVOp::And && sn.ch[0] == an.ch[0] && sn.ch[1] == an.ch[1]) {
                                         emit(make_bin(BVOp::Add, w, an.ch[0], an.ch[1])); // (x^y)+((x&y)<<1) -> x+y
                                     }
@@ -613,7 +645,8 @@ private:
                         }
                     }
                 }
-                for (const auto& bn : classes_[b].nodes) {
+                for (size_t ib = 0; ib < scan_b && add_ops_ < max_add_ops_; ++ib) {
+                    const auto& bn = classes_[b].nodes[ib];
                     if (bn.op == BVOp::Neg) emit(make_bin(BVOp::Sub, w, a, bn.ch[0]));
                 }
                 break;
@@ -723,7 +756,9 @@ private:
     }
 
     uint32_t max_nodes_;
+    uint32_t max_add_ops_;
     uint32_t total_nodes_ = 0;
+    uint32_t add_ops_ = 0;
     std::vector<EClassId> uf_;
     std::vector<EClass> classes_;
     std::unordered_map<ENode, EClassId, ENodeHash> hashcons_;
