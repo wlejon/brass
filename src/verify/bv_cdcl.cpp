@@ -692,6 +692,7 @@ SolveOutcome solve_nonzero_impl(
 
     // Fast level-0 structural contradiction check & algebraic congruence check
     // (runs before Array/UF Ackermann lowering so EGraph preserves UF/Select congruence directly)
+    std::vector<std::pair<BVNodeId, BVNodeId>> deferred_egraph_pairs;
     if (root.width == 1) {
         std::vector<BVNodeId> stack = {bad_cond};
         std::vector<BVNodeId> pos_lits;
@@ -727,12 +728,13 @@ SolveOutcome solve_nonzero_impl(
                     x = nodes[inner_or.a].a; y = nodes[inner_or.a].b;
                 }
             }
-            if (x != UINT32_MAX &&
-                ((!cone_has_arrays_or_uf(ctx, x) && !cone_has_arrays_or_uf(ctx, y) &&
-                  ring_proves_equal(ctx, x, y)) ||
-                 egraph_prove_equiv(ctx, x, y))) {
-                out.status = SolveOutcome::Unsat;
-                return out;
+            if (x != UINT32_MAX) {
+                const bool arr_uf = cone_has_arrays_or_uf(ctx, x) || cone_has_arrays_or_uf(ctx, y);
+                if ((!arr_uf && ring_proves_equal(ctx, x, y)) || (arr_uf && egraph_prove_equiv(ctx, x, y))) {
+                    out.status = SolveOutcome::Unsat;
+                    return out;
+                }
+                if (!arr_uf) deferred_egraph_pairs.emplace_back(x, y);
             }
         }
         for (BVNodeId p : pos_lits) {
@@ -764,10 +766,19 @@ SolveOutcome solve_nonzero_impl(
         return out;
     }
 
-    // Stage 1: Fast concrete boundary & algebraic constant search
+    // Stage 1: Fast concrete boundary & algebraic constant search (refutes unequal
+    // candidates in microseconds before invoking full equality saturation).
     if (try_concrete_search(ctx, bad_cond, out.model)) {
         out.status = SolveOutcome::Sat;
         return out;
+    }
+
+    // Stage 1.25: Equality saturation on surviving top-level equality targets.
+    for (const auto& [ex, ey] : deferred_egraph_pairs) {
+        if (egraph_prove_equiv(ctx, ex, ey)) {
+            out.status = SolveOutcome::Unsat;
+            return out;
+        }
     }
 
     // Stage 1.5: Word-level bound propagation, difference logic, and equality substitution
