@@ -362,6 +362,48 @@ TEST_CASE("Superopt - x64 LIR Peephole Superoptimizer with Solver Verification (
         CHECK(!run_x64_lir_superopt(blk, opts));
         CHECK_EQ(blk.instructions.size(), 2u);
     }
+
+    // 5. Soundness: a copy read through the next load's address stays, and
+    // an XMM the block loads is its result. In
+    //   mov rcx, rdi; mov rcx, [rcx + 80]; movsd xmm13, [rcx]; mov rcx, 0
+    // dropping the copy loads through rcx's old value instead; rcx ends the
+    // same either way, only xmm13 shows it (a Float64Array's data pointer
+    // read through the wrong register, on Windows, where the register
+    // allocator left this shape).
+    {
+        auto build = [](bool with_copy) {
+            LirBlock blk(0, "lir_copy_into_load_base");
+            if (with_copy) {
+                auto cp = std::make_unique<LirInst>(LirOpcode::Mov);
+                cp->add_def(LirOperand::preg_gpr(x64::GPR::RCX, 8));
+                cp->add_use(LirOperand::preg_gpr(x64::GPR::RDI, 8));
+                blk.append_inst(std::move(cp));
+            }
+            auto ld = std::make_unique<LirInst>(LirOpcode::Mov);
+            ld->add_def(LirOperand::preg_gpr(x64::GPR::RCX, 8));
+            ld->add_use(LirOperand::mem(codegen::PReg::gpr(x64::GPR::RCX), 80, 8));
+            blk.append_inst(std::move(ld));
+            auto fl = std::make_unique<LirInst>(LirOpcode::Movsd);
+            fl->add_def(LirOperand::preg_xmm(x64::XMM::XMM13, 8));
+            fl->add_use(LirOperand::mem(codegen::PReg::gpr(x64::GPR::RCX), 0, 8));
+            blk.append_inst(std::move(fl));
+            auto clob = std::make_unique<LirInst>(LirOpcode::Mov);
+            clob->add_def(LirOperand::preg_gpr(x64::GPR::RCX, 8));
+            clob->add_use(LirOperand::imm(0, 8));
+            blk.append_inst(std::move(clob));
+            return blk;
+        };
+        LirBlock blk = build(true);
+        SuperoptOptions opts;
+        opts.lir_check_flags = false;
+        CHECK(!run_x64_lir_superopt(blk, opts));
+        CHECK_EQ(blk.instructions.size(), 4u);
+
+        LirBlock orig = build(true);
+        LirBlock dropped = build(false);
+        CHECK_EQ(verify::verify_x64_lir_block_equivalence(orig, dropped, 0xFFFFu, 0xFFFFu, false).status,
+                 verify::EquivStatus::Counterexample);
+    }
 }
 
 TEST_CASE("Superopt - General i32 Constant Magic Division & Modulo") {

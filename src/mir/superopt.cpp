@@ -893,9 +893,22 @@ bool run_x64_lir_superopt(
         }
     };
 
+    // Whether an operand reads `r`: as the register itself, or as a memory
+    // operand's base or index.
+    auto reads_reg = [](const LirOperand& op, codegen::PReg r) noexcept {
+        if (op.is_preg()) return op.preg_val == r;
+        if (op.is_mem()) return op.mem_val.base_preg == r || op.mem_val.index_preg == r;
+        return false;
+    };
+
     bool any_changed = false;
     bool progress = true;
     const uint16_t gpr_mask = static_cast<uint16_t>(opts.lir_live_out_gpr_mask & 0xFFFFu);
+    // Every XMM register is live out, as every vector register is on arm64:
+    // the block's later readers are not known here, and a value loaded into
+    // one (`movsd xmm13, [rcx + rdi*8]`) is as much the block's result as a
+    // general register's.
+    constexpr uint32_t xmm_mask = 0xFFFFu;
 
     while (progress) {
         progress = false;
@@ -912,9 +925,10 @@ bool run_x64_lir_superopt(
             if (!d0.is_preg() || !d1.is_preg() || d0.preg_val != d1.preg_val) continue;
 
             std::vector<LirInst> candidates;
-            // (a) Overwritten Mov/ALU where i1 is Mov(r, imm/reg) not reading r
+            // (a) Overwritten Mov/ALU where i1 is Mov(r, imm/reg/mem) not
+            // reading r (`mov rcx, rdi; mov rcx, [rcx + 80]` reads it)
             if (i1->opcode == LirOpcode::Mov && i1->uses.size() == 1 &&
-                (!i1->uses[0].is_preg() || i1->uses[0].preg_val != d0.preg_val)) {
+                !reads_reg(i1->uses[0], d0.preg_val)) {
                 candidates.push_back(*i1);
             }
             // (b) Mov(r, imm1); Add/Sub(r, r, imm2) -> Mov(r, imm1 +/- imm2)
@@ -937,7 +951,7 @@ bool run_x64_lir_superopt(
                 cand_block.instructions.erase(cand_block.instructions.begin() + static_cast<std::ptrdiff_t>(i + 1));
                 if (opts.stats) opts.stats->solver_queries++;
                 auto eq = verify::verify_x64_lir_block_equivalence(
-                    block, cand_block, gpr_mask, 0u, opts.lir_check_flags);
+                    block, cand_block, gpr_mask, xmm_mask, opts.lir_check_flags);
                 if (eq.status == verify::EquivStatus::ProvenEquivalent) {
                     block.instructions = std::move(cand_block.instructions);
                     if (opts.stats) opts.stats->lir_windows_optimized++;
@@ -982,7 +996,7 @@ bool run_x64_lir_superopt(
             cand_block.instructions.erase(cand_block.instructions.begin() + static_cast<std::ptrdiff_t>(i));
             if (opts.stats) opts.stats->solver_queries++;
             auto eq = verify::verify_x64_lir_block_equivalence(
-                block, cand_block, gpr_mask, 0u, opts.lir_check_flags);
+                block, cand_block, gpr_mask, xmm_mask, opts.lir_check_flags);
             if (eq.status == verify::EquivStatus::ProvenEquivalent) {
                 block.instructions = std::move(cand_block.instructions);
                 if (opts.stats) opts.stats->lir_windows_optimized++;
