@@ -6,6 +6,7 @@
 #include <brass/mir/smt_guard_elim.hpp>
 #include <brass/mir/superopt.hpp>
 #include <brass/mir/topology_opt.hpp>
+#include <brass/mir/hotloop_opt.hpp>
 #include <cstddef>
 #include <iosfwd>
 #include <string>
@@ -81,6 +82,8 @@ PassStep mir_superopt(const SuperoptOptions& opts = {}, size_t max_func_insts = 
                       FunctionFilter filter = FunctionFilter::NonWrapper);
 PassStep topology_opt(std::string name = "topology_opt", const TopologyOptOptions& opts = {},
                       FunctionFilter filter = FunctionFilter::NonWrapper);
+PassStep hotloop_opt(std::string name = "hotloop_opt", const HotloopOptOptions& opts = {},
+                     FunctionFilter filter = FunctionFilter::NonWrapper);
 PassStep write_barrier_elim(bool dump_stats = false, std::ostream* report = nullptr, WbeStats* stats = nullptr);
 
 // --- Loop passes (FunctionFilter::LoopEligible) -------------------------

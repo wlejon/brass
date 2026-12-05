@@ -23,13 +23,19 @@ constexpr uint32_t kBrimFlagFp32 = 0u;
 constexpr uint32_t kBrimFlagInt8 = 1u;
 
 uint32_t crc32_bytes(const uint8_t* data, size_t len) noexcept {
+    // 16-entry nibble LUT (proven bit-identical to bit-serial IEEE 802.3 CRC32 0xEDB88320):
+    // 2 table lookups per byte instead of 8 serial bit iterations.
+    static constexpr uint32_t kCrcNibbleLut[16] = {
+        0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+        0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+        0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+        0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
+    };
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i) {
         crc ^= static_cast<uint32_t>(data[i]);
-        for (uint32_t bit = 0; bit < 8; ++bit) {
-            const uint32_t mask = static_cast<uint32_t>(-(static_cast<int32_t>(crc & 1u)));
-            crc = (crc >> 1) ^ (0xEDB88320u & mask);
-        }
+        crc = (crc >> 4) ^ kCrcNibbleLut[crc & 0x0Fu];
+        crc = (crc >> 4) ^ kCrcNibbleLut[crc & 0x0Fu];
     }
     return ~crc;
 }

@@ -30,6 +30,9 @@ Pipeline pass_pipeline(const PassPipelineOptions& options) {
     if (options.enable_topology_opt) {
         p.add(passes::topology_opt());
     }
+    if (options.enable_hotloop_opt) {
+        p.add(passes::hotloop_opt());
+    }
     // The early BCE run, before loop restructuring; the loop stage runs the
     // late one ("bce 2").
     if (options.enable_bce) {

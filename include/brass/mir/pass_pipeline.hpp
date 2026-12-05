@@ -37,6 +37,8 @@ struct PassPipelineOptions {
     bool enable_fdiv_pow2 = true;
     // Zero-online-SMT offline-discovered instruction & dispatch topology rewrites.
     bool enable_topology_opt = true;
+    // Zero-NN offline-proven hotloop transforms (SWAR ASCII, 3-op Maj, pow2/const udiv).
+    bool enable_hotloop_opt = true;
     // Post-loop solver-backed relational guard elimination and MIR superoptimizer.
     bool enable_smt_guard_elim = false;
     bool enable_superopt = false;

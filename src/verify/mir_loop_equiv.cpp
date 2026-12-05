@@ -1,4 +1,5 @@
 #include <brass/verify/smt_equiv.hpp>
+#include "mir_loop_equiv_internal.hpp"
 #include "mir_sym_exec.hpp"
 #include <brass/mir/function.hpp>
 #include <brass/mir/block.hpp>
@@ -12,7 +13,7 @@
 
 namespace brass::verify {
 
-namespace {
+namespace detail {
 
 RuntimeValue bits_to_rv(Type t, uint64_t bits) {
     switch (t.kind()) {
@@ -163,14 +164,6 @@ BVNodeId compare_captured_arg(
     return any_ne;
 }
 
-struct MergedCapture {
-    BVNodeId cond = 0;
-    std::vector<BVNodeId> args;
-    std::vector<std::vector<BVNodeId>> vec_args;
-    std::unordered_map<const Value*, BVNodeId> vals;
-    SymVecMap vec_vals;
-};
-
 MergedCapture merge_captured_edges(
     BVContext& ctx,
     const BasicBlock* header,
@@ -232,6 +225,17 @@ MergedCapture merge_captured_edges(
         }
     }
     return mc;
+}
+
+MergedCapture merge_captured_edges_for_block(
+    BVContext& ctx,
+    const BasicBlock* header,
+    const std::vector<SymCapturedEdge>& edges) {
+    std::vector<SymCapturedEdge> filtered;
+    for (const auto& e : edges) {
+        if (e.target == header) filtered.push_back(e);
+    }
+    return merge_captured_edges(ctx, header, filtered);
 }
 
 BVNodeId build_region_obs_diff(
@@ -554,12 +558,13 @@ EquivResult verify_mir_multi_loop_equivalence(
     return validate_bounded_counterexample(before, after, opts);
 }
 
-} // namespace
+} // namespace detail
 
 EquivResult verify_mir_loop_equivalence(
     const Function& before,
     const Function& after,
     const EquivOptions& opts) {
+    using namespace detail;
 
     EquivResult res;
     if (before.param_count() != after.param_count() || before.return_type() != after.return_type()) {
@@ -583,7 +588,19 @@ EquivResult verify_mir_loop_equivalence(
 
     std::vector<const BasicBlock*> headers_b = find_loop_headers_rpo(before);
     std::vector<const BasicBlock*> headers_a = find_loop_headers_rpo(after);
-    if (headers_b.size() != headers_a.size() || headers_b.empty()) {
+    if (headers_b.empty()) {
+        res.status = EquivStatus::Unsupported;
+        res.diagnostic = "Functions do not share matching natural loop structure";
+        return res;
+    }
+    if (headers_b.size() == 1 && headers_a.size() == 2) {
+        EquivResult coupled = verify_mir_coupled_loop_equivalence(before, after, opts);
+        if (coupled.is_equivalent() || coupled.is_counterexample()) return coupled;
+        EquivResult bcex = validate_bounded_counterexample(before, after, opts);
+        if (bcex.is_counterexample()) return bcex;
+        return coupled;
+    }
+    if (headers_b.size() != headers_a.size()) {
         res.status = EquivStatus::Unsupported;
         res.diagnostic = "Functions do not share matching natural loop structure";
         return res;
@@ -594,10 +611,17 @@ EquivResult verify_mir_loop_equivalence(
 
     const BasicBlock* hb = headers_b[0];
     const BasicBlock* ha = headers_a[0];
-    if (hb->param_count() == 0 || hb->param_count() != ha->param_count()) {
+    if (hb->param_count() == 0) {
         res.status = EquivStatus::Unsupported;
-        res.diagnostic = "Loop header block parameter count mismatch";
+        res.diagnostic = "Loop header has no block parameters";
         return res;
+    }
+    if (hb->param_count() != ha->param_count()) {
+        EquivResult coupled = verify_mir_coupled_loop_equivalence(before, after, opts);
+        if (coupled.is_equivalent() || coupled.is_counterexample()) return coupled;
+        EquivResult bcex = validate_bounded_counterexample(before, after, opts);
+        if (bcex.is_counterexample()) return bcex;
+        return coupled;
     }
 
     BVContext ctx;
@@ -655,6 +679,10 @@ EquivResult verify_mir_loop_equivalence(
         }
     }
     if (!types_match) {
+        EquivResult coupled = verify_mir_coupled_loop_equivalence(before, after, opts);
+        if (coupled.is_equivalent() || coupled.is_counterexample()) return coupled;
+        EquivResult bcex = validate_bounded_counterexample(before, after, opts);
+        if (bcex.is_counterexample()) return bcex;
         res.status = EquivStatus::Unsupported;
         res.diagnostic = "Loop header parameter types do not match";
         return res;
@@ -847,57 +875,15 @@ EquivResult verify_mir_loop_equivalence(
         }
     }
 
-    if (ind_solved.status == SolveOutcome::Sat) {
-        // Also check if substituting init_args into the 1-step inductive transition diverges
-        // (catches cases where the loop condition continues beyond 4 iterations, e.g. n = 100,
-        //  while iteration 0 already corrupts the latch state or continuation condition).
-        std::unordered_map<const Value*, BVNodeId> iter0_vals_b = init_b.vals;
-        std::unordered_map<const Value*, BVNodeId> iter0_vals_a = init_a.vals;
-        SymVecMap iter0_vecs_b = init_b.vec_vals;
-        SymVecMap iter0_vecs_a = init_a.vec_vals;
-        for (size_t k = 0; k < num_hp; ++k) {
-            if (hb->param(k)->type().is_vector()) {
-                iter0_vecs_b[hb->param(k)] = init_b.vec_args[k];
-                iter0_vecs_a[ha->param(perm[k])] = init_a.vec_args[perm[k]];
-            } else {
-                iter0_vals_b[hb->param(k)] = init_b.args[k];
-                iter0_vals_a[ha->param(perm[k])] = init_a.args[perm[k]];
-            }
-        }
-        InitMemEnv iter0_mem;
-        SymExecRegionConfig cfg0_b = iter_cfg_b;
-        cfg0_b.initial_vals = std::move(iter0_vals_b);
-        cfg0_b.initial_vec_vals = std::move(iter0_vecs_b);
-        SymExecRegionConfig cfg0_a = iter_cfg_a;
-        cfg0_a.initial_vals = std::move(iter0_vals_a);
-        cfg0_a.initial_vec_vals = std::move(iter0_vecs_a);
-        SymExecOutput out0_b = symbolically_execute_mir_region(ctx, before, param_vars, iter0_mem, reg_opts, cfg0_b);
-        SymExecOutput out0_a = symbolically_execute_mir_region(ctx, after, param_vars, iter0_mem, reg_opts, cfg0_a);
-        MergedCapture nxt0_b = merge_captured_edges(ctx, hb, out0_b.captured_edges);
-        MergedCapture nxt0_a = merge_captured_edges(ctx, ha, out0_a.captured_edges);
-
-        BVNodeId diff0 = build_region_obs_diff(ctx, enter_ok, iter0_mem, out0_b, out0_a, before.return_type(), opts);
-        BVNodeId c0_ne = ctx.make_binary(BVOp::Xor, nxt0_b.cond, nxt0_a.cond, 1);
-        diff0 = ctx.make_binary(BVOp::Or, diff0, ctx.make_binary(BVOp::And, enter_ok, c0_ne, 1), 1);
-        BVNodeId both_c0 = ctx.make_binary(BVOp::And, enter_ok,
-                                           ctx.make_binary(BVOp::And, nxt0_b.cond, nxt0_a.cond, 1), 1);
-        for (size_t k = 0; k < num_hp; ++k) {
-            BVNodeId nk_ne = compare_captured_arg(ctx, hb->param(k)->type(),
-                                                  nxt0_b.args[k], nxt0_a.args[perm[k]],
-                                                  nxt0_b.vec_args[k], nxt0_a.vec_args[perm[k]]);
-            diff0 = ctx.make_binary(BVOp::Or, diff0, ctx.make_binary(BVOp::And, both_c0, nk_ne, 1), 1);
-        }
-        BVNodeId base_or_iter0 = ctx.make_binary(BVOp::Or, base_diff, diff0, 1);
-        SolveOutcome s0 = solve_nonzero(ctx, base_or_iter0, opts.max_sat_conflicts);
-        if (s0.status == SolveOutcome::Sat) {
-            res.status = EquivStatus::Counterexample;
-            for (size_t i = 0; i < before.param_count(); ++i) {
-                res.counterexample.push_back(
-                    extract_model_param(ctx, before, i, param_vars, param_vec_vars, s0.model));
-            }
-            res.diagnostic = "MIR loop equivalence counterexample on initial loop transition";
-            return res;
-        }
+    // 1-step lockstep failed; try coupled / unrolled / affine relational proof,
+    // then check bounded observable outputs for a true counterexample.
+    {
+        EquivResult coupled = verify_mir_coupled_loop_equivalence(before, after, opts);
+        if (coupled.is_equivalent()) return coupled;
+    }
+    {
+        EquivResult bcex = validate_bounded_counterexample(before, after, opts);
+        if (bcex.is_counterexample()) return bcex;
     }
 
     res.status = EquivStatus::Unknown;

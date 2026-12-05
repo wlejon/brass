@@ -54,8 +54,18 @@ struct SymGuardExit {
     std::vector<BVNodeId> state_vals;
 };
 
+struct LinearAddrKey {
+    std::vector<std::pair<BVNodeId, uint64_t>> terms; // sorted by BVNodeId, non-zero coeff mod 2^64
+    uint64_t offset = 0;
+
+    bool same_base(const LinearAddrKey& o) const noexcept { return terms == o.terms; }
+    bool operator==(const LinearAddrKey& o) const noexcept {
+        return offset == o.offset && terms == o.terms;
+    }
+};
+
 struct InitMemEnv {
-    struct ByteEntry { BVNodeId addr, val; };
+    struct ByteEntry { BVNodeId addr, val; LinearAddrKey key; };
     std::vector<ByteEntry> bytes;
     struct CallEntry { std::string sym; std::vector<BVNodeId> args; BVNodeId ret_val; };
     std::vector<CallEntry> calls;
@@ -93,6 +103,10 @@ struct SymExecRegionConfig {
     const BasicBlock* capture_block = nullptr;
     std::unordered_set<const BasicBlock*> capture_blocks;
     bool capture_on_first_visit = false;
+    // Backedge depth at which `capture_block` is captured when
+    // `capture_on_first_visit` is false (default 1 = single iteration; U > 1
+    // composes U symbolic loop iterations before capturing).
+    uint32_t capture_at_level = 1;
     // Carry only the values live into a block along its edges (not every
     // value computed before it): what a large function needs to execute in
     // time. Captured edges then hold only live values too.
@@ -127,6 +141,8 @@ struct SymExecOutput {
     std::vector<SymCapturedEdge> captured_edges;
 };
 
+BVNodeId coerce_width(BVContext& ctx, BVNodeId node, uint32_t target_w, bool sign_ext = false);
+
 bool symbolically_execute_vec_inst(
     BVContext& ctx,
     InitMemEnv& init_mem,
@@ -136,6 +152,33 @@ bool symbolically_execute_vec_inst(
     std::unordered_map<const Value*, BVNodeId>& vals,
     SymVecMap& vec_vals,
     const std::unordered_set<uint64_t>& alloca_bases);
+
+struct SymScalarExecState {
+    BVContext& ctx;
+    const Function& fn;
+    InitMemEnv& init_mem;
+    const EquivOptions& opts;
+    const SymExecRegionConfig& region_cfg;
+    SymExecOutput& out;
+    const std::vector<const BasicBlock*>& rpo;
+    size_t bi = 0;
+    uint32_t level = 0;
+    uint32_t ret_w = 0;
+    BVNodeId& cur_cond;
+    std::unordered_map<const Value*, BVNodeId>& vals;
+    SymVecMap& vec_vals;
+    uint64_t& next_alloca_addr;
+    std::unordered_set<uint64_t>& alloca_bases;
+    BVNodeId& tls_reg_val;
+    BVNodeId& sp_reg_val;
+    std::function<void(size_t, uint32_t, BVNodeId, const BranchTarget&,
+                       const std::unordered_map<const Value*, BVNodeId>&,
+                       const SymVecMap&)> route_branch;
+};
+
+// Executes one MIR instruction in `st`. Returns false only when `out.supported`
+// became false (caller must return `out` immediately).
+bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction* inst);
 
 BVNodeId read_byte_at(BVContext& ctx, InitMemEnv& init_mem,
                       const std::vector<SymStore>& stores, BVNodeId byte_addr);
