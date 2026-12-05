@@ -5,6 +5,7 @@
 #include <brass/mir/inliner.hpp>
 #include <brass/mir/smt_guard_elim.hpp>
 #include <brass/mir/superopt.hpp>
+#include <brass/mir/topology_opt.hpp>
 #include <cstddef>
 #include <iosfwd>
 #include <string>
@@ -77,6 +78,8 @@ PassStep fdiv_pow2();
 PassStep smt_guard_elim(const SmtGuardElimOptions& opts = {}, size_t max_func_insts = 2000,
                         FunctionFilter filter = FunctionFilter::NonWrapper);
 PassStep mir_superopt(const SuperoptOptions& opts = {}, size_t max_func_insts = 1200,
+                      FunctionFilter filter = FunctionFilter::NonWrapper);
+PassStep topology_opt(std::string name = "topology_opt", const TopologyOptOptions& opts = {},
                       FunctionFilter filter = FunctionFilter::NonWrapper);
 PassStep write_barrier_elim(bool dump_stats = false, std::ostream* report = nullptr, WbeStats* stats = nullptr);
 

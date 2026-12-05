@@ -412,9 +412,7 @@ LirExecResult symbolically_execute_lir(
                 }
             };
 
-            bool terminated = false, has_branch = false;
-            BVNodeId branch_taken = ctx.make_const(0, 1);
-            uint32_t taken_label = UINT32_MAX, fallthrough_label = UINT32_MAX;
+            bool terminated = false;
 
             for (const auto& ip : bb->instructions) {
                 const LirInst& inst = *ip;
@@ -790,21 +788,19 @@ LirExecResult symbolically_execute_lir(
                         if (inst.uses.empty() || !inst.uses[0].is_label()) {
                             return {false, false, "Indirect jmp unsupported in x64 ISel verifier", 0, 0, 0, 0, {}};
                         }
-                        if (!has_branch) {
-                            route_label(ri, level, cur_cond, inst.uses[0].label_id, st);
-                            terminated = true;
-                        } else {
-                            fallthrough_label = inst.uses[0].label_id;
-                        }
+                        route_label(ri, level, cur_cond, inst.uses[0].label_id, st);
+                        terminated = true;
                         break;
-                    case LirOpcode::Jcc:
+                    case LirOpcode::Jcc: {
                         if (inst.uses.empty() || !inst.uses[0].is_label()) {
                             return {false, false, "Jcc missing target label", 0, 0, 0, 0, {}};
                         }
-                        has_branch = true;
-                        branch_taken = eval_cond(ctx, st, inst.condition);
-                        taken_label = inst.uses[0].label_id;
+                        BVNodeId taken = eval_cond(ctx, st, inst.condition);
+                        route_label(ri, level, ctx.make_binary(BVOp::And, cur_cond, taken, 1),
+                                    inst.uses[0].label_id, st);
+                        cur_cond = ctx.make_binary(BVOp::And, cur_cond, ctx.make_unary(BVOp::Not, taken, 1), 1);
                         break;
+                    }
                     case LirOpcode::Ret: {
                         bool first_ret = (ctx.nodes()[out.returned].op == BVOp::Const &&
                                           ctx.nodes()[out.returned].imm == 0);
@@ -830,17 +826,10 @@ LirExecResult symbolically_execute_lir(
                                 "Unsupported LIR opcode in x64 ISel verifier: " + std::string(codegen::to_string(op)),
                                 0, 0, 0, 0, {}};
                 }
+                if (terminated) break;
             }
 
-            if (has_branch) {
-                route_label(ri, level, ctx.make_binary(BVOp::And, cur_cond, branch_taken, 1), taken_label, st);
-                BVNodeId not_taken = ctx.make_binary(BVOp::And, cur_cond, ctx.make_unary(BVOp::Not, branch_taken, 1), 1);
-                if (fallthrough_label != UINT32_MAX) {
-                    route_label(ri, level, not_taken, fallthrough_label, st);
-                } else if (postorder[ri] + 1 < lir_fn.blocks.size()) {
-                    route_label(ri, level, not_taken, lir_fn.blocks[postorder[ri] + 1]->id, st);
-                }
-            } else if (!terminated && postorder[ri] + 1 < lir_fn.blocks.size()) {
+            if (!terminated && postorder[ri] + 1 < lir_fn.blocks.size()) {
                 route_label(ri, level, cur_cond, lir_fn.blocks[postorder[ri] + 1]->id, st);
             }
         }

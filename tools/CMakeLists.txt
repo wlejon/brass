@@ -33,6 +33,20 @@ target_link_libraries(brass-fuzz
         brass
 )
 
+add_executable(brass-superopt
+    brass-superopt/main.cpp
+)
+
+target_include_directories(brass-superopt
+    PRIVATE
+        ${BRASS_INCLUDE_DIR}
+)
+
+target_link_libraries(brass-superopt
+    PRIVATE
+        brass
+)
+
 if(APPLE)
     add_custom_command(TARGET brass-opt POST_BUILD
         COMMAND codesign -s - -f $<TARGET_FILE:brass-opt>
@@ -42,10 +56,14 @@ if(APPLE)
         COMMAND codesign -s - -f $<TARGET_FILE:brass-fuzz>
         COMMENT "Ad-hoc code signing brass-fuzz"
     )
+    add_custom_command(TARGET brass-superopt POST_BUILD
+        COMMAND codesign -s - -f $<TARGET_FILE:brass-superopt>
+        COMMENT "Ad-hoc code signing brass-superopt"
+    )
 endif()
 
 if(BRASS_INSTALL)
-    install(TARGETS brass-opt brass-fuzz
+    install(TARGETS brass-opt brass-fuzz brass-superopt
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
 endif()

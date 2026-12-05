@@ -27,6 +27,9 @@ Pipeline pass_pipeline(const PassPipelineOptions& options) {
     if (options.enable_gvn && options.enable_sccp && options.enable_cfg_simplify) {
         p.add(passes::gvn_follow_up(options.enable_guard_elim));
     }
+    if (options.enable_topology_opt) {
+        p.add(passes::topology_opt());
+    }
     // The early BCE run, before loop restructuring; the loop stage runs the
     // late one ("bce 2").
     if (options.enable_bce) {
@@ -37,6 +40,9 @@ Pipeline pass_pipeline(const PassPipelineOptions& options) {
     if (options.enable_loop_unswitch && loops.enable_f64_demote) loops.enable_loop_unswitch = true;
     if (options.enable_jump_threading && loops.enable_f64_demote) loops.enable_jump_threading = true;
     p.append(loop_pipeline(loops));
+    if (options.enable_topology_opt) {
+        p.add(passes::topology_opt("topology_opt 2"));
+    }
     if (options.enable_smt_guard_elim) {
         SmtGuardElimOptions smt_opts;
         smt_opts.max_sat_conflicts = options.superopt_max_sat_conflicts;

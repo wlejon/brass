@@ -501,6 +501,16 @@ PassStep mir_superopt(const SuperoptOptions& opts, size_t max_func_insts, Functi
                                      }));
 }
 
+PassStep topology_opt(std::string name, const TopologyOptOptions& opts, FunctionFilter filter) {
+    return serial_when(opts.stats != nullptr,
+                       function_step(std::move(name), filter,
+                                     [opts](Function& fn) {
+                                         if (!fn.parent()) return false;
+                                         return run_topology_opt(fn, *fn.parent(), opts);
+                                     },
+                                     [](Function& fn) { return scalar_cleanup(fn); }));
+}
+
 PassStep devirtualize() {
     return module_step("devirtualize", [](Module& mod) { return devirtualize_module(mod); });
 }
