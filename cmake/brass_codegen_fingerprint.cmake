@@ -43,7 +43,7 @@ set(_gpu_files "${_files}")
 list(FILTER _gpu_files INCLUDE REGEX
     "^(src|include/brass)/(mir|target/(spirv|ptx|msl)|verify|codegen/(kernel_jit|kernel_builder_ptx))")
 list(FILTER _gpu_files EXCLUDE REGEX
-    "^(src|include/brass)/mir/(hotloop_|loop_vectorize|auto_parallel|inst_opt_model)")
+    "^(src|include/brass)/mir/(hotloop_|loop_vectorize|auto_parallel|inst_opt_model|lir_superopt_x64)")
 list(FILTER _gpu_files EXCLUDE REGEX
     "^(src|include/brass)/verify/(x64_isel_equiv|arm64_isel_equiv|lir_sym_exec|mir_loop_equiv)")
 set(_gpu_material "")
