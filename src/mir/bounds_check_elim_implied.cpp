@@ -170,9 +170,6 @@ public:
                 }
             }
         }
-        if (!non_call_writers_.empty() || !calls_in_block_.empty()) {
-            mssa_.emplace(fn_, dom_, aa_);
-        }
     }
 
     bool run() {
@@ -238,15 +235,21 @@ private:
         return preserved;
     }
 
+    const MemorySSA* ensure_mssa() const {
+        if (non_call_writers_.empty() && calls_in_block_.empty()) return nullptr;
+        if (!mssa_) mssa_.emplace(fn_, dom_, aa_);
+        return &*mssa_;
+    }
+
     bool is_load_preserved_uncached(const Instruction* dom_load, const Instruction* cur_load) const {
         const BasicBlock* dom_bb = dom_load->parent();
         const BasicBlock* cur_bb = cur_load->parent();
         if (!dom_bb || !cur_bb) return false;
-        if (mssa_) {
-            if (MemoryUse* du = mssa_->get_memory_use(dom_load)) {
-                if (MemoryUse* cu = mssa_->get_memory_use(cur_load)) {
-                    MemoryAccess* c1 = mssa_->find_clobbering_access(dom_load, du->defining_access());
-                    MemoryAccess* c2 = mssa_->find_clobbering_access(cur_load, cu->defining_access());
+        if (const MemorySSA* mssa = ensure_mssa()) {
+            if (MemoryUse* du = mssa->get_memory_use(dom_load)) {
+                if (MemoryUse* cu = mssa->get_memory_use(cur_load)) {
+                    MemoryAccess* c1 = mssa->find_clobbering_access(dom_load, du->defining_access());
+                    MemoryAccess* c2 = mssa->find_clobbering_access(cur_load, cu->defining_access());
                     if (c1 && c1 == c2) return true;
                 }
             }
@@ -849,7 +852,7 @@ private:
         const Value* witness;
     };
     std::vector<PartitionFact> partitions_;
-    std::optional<MemorySSA> mssa_;
+    mutable std::optional<MemorySSA> mssa_;
     std::unordered_map<uint64_t, std::vector<size_t>> load_index_;
     std::unordered_map<ExprKey, std::vector<size_t>, ExprKeyHash> expr_index_;
     std::vector<const Instruction*> non_call_writers_;
