@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <climits>
 #include <numeric>
 #include <unordered_map>
@@ -18,11 +19,11 @@ Value* build_int_const(Builder& b, Type ty, int64_t v) {
 }
 
 uint32_t popcount64(uint64_t v) noexcept {
-    return static_cast<uint32_t>(__builtin_popcountll(v));
+    return static_cast<uint32_t>(std::popcount(v));
 }
 
 uint32_t ctz64(uint64_t v) noexcept {
-    return v == 0 ? 64u : static_cast<uint32_t>(__builtin_ctzll(v));
+    return static_cast<uint32_t>(std::countr_zero(v));
 }
 
 bool compute_affine_encoding(Type val_type, const std::vector<int64_t>& vals,
