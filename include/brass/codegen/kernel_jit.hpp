@@ -300,6 +300,19 @@ public:
     Value* vmax(Value* lhs, Value* rhs) { return b_.build_vmax(lhs, rhs); }
     Value* vbroadcast(Type vec_type, Value* scalar_val) { return b_.build_vbroadcast(vec_type, scalar_val); }
     Value* vzero(Type vec_type) { return b_.build_vzero(vec_type); }
+    Value* vshuffle(Value* a, Value* b, uint32_t mask) { return b_.build_vshuffle(a, b, mask); }
+    Value* vextract_lane(Value* vec_val, uint32_t lane) { return b_.build_vextract_lane(vec_val, lane); }
+
+    // Scratch-free pure-register horizontal sum of an F32x8 vector:
+    // folds within each 128-bit half via per-half shuffles (0xB1, 0x4E) then
+    // adds lane 0 and lane 4 without touching memory.
+    Value* vreduce_add_f32x8(Value* v) {
+        Value* s1 = b_.build_vshuffle(v, v, 0xB1);
+        Value* sum2 = b_.build_vadd(v, s1);
+        Value* s2 = b_.build_vshuffle(sum2, sum2, 0x4E);
+        Value* sum4 = b_.build_vadd(sum2, s2);
+        return b_.build_add(b_.build_vextract_lane(sum4, 0), b_.build_vextract_lane(sum4, 4));
+    }
 
     // Activation helpers
     Value* relu(Value* val);

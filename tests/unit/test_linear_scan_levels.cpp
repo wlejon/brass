@@ -231,3 +231,54 @@ TEST_CASE("Linear Scan - the third scratch register holds a value, saved around 
     CHECK_EQ(f(words, bases), want);
     for (int j = 0; j < kPairs; ++j) CHECK_EQ(words[64 + 2 * j], 0x10001u * static_cast<uint64_t>(j + 1));
 }
+
+TEST_CASE("Linear Scan - Vfmadd231ps accumulator loop has zero backedge vector copy") {
+    const char* src = R"(
+func @rmsnorm_acc(%x: ptr, %n: i64) -> f32x8 {
+entry:
+  %z = iconst.i64 0
+  %two = iconst.i64 2
+  %eight = iconst.i64 8
+  %v0 = vzero.f32x8
+  br loop(%z, %v0)
+loop(%i: i64, %vsum: f32x8):
+  %cond = slt.i64 %i, %n
+  br_if %cond, body, exit(%vsum)
+body:
+  %off = shl.i64 %i, %two
+  %p = add.ptr %x, %off
+  %vx = vload.f32x8 %p, 0
+  %nvsum = vfma %vx, %vx, %vsum
+  %ni = add.i64 %i, %eight
+  br loop(%ni, %nvsum)
+exit(%res: f32x8):
+  ret %res
+}
+)";
+    Allocated a = allocate(src, "rmsnorm_acc");
+    size_t vfmadd231_count = 0;
+    size_t body_vec_copies = 0;
+    for (const auto& b : a.lir->blocks) {
+        for (const auto& inst : b->instructions) {
+            if (inst->opcode == LirOpcode::Vfmadd231ps) ++vfmadd231_count;
+            auto same_preg = [](const LirOperand& a, const LirOperand& b) {
+                return a.is_preg() && b.is_preg() && a.preg_val == b.preg_val;
+            };
+            if (b->name == "body" &&
+                ((inst->opcode == LirOpcode::Vmovaps || inst->opcode == LirOpcode::Movaps) &&
+                 !(inst->defs.size() == 1 && inst->uses.size() == 1 && same_preg(inst->defs[0], inst->uses[0])))) {
+                ++body_vec_copies;
+            }
+            if (b->name == "body" && inst->opcode == LirOpcode::ParallelCopy) {
+                for (size_t k = 0; k < inst->defs.size() && k < inst->uses.size(); ++k) {
+                    if (inst->defs[k].is_preg() && inst->defs[k].preg_val.is_xmm() &&
+                        !same_preg(inst->defs[k], inst->uses[k])) {
+                        ++body_vec_copies;
+                    }
+                }
+            }
+        }
+    }
+    CHECK_EQ(vfmadd231_count, size_t{1});
+    CHECK_EQ(body_vec_copies, size_t{0});
+}

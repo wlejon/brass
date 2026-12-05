@@ -120,6 +120,7 @@ static void get_instruction_reg_usage(const LirInst& inst, bool is_pre_ra, RegUs
 
 struct Score {
     bool is_term;
+    bool defer_backedge_def;
     int32_t delta;
     uint32_t height;
     bool is_load;
@@ -184,6 +185,44 @@ SchedStats BlockScheduler::run(LirBlock& block, const SchedOptions& opts) {
         to_dense(node_usage[i].uses_xmm, 1);
     }
 
+    // Pre-RA: avoid hoisting a backedge-copy source definition (e.g., `%ni = lea [%i + 1]`)
+    // above other reads of its input (`%i`), which would create a live-range overlap and
+    // force a redundant backedge move on every loop iteration.
+    std::vector<uint8_t> feeds_tail_copy(n, 0);
+    if (is_pre_ra && n >= 2) {
+        std::unordered_set<uint64_t> tail_copy_srcs;
+        for (size_t i = n; i-- > 0;) {
+            const LirInst& li = *dag.node(i).inst;
+            if (li.is_terminator()) continue;
+            if (li.opcode == LirOpcode::ParallelCopy || li.opcode == LirOpcode::Mov ||
+                li.opcode == LirOpcode::Mov32 || li.opcode == LirOpcode::Movaps ||
+                li.opcode == LirOpcode::Vmovaps) {
+                for (const auto& u : li.uses) {
+                    if (u.is_vreg()) {
+                        uint64_t cls = u.vreg_val.is_gpr() ? 0ULL : 1ULL;
+                        tail_copy_srcs.insert((cls << 32) | u.vreg_val.id);
+                    }
+                }
+            }
+            break;
+        }
+        if (!tail_copy_srcs.empty()) {
+            for (size_t i = 0; i < n; ++i) {
+                const LirInst& li = *dag.node(i).inst;
+                if (li.opcode == LirOpcode::ParallelCopy || li.is_terminator()) continue;
+                for (const auto& d : li.defs) {
+                    if (d.is_vreg()) {
+                        uint64_t cls = d.vreg_val.is_gpr() ? 0ULL : 1ULL;
+                        if (tail_copy_srcs.count((cls << 32) | d.vreg_val.id)) {
+                            feeds_tail_copy[i] = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     ready_queue.clear();
     ready_cycle.assign(n, 0);
     in_ready_queue.assign(n, false);
@@ -238,24 +277,40 @@ SchedStats BlockScheduler::run(LirBlock& block, const SchedOptions& opts) {
         scores.clear();
         for (uint32_t node_idx : ready_now) {
             const auto& sn = dag.node(node_idx);
+            const auto& ru = node_usage[node_idx];
+            bool defer_be = false;
+            if (feeds_tail_copy[node_idx]) {
+                for (uint32_t reg : ru.uses_gpr) {
+                    if (remaining_uses[reg] > 1) { defer_be = true; break; }
+                }
+                if (!defer_be) {
+                    for (uint32_t reg : ru.uses_xmm) {
+                        if (remaining_uses[reg] > 1) { defer_be = true; break; }
+                    }
+                }
+            }
             int32_t delta = 0;
             if (pressure_high) {
-                const auto& ru = node_usage[node_idx];
                 int32_t kills = 0;
                 for (uint32_t reg : ru.uses_gpr) kills += remaining_uses[reg] == 1;
                 for (uint32_t reg : ru.uses_xmm) kills += remaining_uses[reg] == 1;
                 delta = static_cast<int32_t>(ru.defs_gpr + ru.defs_xmm) - kills;
             }
-            scores.push_back({sn.inst->is_terminator(), delta, sn.height, sn.is_load, sn.id});
+            scores.push_back({sn.inst->is_terminator(), defer_be, delta, sn.height, sn.is_load, sn.id});
         }
 
         auto compare_nodes = [&](const Score& a, const Score& b) -> bool {
-            auto [term_a, delta_a, height_a, is_load_a, id_a] = a;
-            auto [term_b, delta_b, height_b, is_load_b, id_b] = b;
+            auto [term_a, defer_a, delta_a, height_a, is_load_a, id_a] = a;
+            auto [term_b, defer_b, delta_b, height_b, is_load_b, id_b] = b;
 
             // Heuristic 0: Terminators must be scheduled last
             if (term_a != term_b) {
                 return !term_a; // non-terminator before terminator
+            }
+
+            // Heuristic 0.5: Keep backedge-copy source defs after other reads of their inputs
+            if (defer_a != defer_b) {
+                return !defer_a;
             }
 
             // Heuristic 1: Register pressure awareness

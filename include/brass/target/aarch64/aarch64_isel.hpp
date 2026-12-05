@@ -198,6 +198,7 @@ private:
     void lower_guard(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_vector_instruction(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_vector_lane_instruction(const Instruction& inst, codegen::LirBlock& lir_bb);
+    void lower_vshuffle(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_fp_instruction(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_coro(const Instruction& inst, codegen::LirBlock& lir_bb);
 };

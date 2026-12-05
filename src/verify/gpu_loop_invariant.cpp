@@ -370,6 +370,30 @@ bool verify_loop_obligations(
     return true;
 }
 
+bool gpu_loop_body_is_acyclic(
+    const GpuNaturalLoop& loop,
+    const std::unordered_map<size_t, std::vector<size_t>>& in_loop_succs) {
+    std::unordered_map<size_t, uint8_t> color;
+    auto dfs = [&](size_t u, auto& self) -> bool {
+        color[u] = 1;
+        auto it = in_loop_succs.find(u);
+        if (it != in_loop_succs.end()) {
+            for (size_t v : it->second) {
+                if (v == loop.header || !loop.blocks.count(v)) continue;
+                uint8_t c = color[v];
+                if (c == 1) return false;
+                if (c == 0 && !self(v, self)) return false;
+            }
+        }
+        color[u] = 2;
+        return true;
+    };
+    for (size_t bi : loop.blocks) {
+        if (color[bi] == 0 && !dfs(bi, dfs)) return false;
+    }
+    return true;
+}
+
 bool record_backedge_loop_cutset(
     BVContext& ctx,
     const std::unordered_map<size_t, GpuActiveLoopCutset>& cutsets,
@@ -387,6 +411,16 @@ bool record_backedge_loop_cutset(
         cut.dir == GpuLoopDir::SignedAsc || cut.dir == GpuLoopDir::SignedDesc);
     BVNodeId base_check = build_loop_iv_invariant(ctx, cut.dir, cut.init_val, cut.init_val, cut.stride_align);
     BVNodeId step_check = build_loop_iv_invariant(ctx, cut.dir, cut.init_val, next_iv, cut.stride_align);
+    if (cut.require_termination && cut.body_iv != 0) {
+        BVNodeId progress = 0;
+        switch (cut.dir) {
+        case GpuLoopDir::SignedAsc:    progress = bv_bin(ctx, BVOp::Slt, 1, cut.body_iv, next_iv); break;
+        case GpuLoopDir::UnsignedAsc:  progress = bv_bin(ctx, BVOp::Ult, 1, cut.body_iv, next_iv); break;
+        case GpuLoopDir::SignedDesc:   progress = bv_bin(ctx, BVOp::Slt, 1, next_iv, cut.body_iv); break;
+        case GpuLoopDir::UnsignedDesc: progress = bv_bin(ctx, BVOp::Ult, 1, next_iv, cut.body_iv); break;
+        }
+        step_check = bv_bin(ctx, BVOp::And, 1, step_check, progress);
+    }
     trace.loop_obligations.push_back({cut.entry_cond, base_check, back_cond, step_check, cut.label});
     return true;
 }
@@ -616,9 +650,30 @@ bool try_prepare_ptx_loop_cutset(
     bool writes_shared = false;
     bool writes_global = false;
     std::unordered_map<uint64_t, ptx::Reg> mod_regs;
+    std::unordered_map<size_t, std::vector<size_t>> in_loop_succs;
     for (size_t bi : loop.blocks) {
+        bool has_uncond_bra = false;
         for (const auto& inst : fn.blocks[bi]->insts) {
             if (inst.op == ptx::Opcode::call) return false;
+            if (env.exact_loop_exit_reachability) {
+                if (inst.op == ptx::Opcode::bar || inst.op == ptx::Opcode::shfl ||
+                    inst.op == ptx::Opcode::vote || inst.op == ptx::Opcode::ldmatrix ||
+                    inst.op == ptx::Opcode::mma_sync || inst.op == ptx::Opcode::ret ||
+                    inst.op == ptx::Opcode::exit) {
+                    return false;
+                }
+                if (inst.op == ptx::Opcode::bra) {
+                    auto lit = inst.srcs.empty() ? label_to_idx.end() : label_to_idx.find(inst.srcs[0].name);
+                    if (lit == label_to_idx.end()) return false;
+                    size_t dst = lit->second;
+                    if (loop.blocks.count(dst)) {
+                        in_loop_succs[bi].push_back(dst);
+                    } else if (bi != hdr_idx || dst != out_fork.exit_idx) {
+                        return false;
+                    }
+                    if (!inst.has_guard) has_uncond_bra = true;
+                }
+            }
             if ((inst.op == ptx::Opcode::ld || inst.op == ptx::Opcode::st) &&
                 inst.state_space == ptx::StateSpace::local) {
                 return false;
@@ -636,6 +691,18 @@ bool try_prepare_ptx_loop_cutset(
                 }
             }
         }
+        if (env.exact_loop_exit_reachability && !has_uncond_bra) {
+            size_t fall = bi + 1;
+            if (fall >= fn.blocks.size()) return false;
+            if (loop.blocks.count(fall)) {
+                in_loop_succs[bi].push_back(fall);
+            } else if (bi != hdr_idx || fall != out_fork.exit_idx) {
+                return false;
+            }
+        }
+    }
+    if (env.exact_loop_exit_reachability && !gpu_loop_body_is_acyclic(loop, in_loop_succs)) {
+        return false;
     }
 
     std::vector<std::pair<uint64_t, ptx::Reg>> int_cands;
@@ -754,14 +821,23 @@ bool try_prepare_ptx_loop_cutset(
     BVNodeId inv_exit = build_loop_iv_invariant(ctx, m1.dir, init_val, iv_exit, stride_align);
 
     out_fork.body_cond = bv_bin(ctx, BVOp::And, 1, cur_cond, bv_bin(ctx, BVOp::And, 1, inv_body, guard_body));
-    out_fork.exit_cond = bv_bin(ctx, BVOp::And, 1, cur_cond, bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
+    if (env.exact_loop_exit_reachability) {
+        BVNodeId exit_dom = bv_bin(ctx, BVOp::Or, 1, bv_un(ctx, BVOp::Not, 1, cur_cond),
+                                   bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
+        trace.domain_assumption = bv_bin(ctx, BVOp::And, 1, trace.domain_assumption, exit_dom);
+        out_fork.exit_cond = cur_cond;
+    } else {
+        out_fork.exit_cond = bv_bin(ctx, BVOp::And, 1, cur_cond, bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
+    }
     out_cutset.loop = &loop;
     out_cutset.iv_key = iv_key;
     out_cutset.iv_width = iv_w;
     out_cutset.dir = m1.dir;
     out_cutset.init_val = init_val;
+    out_cutset.body_iv = iv_body;
     out_cutset.entry_cond = cur_cond;
     out_cutset.stride_align = stride_align;
+    out_cutset.require_termination = env.exact_loop_exit_reachability;
     out_cutset.label = fn.name + "@" + bb.label;
     return true;
 }

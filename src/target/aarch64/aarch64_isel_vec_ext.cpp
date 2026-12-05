@@ -355,4 +355,35 @@ void AArch64ISel::lower_vector_lane_instruction(const Instruction& inst, LirBloc
     }
 }
 
+void AArch64ISel::lower_vshuffle(const Instruction& inst, LirBlock& lir_bb) {
+    uint32_t mask = inst.shuffle_mask();
+    Type t = inst.type();
+    if (t.element_type().size_in_bytes() < 4) {
+        throw_unsupported("aarch64 isel (vector shuffle)", brass::to_string(t));
+    }
+    const bool is_32bit_lane = (t.element_type().size_in_bytes() == 4);
+    auto emit_half = [&](VReg d, VReg a, VReg b) {
+        LirOpcode op = is_32bit_lane
+            ? ((a == b) ? LirOpcode::Pshufd : LirOpcode::Shufps)
+            : LirOpcode::Shufpd;
+        auto shuf = std::make_unique<LirInst>(op);
+        shuf->add_def(LirOperand::vreg(d, 16));
+        shuf->add_use(LirOperand::vreg(a, 16));
+        shuf->add_use(LirOperand::vreg(b, 16));
+        shuf->add_use(LirOperand::imm(mask, 1));
+        shuf->mir_origin = &inst;
+        lir_bb.append_inst(std::move(shuf));
+    };
+
+    if (t.is_v256()) {
+        VRegPair dst = get_vreg_pair(inst.result());
+        VRegPair v0 = get_vreg_pair(inst.operand(0));
+        VRegPair v1 = get_vreg_pair(inst.operand(1));
+        emit_half(dst.lo, v0.lo, v1.lo);
+        emit_half(dst.hi, v0.hi, v1.hi);
+    } else {
+        emit_half(get_vreg(inst.result()), get_vreg(inst.operand(0)), get_vreg(inst.operand(1)));
+    }
+}
+
 } // namespace brass::aarch64

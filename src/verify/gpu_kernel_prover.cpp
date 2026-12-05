@@ -1,4 +1,5 @@
 #include "gpu_equiv_internal.hpp"
+#include "gpu_loop_invariant.hpp"
 #include <brass/mir/block.hpp>
 #include <brass/mir/instruction.hpp>
 #include <brass/mir/opcodes.hpp>
@@ -212,6 +213,17 @@ BarrierUniformityResult check_traces_barrier_uniformity(
     }
 
     if (has_static_barriers && res.status == EquivStatus::ProvenEquivalent) {
+        std::string ob_diag;
+        if ((!trace_a.loop_obligations.empty() &&
+             !verify_loop_obligations(ctx, domain, trace_a.loop_obligations, opts.max_sat_conflicts, ob_diag)) ||
+            (!trace_b.loop_obligations.empty() &&
+             !verify_loop_obligations(ctx, domain, trace_b.loop_obligations, opts.max_sat_conflicts, ob_diag))) {
+            res.status = EquivStatus::Unknown;
+            res.diagnostic = std::move(ob_diag);
+        }
+    }
+
+    if (has_static_barriers && res.status == EquivStatus::ProvenEquivalent) {
         BVNodeId both_done = bv_bin(ctx, BVOp::And, 1, trace_a.completed, trace_b.completed);
         if (!(bv_node(ctx, both_done).op == BVOp::Const && bv_node(ctx, both_done).imm == 1)) {
             BVNodeId trunc = bv_bin(ctx, BVOp::And, 1,
@@ -352,6 +364,10 @@ BarrierUniformityResult verify_gpu_barrier_uniformity(
     BVNodeId same_sg = 0;
     setup_two_thread_envs(ctx, env_a, env_b, mir_fn.param_types(), opts, same_sg);
     abstract_uninterpreted_calls(env_a, env_b);
+    env_a.inductive_loops = opts.enable_inductive_loops;
+    env_b.inductive_loops = opts.enable_inductive_loops;
+    env_a.exact_loop_exit_reachability = true;
+    env_b.exact_loop_exit_reachability = true;
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
@@ -380,6 +396,10 @@ BarrierUniformityResult verify_spirv_barrier_uniformity(
     BVNodeId same_sg = 0;
     setup_two_thread_envs(ctx, env_a, env_b, {}, opts, same_sg);
     abstract_uninterpreted_calls(env_a, env_b);
+    env_a.inductive_loops = opts.enable_inductive_loops;
+    env_b.inductive_loops = opts.enable_inductive_loops;
+    env_a.exact_loop_exit_reachability = true;
+    env_b.exact_loop_exit_reachability = true;
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;
@@ -439,6 +459,10 @@ BarrierUniformityResult verify_ptx_barrier_uniformity(
     env_b.abstract_uf = true;
     env_a.reset_shared_at_barrier = true;
     env_b.reset_shared_at_barrier = true;
+    env_a.inductive_loops = opts.enable_inductive_loops;
+    env_b.inductive_loops = opts.enable_inductive_loops;
+    env_a.exact_loop_exit_reachability = true;
+    env_b.exact_loop_exit_reachability = true;
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = opts.loop_unroll_bound;

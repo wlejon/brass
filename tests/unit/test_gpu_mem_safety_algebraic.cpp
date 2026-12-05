@@ -464,6 +464,81 @@ TEST_CASE("gpu_kernel_contract_validation") {
     CHECK(!validate_gpu_dispatch_contract(c, huge_dim, &err));
 }
 
+TEST_CASE("GpuProver: barrier uniformity proves 12288-col strided loop and rejects divergent interior barrier") {
+    // 1. Wide 12288-col strided barrier-free loop (48 trips > max_const_visits=16)
+    //    followed by a uniform workgroup barrier (mirrors RowNorm 16x12288 scalar).
+    {
+        Module mod("wide_strided_bar_mod");
+        Function* fn = mod.create_function("wide_strided_bar", Type::void_type(), {Type::ptr()});
+        KernelBuilder kb(mod, fn);
+        auto& b = kb.builder();
+        BasicBlock* entry = b.append_block("entry");
+        Value* x = b.add_block_param(entry, Type::ptr());
+        kb.position_at_end(entry);
+        Value* tid = kb.tid_x();
+        Value* sum = kb.for_range_reduce(
+            tid, b.build_iconst_i32(12288), b.build_iconst_i32(256), b.build_fconst_f32(0.0f),
+            [&](Value* col, Value* acc) {
+                Value* off = b.build_shl(b.build_zext_i64(col), b.build_iconst_i64(2));
+                Value* xi = b.build_load(Type::f32(), b.build_add(x, off), 0);
+                return b.build_add(acc, xi);
+            });
+        kb.sync();
+        Value* out_off = b.build_shl(b.build_zext_i64(tid), b.build_iconst_i64(2));
+        b.build_store(Type::f32(), b.build_add(x, out_off), 0, sum);
+        b.build_ret_void();
+        fn->rebuild_cfg_predecessors();
+
+        GpuProverOptions opts;
+        opts.local_size_x = 256;
+        opts.grid_size_x = 16;
+        opts.loop_unroll_bound = 2;
+        opts.max_sat_conflicts = 4000;
+        opts.enable_inductive_loops = true;
+
+        const auto mir_res = verify_gpu_barrier_uniformity(*fn, opts);
+        CHECK_EQ(mir_res.status, EquivStatus::ProvenEquivalent);
+        CHECK(mir_res.barriers_proven >= 1u);
+
+        const spirv::Module spv = lower_spirv(*fn, 256);
+        const auto spv_res = verify_spirv_barrier_uniformity(spv, opts);
+        CHECK_EQ(spv_res.status, EquivStatus::ProvenEquivalent);
+        CHECK(spv_res.barriers_proven >= 1u);
+    }
+
+    // 2. Divergent interior-barrier loop (threads execute different trip counts
+    //    around a workgroup barrier): MUST NOT be cut unsoundly as ProvenEquivalent.
+    {
+        Module mod("div_interior_bar_mod");
+        Function* fn = mod.create_function("div_interior_bar", Type::void_type(), {Type::ptr()});
+        KernelBuilder kb(mod, fn);
+        auto& b = kb.builder();
+        BasicBlock* entry = b.append_block("entry");
+        (void)b.add_block_param(entry, Type::ptr());
+        kb.position_at_end(entry);
+        Value* tid = kb.tid_x();
+        kb.for_range(b.build_iconst_i32(0), tid, b.build_iconst_i32(1), [&](Value*) {
+            kb.sync();
+        });
+        b.build_ret_void();
+        fn->rebuild_cfg_predecessors();
+
+        GpuProverOptions opts;
+        opts.local_size_x = 32;
+        opts.grid_size_x = 1;
+        opts.loop_unroll_bound = 2;
+        opts.max_sat_conflicts = 4000;
+        opts.enable_inductive_loops = true;
+
+        const auto mir_res = verify_gpu_barrier_uniformity(*fn, opts);
+        CHECK(mir_res.status == EquivStatus::Counterexample);
+
+        const spirv::Module spv = lower_spirv(*fn, 32);
+        const auto spv_res = verify_spirv_barrier_uniformity(spv, opts);
+        CHECK(spv_res.status == EquivStatus::Counterexample);
+    }
+}
+
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif

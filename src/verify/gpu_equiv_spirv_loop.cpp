@@ -323,8 +323,21 @@ bool try_prepare_spirv_loop_cutset(
     bool writes_global = false;
     std::unordered_map<spirv::Id, spirv::Id> ptr_root;
     std::unordered_set<spirv::Id> modified_float_locals;
+    std::unordered_map<size_t, std::vector<size_t>> in_loop_succs;
+    const size_t term_idx = label_to_idx.at(term_bb->label);
+    const size_t exit_idx = label_to_idx.at(out_fork.exit_lbl);
     for (size_t bi : loop.blocks) {
         for (const auto& inst : fn.blocks[bi].insts) {
+            if (sc.env.exact_loop_exit_reachability) {
+                if (inst.op == spv::OpControlBarrier ||
+                    (inst.op >= spv::OpGroupAsyncCopy && inst.op <= spv::OpGroupSMax) ||
+                    (inst.op >= spv::OpGroupNonUniformElect && inst.op <= spv::OpGroupNonUniformQuadSwap) ||
+                    inst.op == spv::OpReturn || inst.op == spv::OpReturnValue ||
+                    inst.op == spv::OpKill || inst.op == spv::OpTerminateInvocation ||
+                    inst.op == spv::OpUnreachable || inst.op == spv::OpSwitch) {
+                    return false;
+                }
+            }
             if (inst.op == spv::OpAccessChain || inst.op == spv::OpInBoundsAccessChain) {
                 if (!inst.operands.empty() && inst.result) {
                     spirv::Id bptr = inst.operands[0].value;
@@ -353,6 +366,29 @@ bool try_prepare_spirv_loop_cutset(
                 }
             }
         }
+        if (sc.env.exact_loop_exit_reachability) {
+            if (fn.blocks[bi].insts.empty()) return false;
+            const auto& term = fn.blocks[bi].insts.back();
+            auto chk_edge = [&](spirv::Id lbl) -> bool {
+                auto it = label_to_idx.find(lbl);
+                if (it == label_to_idx.end()) return false;
+                if (loop.blocks.count(it->second)) {
+                    in_loop_succs[bi].push_back(it->second);
+                    return true;
+                }
+                return bi == term_idx && it->second == exit_idx;
+            };
+            if (term.op == spv::OpBranch && !term.operands.empty()) {
+                if (!chk_edge(term.operands[0].value)) return false;
+            } else if (term.op == spv::OpBranchConditional && term.operands.size() >= 3) {
+                if (!chk_edge(term.operands[1].value) || !chk_edge(term.operands[2].value)) return false;
+            } else {
+                return false;
+            }
+        }
+    }
+    if (sc.env.exact_loop_exit_reachability && !gpu_loop_body_is_acyclic(loop, in_loop_succs)) {
+        return false;
     }
 
     struct PhiRec {
@@ -502,14 +538,23 @@ bool try_prepare_spirv_loop_cutset(
     BVNodeId inv_exit = build_loop_iv_invariant(ctx, matched.dir, init_val, iv_exit, stride_align);
 
     out_fork.body_cond = bv_bin(ctx, BVOp::And, 1, cur.cond, bv_bin(ctx, BVOp::And, 1, inv_body, guard_body));
-    out_fork.exit_cond = bv_bin(ctx, BVOp::And, 1, cur.cond, bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
+    if (sc.env.exact_loop_exit_reachability) {
+        BVNodeId exit_dom = bv_bin(ctx, BVOp::Or, 1, bv_un(ctx, BVOp::Not, 1, cur.cond),
+                                   bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
+        sc.trace.domain_assumption = bv_bin(ctx, BVOp::And, 1, sc.trace.domain_assumption, exit_dom);
+        out_fork.exit_cond = cur.cond;
+    } else {
+        out_fork.exit_cond = bv_bin(ctx, BVOp::And, 1, cur.cond, bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
+    }
     out_cutset.loop = &loop;
     out_cutset.iv_key = iv_phi.id;
     out_cutset.iv_width = iv_phi.w;
     out_cutset.dir = matched.dir;
     out_cutset.init_val = init_val;
+    out_cutset.body_iv = iv_body;
     out_cutset.entry_cond = cur.cond;
     out_cutset.stride_align = stride_align;
+    out_cutset.require_termination = sc.env.exact_loop_exit_reachability;
     out_cutset.label = fn.name + "@bb" + std::to_string(cur.block_idx);
     return true;
 }

@@ -315,4 +315,156 @@ void X64ISel::lower_vector_lanes(const Instruction& inst, LirBlock& lir_bb) {
     }
 }
 
+void X64ISel::lower_vshuffle(const Instruction& inst, LirBlock& lir_bb) {
+    VReg dst = get_vreg(inst.result());
+    VReg v0 = get_vreg(inst.operand(0));
+    VReg v1 = get_vreg(inst.operand(1));
+    uint32_t mask = inst.shuffle_mask();
+    Type t = inst.type();
+
+    auto emit_movaps = [&](VReg d, VReg s) {
+        if (d != s) {
+            auto mov = std::make_unique<LirInst>(LirOpcode::Movaps);
+            mov->add_def(LirOperand::vreg(d, 16));
+            mov->add_use(LirOperand::vreg(s, 16));
+            lir_bb.append_inst(std::move(mov));
+        }
+    };
+
+    if (t.kind() == TypeKind::F32x8 || t.kind() == TypeKind::I32x8) {
+        // Per-128-bit-half 32-bit lane shuffle via VEX.256 VSHUFPS (non-destructive).
+        auto shuf = std::make_unique<LirInst>(LirOpcode::Vshufps);
+        shuf->add_def(LirOperand::vreg(dst, 32));
+        shuf->add_use(LirOperand::vreg(v0, 32));
+        shuf->add_use(LirOperand::vreg(v1, 32));
+        shuf->add_use(LirOperand::imm(mask, 1));
+        shuf->mir_origin = &inst;
+        lir_bb.append_inst(std::move(shuf));
+        return;
+    }
+
+    if (t.kind() == TypeKind::F32x4) {
+        emit_movaps(dst, v0);
+        auto shuf = std::make_unique<LirInst>(LirOpcode::Shufps);
+        shuf->add_def(LirOperand::vreg(dst, 16));
+        shuf->add_use(LirOperand::vreg(dst, 16));
+        shuf->add_use(LirOperand::vreg(v1, 16));
+        shuf->add_use(LirOperand::imm(mask, 1));
+        shuf->mir_origin = &inst;
+        lir_bb.append_inst(std::move(shuf));
+    } else if (t.kind() == TypeKind::I32x4) {
+        if (v0 == v1) {
+            auto pshuf = std::make_unique<LirInst>(LirOpcode::Pshufd);
+            pshuf->add_def(LirOperand::vreg(dst, 16));
+            pshuf->add_use(LirOperand::vreg(v0, 16));
+            pshuf->add_use(LirOperand::vreg(v0, 16));
+            pshuf->add_use(LirOperand::imm(mask, 1));
+            pshuf->mir_origin = &inst;
+            lir_bb.append_inst(std::move(pshuf));
+        } else {
+            emit_movaps(dst, v0);
+            auto shuf = std::make_unique<LirInst>(LirOpcode::Shufps);
+            shuf->add_def(LirOperand::vreg(dst, 16));
+            shuf->add_use(LirOperand::vreg(dst, 16));
+            shuf->add_use(LirOperand::vreg(v1, 16));
+            shuf->add_use(LirOperand::imm(mask, 1));
+            shuf->mir_origin = &inst;
+            lir_bb.append_inst(std::move(shuf));
+        }
+    } else {
+        if (t.kind() != TypeKind::F64x2 && t.kind() != TypeKind::I64x2) {
+            codegen::throw_unsupported("x64 isel (vector)", "vshuffle " + brass::to_string(t));
+        }
+        emit_movaps(dst, v0);
+        auto shuf = std::make_unique<LirInst>(LirOpcode::Shufpd);
+        shuf->add_def(LirOperand::vreg(dst, 16));
+        shuf->add_use(LirOperand::vreg(dst, 16));
+        shuf->add_use(LirOperand::vreg(v1, 16));
+        shuf->add_use(LirOperand::imm(mask, 1));
+        shuf->mir_origin = &inst;
+        lir_bb.append_inst(std::move(shuf));
+    }
+}
+
+void X64ISel::lower_vfma(const Instruction& inst, LirBlock& lir_bb) {
+    const bool is_vec = (inst.opcode() == Opcode::vfma);
+    if (is_vec && !inst.type().element_type().is_float()) {
+        codegen::throw_unsupported("x64 isel (vector)", "vfma " + brass::to_string(inst.type()));
+    }
+    const uint8_t sz = is_vec ? static_cast<uint8_t>(inst.type().size_in_bytes())
+                              : (inst.opcode() == Opcode::fma_f32 ? uint8_t{4} : uint8_t{8});
+    const Value* va = inst.operand(0);
+    const Value* vb = inst.operand(1);
+    const Value* vc = inst.operand(2);
+    VReg dst = get_vreg(inst.result());
+    VReg a = get_vreg(va);
+    VReg b = get_vreg(vb);
+    VReg c = get_vreg(vc);
+
+    auto used_later_in_block = [&](const Value* v) -> bool {
+        for (const Instruction* cur = inst.next(); cur; cur = cur->next()) {
+            for (const Value* op : cur->operands()) {
+                if (op == v) return true;
+            }
+            if (cur->opcode() == Opcode::br) {
+                for (const Value* arg : cur->branch_target().args) {
+                    if (arg == v) return true;
+                }
+            } else if (cur->opcode() == Opcode::br_if) {
+                for (const Value* arg : cur->true_target().args) {
+                    if (arg == v) return true;
+                }
+                for (const Value* arg : cur->false_target().args) {
+                    if (arg == v) return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // Prefer Vfmadd231* (dst = c; dst += a * b) when `c` is a loop-carried
+    // accumulator (BlockParam), when `a == b` (e.g. x*x + acc), or when `c`
+    // dies at this instruction: `c` ends right at `mov dst, c` so RA coalesces
+    // `dst` with `c` and eliminates both the pre-move and backedge ParallelCopy.
+    const bool use_231 = (vc && (vc->is_block_param() || va == vb || !used_later_in_block(vc)));
+    const LirOpcode mov_op = is_vec ? (sz == 32 ? LirOpcode::Vmovaps : LirOpcode::Movaps)
+                                    : (sz == 4 ? LirOpcode::Movss : LirOpcode::Movsd);
+    const bool is_f64 = is_vec ? (inst.type().kind() == TypeKind::F64x2 || inst.type().kind() == TypeKind::F64x4)
+                               : (sz == 8);
+
+    if (use_231) {
+        if (dst != c) {
+            auto mov = std::make_unique<LirInst>(mov_op);
+            mov->add_def(LirOperand::vreg(dst, sz));
+            mov->add_use(LirOperand::vreg(c, sz));
+            lir_bb.append_inst(std::move(mov));
+        }
+        LirOpcode fma_op = is_vec ? (is_f64 ? LirOpcode::Vfmadd231pd : LirOpcode::Vfmadd231ps)
+                                  : (is_f64 ? LirOpcode::Vfmadd231sd : LirOpcode::Vfmadd231ss);
+        auto fma = std::make_unique<LirInst>(fma_op);
+        fma->add_def(LirOperand::vreg(dst, sz));
+        fma->add_use(LirOperand::vreg(dst, sz));
+        fma->add_use(LirOperand::vreg(a == c ? dst : a, sz));
+        fma->add_use(LirOperand::vreg(b == c ? dst : b, sz));
+        fma->mir_origin = &inst;
+        lir_bb.append_inst(std::move(fma));
+    } else {
+        if (dst != a) {
+            auto mov = std::make_unique<LirInst>(mov_op);
+            mov->add_def(LirOperand::vreg(dst, sz));
+            mov->add_use(LirOperand::vreg(a, sz));
+            lir_bb.append_inst(std::move(mov));
+        }
+        LirOpcode fma_op = is_vec ? (is_f64 ? LirOpcode::Vfmadd213pd : LirOpcode::Vfmadd213ps)
+                                  : (is_f64 ? LirOpcode::Vfmadd213sd : LirOpcode::Vfmadd213ss);
+        auto fma = std::make_unique<LirInst>(fma_op);
+        fma->add_def(LirOperand::vreg(dst, sz));
+        fma->add_use(LirOperand::vreg(dst, sz));
+        fma->add_use(LirOperand::vreg(b == a ? dst : b, sz));
+        fma->add_use(LirOperand::vreg(c == a ? dst : c, sz));
+        fma->mir_origin = &inst;
+        lir_bb.append_inst(std::move(fma));
+    }
+}
+
 } // namespace brass::x64

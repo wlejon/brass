@@ -262,7 +262,18 @@ bool optimize_gpu_function(Function& fn, Module& mod, const GpuOptOptions& opts)
     if (opts.enable_fdiv_pow2) {
         changed |= pt.run("fdiv", [&] { return rewrite_fdiv_pow2(fn) > 0; });
     }
-    if (opts.opt_level >= 2 && opts.enable_proof_guided_opt) {
+    auto count_insts = [&]() -> size_t {
+        size_t n = 0;
+        for (const BasicBlock* bb : fn.blocks()) {
+            if (bb) n += bb->instruction_count();
+        }
+        return n;
+    };
+    const auto within_heavy_budget = [&]() -> bool {
+        return opts.max_heavy_solver_insts == 0 || count_insts() <= opts.max_heavy_solver_insts;
+    };
+
+    if (opts.opt_level >= 2 && opts.enable_proof_guided_opt && within_heavy_budget()) {
         changed |= pt.run("proof_opt", [&] { return run_proof_guided_gpu_opt(fn, mod, opts.contract, opts); });
     }
     if (opts.enable_small_loop_unroll) {
@@ -283,7 +294,8 @@ bool optimize_gpu_function(Function& fn, Module& mod, const GpuOptOptions& opts)
         changed |= pt.run("fma", [&] { return fma_opt_pass(fn, fma_opts); });
     }
     if (opts.opt_level >= 2) {
-        if (opts.enable_smt_guard_elim) {
+        const bool heavy_ok = within_heavy_budget();
+        if (opts.enable_smt_guard_elim && heavy_ok) {
             SmtGuardElimOptions ge_opts;
             ge_opts.fold_branches = opts.fold_branches;
             ge_opts.max_sat_conflicts = opts.max_sat_conflicts;
@@ -296,9 +308,9 @@ bool optimize_gpu_function(Function& fn, Module& mod, const GpuOptOptions& opts)
             sopt_opts.gpu_max_ctaid = opts.gpu_max_ctaid;
             sopt_opts.gpu_max_global_tid = opts.gpu_max_global_tid;
             sopt_opts.gpu_subgroup_size = opts.gpu_subgroup_size;
-            if (opts.enable_superopt) {
+            if (opts.enable_superopt && heavy_ok) {
                 changed |= pt.run("superopt", [&] { return run_mir_superopt(fn, mod, sopt_opts); });
-            } else {
+            } else if (opts.enable_gpu_superopt) {
                 changed |= pt.run("gpu_superopt", [&] { return run_gpu_mir_superopt(fn, mod, sopt_opts); });
             }
         }

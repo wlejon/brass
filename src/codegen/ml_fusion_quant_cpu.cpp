@@ -120,16 +120,9 @@ extern "C" void brass_dequant_q4k_block(const void* blk_ptr, float* out256) {
     }
 }
 
-// Horizontal sum of an 8-wide float vector using destination scratch buffer
-static Value* reduce_vsum8(KernelBuilder& kb, Value* scratch, Value* vsum) {
-    kb.vstore_f32x8(scratch, vsum);
-    Value* s0 = kb.load_f32(scratch, 0);  Value* s1 = kb.load_f32(scratch, 4);
-    Value* s2 = kb.load_f32(scratch, 8);  Value* s3 = kb.load_f32(scratch, 12);
-    Value* s4 = kb.load_f32(scratch, 16); Value* s5 = kb.load_f32(scratch, 20);
-    Value* s6 = kb.load_f32(scratch, 24); Value* s7 = kb.load_f32(scratch, 28);
-    Value* sum0123 = kb.add(kb.add(s0, s1), kb.add(s2, s3));
-    Value* sum4567 = kb.add(kb.add(s4, s5), kb.add(s6, s7));
-    return kb.add(sum0123, sum4567);
+// Scratch-free register-only horizontal sum of an 8-wide float vector.
+static Value* reduce_vsum8(KernelBuilder& kb, Value* vsum) {
+    return kb.vreduce_add_f32x8(vsum);
 }
 
 } // namespace
@@ -232,7 +225,7 @@ Function* MlFusionCompiler::build_gemv_q8_0(Module& mod, std::string_view name) 
     fn->append_block(blk_exit);
     Value* final_vsum = kb.builder().add_block_param(blk_exit, Type::f32x8());
     kb.position_at_end(blk_exit);
-    Value* row_dot = reduce_vsum8(kb, scratch, final_vsum);
+    Value* row_dot = reduce_vsum8(kb, final_vsum);
     kb.store_f32_indexed(y, row, row_dot, 4, 0);
 
     Value* next_row = kb.add(row, one_i64);
@@ -352,7 +345,7 @@ Function* MlFusionCompiler::build_gemv_q4_k(Module& mod, std::string_view name) 
     fn->append_block(blk_exit);
     Value* final_vsum = kb.builder().add_block_param(blk_exit, Type::f32x8());
     kb.position_at_end(blk_exit);
-    Value* row_dot = reduce_vsum8(kb, scratch, final_vsum);
+    Value* row_dot = reduce_vsum8(kb, final_vsum);
     kb.store_f32_indexed(y, row, row_dot, 4, 0);
 
     Value* next_row = kb.add(row, one_i64);

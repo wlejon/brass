@@ -657,3 +657,30 @@ TEST_CASE("Kernel JIT - SMT Guard Elimination, MIR Superopt, BCE & SROA (#96)") 
         CHECK_EQ(par_out[static_cast<size_t>(i)], i * i);
     }
 }
+
+TEST_CASE("Kernel JIT - Scratch-Free vreduce_add_f32x8 Horizontal Reduction") {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!Target::host_has_avx()) return;
+#endif
+    Module mod("vreduce_add_f32x8_mod");
+    Function* fn = mod.create_function("sum8", Type::f32(), {Type::ptr()});
+    KernelBuilder kb(mod, fn);
+    BasicBlock* entry = kb.builder().append_block("entry");
+    Value* p = kb.builder().add_block_param(entry, Type::ptr());
+    kb.position_at_end(entry);
+    Value* v = kb.vload_f32x8(p, 0);
+    Value* s = kb.vreduce_add_f32x8(v);
+    kb.builder().build_ret(s);
+
+    KernelOptions opts;
+    opts.opt_level = 2;
+    KernelJit jit(opts);
+    KernelFunction kfn = jit.compile(mod, "sum8");
+    REQUIRE(kfn.is_valid());
+    auto f = kfn.as<float(*)(const float*)>();
+    REQUIRE(f != nullptr);
+
+    const float in[8] = {1.25f, -2.5f, 3.75f, 4.0f, 5.5f, -6.25f, 7.0f, 8.25f};
+    const float got = f(in);
+    CHECK_NEAR(got, 21.0f, 1e-5f);
+}

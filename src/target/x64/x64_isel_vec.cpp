@@ -819,59 +819,9 @@ void X64ISel::lower_vector_instruction(const Instruction& inst, LirBlock& lir_bb
             break;
         }
 
-        case Opcode::vshuffle: {
-            VReg dst = get_vreg(inst.result());
-            VReg v0 = get_vreg(inst.operand(0));
-            VReg v1 = get_vreg(inst.operand(1));
-            uint32_t mask = inst.shuffle_mask();
-            Type t = inst.type();
-
-            if (t.kind() == TypeKind::F32x4) {
-                emit_movaps(dst, v0);
-                auto shuf = std::make_unique<LirInst>(LirOpcode::Shufps);
-                shuf->add_def(LirOperand::vreg(dst, 16));
-                shuf->add_use(LirOperand::vreg(dst, 16));
-                shuf->add_use(LirOperand::vreg(v1, 16));
-                shuf->add_use(LirOperand::imm(mask, 1));
-                shuf->mir_origin = &inst;
-                lir_bb.append_inst(std::move(shuf));
-            } else if (t.kind() == TypeKind::I32x4) {
-                if (v0 == v1) {
-                    auto pshuf = std::make_unique<LirInst>(LirOpcode::Pshufd);
-                    pshuf->add_def(LirOperand::vreg(dst, 16));
-                    pshuf->add_use(LirOperand::vreg(v0, 16));
-                    pshuf->add_use(LirOperand::vreg(v0, 16));
-                    pshuf->add_use(LirOperand::imm(mask, 1));
-                    pshuf->mir_origin = &inst;
-                    lir_bb.append_inst(std::move(pshuf));
-                } else {
-                    emit_movaps(dst, v0);
-                    auto shuf = std::make_unique<LirInst>(LirOpcode::Shufps);
-                    shuf->add_def(LirOperand::vreg(dst, 16));
-                    shuf->add_use(LirOperand::vreg(dst, 16));
-                    shuf->add_use(LirOperand::vreg(v1, 16));
-                    shuf->add_use(LirOperand::imm(mask, 1));
-                    shuf->mir_origin = &inst;
-                    lir_bb.append_inst(std::move(shuf));
-                }
-            } else {
-                // SHUFPD's two 1-bit selectors: 2-lane types only. A 256-bit
-                // shuffle has no lowering here (it used to shuffle the low
-                // 128 bits and leave the rest as operand 0).
-                if (t.kind() != TypeKind::F64x2 && t.kind() != TypeKind::I64x2) {
-                    codegen::throw_unsupported("x64 isel (vector)", "vshuffle " + brass::to_string(t));
-                }
-                emit_movaps(dst, v0);
-                auto shuf = std::make_unique<LirInst>(LirOpcode::Shufpd);
-                shuf->add_def(LirOperand::vreg(dst, 16));
-                shuf->add_use(LirOperand::vreg(dst, 16));
-                shuf->add_use(LirOperand::vreg(v1, 16));
-                shuf->add_use(LirOperand::imm(mask, 1));
-                shuf->mir_origin = &inst;
-                lir_bb.append_inst(std::move(shuf));
-            }
+        case Opcode::vshuffle:
+            lower_vshuffle(inst, lir_bb);
             break;
-        }
 
         case Opcode::vzero: {
             VReg dst = get_vreg(inst.result());
@@ -894,61 +844,11 @@ void X64ISel::lower_vector_instruction(const Instruction& inst, LirBlock& lir_bb
             break;
         }
 
-        case Opcode::vfma: {
-            uint8_t sz = static_cast<uint8_t>(inst.type().size_in_bytes());
-            VReg dst = get_vreg(inst.result());
-            VReg a = get_vreg(inst.operand(0));
-            VReg b = get_vreg(inst.operand(1));
-            VReg c = get_vreg(inst.operand(2));
-            if (!inst.type().element_type().is_float()) {
-                codegen::throw_unsupported("x64 isel (vector)", "vfma " + brass::to_string(inst.type()));
-            }
-
-            if (dst != a) {
-                auto mov = std::make_unique<LirInst>(sz == 32 ? LirOpcode::Vmovaps : LirOpcode::Movaps);
-                mov->add_def(LirOperand::vreg(dst, sz));
-                mov->add_use(LirOperand::vreg(a, sz));
-                lir_bb.append_inst(std::move(mov));
-            }
-
-            LirOpcode fma_op = (inst.type().kind() == TypeKind::F64x2 || inst.type().kind() == TypeKind::F64x4)
-                             ? LirOpcode::Vfmadd213pd : LirOpcode::Vfmadd213ps;
-
-            auto fma = std::make_unique<LirInst>(fma_op);
-            fma->add_def(LirOperand::vreg(dst, sz));
-            fma->add_use(LirOperand::vreg(dst, sz));
-            fma->add_use(LirOperand::vreg(b == a ? dst : b, sz));
-            fma->add_use(LirOperand::vreg(c == a ? dst : c, sz));
-            fma->mir_origin = &inst;
-            lir_bb.append_inst(std::move(fma));
-            break;
-        }
-
+        case Opcode::vfma:
         case Opcode::fma_f32:
-        case Opcode::fma_f64: {
-            uint8_t sz = (inst.opcode() == Opcode::fma_f32) ? 4 : 8;
-            VReg dst = get_vreg(inst.result());
-            VReg a = get_vreg(inst.operand(0));
-            VReg b = get_vreg(inst.operand(1));
-            VReg c = get_vreg(inst.operand(2));
-
-            if (dst != a) {
-                auto mov = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Movss : LirOpcode::Movsd);
-                mov->add_def(LirOperand::vreg(dst, sz));
-                mov->add_use(LirOperand::vreg(a, sz));
-                lir_bb.append_inst(std::move(mov));
-            }
-
-            LirOpcode fma_op = (sz == 4) ? LirOpcode::Vfmadd213ss : LirOpcode::Vfmadd213sd;
-            auto fma = std::make_unique<LirInst>(fma_op);
-            fma->add_def(LirOperand::vreg(dst, sz));
-            fma->add_use(LirOperand::vreg(dst, sz));
-            fma->add_use(LirOperand::vreg(b == a ? dst : b, sz));
-            fma->add_use(LirOperand::vreg(c == a ? dst : c, sz));
-            fma->mir_origin = &inst;
-            lir_bb.append_inst(std::move(fma));
+        case Opcode::fma_f64:
+            lower_vfma(inst, lir_bb);
             break;
-        }
 
         default:
             codegen::throw_unsupported("x64 isel (vector)", opcode_name(inst.opcode()));

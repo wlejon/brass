@@ -114,4 +114,10 @@ constexpr std::string_view version_string() noexcept { return BRASS_VERSION_STRI
 // (KeyBuilder::add_brass_codegen).
 std::string_view codegen_fingerprint() noexcept;
 
+// Scoped 16-hex-digit hash over only brass's GPU compiler/verifier sources
+// (MIR, SPIR-V/PTX/MSL targets, GPU verifiers, and kernel builders), used by
+// KeyBuilder::add_brass_gpu_codegen and GPU proof receipts so CPU backend or
+// VM edits do not invalidate device shader caches.
+std::string_view gpu_codegen_fingerprint() noexcept;
+
 } // namespace brass

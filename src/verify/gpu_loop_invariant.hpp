@@ -45,10 +45,18 @@ struct GpuActiveLoopCutset {
     uint32_t iv_width = 32;
     GpuLoopDir dir = GpuLoopDir::SignedAsc;
     BVNodeId init_val = 0;
+    BVNodeId body_iv = 0;
     BVNodeId entry_cond = 0;
     uint64_t stride_align = 0;
+    bool require_termination = false;
     std::string label;
 };
+
+/// Returns true iff `loop.blocks` has no cycles once edges targeting `loop.header`
+/// are removed (i.e., `loop` contains no nested inner loops).
+bool gpu_loop_body_is_acyclic(
+    const GpuNaturalLoop& loop,
+    const std::unordered_map<size_t, std::vector<size_t>>& in_loop_succs);
 
 /// Infers the largest guaranteed power-of-two factor (up to 1024) of `step_node`.
 uint64_t infer_bv_pow2_align(const BVContext& ctx, BVNodeId step_node, int depth = 0) noexcept;

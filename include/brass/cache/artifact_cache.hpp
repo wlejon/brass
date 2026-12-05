@@ -95,6 +95,12 @@ public:
     // fingerprint, its format versions).
     KeyBuilder& add_brass_codegen(const Target& target = Target::host());
 
+    // Scoped device-only key component for GPU shader artifacts (SPIR-V, PTX,
+    // MSL, driver pipeline caches, and GPU proof receipts): hashes only the
+    // cache format version and brass::gpu_codegen_fingerprint(), omitting host
+    // CPU target/ISA flags and binary identity.
+    KeyBuilder& add_brass_gpu_codegen();
+
     CacheKey finish() const noexcept;
 
 private:

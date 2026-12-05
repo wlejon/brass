@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <bit>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace brass::verify {
@@ -661,9 +662,14 @@ bool run_gpu_mir_superopt(
     RangeAnalysis ra(fn, dom, loops);
 
     bool changed = false;
+    constexpr uint32_t kMaxBlockQueries = 24;
+    constexpr uint32_t kMaxFuncQueries = 96;
+    constexpr size_t kMaxQueryVars = 8;
+    uint32_t func_queries = 0;
 
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
+        uint32_t block_queries = 0;
 
         std::vector<const BasicBlock*> dom_chain;
         for (const BasicBlock* d : fn.blocks()) {
@@ -705,14 +711,44 @@ bool run_gpu_mir_superopt(
             }
         }
 
-        auto build_path_cond = [&]() -> BVNodeId {
-            BVNodeId pc = ctx.make_const(1, 1);
-            for (BVNodeId a : assumptions) pc = ctx.make_binary(BVOp::And, pc, a, 1);
-            for (BVNodeId r : enc.range_assumptions) pc = ctx.make_binary(BVOp::And, pc, r, 1);
-            return pc;
+        auto collect_vars = [&](BVNodeId root, std::unordered_set<BVNodeId>& out) {
+            std::vector<BVNodeId> stk{root};
+            std::unordered_set<BVNodeId> vis;
+            while (!stk.empty() && vis.size() < 256) {
+                BVNodeId id = stk.back();
+                stk.pop_back();
+                if (id >= ctx.nodes().size() || !vis.insert(id).second) continue;
+                const auto& n = ctx.nodes()[id];
+                if (n.op == BVOp::Var) { out.insert(id); continue; }
+                if (n.a != kInvalidBV && n.op != BVOp::Const) stk.push_back(n.a);
+                if (n.b != kInvalidBV && n.op != BVOp::Const) stk.push_back(n.b);
+                if (n.c != kInvalidBV && n.op != BVOp::Const) stk.push_back(n.c);
+            }
         };
 
-        auto prove_unsat = [&](BVNodeId bad_cond) -> bool {
+        auto prove_unsat = [&](BVNodeId query_root, BVNodeId target_bad) -> bool {
+            if (block_queries >= kMaxBlockQueries || func_queries >= kMaxFuncQueries) return false;
+            std::unordered_set<BVNodeId> qvars;
+            collect_vars(query_root, qvars);
+            if (qvars.size() > kMaxQueryVars) return false;
+            BVNodeId pc = ctx.make_const(1, 1);
+            auto add_rel = [&](const std::vector<BVNodeId>& src) {
+                for (BVNodeId a : src) {
+                    std::unordered_set<BVNodeId> avars;
+                    collect_vars(a, avars);
+                    for (BVNodeId v : avars) {
+                        if (qvars.count(v)) {
+                            pc = ctx.make_binary(BVOp::And, pc, a, 1);
+                            break;
+                        }
+                    }
+                }
+            };
+            add_rel(assumptions);
+            add_rel(enc.range_assumptions);
+            BVNodeId bad_cond = ctx.make_binary(BVOp::And, pc, target_bad, 1);
+            ++block_queries;
+            ++func_queries;
             if (opts.stats) opts.stats->solver_queries++;
             SolveOutcome out = verify::solve_nonzero(ctx, bad_cond, opts.max_sat_conflicts);
             if (out.status == SolveOutcome::Unsat) {
@@ -756,12 +792,14 @@ bool run_gpu_mir_superopt(
                     if (valid_d) {
                         BVNodeId orig_bv = enc.encode(cur->result(), 0);
                         BVNodeId lhs_bv = enc.encode(lhs, 0);
-                        BVNodeId pc = build_path_cond();
                         if (orig_bv != kInvalidBV && lhs_bv != kInvalidBV) {
                             bool sign_ok = true;
                             if (is_signed) {
-                                BVNodeId is_neg = ctx.make_binary(BVOp::Slt, lhs_bv, ctx.make_const(0, 32), 1);
-                                sign_ok = prove_unsat(ctx.make_binary(BVOp::And, pc, is_neg, 1));
+                                sign_ok = (ctx.interval(lhs_bv).known_zeros & (1ULL << 31)) != 0;
+                                if (!sign_ok) {
+                                    BVNodeId is_neg = ctx.make_binary(BVOp::Slt, lhs_bv, ctx.make_const(0, 32), 1);
+                                    sign_ok = prove_unsat(lhs_bv, is_neg);
+                                }
                             }
                             if (sign_ok) {
                                 bool is_rem = (op == Opcode::umod || op == Opcode::smod);
@@ -771,7 +809,7 @@ bool run_gpu_mir_superopt(
                                         ? ctx.make_binary(BVOp::And, lhs_bv, ctx.make_const(d - 1, 32), 32)
                                         : ctx.make_binary(BVOp::LShr, lhs_bv, ctx.make_const(sh, 32), 32);
                                     BVNodeId diff = ctx.make_binary(BVOp::Ne, orig_bv, cand_bv, 1);
-                                    if (prove_unsat(ctx.make_binary(BVOp::And, pc, diff, 1))) {
+                                    if (prove_unsat(orig_bv, diff)) {
                                         Builder b(mod);
                                         b.set_function(&fn);
                                         b.position_before(cur);
@@ -868,7 +906,6 @@ bool run_gpu_mir_superopt(
                     BVNodeId orig_bv = enc.encode(cur->result(), 0);
                     BVNodeId bv0_32 = v0_32 ? enc.encode(v0_32, 0) : ctx.make_const(static_cast<uint32_t>(c0_32), 32);
                     BVNodeId bv1_32 = v1_32 ? enc.encode(v1_32, 0) : ctx.make_const(static_cast<uint32_t>(c1_32), 32);
-                    BVNodeId pc = build_path_cond();
 
                     if (orig_bv != kInvalidBV && bv0_32 != kInvalidBV && bv1_32 != kInvalidBV) {
                         BVOp bop = (op == Opcode::add) ? BVOp::Add
@@ -878,10 +915,13 @@ bool run_gpu_mir_superopt(
                         BVNodeId cand_zext64 = ctx.make_zext(narrow_bv32, 32);
                         // Prove that the 64-bit index fits in [0, INT32_MAX] (bits [63:31] == 0)
                         // so both zext_i64(narrow_bv32) and sext_i64(narrow_bv32) equal orig_bv.
-                        BVNodeId hi_bits = ctx.make_extract(orig_bv, 63, 31);
-                        BVNodeId bad = ctx.make_binary(
-                            BVOp::And, pc, ctx.make_binary(BVOp::Ne, hi_bits, ctx.make_const(0, 33), 1), 1);
-                        if (prove_unsat(bad)) {
+                        bool fits_i31 = (ctx.interval(orig_bv).umax <= static_cast<uint64_t>(INT32_MAX));
+                        if (!fits_i31) {
+                            BVNodeId hi_bits = ctx.make_extract(orig_bv, 63, 31);
+                            BVNodeId hi_nz = ctx.make_binary(BVOp::Ne, hi_bits, ctx.make_const(0, 33), 1);
+                            fits_i31 = prove_unsat(orig_bv, hi_nz);
+                        }
+                        if (fits_i31) {
                             Builder b(mod);
                             b.set_function(&fn);
                             b.position_before(cur);

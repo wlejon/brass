@@ -92,6 +92,8 @@ private:
     size_t next_spill_slot_ = 0;
 
     ScratchMap<uint32_t, std::vector<VReg>> coalesce_hints_;
+    // Weak coalesce hints (e.g., LEA index operand) considered after copy/base hints.
+    ScratchMap<uint32_t, std::vector<VReg>> coalesce_weak_hints_;
     // Per unordered pair of values, the positions of the copies between them
     // (a Mov or a ParallelCopy entry), which slot_of lets them meet at.
     ScratchMap<uint64_t, std::vector<uint32_t>> copy_positions_;

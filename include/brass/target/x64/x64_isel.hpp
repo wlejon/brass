@@ -283,6 +283,8 @@ private:
     // vcmp_*, vselect, the shifts, vconvert, vbitcast, the roundings and vany
     // (x64_isel_vec_lanes.cpp).
     void lower_vector_lanes(const Instruction& inst, codegen::LirBlock& lir_bb);
+    void lower_vshuffle(const Instruction& inst, codegen::LirBlock& lir_bb);
+    void lower_vfma(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_fp_instruction(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_coro(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_zext_i64(const Instruction& inst, codegen::LirBlock& lir_bb);

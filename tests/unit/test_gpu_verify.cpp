@@ -754,6 +754,8 @@ TEST_CASE("GPU Prover - Soundness: Missing Buffer Spec -> Unknown, Shared Alignm
 
         GpuProverOptions opts;
         opts.loop_unroll_bound = 2;
+        CHECK_EQ(verify_gpu_barrier_uniformity(*fn, opts).status, EquivStatus::ProvenEquivalent);
+        opts.enable_inductive_loops = false;
         CHECK_EQ(verify_gpu_barrier_uniformity(*fn, opts).status, EquivStatus::Unknown);
     }
 

@@ -774,52 +774,9 @@ void AArch64ISel::lower_vector_instruction(const Instruction& inst, LirBlock& li
             break;
         }
 
-        case Opcode::vshuffle: {
-            VReg dst = get_vreg(inst.result());
-            VReg v0 = get_vreg(inst.operand(0));
-            VReg v1 = get_vreg(inst.operand(1));
-            uint32_t mask = inst.shuffle_mask();
-            Type t = inst.type();
-
-            if (t.kind() == TypeKind::F32x4) {
-                auto shuf = std::make_unique<LirInst>(LirOpcode::Shufps);
-                shuf->add_def(LirOperand::vreg(dst, 16));
-                shuf->add_use(LirOperand::vreg(v0, 16));
-                shuf->add_use(LirOperand::vreg(v1, 16));
-                shuf->add_use(LirOperand::imm(mask, 1));
-                shuf->mir_origin = &inst;
-                lir_bb.append_inst(std::move(shuf));
-            } else if (t.kind() == TypeKind::I32x4) {
-                if (v0 == v1) {
-                    auto pshuf = std::make_unique<LirInst>(LirOpcode::Pshufd);
-                    pshuf->add_def(LirOperand::vreg(dst, 16));
-                    pshuf->add_use(LirOperand::vreg(v0, 16));
-                    pshuf->add_use(LirOperand::vreg(v0, 16));
-                    pshuf->add_use(LirOperand::imm(mask, 1));
-                    pshuf->mir_origin = &inst;
-                    lir_bb.append_inst(std::move(pshuf));
-                } else {
-                    auto shuf = std::make_unique<LirInst>(LirOpcode::Shufps);
-                    shuf->add_def(LirOperand::vreg(dst, 16));
-                    shuf->add_use(LirOperand::vreg(v0, 16));
-                    shuf->add_use(LirOperand::vreg(v1, 16));
-                    shuf->add_use(LirOperand::imm(mask, 1));
-                    shuf->mir_origin = &inst;
-                    lir_bb.append_inst(std::move(shuf));
-                }
-            } else if (t.element_type().size_in_bytes() < 4) {
-                throw_unsupported("aarch64 isel (vector shuffle)", brass::to_string(t));
-            } else {
-                auto shuf = std::make_unique<LirInst>(LirOpcode::Shufpd);
-                shuf->add_def(LirOperand::vreg(dst, 16));
-                shuf->add_use(LirOperand::vreg(v0, 16));
-                shuf->add_use(LirOperand::vreg(v1, 16));
-                shuf->add_use(LirOperand::imm(mask, 1));
-                shuf->mir_origin = &inst;
-                lir_bb.append_inst(std::move(shuf));
-            }
+        case Opcode::vshuffle:
+            lower_vshuffle(inst, lir_bb);
             break;
-        }
 
         case Opcode::vzero: {
             Type t = inst.type();

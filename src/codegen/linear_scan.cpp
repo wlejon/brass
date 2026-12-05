@@ -83,6 +83,7 @@ void LinearScanAllocator::init_register_pools() {
 
 void LinearScanAllocator::build_coalesce_hints() {
     coalesce_hints_.clear();
+    coalesce_weak_hints_.clear();
     copy_positions_.clear();
     auto note_copy = [this](VReg a, VReg b, uint32_t at) {
         copy_positions_[copy_key(a.id, b.id)].push_back(at);
@@ -148,8 +149,8 @@ void LinearScanAllocator::build_coalesce_hints() {
                     mem.scale == x64::Scale::One && mem.disp == 0 &&
                     dst.reg_class == mem.index_vreg.reg_class && dst.id != mem.index_vreg.id &&
                     mem.index_vreg.id != mem.base_vreg.id) {
-                    coalesce_hints_[dst.id].push_back(mem.index_vreg);
-                    coalesce_hints_[mem.index_vreg.id].push_back(dst);
+                    coalesce_weak_hints_[dst.id].push_back(mem.index_vreg);
+                    coalesce_weak_hints_[mem.index_vreg.id].push_back(dst);
                 }
             }
         }

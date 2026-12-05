@@ -31,6 +31,7 @@ struct GpuOptOptions {
     bool assume_disjoint_buffers = true;
     bool enable_scalar_cleanup = true;
     uint32_t max_sat_conflicts = 1000;
+    uint32_t max_heavy_solver_insts = 3000; // skip O(N^2)/unbounded SMT passes on mega-kernels (0 = unlimited)
     uint32_t gpu_max_ctaid = 65535;
     uint32_t gpu_max_global_tid = 0x3FFFFFFu;
     uint32_t gpu_subgroup_size = 32;

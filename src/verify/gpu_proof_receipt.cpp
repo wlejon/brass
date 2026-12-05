@@ -5,6 +5,7 @@
 
 namespace brass {
 std::string_view codegen_fingerprint() noexcept;
+std::string_view gpu_codegen_fingerprint() noexcept;
 } // namespace brass
 
 namespace brass::verify {
@@ -111,7 +112,7 @@ std::pair<uint64_t, uint64_t> hash_gpu_contract(const GpuKernelContract& contrac
 }
 
 uint64_t current_codegen_fingerprint_hash() noexcept {
-    const std::string_view fp = brass::codegen_fingerprint();
+    const std::string_view fp = brass::gpu_codegen_fingerprint();
     Hash128 h;
     h.mix_u64(fp.size());
     for (char ch : fp) h.mix_u32(static_cast<unsigned char>(ch));

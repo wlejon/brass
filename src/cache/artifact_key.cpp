@@ -148,6 +148,12 @@ KeyBuilder& KeyBuilder::add_brass_codegen(const Target& target) {
     return *this;
 }
 
+KeyBuilder& KeyBuilder::add_brass_gpu_codegen() {
+    add_u64("brass.cache_format", kFormatVersion);
+    add("brass.gpu_codegen", gpu_codegen_fingerprint());
+    return *this;
+}
+
 KeyBuilder& KeyBuilder::add_brass_build(const Target& target) {
     add_brass_codegen(target);
     const std::string& identity = brass_binary_identity();

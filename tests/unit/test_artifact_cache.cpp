@@ -485,6 +485,21 @@ TEST_CASE("ArtifactCache - default_cache_dir Env Precedence and Fallbacks") {
 #endif
 }
 
+TEST_CASE("ArtifactCache: GPU codegen fingerprint and KeyBuilder::add_brass_gpu_codegen") {
+    const std::string_view gpu_fp = brass::gpu_codegen_fingerprint();
+    CHECK_EQ(gpu_fp.size(), size_t{16});
+    for (char ch : gpu_fp) {
+        const bool is_hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        CHECK(is_hex);
+    }
+    const CacheKey k1 = KeyBuilder("gpu.test/1").add_brass_gpu_codegen().add("k", "v").finish();
+    const CacheKey k2 = KeyBuilder("gpu.test/1").add_brass_gpu_codegen().add("k", "v").finish();
+    const CacheKey k3 = KeyBuilder("gpu.test/1").add_brass_gpu_codegen().add("k", "w").finish();
+    CHECK(k1.valid);
+    CHECK(k1 == k2);
+    CHECK(!(k1 == k3));
+}
+
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif

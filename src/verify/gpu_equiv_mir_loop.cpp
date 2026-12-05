@@ -201,6 +201,9 @@ bool try_prepare_mir_loop_cutset(
     bool writes_global = false;
     std::unordered_set<uint32_t> invariant_params;
     for (const Value* p : bb->params()) invariant_params.insert(p->id());
+    std::unordered_map<size_t, std::vector<size_t>> in_loop_succs;
+    const size_t hdr_idx = bb_to_idx.at(bb);
+    const size_t exit_idx = bb_to_idx.at(out_fork.exit_target.block);
 
     for (size_t bi : loop.blocks) {
         const BasicBlock* lbb = fn.blocks()[bi];
@@ -209,6 +212,13 @@ bool try_prepare_mir_loop_cutset(
             if (op == Opcode::store || op == Opcode::store_indexed) writes_global = true;
             if (op == Opcode::call) {
                 std::string_view sym = target::canonical_gpu_intrinsic(inst->symbol());
+                if (env.exact_loop_exit_reachability &&
+                    (sym == "ptx_syncthreads" || sym == "ptx_bar_sync" ||
+                     sym.starts_with("ptx_shfl_") || sym.starts_with("ptx_vote_") ||
+                     sym.starts_with("ptx_mma_") || sym.starts_with("spirv_barrier") ||
+                     sym.starts_with("spirv_subgroup_") || sym.starts_with("spirv_coop_"))) {
+                    return false;
+                }
                 if (sym.starts_with("ptx_shared_store_") ||
                     (sym.starts_with("ptx_atom_") && sym.find("_shared_") != std::string_view::npos)) {
                     writes_shared = true;
@@ -221,19 +231,41 @@ bool try_prepare_mir_loop_cutset(
                 }
             }
             if (op == Opcode::br || op == Opcode::br_if) {
-                auto chk_tgt = [&](const BranchTarget& tgt) {
-                    if (tgt.block != bb) return;
+                auto chk_tgt = [&](const BranchTarget& tgt) -> bool {
+                    if (env.exact_loop_exit_reachability) {
+                        auto it = bb_to_idx.find(tgt.block);
+                        if (it == bb_to_idx.end()) return false;
+                        if (loop.blocks.count(it->second)) {
+                            in_loop_succs[bi].push_back(it->second);
+                        } else if (bi != hdr_idx || it->second != exit_idx) {
+                            return false;
+                        }
+                    }
+                    if (tgt.block != bb) return true;
                     const auto& bparams = bb->params();
                     for (size_t k = 0; k < bparams.size() && k < tgt.args.size(); ++k) {
                         if (!tgt.args[k] || tgt.args[k]->id() != bparams[k]->id()) {
                             invariant_params.erase(bparams[k]->id());
                         }
                     }
+                    return true;
                 };
-                if (op == Opcode::br) chk_tgt(inst->branch_target());
-                else { chk_tgt(inst->true_target()); chk_tgt(inst->false_target()); }
+                if (op == Opcode::br) {
+                    if (!chk_tgt(inst->branch_target())) return false;
+                } else {
+                    if (!chk_tgt(inst->true_target()) || !chk_tgt(inst->false_target())) return false;
+                }
             }
         }
+        if (env.exact_loop_exit_reachability) {
+            const Instruction* lterm = lbb->terminator();
+            if (!lterm || (lterm->opcode() != Opcode::br && lterm->opcode() != Opcode::br_if)) {
+                return false;
+            }
+        }
+    }
+    if (env.exact_loop_exit_reachability && !gpu_loop_body_is_acyclic(loop, in_loop_succs)) {
+        return false;
     }
 
     int iv_idx = -1;
@@ -369,14 +401,23 @@ bool try_prepare_mir_loop_cutset(
     BVNodeId inv_exit = build_loop_iv_invariant(ctx, matched.dir, init_val, iv_exit, stride_align);
 
     out_fork.body_cond = bv_bin(ctx, BVOp::And, 1, cur_cond, bv_bin(ctx, BVOp::And, 1, inv_body, guard_body));
-    out_fork.exit_cond = bv_bin(ctx, BVOp::And, 1, cur_cond, bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
+    if (env.exact_loop_exit_reachability) {
+        BVNodeId exit_dom = bv_bin(ctx, BVOp::Or, 1, bv_un(ctx, BVOp::Not, 1, cur_cond),
+                                   bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
+        trace.domain_assumption = bv_bin(ctx, BVOp::And, 1, trace.domain_assumption, exit_dom);
+        out_fork.exit_cond = cur_cond;
+    } else {
+        out_fork.exit_cond = bv_bin(ctx, BVOp::And, 1, cur_cond, bv_bin(ctx, BVOp::And, 1, inv_exit, guard_exit));
+    }
     out_cutset.loop = &loop;
     out_cutset.iv_key = iv_param->id();
     out_cutset.iv_width = iv_w;
     out_cutset.dir = matched.dir;
     out_cutset.init_val = init_val;
+    out_cutset.body_iv = iv_body;
     out_cutset.entry_cond = cur_cond;
     out_cutset.stride_align = stride_align;
+    out_cutset.require_termination = env.exact_loop_exit_reachability;
     out_cutset.label = std::string(fn.name()) + "@" + std::string(bb->name());
     return true;
 }

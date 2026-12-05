@@ -88,7 +88,7 @@ namespace {
 using alg_detail::width_signed_range;
 using alg_detail::unwrap_bool_id;
 
-bool prove_eq_pair(const BVContext& ctx, BVNodeId x, BVNodeId y) {
+bool prove_eq_pair(const BVContext& ctx, BVNodeId x, BVNodeId y, uint32_t* egraph_budget = nullptr) {
     if (x == y) return true;
     const auto& nodes = ctx.nodes();
     if (x >= nodes.size() || y >= nodes.size()) return false;
@@ -97,6 +97,10 @@ bool prove_eq_pair(const BVContext& ctx, BVNodeId x, BVNodeId y) {
         if (!cone_has_arrays_or_uf(ctx, a) && !cone_has_arrays_or_uf(ctx, b) &&
             ring_proves_equal(ctx, a, b)) {
             return true;
+        }
+        if (egraph_budget) {
+            if (*egraph_budget == 0) return false;
+            --(*egraph_budget);
         }
         return egraph_prove_equiv(ctx, a, b);
     };
@@ -118,6 +122,7 @@ bool prove_eq_pair(const BVContext& ctx, BVNodeId x, BVNodeId y) {
 struct BoolBranchRefuter {
     const BVContext& ctx;
     uint32_t branch_budget = 32;
+    uint32_t egraph_budget = 8;
 
     bool check_disjunctive_unsat(const std::vector<BVNodeId>& pending,
                                  std::vector<BVNodeId>& pos_lits,
@@ -150,16 +155,16 @@ struct BoolBranchRefuter {
                     // Not(a || b) === !a && !b
                     neg_lits.push_back(inner_id);
                     if (nodes[inner.a].op == BVOp::Eq &&
-                        prove_eq_pair(ctx, nodes[inner.a].a, nodes[inner.a].b)) {
+                        prove_eq_pair(ctx, nodes[inner.a].a, nodes[inner.a].b, &egraph_budget)) {
                         return true;
                     }
                     if (nodes[inner.b].op == BVOp::Eq &&
-                        prove_eq_pair(ctx, nodes[inner.b].a, nodes[inner.b].b)) {
+                        prove_eq_pair(ctx, nodes[inner.b].a, nodes[inner.b].b, &egraph_budget)) {
                         return true;
                     }
                     continue;
                 }
-                if (inner.op == BVOp::Eq && prove_eq_pair(ctx, inner.a, inner.b)) {
+                if (inner.op == BVOp::Eq && prove_eq_pair(ctx, inner.a, inner.b, &egraph_budget)) {
                     return true;
                 }
                 if (std::find(pos_lits.begin(), pos_lits.end(), inner_id) != pos_lits.end()) {
@@ -168,7 +173,7 @@ struct BoolBranchRefuter {
                 neg_lits.push_back(inner_id);
                 continue;
             }
-            if (n.op == BVOp::Ne && prove_eq_pair(ctx, n.a, n.b)) {
+            if (n.op == BVOp::Ne && prove_eq_pair(ctx, n.a, n.b, &egraph_budget)) {
                 return true;
             }
             if (std::find(neg_lits.begin(), neg_lits.end(), u) != neg_lits.end()) {
