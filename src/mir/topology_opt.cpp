@@ -1,5 +1,6 @@
 #include <brass/mir/topology_opt.hpp>
 #include <brass/mir/builder.hpp>
+#include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/uses.hpp>
 #include <brass/superopt/topology_builders.hpp>
 
@@ -81,26 +82,6 @@ bool collect_pred_tree(const Instruction* inst, Opcode combine_op, Opcode leaf_o
            collect_pred_tree(rhs->defining_instruction(), combine_op, leaf_op, depth + 1, info);
 }
 
-bool is_interior_of_same_combine(const Function& fn, const Instruction* inst, Opcode combine_op) {
-    const Value* res = inst->result();
-    if (!res) return false;
-    size_t uses = 0;
-    bool all_same = true;
-    for (const BasicBlock* bb : fn.blocks()) {
-        if (!bb) continue;
-        for (const Instruction* u : *bb) {
-            if (!u || !uses_value(*u, res)) continue;
-            ++uses;
-            if (u->opcode() != combine_op) {
-                all_same = false;
-                break;
-            }
-        }
-        if (!all_same) break;
-    }
-    return uses == 1 && all_same;
-}
-
 uint32_t ceil_log2(size_t n) noexcept {
     uint32_t r = 0;
     size_t p = 1;
@@ -112,6 +93,45 @@ uint32_t ceil_log2(size_t n) noexcept {
 }
 
 bool rewrite_predicate_trees(Function& fn, Module& mod, TopologyOptStats* stats) {
+    bool has_combine = false;
+    for (const BasicBlock* bb : fn.blocks()) {
+        if (!bb) continue;
+        for (const Instruction* inst : *bb) {
+            if (!inst || !inst->result() || inst->type() != Type::i32()) continue;
+            const Opcode op = inst->opcode();
+            if (op == Opcode::or_ || op == Opcode::and_) {
+                has_combine = true;
+                break;
+            }
+        }
+        if (has_combine) break;
+    }
+    if (!has_combine) return false;
+
+    struct CombineUseInfo {
+        const Instruction* first_user = nullptr;
+        bool single_same_combine = false;
+    };
+    DenseIdMap<Value, CombineUseInfo> use_info;
+    for (const BasicBlock* bb : fn.blocks()) {
+        if (!bb) continue;
+        for (const Instruction* u : *bb) {
+            if (!u) continue;
+            for_each_use(*u, [&](Value* v) {
+                if (!v->is_instruction() || v->type() != Type::i32()) return;
+                const Instruction* def = v->defining_instruction();
+                if (!def || (def->opcode() != Opcode::or_ && def->opcode() != Opcode::and_)) return;
+                CombineUseInfo& ci = use_info[v];
+                if (!ci.first_user) {
+                    ci.first_user = u;
+                    ci.single_same_combine = (u->opcode() == def->opcode());
+                } else if (ci.first_user != u) {
+                    ci.single_same_combine = false;
+                }
+            });
+        }
+    }
+
     struct Candidate {
         Instruction* root;
         Value* key;
@@ -128,7 +148,10 @@ bool rewrite_predicate_trees(Function& fn, Module& mod, TopologyOptStats* stats)
             if (!inst || !inst->result() || inst->type() != Type::i32()) continue;
             const Opcode op = inst->opcode();
             if (op != Opcode::or_ && op != Opcode::and_) continue;
-            if (is_interior_of_same_combine(fn, inst, op)) continue;
+            if (const CombineUseInfo* ci = use_info.find(inst->result());
+                ci && ci->single_same_combine) {
+                continue;
+            }
 
             const bool negated = (op == Opcode::and_);
             const Opcode leaf_op = negated ? Opcode::ne : Opcode::eq;
@@ -163,16 +186,29 @@ bool rewrite_predicate_trees(Function& fn, Module& mod, TopologyOptStats* stats)
     if (work.empty()) return false;
     Builder b(mod);
     b.set_function(&fn);
+    DenseIdMap<Value, Value*> repl_map;
     bool changed = false;
     for (const auto& cand : work) {
         b.position_before(cand.root);
         Value* repl = superopt::emit_predicate_expr(b, cand.key, cand.analysis, cand.kind, cand.negated);
         if (!repl) continue;
-        replace_all_uses(fn, cand.root->result(), repl);
+        repl_map.insert(cand.root->result(), repl);
         changed = true;
         if (stats) ++stats->predicate_rewrites;
     }
-    return changed;
+    if (!changed) return false;
+
+    for (BasicBlock* bb : fn.blocks()) {
+        if (!bb) continue;
+        for (Instruction* inst : *bb) {
+            if (!inst) continue;
+            for_each_use_slot(*inst, [&](Value*& slot) {
+                if (!slot) return;
+                if (Value** r = repl_map.find(slot)) slot = *r;
+            });
+        }
+    }
+    return true;
 }
 
 // Describes the pure constant outcome of an arm block: either `br merge(iconst)`
@@ -357,7 +393,7 @@ bool rewrite_const_switches(Function& fn, Module& mod, TopologyOptStats* stats) 
 }
 
 bool rewrite_const_branch_chains(Function& fn, Module& mod, TopologyOptStats* stats) {
-    fn.rebuild_cfg_predecessors();
+    bool preds_built = false;
     bool changed = false;
     Builder b(mod);
     b.set_function(&fn);
@@ -377,6 +413,11 @@ bool rewrite_const_branch_chains(Function& fn, Module& mod, TopologyOptStats* st
         bool fwd0 = false;
         auto arm0 = match_branch_target_const(term->true_target(), fwd0);
         if (!arm0) continue;
+
+        if (!preds_built) {
+            fn.rebuild_cfg_predecessors();
+            preds_built = true;
+        }
 
         std::vector<std::pair<int64_t, int64_t>> pairs;
         std::unordered_set<int64_t> seen_keys;
