@@ -26,6 +26,11 @@ bool never_nan(const Value* f) {
         case Opcode::fconst_f64: return !std::isnan(d->imm_f64());
         case Opcode::sitofp_f64_i32:
         case Opcode::sitofp_f64_i64: return true;
+        case Opcode::load:
+        case Opcode::load_indexed:
+            // Front-end classified double slots/elements hold canonical numbers
+            // (never raw signalling/tagged NaNs above kMaxOrderedBits).
+            return d->type() == Type::f64() && d->alias_class() != 0;
         default: return false;
     }
 }
@@ -66,7 +71,15 @@ bool Facts::at_most_ordered_max(const Value* v) {
 }
 
 bool Facts::holds(const Value* v, const Value* ordered, unsigned depth) {
-    if (!v || v->type() != Type::i64() || depth > kMaxDepth) return false;
+    if (!v || depth > kMaxDepth) return false;
+    if (v->type() == Type::tagged()) {
+        if (v->is_block_param()) return param_holds(v, depth);
+        if (!v->is_instruction()) return false;
+        const Instruction* made = v->defining_instruction();
+        if (!made || made->opcode() != Opcode::bitcast_tagged_i64) return false;
+        return holds(made->operand(0), ordered, depth + 1);
+    }
+    if (v->type() != Type::i64()) return false;
     uint64_t c = 0;
     if (const_bits(v, c)) return c <= kMaxOrderedBits;
     if (v->is_block_param()) return param_holds(v, depth);
@@ -96,6 +109,7 @@ bool Facts::holds(const Value* v, const Value* ordered, unsigned depth) {
             // A number's bits read back from the tagged value they were made
             // into: no collection moves a number.
             const Value* t = d->operand(0);
+            if (t && t->is_block_param()) return param_holds(t, depth);
             const Instruction* made = t && t->is_instruction() ? t->defining_instruction() : nullptr;
             if (!made || made->opcode() != Opcode::bitcast_tagged_i64) return false;
             return holds(made->operand(0), ordered, depth + 1);

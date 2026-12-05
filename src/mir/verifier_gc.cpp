@@ -53,7 +53,9 @@ bool may_trigger_gc(const Instruction& inst) noexcept {
     // A declared-pure runtime function never allocates, and a `nocollect` one
     // never reaches a GC point by its contract (the object writer already
     // records neither as one).
-    return !callee_has_role(inst, SymbolRole::Pure) && !callee_has_role(inst, SymbolRole::NoCollect);
+    return !callee_has_role(inst, SymbolRole::Pure) &&
+           !callee_has_role(inst, SymbolRole::NoCollect) &&
+           !callee_has_role(inst, SymbolRole::MetadataOnly);
 }
 
 void verify_derived_gcrefs(

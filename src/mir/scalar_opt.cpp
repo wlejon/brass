@@ -10,6 +10,7 @@
 #include "gc_remat.hpp"
 #include "int_fold.hpp"
 #include "number_bits.hpp"
+#include "nanbox_fold.hpp"
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -513,11 +514,10 @@ bool fold_constants(Function& fn) {
                                          (xop == Opcode::ugt && k >= m) || (xop == Opcode::uge && k > m);
                     if (decides) {
                         if (!facts) facts.emplace(fn);
-                        if (facts->at_most_ordered_max(x)) {
-                            replacement = build_int(xop == Opcode::ule || xop == Opcode::ult ? 1 : 0);
-                        }
+                        if (facts->at_most_ordered_max(x)) replacement = build_int(xop == Opcode::ule || xop == Opcode::ult ? 1 : 0);
                     }
                 }
+                if (!replacement) if (auto folded = nanbox_fold::try_fold(cur)) replacement = build_int(*folded);
             } else if (cur->operand_count() == 1 && !is_call(op)) {
                 Value* op0 = cur->operand(0);
                 int64_t c0 = 0;

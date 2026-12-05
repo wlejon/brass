@@ -330,7 +330,7 @@ bool unswitch_fast_slow_loop(
         if (!def || !def->parent()) return false;
         if (def->operand_count() == 0 && is_pure_unswitch_inst(def)) return true;
         if (!loop.contains(def->parent()) || slow_blocks.count(def->parent())) return false;
-        if (def->opcode() == Opcode::load && !is_derived_gcref(v) && def->offset() >= 0 && def->offset() <= 64) {
+        if (def->opcode() == Opcode::load && !is_derived_gcref(v) && def->offset() >= 0 && def->offset() <= 96) {
             if (!self(self, def->operand(0), has_load, depth + 1)) return false;
             for (BasicBlock* lbb : loop.blocks()) {
                 if (!lbb || slow_blocks.count(lbb)) continue;
@@ -402,7 +402,16 @@ bool unswitch_fast_slow_loop(
         if (bb == header && (!loop.contains(t_bb) || !loop.contains(f_bb))) continue;
         bool t_slow = slow_blocks.count(t_bb) > 0;
         bool f_slow = slow_blocks.count(f_bb) > 0;
-        if (t_slow == f_slow) return false;
+        if (t_slow && f_slow) return false;
+        if (!t_slow && !f_slow) continue;
+        bool dom_all_latches = true;
+        for (BasicBlock* lbb : loop.latches()) {
+            if (!lbb || !cur_dom.dominates(bb, lbb)) {
+                dom_all_latches = false;
+                break;
+            }
+        }
+        if (!dom_all_latches) continue;
         fast_branches.push_back({bb, term, !t_slow});
     }
     if (fast_branches.empty()) return false;

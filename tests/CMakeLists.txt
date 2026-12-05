@@ -263,6 +263,7 @@ add_executable(brass_unit_tests
     unit/test_c_api_lifetime.cpp
     unit/test_range_analysis.cpp
     unit/test_bounds_check_elim.cpp
+    unit/test_nanbox_guard_elim.cpp
     unit/test_optimizer_soundness.cpp
     unit/test_optimizer_soundness_passes.cpp
     unit/test_loop_parallel_tile_soundness.cpp

@@ -1,5 +1,6 @@
 #include "bounds_check_elim_internal.hpp"
 #include <brass/mir/builder.hpp>
+#include <brass/mir/memory_ssa.hpp>
 #include <brass/mir/uses.hpp>
 #include <cstdint>
 #include <functional>
@@ -85,6 +86,70 @@ std::optional<bool> implied_by(const Fact& fact, Opcode check_op, const Value* x
 }
 
 constexpr int32_t kMaxCanonLoadOffset = 96;
+constexpr uint64_t kNanBoxNumberMax = 0xFFF0000000000000ULL;
+constexpr uint64_t kNanBoxMinTag = 0xFFF8000000000000ULL;
+constexpr uint64_t kNanBoxPayloadLimit = 1ULL << 48;
+constexpr uint64_t kNanBoxPayloadMask = kNanBoxPayloadLimit - 1;
+
+// Strip `bitcast_i64_tagged` ONLY when reasoning about GC-invariant NaN-box
+// upper-16-bit tag/number partition predicates (moving GC relocates only the
+// low 48-bit pointer payload and never alters the NaN-box tag partition).
+const Value* nanbox_partition_root(const Value* v) noexcept {
+    while (v && v->is_instruction()) {
+        const Instruction* d = v->defining_instruction();
+        if (d && d->opcode() == Opcode::bitcast_i64_tagged && d->operand_count() == 1 && d->operand(0)) {
+            v = d->operand(0);
+            continue;
+        }
+        if (d && d->opcode() == Opcode::bitcast_tagged_i64 && d->operand_count() == 1 && d->operand(0)) {
+            v = d->operand(0);
+            continue;
+        }
+        break;
+    }
+    return v;
+}
+
+bool match_nanbox_tag_check(Opcode op, const Value* lhs, const Value* rhs,
+                            const Value*& out_val, uint64_t& out_tag) noexcept {
+    int64_t bound = 0;
+    const Value* x = nullptr;
+    if (op == Opcode::ult && bce_get_const_int(rhs, bound) &&
+        static_cast<uint64_t>(bound) == kNanBoxPayloadLimit) {
+        x = lhs;
+    } else if (op == Opcode::ugt && bce_get_const_int(lhs, bound) &&
+               static_cast<uint64_t>(bound) == kNanBoxPayloadLimit) {
+        x = rhs;
+    } else {
+        return false;
+    }
+    if (!x || !x->is_instruction()) return false;
+    const Instruction* xd = x->defining_instruction();
+    if (!xd || xd->opcode() != Opcode::xor_ || xd->operand_count() != 2) return false;
+    int64_t c = 0;
+    const Value* inner = nullptr;
+    if (bce_get_const_int(xd->operand(1), c)) inner = xd->operand(0);
+    else if (bce_get_const_int(xd->operand(0), c)) inner = xd->operand(1);
+    else return false;
+    const uint64_t tag = static_cast<uint64_t>(c);
+    if ((tag & kNanBoxPayloadMask) != 0 || tag < kNanBoxMinTag) return false;
+    out_val = inner;
+    out_tag = tag;
+    return true;
+}
+
+bool match_nanbox_number_check(Opcode op, const Value* lhs, const Value* rhs,
+                               const Value*& out_val, bool& out_is_num) noexcept {
+    int64_t c = 0;
+    if (bce_get_const_int(rhs, c) && static_cast<uint64_t>(c) == kNanBoxNumberMax) {
+        if (op == Opcode::ule) { out_val = lhs; out_is_num = true; return true; }
+        if (op == Opcode::ugt) { out_val = lhs; out_is_num = false; return true; }
+    } else if (bce_get_const_int(lhs, c) && static_cast<uint64_t>(c) == kNanBoxNumberMax) {
+        if (op == Opcode::uge) { out_val = rhs; out_is_num = true; return true; }
+        if (op == Opcode::ult) { out_val = rhs; out_is_num = false; return true; }
+    }
+    return false;
+}
 
 class ImpliedCheckFolder {
 public:
@@ -105,6 +170,9 @@ public:
                 }
             }
         }
+        if (!non_call_writers_.empty() || !calls_in_block_.empty()) {
+            mssa_.emplace(fn_, dom_, aa_);
+        }
     }
 
     bool run() {
@@ -113,17 +181,19 @@ public:
             size_t loads;
             size_t exprs;
             size_t known;
+            size_t partitions;
         };
         std::vector<Marks> marks;
         walk_dominator_tree(
             dom_, fn_.entry_block(),
             [&](const BasicBlock* bb) {
-                marks.push_back({facts_.size(), dom_loads_.size(), dom_exprs_.size(), known_.size()});
+                marks.push_back({facts_.size(), dom_loads_.size(), dom_exprs_.size(), known_.size(), partitions_.size()});
                 visit(const_cast<BasicBlock*>(bb));
             },
             [&](const BasicBlock*) {
                 facts_.resize(marks.back().facts);
                 known_.resize(marks.back().known);
+                partitions_.resize(marks.back().partitions);
                 truncate_loads(marks.back().loads);
                 truncate_exprs(marks.back().exprs);
                 marks.pop_back();
@@ -172,6 +242,15 @@ private:
         const BasicBlock* dom_bb = dom_load->parent();
         const BasicBlock* cur_bb = cur_load->parent();
         if (!dom_bb || !cur_bb) return false;
+        if (mssa_) {
+            if (MemoryUse* du = mssa_->get_memory_use(dom_load)) {
+                if (MemoryUse* cu = mssa_->get_memory_use(cur_load)) {
+                    MemoryAccess* c1 = mssa_->find_clobbering_access(dom_load, du->defining_access());
+                    MemoryAccess* c2 = mssa_->find_clobbering_access(cur_load, cu->defining_access());
+                    if (c1 && c1 == c2) return true;
+                }
+            }
+        }
         if (non_call_writers_.size() > 1024) return false;
 
         // Check precomputed non-call memory writers across the function.
@@ -278,7 +357,7 @@ private:
         } else if (d->opcode() == Opcode::lshr || d->opcode() == Opcode::ashr ||
                    d->opcode() == Opcode::shl || d->opcode() == Opcode::add ||
                    d->opcode() == Opcode::sub || d->opcode() == Opcode::mul ||
-                   d->opcode() == Opcode::and_) {
+                   d->opcode() == Opcode::and_ || d->opcode() == Opcode::xor_) {
             const Value* c0 = d->operand_count() >= 1 ? canonicalize(d->operand(0), bb, depth + 1) : nullptr;
             const Value* c1 = d->operand_count() >= 2 ? canonicalize(d->operand(1), bb, depth + 1) : nullptr;
             int64_t c1_const = 0;
@@ -314,6 +393,16 @@ private:
             const Value* lhs = canonicalize(cmp->operand(0), bb);
             const Value* rhs = canonicalize(cmp->operand(1), bb);
             facts_.push_back(Fact{op, lhs, rhs, cond});
+            const Value* pval = nullptr;
+            uint64_t ptag = 0;
+            bool is_num = false;
+            if (match_nanbox_tag_check(op, cmp->operand(0), cmp->operand(1), pval, ptag)) {
+                const Value* cp = canonicalize(pval, bb);
+                partitions_.push_back({nanbox_partition_root(cp), false, ptag, cond});
+            } else if (match_nanbox_number_check(op, cmp->operand(0), cmp->operand(1), pval, is_num) && is_num) {
+                const Value* cp = canonicalize(pval, bb);
+                partitions_.push_back({nanbox_partition_root(cp), true, 0, cond});
+            }
             return;
         }
         if (def->opcode() == Opcode::and_ && on_true && bce_is_bool_expr(cond)) {
@@ -514,6 +603,55 @@ private:
             }
         }
 
+        if (!partitions_.empty()) {
+            auto check_partition = [&](const Value* target, bool& known_is_num, uint64_t& known_tag,
+                                       const Value*& wit) -> bool {
+                const Value* root = nanbox_partition_root(canonicalize(target, bb));
+                for (auto it = partitions_.rbegin(); it != partitions_.rend(); ++it) {
+                    if (it->root == root) {
+                        known_is_num = it->is_number;
+                        known_tag = it->tag;
+                        wit = it->witness;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const Value* pval = nullptr;
+            uint64_t qtag = 0;
+            bool qnum = false;
+            bool knum = false;
+            uint64_t ktag = 0;
+            const Value* wit = nullptr;
+            if (match_nanbox_tag_check(check_op, raw_x, raw_y, pval, qtag) &&
+                check_partition(pval, knum, ktag, wit)) {
+                if (out_witness) *out_witness = wit;
+                if (knum) return false;
+                return ktag == qtag;
+            }
+            if (match_nanbox_number_check(check_op, raw_x, raw_y, pval, qnum) &&
+                check_partition(pval, knum, ktag, wit)) {
+                if (out_witness) *out_witness = wit;
+                return knum == qnum;
+            }
+            if (check_op == Opcode::eq || check_op == Opcode::ne) {
+                int64_t kc = 0;
+                const Value* vside = nullptr;
+                if (bce_get_const_int(raw_y, kc)) vside = raw_x;
+                else if (bce_get_const_int(raw_x, kc)) vside = raw_y;
+                if (vside && check_partition(vside, knum, ktag, wit)) {
+                    const uint64_t ku = static_cast<uint64_t>(kc);
+                    const bool in_num = ku <= kNanBoxNumberMax;
+                    const bool disjoint = knum ? !in_num
+                                               : (in_num || ((ku & ~kNanBoxPayloadMask) != ktag));
+                    if (disjoint) {
+                        if (out_witness) *out_witness = wit;
+                        return check_op == Opcode::ne;
+                    }
+                }
+            }
+        }
+
         return std::nullopt;
     }
 
@@ -537,7 +675,7 @@ private:
                        (cur->opcode() == Opcode::lshr || cur->opcode() == Opcode::ashr ||
                         cur->opcode() == Opcode::shl || cur->opcode() == Opcode::add ||
                         cur->opcode() == Opcode::sub || cur->opcode() == Opcode::mul ||
-                        cur->opcode() == Opcode::and_)) {
+                        cur->opcode() == Opcode::and_ || cur->opcode() == Opcode::xor_)) {
                 const Value* c0 = cur->operand_count() >= 1 ? canonicalize(cur->operand(0), bb) : nullptr;
                 const Value* c1 = cur->operand_count() >= 2 ? canonicalize(cur->operand(1), bb) : nullptr;
                 push_expr({cur->opcode(), cur->type(), c0, c1, cur->imm_i64(), cur->result()});
@@ -704,6 +842,14 @@ private:
             dom_exprs_.pop_back();
         }
     }
+    struct PartitionFact {
+        const Value* root;
+        bool is_number;
+        uint64_t tag;
+        const Value* witness;
+    };
+    std::vector<PartitionFact> partitions_;
+    std::optional<MemorySSA> mssa_;
     std::unordered_map<uint64_t, std::vector<size_t>> load_index_;
     std::unordered_map<ExprKey, std::vector<size_t>, ExprKeyHash> expr_index_;
     std::vector<const Instruction*> non_call_writers_;

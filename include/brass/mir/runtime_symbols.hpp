@@ -45,6 +45,10 @@ enum class SymbolRole : uint8_t {
     // and callee-saved registers need no clearing for it (`pure` says the
     // same).
     NoCollect,
+    // `metadata_only`: never reaches a GC point and writes only untagged
+    // (`alias_class == 0`) internal runtime metadata/caches; never mutates any
+    // plain front-end memory with `alias_class != 0`.
+    MetadataOnly,
     // `sin_f64` / `cos_f64`: (f64) -> f64, the module's sine and cosine.
     // `sincos_f64`: (f64 x, ptr out) -> void, storing exactly the bits the
     // module's `sin_f64` answers for x at out[0] and its `cos_f64`'s at
@@ -59,7 +63,7 @@ enum class SymbolRole : uint8_t {
 inline constexpr SymbolRole kAllSymbolRoles[] = {
     SymbolRole::Allocator, SymbolRole::Pure, SymbolRole::ArrayNew,
     SymbolRole::ArrayGet, SymbolRole::ArraySet, SymbolRole::FloatRem,
-    SymbolRole::Data, SymbolRole::LocalData, SymbolRole::NoCollect, SymbolRole::SinF64,
+    SymbolRole::Data, SymbolRole::LocalData, SymbolRole::NoCollect, SymbolRole::MetadataOnly, SymbolRole::SinF64,
     SymbolRole::CosF64, SymbolRole::SinCosF64,
 };
 

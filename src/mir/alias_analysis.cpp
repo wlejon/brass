@@ -292,6 +292,12 @@ bool AliasAnalysis::can_clobber(const Instruction* write_inst, const Instruction
     if (is_call(w_op)) {
         // A pure call (runtime_symbols.hpp) has no side effects.
         if (callee_has_role(*write_inst, SymbolRole::Pure)) return false;
+        // A metadata-only runtime helper writes only untagged (alias_class == 0)
+        // internal caches and never mutates front-end classified memory.
+        if (callee_has_role(*write_inst, SymbolRole::MetadataOnly) &&
+            is_plain_access(r_op) && read_inst->alias_class() != 0) {
+            return false;
+        }
         // A call cannot reach an allocation whose address never left this
         // function, unless the address is one of its own arguments.
         if (is_plain_access(r_op)) {

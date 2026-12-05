@@ -14,6 +14,7 @@ std::string_view symbol_role_name(SymbolRole role) noexcept {
         case SymbolRole::Data: return "data";
         case SymbolRole::LocalData: return "local_data";
         case SymbolRole::NoCollect: return "nocollect";
+        case SymbolRole::MetadataOnly: return "metadata_only";
         case SymbolRole::SinF64: return "sin_f64";
         case SymbolRole::CosF64: return "cos_f64";
         case SymbolRole::SinCosF64: return "sincos_f64";
