@@ -917,5 +917,43 @@ TEST_CASE("BCE & F64 Demote - Counted f64 IV Dot-Product Reduction Demotes, Unsw
     CHECK_EQ(fn_ptr(&hdr_a, &hdr_b), expected);
 }
 
+TEST_CASE("BCE - Canonicalizes header length loads at offset 68 (TypedArray length)") {
+    Module mod("test_bce_offset_68");
+    Builder b(mod);
+
+    Function* fn = mod.create_function("check_ta_len68", Type::i32(), {Type::ptr(), Type::i32()});
+    b.set_function(fn);
+
+    BasicBlock* entry = b.append_block("entry");
+    Value* ta = b.add_block_param(entry, Type::ptr());
+    Value* idx = b.add_block_param(entry, Type::i32());
+
+    BasicBlock* in_bounds = b.create_block("in_bounds");
+    BasicBlock* oob = b.create_block("oob");
+
+    Value* len1 = b.build_load(Type::i32(), ta, 68);
+    len1->defining_instruction()->set_alias_class(2);
+    Value* cond1 = b.build_ult(idx, len1);
+    b.build_br_if(cond1, in_bounds, {}, oob, {});
+
+    fn->append_block(in_bounds);
+    b.position_at_end(in_bounds);
+    Value* len2 = b.build_load(Type::i32(), ta, 68);
+    len2->defining_instruction()->set_alias_class(2);
+    Value* cond2 = b.build_ult(idx, len2);
+    b.build_ret(cond2);
+
+    fn->append_block(oob);
+    b.position_at_end(oob);
+    b.build_ret(b.build_iconst_i32(0));
+
+    RangeAnalysisStats stats;
+    RangeAnalysisOptions opts;
+    opts.stats = &stats;
+    CHECK(run_bounds_check_elimination(*fn, mod, opts));
+    REQUIRE(verify_function(*fn));
+    CHECK(stats.checks_implied >= 1ULL);
+}
+
 
 

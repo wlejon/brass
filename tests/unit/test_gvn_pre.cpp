@@ -275,3 +275,57 @@ TEST_CASE("GVN-PRE - Memory Load Partial Redundancy Elimination (Load PRE)") {
     });
     CHECK_EQ(r2.as_i64(), 107LL);
 }
+
+TEST_CASE("GVN-PRE - Preserves alias_class and non_trapping_load on hoisted loads") {
+    Module mod("test_pre_load_attrs");
+    Builder b(mod);
+
+    Function* fn = mod.create_function("load_pre_attrs", Type::i64(), {Type::ptr(), Type::i32()});
+    b.set_function(fn);
+
+    BasicBlock* entry = b.append_block("entry");
+    Value* ptr_p = b.add_block_param(entry, Type::ptr());
+    Value* cond = b.add_block_param(entry, Type::i32());
+
+    BasicBlock* block_a = b.create_block("block_a");
+    BasicBlock* block_b = b.create_block("block_b");
+    BasicBlock* join = b.create_block("join");
+
+    Value* zero = b.build_iconst_i32(0);
+    Value* cmp = b.build_ne(cond, zero);
+    b.build_br_if(cmp, block_a, {}, block_b, {});
+
+    fn->append_block(block_a);
+    b.position_at_end(block_a);
+    Value* load_a = b.build_load(Type::i64(), ptr_p, 8);
+    load_a->defining_instruction()->set_alias_class(5);
+    load_a->defining_instruction()->set_non_trapping_load(true);
+    b.build_br(join, {load_a});
+
+    fn->append_block(block_b);
+    b.position_at_end(block_b);
+    b.build_br(join, {b.build_iconst_i64(42)});
+
+    fn->append_block(join);
+    b.position_at_end(join);
+    Value* incoming = b.add_block_param(join, Type::i64());
+    Value* load_join = b.build_load(Type::i64(), ptr_p, 8);
+    load_join->defining_instruction()->set_alias_class(5);
+    load_join->defining_instruction()->set_non_trapping_load(true);
+    b.build_ret(b.build_add(incoming, load_join));
+
+    GvnPreStats stats;
+    GvnPreOptions opts;
+    opts.stats = &stats;
+    CHECK(gvn_pre_function(*fn, opts));
+    REQUIRE(verify_function(*fn));
+    CHECK_EQ(count_opcodes(*join, Opcode::load), 0ULL);
+
+    const Instruction* hoisted = nullptr;
+    for (const Instruction* inst : *block_b) {
+        if (inst->opcode() == Opcode::load) hoisted = inst;
+    }
+    REQUIRE(hoisted != nullptr);
+    CHECK_EQ(hoisted->alias_class(), 5);
+    CHECK(hoisted->non_trapping_load());
+}

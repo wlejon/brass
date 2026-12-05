@@ -124,6 +124,12 @@ Value* insert_hoisted_expression(
 
     if (exemplar) {
         inst->set_loc(exemplar->loc());
+        if (expr.opcode == Opcode::load) {
+            inst->set_alias_class(exemplar->alias_class());
+            if (exemplar->non_trapping_load()) {
+                inst->set_non_trapping_load(true);
+            }
+        }
     }
 
     b.insert(inst);

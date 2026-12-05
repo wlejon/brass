@@ -719,11 +719,12 @@ private:
             std::unordered_set<BasicBlock*> chain_blocks{head};
             std::vector<BasicBlock*> tail_blocks;
 
+            const bool head_cold = cold_hint(head);
             while (next.args.empty() && next.block && !chain_blocks.count(next.block) &&
                    !consumed.count(next.block) && next.block != fn_.entry_block() &&
                    next.block->param_count() == 0 && next.block->predecessors().size() == 1 &&
                    resume_targets_.find(next.block) == resume_targets_.end() &&
-                   cold_hint(next.block) == cold_hint(head) && is_chain_block_local(next.block)) {
+                   (!head_cold || cold_hint(next.block)) && is_chain_block_local(next.block)) {
                 Value* xk = nullptr;
                 int64_t ck = 0;
                 BranchTarget matchk;
