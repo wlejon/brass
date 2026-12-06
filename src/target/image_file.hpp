@@ -28,4 +28,9 @@ namespace brass::target::image {
 bool write_image_file(const std::string& path, const std::vector<uint8_t>& bytes,
                       std::string* error_out);
 
+// Ad-hoc signs a Mach-O image on macOS via `/usr/bin/codesign` using direct
+// argv spawning (never a shell, so spaces / `$` / quotes in `path` are safe).
+// No-op returning true on non-Apple platforms.
+bool ad_hoc_codesign(const std::string& path, std::string* error_out);
+
 }  // namespace brass::target::image

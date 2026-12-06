@@ -629,9 +629,7 @@ bool MachODylibWriter::write_to_file(const std::string& path) {
     if (!image::write_image_file(path, data, &error_)) return false;
 
 #if defined(__APPLE__)
-    std::string cmd = "codesign -s - -f \"" + path + "\" > /dev/null 2>&1";
-    int res = std::system(cmd.c_str());
-    (void)res;
+    if (!image::ad_hoc_codesign(path, &error_)) return false;
 #endif
 
     return true;

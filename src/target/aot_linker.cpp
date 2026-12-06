@@ -134,9 +134,7 @@ bool AotLinker::link_to_file(const object::ObjectFile& obj, const std::string& p
 
 #if defined(__APPLE__)
     if (obj.target.is_macos() || effective_opts.format == OutputFormat::MacOSMachODylib) {
-        std::string cmd = "codesign -s - -f \"" + path + "\" > /dev/null 2>&1";
-        int res = std::system(cmd.c_str());
-        (void)res;
+        if (!image::ad_hoc_codesign(path, error_out)) return false;
     }
 #endif
 
@@ -167,9 +165,7 @@ bool AotLinker::link_to_file(object::ObjectFile&& obj, const std::string& path, 
 
 #if defined(__APPLE__)
     if (target.is_macos() || effective_opts.format == OutputFormat::MacOSMachODylib) {
-        std::string cmd = "codesign -s - -f \"" + path + "\" > /dev/null 2>&1";
-        int res = std::system(cmd.c_str());
-        (void)res;
+        if (!image::ad_hoc_codesign(path, error_out)) return false;
     }
 #endif
     return true;

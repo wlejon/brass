@@ -2,6 +2,7 @@
 // miss, load a private copy of the stored image on a hit
 // (native_module_cache.hpp, docs/artifact_cache.md "Native modules").
 #include <brass/cache/native_module_cache.hpp>
+#include "../target/image_file.hpp"
 
 #include <brass/core/hash128.hpp>
 #include <brass/mir/module.hpp>
@@ -277,12 +278,11 @@ bool NativeModuleCache::link_object(const object::ObjectFile& obj, const CacheKe
     const std::filesystem::path tmp = dir / (skey.hex() + "-sign-" + std::to_string(detail::process_id()) + "-" +
                                              std::to_string(detail::next_serial()) + image_extension());
     if (!detail::write_new_file(tmp, image, &error, /*executable=*/true)) return false;
-    const std::string cmd = "codesign -s - -f \"" + tmp.string() + "\" > /dev/null 2>&1";
-    const int rc = std::system(cmd.c_str());
-    const bool read = rc == 0 && detail::read_whole_file(tmp, image);
+    const bool signed_ok = target::image::ad_hoc_codesign(tmp.string(), &error);
+    const bool read = signed_ok && detail::read_whole_file(tmp, image);
     std::filesystem::remove(tmp, ec);
     if (!read) {
-        error = "cannot sign the image";
+        if (error.empty()) error = "cannot sign the image";
         return false;
     }
 #endif

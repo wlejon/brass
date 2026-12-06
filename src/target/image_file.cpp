@@ -15,6 +15,11 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 #endif
 
 namespace brass::target::image {
@@ -100,6 +105,52 @@ bool write_image_file(const std::string& path, const std::vector<uint8_t>& bytes
         set_error(error_out, path, "write", std::strerror(errno));
         return false;
     }
+    return true;
+#endif
+}
+
+bool ad_hoc_codesign(const std::string& path, std::string* error_out) {
+#if defined(__APPLE__)
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        set_error(error_out, path, "codesign", std::strerror(errno));
+        return false;
+    }
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    std::string path_arg = path;
+    char bin[] = "/usr/bin/codesign";
+    char flag_s[] = "-s";
+    char dash[] = "-";
+    char flag_f[] = "-f";
+    char* argv[] = {bin, flag_s, dash, flag_f, path_arg.data(), nullptr};
+
+    pid_t pid = 0;
+    const int spawn_rc = posix_spawn(&pid, bin, &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (spawn_rc != 0) {
+        set_error(error_out, path, "codesign", std::strerror(spawn_rc));
+        return false;
+    }
+
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            set_error(error_out, path, "codesign", std::strerror(errno));
+            return false;
+        }
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        set_error(error_out, path, "codesign",
+                  WIFEXITED(status) ? ("codesign exited with " + std::to_string(WEXITSTATUS(status)))
+                                    : "codesign terminated by signal");
+        return false;
+    }
+    return true;
+#else
+    (void)path;
+    (void)error_out;
     return true;
 #endif
 }
