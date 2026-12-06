@@ -29,6 +29,9 @@ endif()
 
 # Compiler flags and warnings
 if(MSVC)
+    # The VS generator's MSBuild runs projects in parallel but cl compiles a
+    # project's sources one at a time unless /MP is given.
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)
     if(BRASS_IS_TOP_LEVEL)
         string(REPLACE "/EHsc" "/EHs" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
         add_compile_options(
