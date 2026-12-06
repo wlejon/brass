@@ -161,8 +161,12 @@ std::vector<uint8_t> MachODylibWriter::write() {
 
     // ---- exports and imports -----------------------------------------------
     auto should_export = [&](const ObjectSymbol& sym) -> bool {
-        if (sym.section_index < 0 || sym.binding != SymbolBinding::Global) return false;
-        if (options_.export_all_functions && sym.type == SymbolType::Function) return true;
+        // A name the caller lists is exported whatever its binding, as the ELF
+        // and PE writers do: bronze names its module's per-thread slot cell,
+        // which its object keeps Local, and a Mach-O image refused it.
+        if (sym.section_index < 0) return false;
+        if (options_.export_all_functions && sym.type == SymbolType::Function &&
+            sym.binding == SymbolBinding::Global) return true;
         for (const auto& exp : options_.explicit_exports) {
             if (exp == sym.name || macho_name(exp) == sym.name || exp == macho_name(sym.name)) return true;
         }
