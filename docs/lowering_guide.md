@@ -16,11 +16,11 @@ This document guides frontend language compilers (such as `bronze`, the JS AOT c
 | Redundant Guard & Bounds Check Elimination | Brass | SCCP guard pruning and interval value range analysis (BCE) |
 | SROA, GVN, PRE & Loop Optimizations | Brass | Scalar replacement, memory SSA forwarding, loop tiling, fusion, unrolling |
 | Auto-Parallelization & Vectorization | Brass | Polyhedral dependence analysis, SIMD loop unrolling (SSE/AVX2), and SLP |
-| Instruction Selection & Register Allocation | Brass | x64 pattern matching, linear-scan with live-range splitting |
+| Instruction Selection & Register Allocation | Brass | x64 & AArch64 pattern matching, linear-scan with live-range splitting |
 | LIR Peephole & Machine Scheduling | Brass | Post-regalloc peephole optimizations, DAG critical-path instruction scheduling |
 | Stack Map Generation & Moving GC Coordination | Brass | Out-of-band compact binary stack maps for live `gcref` registers and spill slots |
 | Frame Layout & Unwind Metadata Emission | Brass | Zero-cost Win64 SEH (`.pdata`/`.xdata`), Linux SysV CFI (`.eh_frame`), macOS Compact Unwind |
-| Object File & Shared Library Emission | Brass | Deterministic COFF (`.obj`), ELF64 (`.o`), Mach-O (`.o`), PE DLL, and ELF `.so` |
+| Object File & Shared Library Emission | Brass | Deterministic COFF (`.obj`), ELF64 (`.o`), Mach-O (`.o`), PE DLL, ELF `.so`, and Mach-O `.dylib` |
 
 ---
 

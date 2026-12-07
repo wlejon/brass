@@ -3,7 +3,7 @@
 How GPU kernels are written in brass: as MIR, through the `KernelBuilder`
 GPU helpers, lowered by the PTX backend described in
 [ptx_backend_design.md](ptx_backend_design.md). This guide is the reference
-for the intrinsic table, the helpers, the shared memory model, the ten fused
+for the intrinsic table, the helpers, the shared memory model, the eleven fused
 ML kernels the library ships, and the checklist for adding and testing a
 new kernel. Nothing here involves PTX text; a kernel author never writes a
 mnemonic.
@@ -109,6 +109,9 @@ i32/i64 registers (narrowed with `cvt.u32.u64` when 64-bit). Optional
 | `ptx_shared_store_{f32,i32,f64,i64}_indexed` | `(ptr, index, T value) -> void` | `st.shared.<T> [ptr + index*sizeof(T)], value` |
 | `ptx_load_{u8,s8,u16,s16}` | `(ptr[, off]) -> i32` | `ld.global.u8/s8/u16/s16 %r, [ptr + off]` (zero-/sign-extended into the B32) |
 | `ptx_store_{u8,u16}` | `(ptr, i32 value[, off]) -> void` | `st.global.u8/u16 [ptr + off], %r` (low bits) |
+| `ptx_bf16_to_f32` / `ptx_f32_to_bf16` | `(i32 bits) -> f32` / `(f32) -> i32` | BF16 <-> F32 bit-pattern conversion |
+| `ptx_sdot4` / `gpu_sdot4` | `(i32 a, i32 b, i32 acc) -> i32` | packed 4x int8 dot-accumulate (`dp4a.s32.s32`) |
+| `ptx_coop_*` / `gpu_coop_*` | cooperative matrix load/store/mma/fill | tensor-core / cooperative-matrix tile operations |
 
 Not in the table, by decision: `div.full.f32` (`div.approx` or `div.rn`
 cover the kernels), an `i32x4`-specific load (MIR `vload` of `i32x4`
@@ -197,15 +200,17 @@ counts must be compile-time constants (a non-constant count throws
 element count`). Two kernels in one module may both declare `smem_0`; PTX
 scopes the names per `.entry`.
 
-## Narrow loads and f16
+## Narrow loads, f16, and bf16
 
-MIR has no i8/i16 types, so 8/16-bit accesses are intrinsics that extend
-into an i32; `ptx_f16_to_f32` takes such an i32. The Q8_0 header is
-`load_u16(blk)` -> `f16_to_f32`; the Q4_K header is a `vload(i32x4)` whose
-lane 0 is split with `and 0xFFFF` / `lshr 16` before `f16_to_f32`. Q8_0
-blocks are only 2-byte aligned, so their four int8 weights are read as two
-`load_u16` and packed into one word before sign extension (`shl 24-8j; ashr
-24`).
+While MIR has `i8`/`i16`/`f16`/`bf16` scalar types, the GPU ISels expose
+8/16-bit global/shared accesses and half/bfloat16 conversions via explicit
+intrinsics that extend into an `i32` (`ptx_load_u8/s8/u16/s16`,
+`ptx_store_u8/u16`, `ptx_f16_to_f32`, `ptx_f32_to_f16`, `ptx_bf16_to_f32`,
+`ptx_f32_to_bf16`). The Q8_0 header is `load_u16(blk)` -> `f16_to_f32`; the
+Q4_K header is a `vload(i32x4)` whose lane 0 is split with `and 0xFFFF` /
+`lshr 16` before `f16_to_f32`. Q8_0 blocks are only 2-byte aligned, so their
+four int8 weights are read as two `load_u16` and packed into one word before
+sign extension (`shl 24-8j; ashr 24`).
 
 ## The fused ML kernels
 

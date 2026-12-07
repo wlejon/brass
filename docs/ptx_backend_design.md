@@ -1,45 +1,16 @@
 # PTX Backend Design
 
-Status: complete. This document is the reference for the PTX backend: the
-typed PTX IR, the printer and verifier, the instruction selector, the
-cleanup passes, and how they are tested. Writing kernels against the
-backend -- the intrinsic table, the `KernelBuilder` GPU helpers, the shared
-memory model and the fused ML kernels -- is covered in
-[ptx_kernel_authoring.md](ptx_kernel_authoring.md). The "History" section
-at the end records what each stage of the restructuring changed and measured.
-
-## Background
-
-The PTX target originally had two parallel implementations: a single-pass
-walk over MIR that wrote PTX text straight into an `ostringstream` (type
-suffixes, predicate materialization, block-argument copies and temporaries
-all decided inline while producing strings, with no data model in which
-"`ret` with an operand inside `.entry`" is a type error), and ~2,100 lines
-of hand register-allocated `R"PTX(...)"` templates for the fused ML kernels,
-duplicating MIR builders for several of the same kernels.
-
-The x64 backend is shaped as MIR -> `X64ISel` -> LIR (typed instruction data
-structure) -> passes -> `X64Encoder` -> bytes. The PTX backend now has the
-same shape, with a text printer in place of the byte encoder; PTX has
-virtual registers, no frames and no encoding, so there is no register
-allocator and no `CodeBuffer`. Every fused kernel is MIR built with
-`KernelBuilder`; no PTX string exists in the library.
+This document is the reference for the PTX backend: the typed PTX IR, the printer and verifier, the instruction selector, the cleanup and scheduling passes, and how they are tested. Writing kernels against the backend -- the intrinsic table, the `KernelBuilder` GPU helpers, the shared memory model, and the eleven fused ML kernels -- is covered in [ptx_kernel_authoring.md](ptx_kernel_authoring.md).
 
 ## Pipeline
 
 ```
-MIR --PtxISel--> ptx::Function --ptx::cleanup--> PtxVerifier --> PtxPrinter --> text
-                 (typed PTX IR)   (copy prop, DCE,   (structural,
-                                   branches, renumber)  no ptxas)
+MIR --PtxISel--> ptx::Function --ptx::cleanup + ptx::schedule_and_remat--> PtxVerifier --> PtxPrinter --> text
+                 (typed PTX IR)   (copy prop, DCE, branches, remat/sched,   (structural,
+                                   renumber)                                 no ptxas)
 ```
 
-`PtxTarget::emit_function(fn, opts)` (`src/target/ptx_target.cpp`, a
-50-line facade) runs the four steps; `emit_module` does it per function and
-concatenates the bodies under one header. `PtxOptions` carries the
-`.target` (`sm_arch`, default `sm_70`), the `.version` (7.0) and
-`cleanup` (default true; false prints the raw ISel output, which is the same
-program). A verifier failure on the lowered IR is a compiler bug and throws
-with every diagnostic attached; nothing that fails verification is printed.
+`PtxTarget::emit_function(fn, opts)` (`src/target/ptx_target.cpp`) runs lowering, cleanup, scheduling/rematerialization, verification, and printing; `emit_module` does it per function and concatenates the bodies under one header. `PtxOptions` carries `.target` (`sm_arch`, default `sm_70`), `.version` (7.0), launch bounds directives (`.maxntid`, `.minnctapersm`, `.maxnreg`), and `cleanup` (default true; false prints the raw ISel output). A verifier failure on the lowered IR is a compiler bug and throws with every diagnostic attached; nothing that fails verification is printed.
 
 ## ptx IR (`include/brass/target/ptx/ptx_ir.hpp`)
 
@@ -168,6 +139,9 @@ Lowers one MIR `Function` to a `ptx::Function`. File layout (mirrors
 | `src/target/ptx/ptx_isel_intrinsics.cpp` | the name -> rule table; special registers, math, conversions, plain `call` |
 | `src/target/ptx/ptx_isel_intrinsics_warp.cpp` | `bar.sync`, `shfl`, `atom`, `mul.wide/hi`, `mad.lo` |
 | `src/target/ptx/ptx_isel_intrinsics_mem.cpp` | shared memory, narrow loads/stores, operand helpers (`const_int`, `address_operand`, `indexed_operand`, `lane_operand`) |
+| `src/target/ptx/ptx_isel_coopmat.cpp` | cooperative matrix intrinsics (`ptx_coop_*` / `gpu_coop_*`) |
+| `src/target/ptx/ptx_isel_mma.cpp` | warp-level `mma.sync` / `ldmatrix` tensor-core intrinsics |
+| `src/target/ptx/ptx_schedule.cpp` | register-pressure scheduling and rematerialization (`ptx::schedule_and_remat`) |
 
 Rules:
 
@@ -344,108 +318,11 @@ conversion).
 | `test_ptx_isel.cpp` | suffix selection, comparisons and predicate materialization, the parallel-copy resolver (swaps, cycles), indexed addressing, the original intrinsic aliases, error paths |
 | `test_ptx_intrinsics.cpp` | a signature row per table entry (coverage-checked against `intrinsic_names()`), ptxas on each, on-device runs per family |
 | `test_ptx_vector.cpp` | every vector opcode on device vs a host reference, warp/block reductions, shared memory round trips, `if_then`/`for_range` and the unrolled loop forms |
-| `test_ptx_cleanup.cpp` | each pass on hand-built IR, immediate folding and the special-register cache, the pipeline over every intrinsic and all ten kernels (verify + ptxas, idempotence) |
+| `test_ptx_cleanup.cpp` | each pass on hand-built IR, immediate folding and the special-register cache, the pipeline over every intrinsic and all eleven kernels (verify + ptxas, idempotence) |
 | `test_ptx_target.cpp` | the facade: header, params, `ret`, options |
 | `test_gpu_execution.cpp` | the CPU-style MIR kernels and every emitted fused kernel on device against host references |
-| `test_gpu_kernels.cpp`, `test_gpu_kernels_quant.cpp` | the ten `build_ptx_*` kernels: verify, ptxas, recipe checks on the PTX text, on-device runs against double-precision host references over shape/block-size grids (see the authoring guide for the tolerances) |
+| `test_gpu_kernels.cpp`, `test_gpu_kernels_quant.cpp` | the eleven `build_ptx_*` kernels: verify, ptxas, recipe checks on the PTX text, on-device runs against double-precision host references over shape/block-size grids (see the authoring guide for the tolerances) |
 | `test_ml_fusion.cpp` | the CPU JIT side of the fused kernels |
-
-## History
-
-The restructuring was done in six stages, one commit each.
-
-**Stage 1 -- enablement.** Windows CUDA driver loader (`LoadLibrary` of
-`nvcuda.dll`, `dlopen` of `libcuda.so` on Linux), a MinGW link fix, the
-`ret`-inside-`.entry` fix in the old emitter, and the first on-device tests.
-
-**Stage 2 -- typed IR, printer, verifier.** `ptx_ir.hpp`, `ptx_printer.cpp`,
-`ptx_verifier.cpp` with unit tests, no integration. The register/type
-compatibility relaxation for bit types, the `Symbol` operand, `atom`/`trap`/
-`exit`, the three suffix tables and the PTX 7.x modifier requirements in
-the verifier date from here.
-
-**Stage 3 -- PtxISel.** Replaced the string emitter; `PtxTarget` became
-ISel -> verify -> print. Golden comparison against the string emitter over
-every MIR kernel: after normalizing register numbers the only differences
-were the `$L_params:` label, the dropped always-declared `.reg .f64 %fd<1>`,
-and elided dead `selp.u32` materializations for loop-exit comparisons. No
-kernel got longer.
-
-**Stage 4 -- intrinsics, vectors, shared memory, KernelBuilder.** The full
-intrinsic table (every mnemonic, modifier, special register and state space
-the hand-written kernels used), per-lane vector lowering for all eight
-vector types, `.shared` arrays with `ld/st.shared`, narrow loads, f16
-conversion, and the `KernelBuilder` GPU helpers (indices, barriers,
-shuffles, warp/block reductions, shared memory, fast math, structured
-control flow). 126 intrinsic test kernels and every vector opcode run on
-device.
-
-**Stage 5 -- kernel migration (5a/5b/5c).** The ten string kernels were
-rewritten as MIR builders with unchanged entry names, parameter lists and
-launch contracts, batch by batch, each batch validated by an on-device
-differential test against the string kernel it replaced (RTX 4090, ptxas
-12.9): 5a SwiGLU, AdaLN modulate (gated and not), residual RMSNorm -- every
-shape bit-identical except one RMSNorm shape at 7.5e-8 (1 ulp); 5b
-LayerNorm-modulate, residual LayerNorm, GEMV SwiGLU, GEMV residual -- the
-GEMVs bit-identical on all 7 shapes, the norms bit-identical on 12 of 16
-and within 1.1e-7 on the rest; 5c GEMV Q8_0 and Q4_K -- bit-identical on
-all 11 shapes at block 256, <= 2.6e-6 against a double-accumulation host
-reference at every block size, <= 1.9e-6 against the CPU JIT GEMVs. The
-1-ulp cases were a ptxas difference, not an ISel one: the MIR kernels'
-unpredicated `div.approx(var, d); add eps` is contracted by ptxas
-(`--fmad=true`) into one `FFMA`, whereas the string kernels' predicated
-sequence stayed `FMUL; @!P0 FADD`. Two contract fixes came out of 5c: the
-string Q8_0/Q4_K kernels stepped the block index by a hard-coded 32 / 4
-(correct only for a 256-thread launch); the MIR kernels derive the stride
-from `ntid` and are correct for every block size that is a multiple of 8 /
-64. Helpers added: `for_range_reduce`, `for_range_reduce_n`,
-`block_reduce_sum_f32`.
-
-**Stage 6a -- immediates, special-register cache, cleanup passes.** PTX
-instruction counts before ptxas over the ten kernels: the string kernel,
-the 5c ISel output, and the cleaned output (`mov` count in parentheses):
-
-| Kernel | string | 5c ISel (`mov`) | 6a cleaned (`mov`) |
-| --- | ---: | ---: | ---: |
-| SwiGLU | 76 | 121 (48) | 73 (4) |
-| AdaLN modulate | -- | 88 (22) | 69 (8) |
-| AdaLN modulate, gated | -- | 98 (22) | 79 (8) |
-| residual RMSNorm | 144 | 200 (56) | 144 (11) |
-| LayerNorm-modulate | 219 | 332 (100) | 234 (19) |
-| residual LayerNorm | 212 | 319 (94) | 223 (15) |
-| GEMV SwiGLU | 146 | 245 (87) | 158 (11) |
-| GEMV residual | 100 | 155 (52) | 102 (8) |
-| GEMV Q8_0 | 108 | 167 (56) | 110 (6) |
-| GEMV Q4_K | 156 | 237 (83) | 153 (6) |
-
-The 126 intrinsic test kernels went from 1,684 to 633 instructions in
-total. After ptxas (sm_89 SASS) the MIR norms were already smaller than
-the string kernels (240 vs 312 instructions: the `s_mean`/`s_rstd` shared
-round trips are gone and `rcp(d)` is CSE'd), the GEMV residual equal
-(112), the GEMV SwiGLU 168 vs 160 (three extra `bar.sync` from running
-`block_reduce_sum_f32` twice), Q4_K equal (152).
-
-**Stage 6b -- string kernels deleted, Q8_0/Q4_K unrolling, docs.** The
-`ml_fusion_ptx_legacy*` files and the differential tests are gone; the
-kernels are checked against double-precision host references instead
-(`test_gpu_kernels*.cpp`). The one performance regression of the migration
-was the Q8_0 block loop: ptxas had unrolled the string kernel's loop 8x
-because its stride was a literal, but keeps the MIR loop rolled because
-the stride is `ntid >> 3` at runtime. `KernelBuilder::for_range*` gained
-an `unroll` factor (main loop over `unroll` bodies with a guarded
-remainder loop) and both quantized GEMVs use 4. SASS (sm_89, ptxas 12.9):
-
-| Kernel | string kernel | MIR rolled | MIR unroll 2 | MIR unroll 4 | MIR unroll 8 |
-| --- | --- | --- | --- | --- | --- |
-| Q8_0 instructions / FFMA / LDG / regs | 432 / 32 / 32 / 27 | 112 / 4 / 4 / 23 | 192 / 12 / 12 / 34 | **264 / 20 / 20 / 39** | 392 / 36 / 36 / 40 |
-| Q4_K instructions / FFMA / LDG / regs | 152 / 8 / 3 / 27 | 152 / 8 / 3 / 29 | 272 / 24 / 9 / 40 | **384 / 40 / 15 / 40** | 600 / 72 / 27 / 40 |
-
-(FFMA/LDG counts include the remainder loop's copy of the body.) Measured
-on the RTX 4090 at block 256, microseconds per launch: Q8_0 4096x4096
-12.0 -> 10.7 (unroll 4; 12.4 at 8), 11008x4096 22.5 -> 21.2 (23.1 at 8);
-Q4_K 4096x4096 14.5 -> 12.9, 16384x16384 175.1 -> 165.4 (165.2 at 8). The
-16384x16384 Q8_0 shape is memory-bound at ~945 GB/s with every factor. No
-`.maxntid`/`.reqntid` directive was needed.
 
 ## File size rule
 

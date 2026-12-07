@@ -12,8 +12,12 @@ Brass MIR provides scalar, pointer, reference, and fixed-width SIMD vector types
 
 | Type | Size (Bytes) | Register Class | Description |
 | :--- | :--- | :--- | :--- |
+| `i8` | 1 | GPR | 8-bit integer |
+| `i16` | 2 | GPR | 16-bit integer |
 | `i32` | 4 | GPR | 32-bit two's-complement integer |
 | `i64` | 8 | GPR | 64-bit two's-complement integer |
+| `f16` | 2 | GPR / XMM | 16-bit IEEE-754 half-precision floating point |
+| `bf16` | 2 | GPR / XMM | 16-bit bfloat16 floating point |
 | `f32` | 4 | XMM / FPR | 32-bit IEEE-754 single-precision floating point |
 | `f64` | 8 | XMM / FPR | 64-bit IEEE-754 double-precision floating point |
 | `ptr` | 8 | GPR | Raw unmanaged machine pointer (not traced by GC) |
@@ -29,6 +33,8 @@ Brass MIR provides scalar, pointer, reference, and fixed-width SIMD vector types
 | `f64x2` | 16 | XMM | Vector of 2 double-precision floats |
 | `i32x4` | 16 | XMM | Vector of 4 32-bit integers |
 | `i64x2` | 16 | XMM | Vector of 2 64-bit integers |
+| `i8x16` | 16 | XMM | Vector of 16 8-bit integers |
+| `i16x8` | 16 | XMM | Vector of 8 16-bit integers |
 
 ### 256-Bit SIMD Vector Types (`v256`, AVX2)
 
@@ -75,12 +81,12 @@ Integer literals must fit the field they fill, or the parser reports "out of ran
 - `bitcast.i64.tagged <val:tagged>` -> `i64` (unbox: the bits as they are now. It is not pure, because a GC point between two unboxes can move the object, so it is never merged or hoisted across one)
 
 ### Arithmetic, Logic & Bitwise
-- `add.<type> <lhs>, <rhs>`, `sub.<type> <lhs>, <rhs>`, `mul.<type> <lhs>, <rhs>` (`i32`, `i64`, `f64`)
+- `add.<type> <lhs>, <rhs>`, `sub.<type> <lhs>, <rhs>`, `mul.<type> <lhs>, <rhs>` (`i32`, `i64`, `f32`, `f64`)
 - `fma.f32 <a:f32>, <b:f32>, <c:f32>` -> `f32` ($a \times b + c$)
 - `fma.f64 <a:f64>, <b:f64>, <c:f64>` -> `f64` ($a \times b + c$)
 - `sdiv.<type> <lhs>, <rhs>`, `udiv.<type> <lhs>, <rhs>`, `smod.<type> <lhs>, <rhs>`, `umod.<type> <lhs>, <rhs>` (`i32`, `i64`)
 - `sdiv.f64 <lhs>, <rhs>`, `sdiv.f32 <lhs>, <rhs>`: floating-point division (there is no separate `fdiv`)
-- `neg.<type> <val>` (`i32`, `i64`, `f64`)
+- `neg.<type> <val>` (`i32`, `i64`, `f32`, `f64`)
 - `and.<type> <lhs>, <rhs>`, `or.<type> <lhs>, <rhs>`, `xor.<type> <lhs>, <rhs>` (`i32`, `i64`)
 - `shl.<type> <lhs>, <rhs>`, `lshr.<type> <lhs>, <rhs>`, `ashr.<type> <lhs>, <rhs>`, `not.<type> <val>` (`i32`, `i64`)
 - `clz.<type> <val>`, `ctz.<type> <val>`, `popcnt.<type> <val>` (`i32`, `i64`)
@@ -89,7 +95,7 @@ Integer literals must fit the field they fill, or the parser reports "out of ran
 - `uadd_overflow.<type> <lhs>, <rhs>`, `usub_overflow.<type>`, `umul_overflow.<type>` (`i32`, `i64` -> `i32` overflow flag)
 
 ### Comparisons
-- `eq.<type>`, `ne.<type>`, `slt.<type>`, `ult.<type>`, `sle.<type>`, `ule.<type>`, `sgt.<type>`, `ugt.<type>`, `sge.<type>`, `uge.<type>` (`i32`, `i64`, `f64` -> `i32` condition)
+- `eq.<type>`, `ne.<type>`, `slt.<type>`, `ult.<type>`, `sle.<type>`, `ule.<type>`, `sgt.<type>`, `ugt.<type>`, `sge.<type>`, `uge.<type>` (`i32`, `i64`, `f32`, `f64` -> `i32` condition)
 
 ### Memory Operations & GC Barriers
 - `load.<type> <base:ptr|gcref> [, <offset:i32>]` -> `<type>`

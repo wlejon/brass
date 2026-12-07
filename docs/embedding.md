@@ -171,7 +171,7 @@ Compiled code allocates from the calling thread's `gc::Heap` (bound with `gc::He
 
 ## 6. Runtime Patching Protocol
 
-Brass guarantees atomic, cache-line-safe runtime patching on x64 without stopping mutator threads:
+Brass supports atomic, cache-line-safe runtime patching without stopping mutator threads (with instruction-cache invalidation on AArch64):
 
 - **`patch_constant(name, val)`**: Writes a new 32-bit or 64-bit immediate with a cache-line aligned atomic store.
-- **`patch_call(name, target)`**: Atomically updates the 32-bit relative displacement of direct `call` instructions (`0xE8 <disp32>`).
+- **`patch_call(name, target)`**: Atomically updates direct call displacements on x64 (`0xE8 <disp32>`) and direct `B`/`BL` branch/call encodings on AArch64.

@@ -1,28 +1,18 @@
 # SPIR-V Backend Design
 
-Status: the target, its IR, verifier and tests (stage 1 of 3), and the
-Vulkan runtime with on-device execution of the ISel features and the fused
-ML kernels (stage 2). This document is the reference for the SPIR-V compute
-backend: the typed SPIR-V module model, the writer and verifier, the
-structurizer, the instruction selector, the memory model, the kernel ABI and
-the runtime contract an embedder's Vulkan code must honour. Kernels are written exactly as for PTX
-([ptx_kernel_authoring.md](ptx_kernel_authoring.md)); the same MIR built
-with `KernelBuilder` lowers to PTX for NVIDIA and to SPIR-V for Vulkan. The
-PTX backend this one mirrors is described in
-[ptx_backend_design.md](ptx_backend_design.md).
+This document is the reference for the SPIR-V backend: the typed SPIR-V module
+model, the writer and verifier, the structurizer, the compute and graphics
+instruction selectors, the memory model, the kernel ABI, and the runtime
+contract an embedder's Vulkan code must honour. Compute kernels are written
+with `KernelBuilder` ([ptx_kernel_authoring.md](ptx_kernel_authoring.md)) and
+lower to PTX, SPIR-V, and MSL from the same MIR; vertex and fragment graphics
+shaders lower through `spirv_isel_graphics.cpp`. The PTX backend is described
+in [ptx_backend_design.md](ptx_backend_design.md).
 
-Stage 3 is complete across `brotensor`, `brovisionml`, and `brodiffusion`:
-all of `brotensor`'s Vulkan production kernels (elementwise, reductions, norms,
-GEMM/GEMV/quantized GEMV, `VK_KHR_cooperative_matrix` GEMM, implicit-GEMM Conv2D,
-FlashAttention forward/backward, and FP64 DFT — zero production GLSL shaders)
-plus its trace JIT plans build MIR through `KernelBuilder`, compile with
-`SpirvTarget::compile`, and run on `brotensor`'s Vulkan runtime per the contract
-below, while `brovisionml` and `brodiffusion` lower their domain GPU kernels the
-same way via `brotensor::interop::dispatch_spirv`. Its BF16 unpack/round
-reinterprets f32 bits with `bitcast.i32` / `bitcast.f32`
-([mir_reference.md](mir_reference.md)), which lower to `OpBitcast`; before
-that pair existed it round-tripped each value through a per-thread word of
-shared memory.
+Across `brotensor`, `brovisionml`, and `brodiffusion`, production Vulkan
+kernels and trace JIT plans compile MIR via `SpirvTarget::compile` (with
+`bitcast.i32` / `bitcast.f32` lowering directly to `OpBitcast` for BF16
+unpack/round).
 
 ## Pipeline
 
@@ -175,8 +165,9 @@ an 8-byte access of a 4-byte array is a diagnostic, where PTX's untyped
   `WorkgroupId`, `ptx_nctaid_*` `NumWorkgroups`.
 - **Shared memory**: static (`shared_bytes` reports the total); nothing is
   passed at dispatch.
-- **Entry point**: `GLCompute`, named after the MIR function; void, no
-  parameters.
+- **Entry point**: `GLCompute` for compute kernels (and `Vertex` / `Fragment`
+  for graphics shaders lowered via `spirv_isel_graphics.cpp`), named after the
+  MIR function; void, no parameters.
 
 ## Structurization (`src/target/gpu_structurize.cpp`)
 
@@ -187,8 +178,8 @@ blocks are dominated by their headers and belong to one header each, and a
 construct is left only through its merge, a break to the innermost loop's
 merge, a continue, or a return. MIR is an arbitrary CFG with block
 arguments. The structurizer recovers the structure from dominators and
-natural loops (option (a) of the plan: no region markers from
-`KernelBuilder`, so hand-built MIR and the output of MIR passes work too).
+natural loops without region markers from `KernelBuilder`, so hand-built MIR
+and the output of MIR passes work directly.
 
 It builds a graph with one node per reachable MIR block plus synthetic
 nodes, then:
@@ -252,8 +243,14 @@ without forwarding beyond the per-loop header/continue nodes.
 | `spirv_isel_alu.cpp` | arithmetic, signed division fixup, comparisons, `select`, conversions, `add` on shared pointers |
 | `spirv_isel_mem.cpp` | device-address loads/stores (scalar, indexed, vector), shared-array element pointers |
 | `spirv_isel_vec.cpp` | vector ops per part, `fmin`/`fmax`/`vmin`/`vmax`, shuffles, lane access |
+| `spirv_isel_intrinsics.hpp` | shared intrinsic helper declarations |
 | `spirv_isel_intrinsics.cpp` | the intrinsic table, the unsupported list, builtins, math, conversions, `call` |
 | `spirv_isel_intrinsics_mem.cpp` | barriers, shuffles, atomics, wide multiplies, shared arrays, narrow access |
+| `spirv_isel_coopmat.cpp` | `VK_KHR_cooperative_matrix` lowering (`gpu_coop_*` / `ptx_coop_*`) |
+| `spirv_isel_graphics.cpp` | vertex and fragment graphics shader lowering |
+| `spirv_relaxed_precision.cpp` | `RelaxedPrecision` decoration pass |
+| `spirv_binary_reader.cpp` / `spirv_serialize.cpp` | SPIR-V binary decoding and serialization |
+| `spirv_shader_prover.cpp` / `spirv_shader_symbolic.cpp` | symbolic execution and SMT verification of SPIR-V shaders |
 | `../gpu_structurize.cpp` | the shared GPU structurizer above |
 
 Rules:
@@ -504,8 +501,7 @@ push-constant ABI.
 
 ## Measured
 
-AMD Radeon 8060S (Strix Halo, gfx1151, integrated, LPDDR5X), Mesa RADV
-26.2.3, Vulkan 1.4, October 2026.
+AMD Radeon 8060S (Strix Halo, gfx1151, integrated, LPDDR5X), Mesa RADV, Vulkan 1.4.
 
 **Device features.** Everything the target can declare is supported and
 enabled: `bufferDeviceAddress`, `shaderInt64`, `shaderFloat64`,

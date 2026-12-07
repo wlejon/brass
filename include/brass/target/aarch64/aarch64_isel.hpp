@@ -184,6 +184,8 @@ private:
     void lower_resume(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_landing_pad(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_branch(const Instruction& inst, codegen::LirBlock& lir_bb);
+    void emit_target_args(codegen::LirBlock& bb, const BranchTarget& target);
+    codegen::LirBlock* create_branch_trampoline(const BranchTarget& target, const char* name, codegen::LirBlock* pred);
     void lower_branch_if(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_switch(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_overflow_check(const Instruction& inst, codegen::LirBlock& lir_bb);
