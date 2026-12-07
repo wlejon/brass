@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <functional>
@@ -313,6 +314,11 @@ public:
     // compile()). Safe for concurrent worker threads inside compile().
     void set_function_cache(cache::ArtifactCache* cache) { function_cache_ = cache; }
 
+    // Optional cooperative cancellation flag polled between functions.
+    // Already-compiled functions stay persisted in function_cache_.
+    void set_cancel_flag(const std::atomic<bool>* flag) noexcept { cancel_flag_ = flag; }
+    bool was_cancelled() const noexcept { return cancelled_; }
+
     ObjectFile compile(const Module& mod);
 
 private:
@@ -325,6 +331,8 @@ private:
     const Pipeline* mir_pipe_ = nullptr;
     std::string mir_pipeline_tag_;
     cache::ArtifactCache* function_cache_ = nullptr;
+    const std::atomic<bool>* cancel_flag_ = nullptr;
+    bool cancelled_ = false;
     size_t threads_ = 0;
     size_t min_blocks_per_thread_ = 2000;
     uint64_t branch_reach_ = uint64_t{1} << 27;

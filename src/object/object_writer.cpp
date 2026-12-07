@@ -119,6 +119,7 @@ ModuleCompiler::ModuleCompiler(const Target& target, const CallingConvention& cc
     : target_(target), cc_(cc) {}
 
 ObjectFile ModuleCompiler::compile(const Module& mod) {
+    cancelled_ = false;
     ObjectFile obj;
     obj.target = target_;
 
@@ -184,6 +185,7 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     std::vector<detail::EmittedFunction> emitted(fns.size());
     const size_t threads = threads_for_work(threads_, fns.size(), total_weight, min_blocks_per_thread_);
     parallel_for_each(heaviest_first(weights), threads, [&](size_t i) {
+        if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) return;
         const Function& fn = *fns[i];
         if (function_cache_) {
             std::string wrap_callee;
@@ -208,6 +210,10 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
         }
         emitted[i] = detail::compile_function(mod, fn, cfg);
     });
+    if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) {
+        cancelled_ = true;
+        return obj;
+    }
 
     // Initialize debug context before place_function so cached entries can
     // remap function-local file and inlined-scope IDs into it.
