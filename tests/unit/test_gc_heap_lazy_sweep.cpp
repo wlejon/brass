@@ -444,6 +444,57 @@ TEST_CASE("gc::Heap lazy sweep - a minor collection's card scan never scans a de
     CHECK(h.is_valid_object(static_cast<uintptr_t>(*live.slot)));
 }
 
+// Old objects that die holding young ones, each card dirtied through the
+// interior barrier (the path a host's slot stores take).
+BRASS_TEST_NOINLINE void make_dead_with_young(Heap& h, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const uintptr_t o = h.allocate(48, words_layout(), kAllocOld);
+        uint64_t* slot = slot_of(o, 0);
+        *slot = h.allocate(16, words_layout());
+        h.write_barrier_interior(reinterpret_cast<uintptr_t>(slot), *slot);
+    }
+}
+
+TEST_CASE("gc::Heap lazy sweep - a block freed with dirty cards is handed out with its cards clean") {
+    HeapConfig c = config();
+    c.verify = false;  // the failure is checked below, not by a fatal
+    Heap h(c);
+    // Whole blocks of old objects, all dead to the cycle, every card dirty.
+    make_dead_with_young(h, 4000);
+    REQUIRE(start_scrubbed(h));
+    h.finish_marking();
+    sweep_all(h);
+    // The card scan clears the free blocks' regions and skips their cards.
+    collect_scrubbed(h, CollectionKind::Minor);
+    // New old objects in those blocks, each given a young one through the
+    // interior barrier: a stale dirty card would let the barrier return
+    // without marking the region, and the next minor collection would leave
+    // the young object where it died.
+    HeapRoot<Heap> holder(h);
+    in_own_frame([&] {
+        std::vector<uintptr_t> owners;
+        for (size_t i = 0; i < 4000; ++i) owners.push_back(h.allocate(48, words_layout(), kAllocOld));
+        uintptr_t list = h.allocate(owners.size() * 8, words_layout(), kAllocOld);
+        *holder.slot = list;
+        for (size_t i = 0; i < owners.size(); ++i) {
+            *slot_of(list, i) = owners[i];
+            uint64_t* slot = slot_of(owners[i], 0);
+            *slot = h.allocate(16, words_layout());
+            *slot_of(static_cast<uintptr_t>(*slot), 0) = (i << 1) | 1;
+            h.write_barrier_interior(reinterpret_cast<uintptr_t>(slot), *slot);
+        }
+    });
+    collect_scrubbed(h, CollectionKind::Minor);
+    const auto list = static_cast<uintptr_t>(*holder.slot);
+    size_t lost = 0;
+    for (size_t i = 0; i < 4000; ++i) {
+        const auto owner = static_cast<uintptr_t>(Heap::load(list, i));
+        const auto young = static_cast<uintptr_t>(Heap::load(owner, 0));
+        if (!h.is_valid_object(young) || Heap::load(young, 0) != ((i << 1) | 1)) ++lost;
+    }
+    CHECK_EQ(lost, size_t{0});
+}
+
 TEST_CASE("gc::Heap lazy sweep - large objects: the dead freed, those allocated during the sweep kept, pages reused") {
     Heap h(config());
     constexpr size_t kBig = 40 * 1024;

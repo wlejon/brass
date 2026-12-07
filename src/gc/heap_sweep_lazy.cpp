@@ -102,6 +102,13 @@ void sweep_block(HeapState& s, uint32_t index) {
     s.mature_used_lines += used;
     if (used == 0) {
         meta.in_use = false;
+        // Its cards go clean with it. A card scan clears a free block's
+        // region and skips its cards, so a card left dirty here would be
+        // dirty under an unmarked region once the block is handed out again,
+        // and the barrier, which finds the card dirty and returns
+        // (Heap::remember_interior), would leave the region unmarked: the
+        // next minor collection would not scan the store.
+        std::memset(s.card_of(lo), kCardClean, kCardsPerBlock);
         s.free_blocks.push_back(index);
         ++w.blocks_freed;
         if (s.poison) poison_range(lo, kBlockBytes);
