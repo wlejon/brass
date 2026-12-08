@@ -27,95 +27,15 @@ bool is_predicate_use(const brass::Instruction& inst, size_t operand_index) {
 uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
 // A loop whose body holds more than this many MIR instructions (nested loops
-// included) is marked DontUnroll, except small constant-trip loops (<= 4
-// iterations, body <= 256 MIR instructions) where GPU drivers benefit from
-// unrolling short octave/tap loops (e.g. 2-tap sampling, 3-octave broad).
+// included) is marked DontUnroll. brass's own unroller has already made its
+// choice for the loops worth unrolling; a driver that unrolls a large body
+// again (a fixed 16-step march, say) multiplies the shader's code and its
+// register pressure for no gain.
 constexpr size_t kDontUnrollBody = 64;
-constexpr size_t kSmallTripDontUnrollBody = 256;
-constexpr int64_t kSmallTripMaxIters = 4;
-
-bool is_small_const_trip_loop(const StructuredCfg& cfg, size_t header) {
-    const CfgNode& h = cfg.nodes[header];
-    if (h.out.size() != 1) return false;
-    const size_t body_hdr = cfg.edges[h.out[0]].to;
-    const brass::BasicBlock* bb = cfg.nodes[body_hdr].block;
-    if (!bb) return false;
-    const brass::Instruction* term = bb->terminator();
-    if (!term || term->opcode() != brass::Opcode::br_if || !term->operand(0)) return false;
-    const brass::Value* cond = term->operand(0);
-    if (!cond->is_instruction()) return false;
-    const brass::Instruction* cmp = cond->defining_instruction();
-    if (!cmp || cmp->operand_count() != 2) return false;
-    const brass::Opcode cop = cmp->opcode();
-    if (cop != brass::Opcode::slt && cop != brass::Opcode::sle &&
-        cop != brass::Opcode::ult && cop != brass::Opcode::ule) {
-        return false;
-    }
-    const brass::Value* lhs = cmp->operand(0);
-    const brass::Value* rhs = cmp->operand(1);
-    if (!lhs || !rhs || !lhs->is_block_param() || lhs->defining_block() != bb) return false;
-    if (!rhs->is_instruction()) return false;
-    const brass::Instruction* hi_def = rhs->defining_instruction();
-    if (!hi_def || (hi_def->opcode() != brass::Opcode::iconst_i32 && hi_def->opcode() != brass::Opcode::iconst_i64)) {
-        return false;
-    }
-    const int64_t hi = (hi_def->opcode() == brass::Opcode::iconst_i32) ? hi_def->imm_i32() : hi_def->imm_i64();
-    const uint32_t pidx = lhs->param_index();
-
-    bool has_init = false;
-    int64_t lo = 0;
-    bool has_step = false;
-    int64_t step = 0;
-    for (size_t ei : h.in) {
-        const CfgEdge& e = cfg.edges[ei];
-        if (e.from == h.cont) {
-            // Backedge through continue node: check all edges entering cont.
-            for (size_t cei : cfg.nodes[h.cont].in) {
-                const CfgEdge& ce = cfg.edges[cei];
-                if (!ce.target || pidx >= ce.target->args.size()) return false;
-                const brass::Value* v = ce.target->args[pidx];
-                if (!v || !v->is_instruction()) return false;
-                const brass::Instruction* add = v->defining_instruction();
-                if (!add || add->opcode() != brass::Opcode::add || add->operand_count() != 2) return false;
-                const brass::Value* step_v = (add->operand(0) == lhs) ? add->operand(1)
-                                           : (add->operand(1) == lhs) ? add->operand(0) : nullptr;
-                if (!step_v || !step_v->is_instruction()) return false;
-                const brass::Instruction* sd = step_v->defining_instruction();
-                if (!sd || (sd->opcode() != brass::Opcode::iconst_i32 && sd->opcode() != brass::Opcode::iconst_i64)) {
-                    return false;
-                }
-                const int64_t s = (sd->opcode() == brass::Opcode::iconst_i32) ? sd->imm_i32() : sd->imm_i64();
-                if (s <= 0) return false;
-                if (has_step && step != s) return false;
-                step = s;
-                has_step = true;
-            }
-        } else {
-            if (!e.target || pidx >= e.target->args.size()) return false;
-            const brass::Value* v = e.target->args[pidx];
-            if (!v || !v->is_instruction()) return false;
-            const brass::Instruction* ld = v->defining_instruction();
-            if (!ld || (ld->opcode() != brass::Opcode::iconst_i32 && ld->opcode() != brass::Opcode::iconst_i64)) {
-                return false;
-            }
-            const int64_t lv = (ld->opcode() == brass::Opcode::iconst_i32) ? ld->imm_i32() : ld->imm_i64();
-            if (has_init && lo != lv) return false;
-            lo = lv;
-            has_init = true;
-        }
-    }
-    if (!has_init || !has_step || step <= 0) return false;
-    const bool inclusive = (cop == brass::Opcode::sle || cop == brass::Opcode::ule);
-    if (hi < lo || (!inclusive && hi == lo)) return true;
-    const int64_t span = hi - lo + (inclusive ? 1 : 0);
-    const int64_t trips = (span + step - 1) / step;
-    return trips >= 0 && trips <= kSmallTripMaxIters;
-}
 
 // The loop control for the loop whose header is node `header`: the body is
 // every node that reaches the continue node without passing the header.
 uint32_t loop_control(const StructuredCfg& cfg, size_t header) {
-    const size_t limit = is_small_const_trip_loop(cfg, header) ? kSmallTripDontUnrollBody : kDontUnrollBody;
     std::vector<char> seen(cfg.nodes.size(), 0);
     std::vector<size_t> work{cfg.nodes[header].cont};
     seen[header] = 1;
@@ -128,7 +48,7 @@ uint32_t loop_control(const StructuredCfg& cfg, size_t header) {
         if (node.kind == CfgNode::Kind::block) {
             for (const brass::Instruction* inst : *node.block) {
                 (void)inst;
-                if (++body > limit) return spv::LoopControlDontUnrollMask;
+                if (++body > kDontUnrollBody) return spv::LoopControlDontUnrollMask;
             }
         }
         for (size_t e : node.in) {

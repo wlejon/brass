@@ -339,6 +339,24 @@ TEST_CASE("SPIR-V ISel - a loop with a large body is not unrolled") {
     CHECK_EQ(loop_control_of(d), 2u); // LoopControlDontUnrollMask
 }
 
+TEST_CASE("SPIR-V ISel - a 4-trip loop with a large body (>64 insts) is still marked DontUnroll") {
+    Kernel k({Type::ptr(), Type::ptr(), Type::i32()});
+    codegen::KernelBuilder kb(k.b);
+    Value* tid = kb.tid_x();
+    Value* acc = kb.for_range_reduce(kb.const_i32(0), kb.const_i32(4), kb.const_i32(1), kb.const_f32(0.0f),
+                                     [&](Value* i, Value* a) {
+        Value* x = kb.load_f32_indexed(k.p(0), k.b.build_add(tid, i));
+        for (int r = 0; r < 100; ++r) x = k.b.build_fma(x, x, a);
+        return k.b.build_add(a, x);
+    });
+    kb.store_f32_indexed(k.p(1), tid, acc);
+    k.b.build_ret_void();
+    compile_checked(*k.fn);
+    std::string d = dump_of(*k.fn);
+    CHECK_EQ(count_of(d, "OpLoopMerge"), 1u);
+    CHECK_EQ(loop_control_of(d), 2u); // LoopControlDontUnrollMask
+}
+
 TEST_CASE("SPIR-V ISel - nested and unrolled loops with ifs inside") {
     Kernel k({Type::ptr(), Type::i32(), Type::i32()});
     codegen::KernelBuilder kb(k.b);
