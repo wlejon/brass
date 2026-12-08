@@ -266,6 +266,15 @@ LatticeValue evaluate_conversion(Opcode op, Type res_type, const LatticeValue& v
     return LatticeValue::make_bottom(res_type);
 }
 
+// a * b + c, rounded once, as the fma instruction is on every target.
+LatticeValue evaluate_fma(Opcode op, Type res_type, const LatticeValue& a, const LatticeValue& b, const LatticeValue& c) {
+    if (a.is_top() || b.is_top() || c.is_top()) return LatticeValue::make_top();
+    if (a.is_bottom() || b.is_bottom() || c.is_bottom()) return LatticeValue::make_bottom(res_type);
+    if (op == Opcode::fma_f32) return LatticeValue::make_f32(std::fma(a.as_f32(), b.as_f32(), c.as_f32()));
+    if (op == Opcode::fma_f64) return LatticeValue::make_f64(std::fma(a.as_f64(), b.as_f64(), c.as_f64()));
+    return LatticeValue::make_bottom(res_type);
+}
+
 LatticeValue evaluate_select(const LatticeValue& cond, const LatticeValue& tv, const LatticeValue& fv) {
     if (cond.is_constant()) {
         return cond.is_int_zero() ? fv : tv;

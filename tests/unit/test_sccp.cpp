@@ -532,3 +532,75 @@ TEST_CASE("SCCP - Float32 Constant Propagation and Subtraction") {
     RuntimeValue iv = interp.run(mod, "f32_sub", {});
     CHECK_EQ(iv.as_f32(), 1.0f);
 }
+
+TEST_CASE("SCCP - An fma loop accumulator is not folded to its initial value") {
+    Module mod("test_sccp_fma_loop");
+    Builder b(mod);
+
+    // func @dot(%n: i32) -> f32
+    // entry(%n):
+    //   br loop(0, 0.0)
+    // loop(%i: i32, %acc: f32):
+    //   %acc2 = fma 1.5, 2.0, %acc
+    //   %i2 = add %i, 1
+    //   %c = slt %i2, %n
+    //   br_if %c, loop(%i2, %acc2), exit(%acc2)
+    // exit(%r: f32):
+    //   ret %r
+    // fma left unevaluated (Top) met the 0.0 coming in as 0.0, so %acc
+    // became the constant 0.0 and every iteration started over.
+    Function* fn = mod.create_function("dot", Type::f32(), {Type::i32()});
+    b.set_function(fn);
+
+    BasicBlock* entry = b.append_block("entry");
+    BasicBlock* loop = b.append_block("loop");
+    BasicBlock* exit = b.append_block("exit");
+
+    b.position_at_end(entry);
+    Value* n = b.add_block_param(entry, Type::i32());
+    b.build_br(loop, {b.build_iconst_i32(0), b.build_fconst_f32(0.0f)});
+
+    b.position_at_end(loop);
+    Value* i = b.add_block_param(loop, Type::i32());
+    Value* acc = b.add_block_param(loop, Type::f32());
+    Value* acc2 = b.build_fma_f32(b.build_fconst_f32(1.5f), b.build_fconst_f32(2.0f), acc);
+    Value* i2 = b.build_add(i, b.build_iconst_i32(1));
+    Value* c = b.build_slt(i2, n);
+    b.build_br_if(c, loop, {i2, acc2}, exit, {acc2});
+
+    b.position_at_end(exit);
+    Value* r = b.add_block_param(exit, Type::f32());
+    b.build_ret(r);
+
+    fn->rebuild_cfg_predecessors();
+    REQUIRE(verify_function(*fn));
+
+    SccpOptions opts;
+    sccp_function(*fn, opts);
+    REQUIRE(verify_function(*fn));
+
+    CHECK_EQ(count_opcodes(*fn, Opcode::fma_f32), 1ULL);
+    Interpreter interp;
+    CHECK_EQ(interp.run(mod, "dot", {RuntimeValue::from_i32(3)}).as_f32(), 9.0f);
+    CHECK_EQ(interp.run(mod, "dot", {RuntimeValue::from_i32(1)}).as_f32(), 3.0f);
+}
+
+TEST_CASE("SCCP - fma of constants folds, rounded once") {
+    Module mod("test_sccp_fma_const");
+    Builder b(mod);
+    Function* fn = mod.create_function("fma_c", Type::f32(), {});
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    b.position_at_end(entry);
+    Value* v = b.build_fma_f32(b.build_fconst_f32(1.5f), b.build_fconst_f32(2.0f), b.build_fconst_f32(0.25f));
+    b.build_ret(v);
+    fn->rebuild_cfg_predecessors();
+    REQUIRE(verify_function(*fn));
+
+    SccpOptions opts;
+    CHECK(sccp_function(*fn, opts));
+    REQUIRE(verify_function(*fn));
+    CHECK_EQ(count_opcodes(*fn, Opcode::fma_f32), 0ULL);
+    Interpreter interp;
+    CHECK_EQ(interp.run(mod, "fma_c", {}).as_f32(), 3.25f);
+}

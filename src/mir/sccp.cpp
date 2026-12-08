@@ -344,6 +344,14 @@ private:
                 LatticeValue op0 = get_lattice(inst->operand(0));
                 LatticeValue op1 = get_lattice(inst->operand(1));
                 set_lattice(inst->result(), evaluate_binary(op, inst->type(), op0, op1));
+            } else if ((op == Opcode::fma_f32 || op == Opcode::fma_f64) && inst->operand_count() == 3) {
+                set_lattice(inst->result(), evaluate_fma(op, inst->type(), get_lattice(inst->operand(0)),
+                                                         get_lattice(inst->operand(1)), get_lattice(inst->operand(2))));
+            } else if (inst->produces_value()) {
+                // A value this pass does not evaluate is unknown, never left
+                // at Top: Top meets a constant as that constant, so a loop
+                // accumulator fed by it would fold to its initial value.
+                set_lattice(inst->result(), LatticeValue::make_bottom(inst->type()));
             }
             return;
         }
