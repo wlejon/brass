@@ -256,7 +256,9 @@ bool optimize_gpu_function(Function& fn, Module& mod, const GpuOptOptions& opts)
         if (pt.run("sccp", [&] { return sccp_function(fn, sccp_opts); })) {
             changed = true;
             fn.rebuild_cfg_predecessors();
-            changed |= pt.run("cfgsimp", [&] { return cfg_simplify_function(fn); });
+            CfgSimplifyOptions cfg_opts;
+            cfg_opts.enable_switch_formation = false;
+            changed |= pt.run("cfgsimp", [&] { return cfg_simplify_function(fn, cfg_opts); });
             fn.rebuild_cfg_predecessors();
         }
     }

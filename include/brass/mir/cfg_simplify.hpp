@@ -17,6 +17,7 @@ struct CfgSimplifyStats {
 
 struct CfgSimplifyOptions {
     bool enable_branch_simplify = true;
+    bool enable_switch_formation = true;
     bool enable_dead_block_removal = true;
     bool enable_block_merge = true;
     bool enable_param_elimination = true;

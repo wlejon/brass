@@ -72,7 +72,7 @@ public:
 
             fn_.rebuild_cfg_predecessors();
 
-            if (options_.enable_branch_simplify) {
+            if (options_.enable_branch_simplify && options_.enable_switch_formation) {
                 if (fold_switch_chains()) {
                     fn_.rebuild_cfg_predecessors();
                     iter_changed = true;

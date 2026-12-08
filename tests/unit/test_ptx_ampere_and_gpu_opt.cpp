@@ -358,6 +358,81 @@ TEST_CASE("PTX Ampere - required_isa reports minimal SM and PTX version") {
     CHECK(l2.min_ptx_minor == 4);
 }
 
+TEST_CASE("GPU Opt - cfg_simplify keeps if-else chains switch-free for SPIR-V") {
+    Module mod("gpu_no_switch");
+    Function* fn = mod.create_function("dispatch_chain", Type::void_type(), {Type::ptr(), Type::i32()});
+    {
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* dead_arm = b.append_block("dead_arm");
+        BasicBlock* c0 = b.append_block("c0");
+        BasicBlock* c1 = b.append_block("c1");
+        BasicBlock* c2 = b.append_block("c2");
+        BasicBlock* c3 = b.append_block("c3");
+        BasicBlock* b0 = b.append_block("b0");
+        BasicBlock* b1 = b.append_block("b1");
+        BasicBlock* b2 = b.append_block("b2");
+        BasicBlock* b3 = b.append_block("b3");
+        BasicBlock* def_bb = b.append_block("def");
+        BasicBlock* merge = b.append_block("merge");
+
+        b.position_at_end(entry);
+        Value* dst = b.add_block_param(entry, Type::ptr());
+        Value* tag = b.add_block_param(entry, Type::i32());
+        // Constant branch so SCCP folds it and triggers cfg_simplify_function.
+        b.build_br_if(b.build_iconst_i32(1), c0, {}, dead_arm, {});
+
+        b.position_at_end(dead_arm);
+        b.build_store(Type::i32(), dst, 0, b.build_iconst_i32(-1));
+        b.build_br(merge, {});
+
+        b.position_at_end(c0);
+        b.build_br_if(b.build_eq(tag, b.build_iconst_i32(0)), b0, {}, c1, {});
+        b.position_at_end(c1);
+        b.build_br_if(b.build_eq(tag, b.build_iconst_i32(1)), b1, {}, c2, {});
+        b.position_at_end(c2);
+        b.build_br_if(b.build_eq(tag, b.build_iconst_i32(2)), b2, {}, c3, {});
+        b.position_at_end(c3);
+        b.build_br_if(b.build_eq(tag, b.build_iconst_i32(3)), b3, {}, def_bb, {});
+
+        b.position_at_end(b0);
+        b.build_store(Type::i32(), dst, 0, b.build_iconst_i32(10));
+        b.build_br(merge, {});
+        b.position_at_end(b1);
+        b.build_store(Type::i32(), dst, 0, b.build_iconst_i32(20));
+        b.build_br(merge, {});
+        b.position_at_end(b2);
+        b.build_store(Type::i32(), dst, 0, b.build_iconst_i32(30));
+        b.build_br(merge, {});
+        b.position_at_end(b3);
+        b.build_store(Type::i32(), dst, 0, b.build_iconst_i32(40));
+        b.build_br(merge, {});
+        b.position_at_end(def_bb);
+        b.build_store(Type::i32(), dst, 0, b.build_iconst_i32(99));
+        b.build_br(merge, {});
+
+        b.position_at_end(merge);
+        b.build_ret_void();
+    }
+    fn->rebuild_cfg_predecessors();
+
+    GpuOptOptions gopts;
+    gopts.opt_level = 2;
+    CHECK(optimize_gpu_function(*fn, mod, gopts));
+
+    for (const BasicBlock* bb : fn->blocks()) {
+        const Instruction* term = bb->terminator();
+        CHECK(term != nullptr);
+        CHECK(term->opcode() != Opcode::switch_);
+    }
+
+#if BRASS_WITH_SPIRV
+    const std::vector<uint32_t> spv = target::SpirvTarget::emit_function(*fn);
+    CHECK(!spv.empty());
+#endif
+}
+
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif
