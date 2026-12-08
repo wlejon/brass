@@ -252,7 +252,7 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
         if (!block.instructions[i]) continue;
         LirInst& inst = *block.instructions[i];
 
-        // A plain 8-byte (Mov / Movsd) or 4-byte (Mov32) reload of a slot.
+        // A plain 8-byte (Mov / Movsd), 4-byte (Mov32), or 16/32-byte vector reload of a slot.
         Held* reload = nullptr;
         const bool is_one_slot_load =
             inst.defs.size() == 1 && inst.uses.size() == 1 && inst.defs[0].is_preg() &&
@@ -265,7 +265,12 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
         const bool is_32_load =
             is_one_slot_load &&
             inst.opcode == LirOpcode::Mov32 && inst.defs[0].size == 4 && inst.uses[0].size == 4;
-        const bool plain_load = is_64_load || is_32_load;
+        const bool is_vec_load =
+            is_one_slot_load &&
+            (inst.opcode == LirOpcode::Vmovups || inst.opcode == LirOpcode::Movups) &&
+            (inst.defs[0].size == 16 || inst.defs[0].size == 32) &&
+            inst.defs[0].size == inst.uses[0].size;
+        const bool plain_load = is_64_load || is_32_load || is_vec_load;
         if (plain_load) {
             for (Held& h : held) {
                 if (h.reg.is_valid() && h.reg == inst.defs[0].preg_val) reload = &h;
@@ -325,18 +330,24 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
                 last_zero_ext32[k] = false;
             }
         }
+        const bool slots_grow_up = fn_.calling_conv.target().is_aarch64();
+        auto slot_range = [slots_grow_up](int32_t slot, uint8_t size) -> std::pair<int32_t, int32_t> {
+            const int32_t words = std::max<int32_t>(1, static_cast<int32_t>((size + 7) / 8));
+            return slots_grow_up ? std::pair<int32_t, int32_t>{slot, slot + words - 1}
+                                 : std::pair<int32_t, int32_t>{slot - (words - 1), slot};
+        };
         for (const LirOperand& d : inst.defs) {
             if (d.is_spill_slot()) {
-                // A wide value covers the slots next to the one it is
-                // known by (linear_scan.cpp allocate_spill_slot).
-                if (d.size > 8) {
-                    forget_all();
-                } else {
-                    for (Held& h : held) {
-                        if (h.slot == d.spill_slot) {
-                            h.slot = -1;
-                            h.zero_ext32 = false;
-                        }
+                // A wide value covers adjacent 8-byte slots (linear_scan_slots.cpp
+                // allocate_spill_slot). Invalidate only held entries whose word
+                // range overlaps the written slot range.
+                const auto [d_lo, d_hi] = slot_range(d.spill_slot, d.size);
+                for (Held& h : held) {
+                    if (h.slot < 0) continue;
+                    const auto [h_lo, h_hi] = slot_range(h.slot, h.size);
+                    if (h_lo <= d_hi && d_lo <= h_hi) {
+                        h.slot = -1;
+                        h.zero_ext32 = false;
                     }
                 }
             } else if (d.is_mem()) {
@@ -363,15 +374,19 @@ bool PeepholeOptimizer::reuse_scratch_reloads_block(LirBlock& block, std::array<
         // A full-width plain spill of a tracked scratch: the register holds
         // what the slot now does, so the reload that follows a spilled
         // value's definition (`mov %r10, slot; mov slot, %r10`) is dropped.
-        if ((inst.opcode == LirOpcode::Mov || inst.opcode == LirOpcode::Movsd) && inst.defs.size() == 1 &&
-            inst.uses.size() == 1 && inst.defs[0].is_spill_slot() && inst.uses[0].is_preg() &&
-            inst.defs[0].size == 8 && inst.uses[0].size == 8 && !inst.is_patchable) {
+        const bool is_tracked_spill =
+            inst.defs.size() == 1 && inst.uses.size() == 1 && inst.defs[0].is_spill_slot() &&
+            inst.uses[0].is_preg() && inst.defs[0].size == inst.uses[0].size && !inst.is_patchable &&
+            ((((inst.opcode == LirOpcode::Mov || inst.opcode == LirOpcode::Movsd) && inst.defs[0].size == 8)) ||
+             (((inst.opcode == LirOpcode::Vmovups || inst.opcode == LirOpcode::Movups) &&
+               (inst.defs[0].size == 16 || inst.defs[0].size == 32))));
+        if (is_tracked_spill) {
             for (size_t k = 0; k < held.size(); ++k) {
                 Held& h = held[k];
                 if (!h.reg.is_valid() || h.reg != inst.uses[0].preg_val) continue;
                 h.slot = inst.defs[0].spill_slot;
                 h.opcode = inst.opcode;
-                h.size = 8;
+                h.size = inst.defs[0].size;
                 h.zero_ext32 = (inst.opcode == LirOpcode::Mov) && last_zero_ext32[k];
             }
         }
@@ -722,75 +737,6 @@ bool PeepholeOptimizer::eliminate_dead_parallel_copy_defs(LirBlock& block) {
     }
     if (changed) {
         std::erase_if(block.instructions, [](const std::unique_ptr<LirInst>& p) { return !p; });
-    }
-    return changed;
-}
-
-bool PeepholeOptimizer::eliminate_redundant_zext32() {
-    const bool a64 = fn_.calling_conv.target().is_aarch64();
-    const std::vector<char> inherits = fallthrough_only(fn_);
-    uint32_t zext_mask = 0;
-    bool changed = false;
-
-    for (size_t bi = 0; bi < fn_.blocks.size(); ++bi) {
-        if (!inherits[bi]) zext_mask = 0;
-        LirBlock& block = *fn_.blocks[bi];
-        bool block_changed = false;
-        const size_t n = block.instructions.size();
-        for (size_t i = 0; i < n; ++i) {
-            if (!block.instructions[i]) continue;
-            const LirInst& inst = *block.instructions[i];
-
-            const bool plain_zext_self =
-                inst.opcode == LirOpcode::Mov32 && !is_protected(inst) && inst.safepoint_id == 0 &&
-                inst.resume_id == 0 && !inst.is_patchable && inst.clobbered_gprs == 0 &&
-                inst.clobbered_xmms == 0 && inst.defs.size() == 1 && inst.uses.size() == 1 &&
-                inst.defs[0].is_preg() && inst.uses[0].is_preg() &&
-                inst.defs[0].size == 4 && inst.uses[0].size == 4 &&
-                inst.defs[0].preg_val == inst.uses[0].preg_val && inst.defs[0].preg_val.is_gpr() &&
-                inst.defs[0].preg_val.code < 32 && !is_implicit_scratch_reg(a64, inst.defs[0].preg_val);
-            if (plain_zext_self && (zext_mask & (1u << inst.defs[0].preg_val.code)) != 0) {
-                block.instructions[i].reset();
-                stats_.redundant_moves_eliminated++;
-                block_changed = changed = true;
-                continue;
-            }
-            if (ends_all(inst) || is_protected(inst) ||
-                ((inst.is_branch() || inst.is_terminator()) && inst.opcode != LirOpcode::Jcc)) {
-                zext_mask = 0;
-                continue;
-            }
-
-            bool propagate_mov = false;
-            PReg mov_dst{};
-            if (inst.opcode == LirOpcode::Mov && inst.clobbered_gprs == 0 && inst.defs.size() == 1 &&
-                inst.uses.size() == 1 && inst.defs[0].is_preg() && inst.uses[0].is_preg() &&
-                inst.defs[0].size == 8 && inst.uses[0].size == 8) {
-                const PReg dst = inst.defs[0].preg_val, src = inst.uses[0].preg_val;
-                if (dst.is_gpr() && dst.code < 32 && !is_implicit_scratch_reg(a64, dst) &&
-                    src.is_gpr() && src.code < 32 && (zext_mask & (1u << src.code)) != 0) {
-                    propagate_mov = true;
-                    mov_dst = dst;
-                }
-            }
-            PReg def_zext{};
-            if (inst.defs.size() == 1 && inst.defs[0].is_preg() && inst.defs[0].preg_val.is_gpr() &&
-                inst.defs[0].preg_val.code < 32 && is_zero_ext32_def(inst, inst.defs[0].preg_val) &&
-                !is_implicit_scratch_reg(a64, inst.defs[0].preg_val)) {
-                def_zext = inst.defs[0].preg_val;
-            }
-            for (uint32_t bit = 0, m = zext_mask; m != 0; ++bit, m >>= 1) {
-                if ((m & 1u) == 0) continue;
-                const PReg r = a64 ? PReg::aarch64_gpr(static_cast<aarch64::GPR>(bit))
-                                   : PReg::gpr(static_cast<x64::GPR>(bit));
-                if (defines_register(inst, r) || implicitly_clobbers_scratch(inst, r)) zext_mask &= ~(1u << bit);
-            }
-            if (propagate_mov) zext_mask |= (1u << mov_dst.code);
-            else if (def_zext.is_valid()) zext_mask |= (1u << def_zext.code);
-        }
-        if (block_changed) {
-            std::erase_if(block.instructions, [](const std::unique_ptr<LirInst>& p) { return !p; });
-        }
     }
     return changed;
 }

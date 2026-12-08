@@ -530,6 +530,13 @@ bool run_smt_guard_elimination(
     const SmtGuardElimOptions& opts) {
 
     if (fn.blocks().empty() || !fn.entry_block()) return false;
+    if (opts.max_function_insts > 0) {
+        size_t total_insts = 0;
+        for (const BasicBlock* b : fn.blocks()) {
+            if (b) total_insts += b->instruction_count();
+        }
+        if (total_insts > opts.max_function_insts) return false;
+    }
 
     fn.rebuild_cfg_predecessors();
     DominatorTree dom(fn);
@@ -590,8 +597,10 @@ bool run_smt_guard_elimination(
         return opts.fold_branches && cur->opcode() == Opcode::br_if && cur->operand(0);
     };
 
+    uint32_t total_queries = 0;
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
+        if (opts.max_total_queries > 0 && total_queries >= opts.max_total_queries) break;
 
         // A block with nothing to prove asks nothing of the solver.
         bool any = false;
@@ -694,7 +703,8 @@ bool run_smt_guard_elimination(
         Instruction* cur = bb->head();
         uint32_t block_queries = 0;
         constexpr uint32_t kMaxBlockQueries = 24;
-        while (cur && block_queries < kMaxBlockQueries) {
+        while (cur && block_queries < kMaxBlockQueries &&
+               (opts.max_total_queries == 0 || total_queries < opts.max_total_queries)) {
             Instruction* next = cur->next();
 
             auto build_path_cond = [&](BVNodeId target_bv) -> BVNodeId {
@@ -703,6 +713,7 @@ bool run_smt_guard_elimination(
 
             if (cur->opcode() == Opcode::guard && cur->operand(0)) {
                 ++block_queries;
+                ++total_queries;
                 const Value* cond_val = cur->operand(0);
                 BVNodeId cond_bit = enc.encode_bool(cond_val);
                 if (cond_bit != kInvalidBV) {
@@ -773,6 +784,7 @@ bool run_smt_guard_elimination(
                        !(next && (next->opcode() == Opcode::guard || next->opcode() == Opcode::br_if) &&
                          next->operand_count() > 0 && next->operand(0) == cur->result())) {
                 ++block_queries;
+                ++total_queries;
                 BVNodeId cmp_bit = enc.encode_bool(cur->result());
                 if (cmp_bit != kInvalidBV) {
                     BVNodeId path_cond = build_path_cond(cmp_bit);
@@ -804,6 +816,7 @@ bool run_smt_guard_elimination(
                 }
             } else if (opts.fold_branches && cur->opcode() == Opcode::br_if && cur->operand(0)) {
                 ++block_queries;
+                ++total_queries;
                 BVNodeId br_bit = enc.encode_bool(cur->operand(0));
                 if (br_bit != kInvalidBV) {
                     BVNodeId path_cond = build_path_cond(br_bit);

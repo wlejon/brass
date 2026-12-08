@@ -1,11 +1,13 @@
 #include <brass/mir/gpu_opt.hpp>
 #include <brass/core/env.hpp>
+#include <brass/mir/cfg_simplify.hpp>
 #include <brass/mir/dominators.hpp>
 #include <brass/mir/fdiv_pow2.hpp>
 #include <brass/mir/fma_opt.hpp>
 #include <brass/mir/gvn.hpp>
 #include <brass/mir/loop_analysis.hpp>
 #include <brass/mir/scalar_opt.hpp>
+#include <brass/mir/sccp.hpp>
 #include <brass/mir/smt_guard_elim.hpp>
 #include <brass/mir/superopt.hpp>
 
@@ -245,6 +247,18 @@ bool optimize_gpu_function(Function& fn, Module& mod, const GpuOptOptions& opts)
         // rewrote in the engine's shaders was this.
         changed |= pt.run("breq", [&] { return propagate_branch_equalities(fn); });
         changed |= pt.run("fold", [&] { return fold_constants(fn); });
+        // Constant-condition branch pruning & dead block removal (preserving
+        // uniform barrier semantics: only fold branches when the condition is
+        // statically constant).
+        SccpOptions sccp_opts;
+        sccp_opts.enable_guard_elim = false;
+        sccp_opts.enable_branch_folding = true;
+        if (pt.run("sccp", [&] { return sccp_function(fn, sccp_opts); })) {
+            changed = true;
+            fn.rebuild_cfg_predecessors();
+            changed |= pt.run("cfgsimp", [&] { return cfg_simplify_function(fn); });
+            fn.rebuild_cfg_predecessors();
+        }
     }
     if (opts.enable_cse) {
         changed |= pt.run("cse", [&] { return dominator_cse(fn); });

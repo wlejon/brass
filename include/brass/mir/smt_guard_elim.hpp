@@ -26,6 +26,9 @@ struct SmtGuardElimStats {
 struct SmtGuardElimOptions {
     uint32_t max_sat_conflicts = 4000;
     uint32_t max_slice_depth = 16;
+    // 0 means unlimited (matches prior behavior for direct/O3 callers).
+    size_t max_function_insts = 0;
+    uint32_t max_total_queries = 0;
     bool fold_implied_comparisons = true;
     bool fold_branches = true;
     SmtGuardElimStats* stats = nullptr;

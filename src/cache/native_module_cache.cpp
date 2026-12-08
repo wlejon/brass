@@ -95,6 +95,12 @@ CacheKey NativeModuleCache::storage_key(const CacheKey& key, const NativeOptions
     for (const std::string& r : options.rpaths) kb.add("rpath", r);
     kb.add_u64("exports", options.exports.size());
     for (const std::string& e : options.exports) kb.add("export", e);
+    if (options.enable_post_ra_schedule || options.enable_software_pipelining || options.enable_trace_layout) {
+        const uint64_t cg_flags = (options.enable_post_ra_schedule ? 1ull : 0ull) |
+                                  (options.enable_software_pipelining ? 2ull : 0ull) |
+                                  (options.enable_trace_layout ? 4ull : 0ull);
+        kb.add_u64("codegen_flags", cg_flags);
+    }
     return kb.finish();
 }
 
@@ -384,6 +390,15 @@ std::shared_ptr<const NativeModule> NativeModuleCache::get_or_build(const CacheK
         // As the JIT does for the host: AVX scalar forms where the CPU has
         // AVX (in the key through add_brass_build).
         compiler.set_x64_avx(host.is_x64() && Target::host_has_avx());
+        if (options.enable_post_ra_schedule || options.enable_software_pipelining) {
+            codegen::SchedOptions sched;
+            sched.enable_post_ra = options.enable_post_ra_schedule;
+            sched.enable_software_pipelining = options.enable_software_pipelining;
+            compiler.set_sched_options(sched);
+        }
+        if (options.enable_trace_layout) {
+            compiler.set_enable_trace_layout(true);
+        }
         const object::ObjectFile obj = compiler.compile(mod);
         return link_object(obj, skey, options, image, err);
     };

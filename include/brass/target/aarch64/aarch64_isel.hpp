@@ -46,6 +46,13 @@ private:
     std::unordered_map<const Value*, codegen::VReg> val_to_vreg_;
     std::unordered_map<const Value*, VRegPair> val_to_vreg_pair_;
     std::unordered_map<const Value*, uint32_t> use_count_;
+    struct ValueUseSpan {
+        const BasicBlock* single_bb = nullptr;
+        uint32_t last_inst_idx = 0;
+        bool multi_bb_or_non_op = false;
+    };
+    std::unordered_map<const Value*, ValueUseSpan> use_span_;
+    std::unordered_map<const Instruction*, uint32_t> inst_order_;
     // Values every use of which is the address operand of a load or store.
     std::unordered_set<const Value*> address_only_;
     std::unordered_set<const Instruction*> skipped_insts_;

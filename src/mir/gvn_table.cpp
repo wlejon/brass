@@ -46,10 +46,37 @@ bool is_pure_gvn_op(const Instruction* inst) noexcept {
         case Opcode::sext_i64:
         case Opcode::zext_i64:
         case Opcode::trunc_i32:
+        case Opcode::trunc_i8:
         case Opcode::fptosi_i32:
         case Opcode::fptosi_i64:
+        case Opcode::fptosi_i32_f32:
+        case Opcode::fptosi_i64_f32:
         case Opcode::sitofp_f64_i32:
         case Opcode::sitofp_f64_i64:
+        case Opcode::sitofp_f32_i32:
+        case Opcode::sitofp_f32_i64:
+        case Opcode::fptrunc_f32_f64:
+        case Opcode::fpext_f64_f32:
+        case Opcode::fptrunc_f16_f32:
+        case Opcode::fpext_f32_f16:
+        case Opcode::fptrunc_bf16_f32:
+        case Opcode::fpext_f32_bf16:
+        case Opcode::fma_f32:
+        case Opcode::fma_f64:
+        case Opcode::sqrt_f32:
+        case Opcode::sqrt_f64:
+        case Opcode::floor_f32:
+        case Opcode::floor_f64:
+        case Opcode::ceil_f32:
+        case Opcode::ceil_f64:
+        case Opcode::round_f32:
+        case Opcode::round_f64:
+        case Opcode::fabs_f32:
+        case Opcode::fabs_f64:
+        case Opcode::fmin_f32:
+        case Opcode::fmin_f64:
+        case Opcode::fmax_f32:
+        case Opcode::fmax_f64:
         case Opcode::bitcast_i64_f64:
         case Opcode::bitcast_f64_i64:
         case Opcode::bitcast_i32_f32:
@@ -86,6 +113,7 @@ bool is_pure_gvn_op(const Instruction* inst) noexcept {
         case Opcode::vsub:
         case Opcode::vmul:
         case Opcode::vdiv:
+        case Opcode::vfma:
         case Opcode::vneg:
         case Opcode::vmin:
         case Opcode::vmax:

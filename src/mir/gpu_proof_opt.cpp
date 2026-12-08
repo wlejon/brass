@@ -325,13 +325,21 @@ bool run_proof_guided_gpu_opt(
         }
     }
 
-    auto replace_uses = [&](const Value* old_v, Value* new_v) {
-        for (BasicBlock* bb : fn.blocks()) {
-            if (!bb) continue;
-            for (Instruction* inst : *bb) {
-                if (inst) replace_uses_in(*inst, old_v, new_v);
-            }
+    std::unordered_map<const Value*, Value*> replacements;
+    auto resolve = [&](Value* v) -> Value* {
+        Value* cur = v;
+        while (cur) {
+            auto it = replacements.find(cur);
+            if (it == replacements.end() || it->second == cur) break;
+            cur = it->second;
         }
+        return cur;
+    };
+    auto remap_inst = [&](Instruction& inst) {
+        if (replacements.empty()) return;
+        for_each_use_slot(inst, [&](Value*& slot) {
+            if (slot) slot = resolve(slot);
+        });
     };
 
     Builder b(mod);
@@ -339,6 +347,7 @@ bool run_proof_guided_gpu_opt(
 
     for (Instruction* inst : work) {
         if (!inst || !inst->parent()) continue;
+        remap_inst(*inst);
         const Opcode op = inst->opcode();
         if ((op == Opcode::sdiv || op == Opcode::smod) && inst->type() == Type::i32() &&
             inst->operand_count() == 2) {
@@ -350,7 +359,7 @@ bool run_proof_guided_gpu_opt(
                 Value* rep = (op == Opcode::sdiv)
                     ? b.build_udiv(inst->operand(0), inst->operand(1))
                     : b.build_umod(inst->operand(0), inst->operand(1));
-                replace_uses(inst->result(), rep);
+                replacements[inst->result()] = rep;
                 inst->parent()->remove_instruction(inst);
                 changed = true;
             }
@@ -362,9 +371,18 @@ bool run_proof_guided_gpu_opt(
                 ? (inst->operand(1) == v && is_const_zero_i32(inst->operand(2)))
                 : (is_const_zero_i32(inst->operand(1)) && inst->operand(2) == v);
             if (is_lower_clamp && get_range(ranges, v).is_nonneg_i32()) {
-                replace_uses(inst->result(), const_cast<Value*>(v));
+                replacements[inst->result()] = resolve(const_cast<Value*>(v));
                 inst->parent()->remove_instruction(inst);
                 changed = true;
+            }
+        }
+    }
+
+    if (!replacements.empty()) {
+        for (BasicBlock* bb : fn.blocks()) {
+            if (!bb) continue;
+            for (Instruction* inst : *bb) {
+                if (inst) remap_inst(*inst);
             }
         }
     }

@@ -178,6 +178,8 @@ uint32_t get_instruction_latency(const LirInst& inst) {
 
         case LirOpcode::Movaps:
         case LirOpcode::Movups:
+        case LirOpcode::Vmovaps:
+        case LirOpcode::Vmovups:
             return has_mem_load ? 5 : 1;
         case LirOpcode::Movd_xg:
         case LirOpcode::Movd_gx:
@@ -186,6 +188,10 @@ uint32_t get_instruction_latency(const LirInst& inst) {
         case LirOpcode::Subps:
         case LirOpcode::Addpd:
         case LirOpcode::Subpd:
+        case LirOpcode::Vaddps:
+        case LirOpcode::Vaddpd:
+        case LirOpcode::Vcmpps:
+        case LirOpcode::Vcmppd:
         case LirOpcode::Minps:
         case LirOpcode::Maxps:
         case LirOpcode::Minpd:
@@ -193,12 +199,35 @@ uint32_t get_instruction_latency(const LirInst& inst) {
             return has_mem_load ? 6 : 3;
         case LirOpcode::Mulps:
         case LirOpcode::Mulpd:
+        case LirOpcode::Vmulps:
+        case LirOpcode::Vmulpd:
+        case LirOpcode::Vfmadd213ps:
+        case LirOpcode::Vfmadd231ps:
+        case LirOpcode::Vfmadd213pd:
+        case LirOpcode::Vfmadd231pd:
+        case LirOpcode::Vfmadd213ss:
+        case LirOpcode::Vfmadd231ss:
+        case LirOpcode::Vfmadd213sd:
+        case LirOpcode::Vfmadd231sd:
         case LirOpcode::Pmulb:
         case LirOpcode::Pmullw:
         case LirOpcode::Pmulld:
             return has_mem_load ? 7 : 4;
+        case LirOpcode::Vroundps:
+        case LirOpcode::Vroundpd:
+            return has_mem_load ? 9 : 6;
+        case LirOpcode::Vblendvps:
+        case LirOpcode::Vblendvpd:
+        case LirOpcode::Vmovmskps:
+        case LirOpcode::Vmovmskpd:
+            return has_mem_load ? 6 : 2;
+        case LirOpcode::Vextractf128:
+        case LirOpcode::Vinsertf128:
+            return has_mem_load ? 7 : 3;
         case LirOpcode::Divps:
         case LirOpcode::Divpd:
+        case LirOpcode::Vdivps:
+        case LirOpcode::Vdivpd:
             return has_mem_load ? 16 : 13;
         case LirOpcode::Sqrtps:
         case LirOpcode::Sqrtpd:

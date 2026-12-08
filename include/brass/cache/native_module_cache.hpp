@@ -44,6 +44,10 @@ struct NativeOptions {
     std::vector<std::string> rpaths;
     // The symbols to export; empty exports every function.
     std::vector<std::string> exports;
+    // Optional codegen tuning matching KernelJit.
+    bool enable_post_ra_schedule = false;
+    bool enable_software_pipelining = false;
+    bool enable_trace_layout = false;
 };
 
 // A loaded image. Its code stays valid for as long as the NativeModule lives,

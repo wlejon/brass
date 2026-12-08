@@ -79,7 +79,8 @@ void LinearScanAllocator::assign_spill_slots() {
         if (id >= num_vregs || !needs_slot[id]) return false;
         const VReg v = fn_.vreg_table[id].vreg;
         const LiveInterval* iv = liveness_.get_interval(v);
-        return v.size <= 8 && iv && !iv->segments.empty() && !constant_vregs_.count(id);
+        const bool ok_size = (v.size <= 8) || ((v.size == 16 || v.size == 32) && !v.is_gcref);
+        return ok_size && iv && !iv->segments.empty() && !constant_vregs_.count(id);
     };
 
     // Two-pointer sorted-segment interference check. An isolated touch at an odd

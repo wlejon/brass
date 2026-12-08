@@ -34,17 +34,13 @@ bool AArch64ISel::is_value_dead_after(
     if (!val) return false;
     auto it = use_count_.find(val);
     if (it == use_count_.end() || it->second == 0) return true;
-    uint32_t total_uses = it->second;
-
-    uint32_t uses_seen = 0;
-    for (const auto* cur : bb) {
-        for (const auto* op : cur->operands()) {
-            if (op == val) uses_seen++;
-        }
-        if (cur == inst) break;
+    auto sit = use_span_.find(val);
+    if (sit == use_span_.end() || sit->second.multi_bb_or_non_op || sit->second.single_bb != &bb) {
+        return false;
     }
-
-    return (uses_seen == total_uses);
+    auto oit = inst_order_.find(inst);
+    if (oit == inst_order_.end()) return false;
+    return oit->second >= sit->second.last_inst_idx;
 }
 
 // Which instructions the selector does not lower on their own.
@@ -63,32 +59,40 @@ bool AArch64ISel::is_value_dead_after(
 // ended up with no register.
 void AArch64ISel::analyze_function(const Function& mir_fn) {
     use_count_.clear();
+    use_span_.clear();
+    inst_order_.clear();
     skipped_insts_.clear();
     remat_cmps_.clear();
 
+    auto note_non_op_use = [&](const Value* v) {
+        if (!v) return;
+        use_count_[v]++;
+        use_span_[v].multi_bb_or_non_op = true;
+    };
+
+    uint32_t inst_idx = 0;
     for (const auto* bb : mir_fn.blocks()) {
         for (const auto* inst : *bb) {
+            const uint32_t cur_idx = inst_idx++;
+            inst_order_.emplace(inst, cur_idx);
             for (const auto* op : inst->operands()) {
-                if (op) use_count_[op]++;
-            }
-            for (const auto* arg : inst->branch_target().args) {
-                if (arg) use_count_[arg]++;
-            }
-            for (const auto* arg : inst->true_target().args) {
-                if (arg) use_count_[arg]++;
-            }
-            for (const auto* arg : inst->false_target().args) {
-                if (arg) use_count_[arg]++;
-            }
-            // Switch case arguments are uses too (see the x64 selector).
-            for (const auto& sc : inst->switch_cases()) {
-                for (const auto* arg : sc.target.args) {
-                    if (arg) use_count_[arg]++;
+                if (!op) continue;
+                use_count_[op]++;
+                ValueUseSpan& sp = use_span_[op];
+                if (!sp.multi_bb_or_non_op) {
+                    if (!sp.single_bb) sp.single_bb = bb;
+                    else if (sp.single_bb != bb) sp.multi_bb_or_non_op = true;
+                    sp.last_inst_idx = cur_idx;
                 }
             }
-            for (const auto* sv : inst->state_map()) {
-                if (sv) use_count_[sv]++;
+            for (const auto* arg : inst->branch_target().args) note_non_op_use(arg);
+            for (const auto* arg : inst->true_target().args) note_non_op_use(arg);
+            for (const auto* arg : inst->false_target().args) note_non_op_use(arg);
+            // Switch case arguments are uses too (see the x64 selector).
+            for (const auto& sc : inst->switch_cases()) {
+                for (const auto* arg : sc.target.args) note_non_op_use(arg);
             }
+            for (const auto* sv : inst->state_map()) note_non_op_use(sv);
         }
     }
     // Address-only values (match_address): every use the address operand of

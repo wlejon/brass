@@ -71,10 +71,22 @@ bool is_pure_instruction(const Instruction* inst) {
     Opcode op = inst->opcode();
     switch (op) {
         case Opcode::iconst_i32: case Opcode::iconst_i64: case Opcode::fconst_f64:
-        case Opcode::sext_i64: case Opcode::zext_i64: case Opcode::trunc_i32:
+        case Opcode::sext_i64: case Opcode::zext_i64: case Opcode::trunc_i32: case Opcode::trunc_i8:
         case Opcode::fptosi_i32: case Opcode::fptosi_i64:
+        case Opcode::fptosi_i32_f32: case Opcode::fptosi_i64_f32:
         case Opcode::sitofp_f64_i32: case Opcode::sitofp_f64_i64:
-        case Opcode::ceil_f64: case Opcode::floor_f64:
+        case Opcode::sitofp_f32_i32: case Opcode::sitofp_f32_i64:
+        case Opcode::fptrunc_f32_f64: case Opcode::fpext_f64_f32:
+        case Opcode::fptrunc_f16_f32: case Opcode::fpext_f32_f16:
+        case Opcode::fptrunc_bf16_f32: case Opcode::fpext_f32_bf16:
+        case Opcode::fma_f32: case Opcode::fma_f64:
+        case Opcode::sqrt_f32: case Opcode::sqrt_f64:
+        case Opcode::ceil_f32: case Opcode::ceil_f64:
+        case Opcode::floor_f32: case Opcode::floor_f64:
+        case Opcode::round_f32: case Opcode::round_f64:
+        case Opcode::fabs_f32: case Opcode::fabs_f64:
+        case Opcode::fmin_f32: case Opcode::fmin_f64:
+        case Opcode::fmax_f32: case Opcode::fmax_f64:
         case Opcode::bitcast_i64_f64: case Opcode::bitcast_f64_i64: case Opcode::bitcast_tagged_i64:
         case Opcode::bitcast_i32_f32: case Opcode::bitcast_f32_i32:
         case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::neg:
@@ -83,7 +95,21 @@ bool is_pure_instruction(const Instruction* inst) {
         case Opcode::clz: case Opcode::ctz: case Opcode::popcnt:
         case Opcode::eq: case Opcode::ne: case Opcode::slt: case Opcode::ult:
         case Opcode::sle: case Opcode::ule: case Opcode::sgt: case Opcode::ugt: case Opcode::sge: case Opcode::uge:
-        case Opcode::select: return true;
+        case Opcode::select:
+        case Opcode::vadd: case Opcode::vsub: case Opcode::vmul: case Opcode::vfma:
+        case Opcode::vneg: case Opcode::vmin: case Opcode::vmax: case Opcode::vsqrt:
+        case Opcode::vand: case Opcode::vor: case Opcode::vxor: case Opcode::vnot:
+        case Opcode::vbroadcast: case Opcode::vextract_lane: case Opcode::vinsert_lane:
+        case Opcode::vshuffle: case Opcode::vzero:
+        case Opcode::vcmp_eq: case Opcode::vcmp_ne: case Opcode::vcmp_lt:
+        case Opcode::vcmp_le: case Opcode::vcmp_gt: case Opcode::vcmp_ge:
+        case Opcode::vselect: case Opcode::vshl: case Opcode::vlshr: case Opcode::vashr:
+        case Opcode::vconvert: case Opcode::vbitcast:
+        case Opcode::vfloor: case Opcode::vceil: case Opcode::vtrunc: case Opcode::vround:
+        case Opcode::vany:
+            return true;
+        case Opcode::vdiv:
+            return inst->type().is_vector() && inst->type().element_type().is_float();
         case Opcode::call: return callee_has_role(*inst, SymbolRole::Pure);
         case Opcode::sdiv: case Opcode::udiv: case Opcode::smod: case Opcode::umod: {
             if (inst->type().is_float()) return true;
@@ -324,6 +350,27 @@ bool fold_constants(Function& fn) {
                     if (int_result && width != 0) {
                         if (auto folded = int_fold::binary(op, width, c0, c1)) replacement = build_int(*folded);
                     }
+                } else if (res_type == Type::f32() && op0 && op1 &&
+                           op0->type() == Type::f32() && op1->type() == Type::f32()) {
+                    const Instruction* d0 = op0->is_instruction() ? op0->defining_instruction() : nullptr;
+                    const Instruction* d1 = op1->is_instruction() ? op1->defining_instruction() : nullptr;
+                    const bool f0 = d0 && d0->opcode() == Opcode::fconst_f64 && d0->type() == Type::f32();
+                    const bool f1 = d1 && d1->opcode() == Opcode::fconst_f64 && d1->type() == Type::f32();
+                    if (f0 && f1) {
+                        const float v0 = static_cast<float>(d0->imm_f64());
+                        const float v1 = static_cast<float>(d1->imm_f64());
+                        if (op == Opcode::add || op == Opcode::sub || op == Opcode::mul || op == Opcode::sdiv) {
+                            const float fv = (op == Opcode::add) ? (v0 + v1)
+                                           : (op == Opcode::sub) ? (v0 - v1)
+                                           : (op == Opcode::mul) ? (v0 * v1) : (v0 / v1);
+                            b.position_before(cur);
+                            replacement = b.build_fconst_f32(fv);
+                        }
+                    } else if (f1 && static_cast<float>(d1->imm_f64()) == 1.0f && (op == Opcode::mul || op == Opcode::sdiv)) {
+                        replacement = op0;
+                    } else if (f0 && static_cast<float>(d0->imm_f64()) == 1.0f && op == Opcode::mul) {
+                        replacement = op1;
+                    }
                 } else if (res_type == Type::f64() && op0 && op1 &&
                            op0->type() == Type::f64() && op1->type() == Type::f64()) {
                     const Instruction* d0 = op0->is_instruction() ? op0->defining_instruction() : nullptr;
@@ -536,7 +583,16 @@ bool fold_constants(Function& fn) {
                 } else if (op0 && op0->is_instruction()) {
                     const Instruction* def = op0->defining_instruction();
                     Opcode dop = def ? def->opcode() : Opcode::unreachable;
-                    if (op == Opcode::bitcast_f64_i64 && dop == Opcode::bitcast_i64_f64 && def->operand(0)->type() == cur->type()) {
+                    if (dop == Opcode::fconst_f64 && def->type() == Type::f32() && cur->type() == Type::f32()) {
+                        const float v0 = static_cast<float>(def->imm_f64());
+                        if (op == Opcode::neg) { b.position_before(cur); replacement = b.build_fconst_f32(-v0); }
+                        else if (op == Opcode::fabs_f32) { b.position_before(cur); replacement = b.build_fconst_f32(std::fabs(v0)); }
+                        else if (op == Opcode::floor_f32) { b.position_before(cur); replacement = b.build_fconst_f32(std::floor(v0)); }
+                        else if (op == Opcode::ceil_f32) { b.position_before(cur); replacement = b.build_fconst_f32(std::ceil(v0)); }
+                    }
+                    if (replacement) {
+                        // folded above
+                    } else if (op == Opcode::bitcast_f64_i64 && dop == Opcode::bitcast_i64_f64 && def->operand(0)->type() == cur->type()) {
                         replacement = def->operand(0);
                     } else if (op == Opcode::bitcast_i64_f64 && dop == Opcode::bitcast_f64_i64 && def->operand(0)->type() == cur->type() &&
                                !reads_tagged_bits(def->operand(0))) {
@@ -717,280 +773,6 @@ bool dominator_cse(Function& fn) {
     }
     pending.apply(fn);
     return changed;
-}
-
-bool eliminate_dead_code(Function& fn) {
-    bool changed = false;
-    bool progress = true;
-    while (progress) {
-        progress = false;
-        auto use_counts = compute_use_counts(fn);
-        // Backwards, releasing a removed instruction's operands, so a dead
-        // chain goes in one sweep rather than one link per round.
-        const auto& blocks = fn.blocks();
-        for (auto bit = blocks.rbegin(); bit != blocks.rend(); ++bit) {
-            BasicBlock* bb = *bit;
-            if (!bb) continue;
-            Instruction* cur = bb->tail();
-            while (cur) {
-                Instruction* prev = cur->prev();
-                if (!cur->has_side_effects() && cur->produces_value()) {
-                    Value* res = cur->result();
-                    if (!res || use_counts.value_or(res, 0) == 0) {
-                        for_each_use(*cur, [&](const Value* v) {
-                            if (uint32_t* n = use_counts.find(v); n && *n > 0) --*n;
-                        });
-                        // A certificate that named the dead value as its witness has none now.
-                        if (cur->result()) fn.retarget_guard_elim_witness(cur->result(), nullptr);
-                        bb->remove_instruction(cur);
-                        progress = true;
-                        changed = true;
-                    }
-                }
-                cur = prev;
-            }
-        }
-
-        if (progress) use_counts = compute_use_counts(fn);
-        std::unordered_set<const BasicBlock*> resume_blocks;
-        for (const auto& rp : fn.resume_points()) {
-            if (rp.second) resume_blocks.insert(rp.second);
-        }
-        for (BasicBlock* bb : fn.blocks()) {
-            if (!bb || bb == fn.entry_block() || resume_blocks.count(bb)) continue;
-            size_t p_i = 0;
-            while (p_i < bb->param_count()) {
-                Value* p = bb->param(p_i);
-                if (p && use_counts.value_or(p, 0) == 0) {
-                    // The edge arguments that fed it go with it: each loses
-                    // a use (recounting the function per parameter was
-                    // quadratic in large functions).
-                    for (BasicBlock* pred : fn.blocks()) {
-                        Instruction* term = pred ? pred->terminator() : nullptr;
-                        if (!term) continue;
-                        for_each_edge(*term, [&](BranchTarget& bt) {
-                            if (bt.block != bb || p_i >= bt.args.size()) return;
-                            if (uint32_t* n = use_counts.find(bt.args[p_i]); n && *n > 0) --*n;
-                        });
-                    }
-                    remove_block_param(*bb, p_i);
-                    progress = true;
-                    changed = true;
-                } else {
-                    ++p_i;
-                }
-            }
-        }
-    }
-    return changed;
-}
-
-namespace {
-
-// Whether any block reaches itself, reachable from the entry or not: a value
-// can flow back to a block parameter only along a cycle of edges.
-bool has_cfg_cycle(const Function& fn) {
-    // 0: unseen, 1: on the walk's path, 2: done.
-    DenseIdMap<BasicBlock, uint8_t> state(fn.current_next_block_id());
-    struct Frame {
-        const BasicBlock* bb;
-        SuccessorList succs;
-        size_t next;
-    };
-    std::vector<Frame> stack;
-    for (const BasicBlock* root : fn.blocks()) {
-        if (!root || state.value_or(root, 0) != 0) continue;
-        state[root] = 1;
-        stack.push_back({root, root->successors(), 0});
-        while (!stack.empty()) {
-            Frame& f = stack.back();
-            if (f.next == f.succs.size()) {
-                state[f.bb] = 2;
-                stack.pop_back();
-                continue;
-            }
-            const BasicBlock* s = f.succs[f.next++];
-            if (!s) continue;
-            const uint8_t st = state.value_or(s, 0);
-            if (st == 1) return true;
-            if (st == 0) {
-                state[s] = 1;
-                stack.push_back({s, s->successors(), 0});
-            }
-        }
-    }
-    return false;
-}
-
-} // namespace
-
-bool eliminate_dead_induction_cycles(Function& fn) {
-    // Without a cycle in the CFG there is no induction cycle, and indexing
-    // every value's users first was most of loop_cleanup on a straight-line
-    // function (three.js' Matrix4.invert).
-    if (!has_cfg_cycle(fn)) return false;
-    bool changed = false;
-    bool progress = true;
-    while (progress) {
-        progress = false;
-        // The instructions that mention each value, built once per round:
-        // scanning the whole function for every parameter was quadratic.
-        // An instruction removed during the round keeps its entries and is
-        // skipped by its null parent. Laid out flat (each value's users one
-        // run of `user_list`) rather than a vector per value, which was an
-        // allocation per value used.
-        DenseIdMap<Value, uint32_t> user_slot(fn.current_next_value_id());
-        std::vector<uint32_t> user_start;
-        std::vector<const Instruction*> last_user;
-        for (BasicBlock* u_bb : fn.blocks()) {
-            if (!u_bb) continue;
-            for (Instruction* inst : *u_bb) {
-                if (!inst) continue;
-                for_each_use(*inst, [&](const Value* v) {
-                    uint32_t& slot = user_slot.get_or_insert(v, static_cast<uint32_t>(user_start.size()));
-                    if (slot == user_start.size()) {
-                        user_start.push_back(0);
-                        last_user.push_back(nullptr);
-                    }
-                    if (last_user[slot] != inst) {
-                        last_user[slot] = inst;
-                        ++user_start[slot];
-                    }
-                });
-            }
-        }
-        // Counts to run starts; each run fills from its start upwards.
-        uint32_t running = 0;
-        for (uint32_t& start : user_start) {
-            const uint32_t n = start;
-            start = running;
-            running += n;
-        }
-        user_start.push_back(running);
-        std::vector<Instruction*> user_list(running);
-        std::vector<uint32_t> fill(user_start.begin(), user_start.end() - 1);
-        std::fill(last_user.begin(), last_user.end(), nullptr);
-        for (BasicBlock* u_bb : fn.blocks()) {
-            if (!u_bb) continue;
-            for (Instruction* inst : *u_bb) {
-                if (!inst) continue;
-                for_each_use(*inst, [&](const Value* v) {
-                    const uint32_t slot = *user_slot.find(v);
-                    if (last_user[slot] == inst) return;
-                    last_user[slot] = inst;
-                    user_list[fill[slot]++] = inst;
-                });
-            }
-        }
-        std::unordered_set<const BasicBlock*> resume_blocks;
-        for (const auto& rp : fn.resume_points()) {
-            if (rp.second) resume_blocks.insert(rp.second);
-        }
-        // Per parameter, reused: the cycles are a handful of values.
-        std::vector<Instruction*> cycle_insts;
-        std::vector<Value*> worklist;
-        std::vector<Value*> visited;
-        for (BasicBlock* bb : fn.blocks()) {
-            if (!bb || bb == fn.entry_block() || resume_blocks.count(bb)) continue;
-            size_t p_i = 0;
-            while (p_i < bb->param_count()) {
-                Value* p = bb->param(p_i);
-                if (!p) { ++p_i; continue; }
-
-                // The values reachable from `p` through add/sub; the cycle is
-                // dead when they reach nothing else and flow back only into
-                // `p` itself.
-                cycle_insts.clear();
-                worklist.assign(1, p);
-                visited.assign(1, p);
-                bool is_pure_cycle = true;
-                while (!worklist.empty() && is_pure_cycle) {
-                    Value* cur_v = worklist.back();
-                    worklist.pop_back();
-                    const uint32_t* slot = user_slot.find(cur_v);
-                    if (!slot) continue;
-                    {
-                        for (uint32_t u = user_start[*slot]; u < user_start[*slot + 1]; ++u) {
-                            Instruction* inst = user_list[u];
-                            if (!inst || !inst->parent()) continue;
-                            for (Value* sv : inst->state_map()) {
-                                if (sv == cur_v) is_pure_cycle = false;
-                            }
-                            for (Value* op : inst->operands()) {
-                                if (op != cur_v) continue;
-                                if (inst->has_side_effects() || !inst->produces_value() ||
-                                    (inst->opcode() != Opcode::add && inst->opcode() != Opcode::sub)) {
-                                    is_pure_cycle = false;
-                                    break;
-                                }
-                                if (std::find(cycle_insts.begin(), cycle_insts.end(), inst) == cycle_insts.end()) {
-                                    cycle_insts.push_back(inst);
-                                }
-                                Value* res = inst->result();
-                                if (res && std::find(visited.begin(), visited.end(), res) == visited.end()) {
-                                    visited.push_back(res);
-                                    worklist.push_back(res);
-                                }
-                            }
-                            for_each_edge(*inst, [&](const BranchTarget& bt) {
-                                for (size_t arg_idx = 0; arg_idx < bt.args.size(); ++arg_idx) {
-                                    if (bt.args[arg_idx] == cur_v && !(bt.block == bb && arg_idx == p_i)) {
-                                        is_pure_cycle = false;
-                                    }
-                                }
-                            });
-                            if (!is_pure_cycle) break;
-                        }
-                    }
-                }
-
-                if (is_pure_cycle && !cycle_insts.empty()) {
-                    for (Instruction* inst : cycle_insts) {
-                        if (inst && inst->parent()) inst->parent()->remove_instruction(inst);
-                    }
-                    remove_block_param(*bb, p_i);
-                    progress = true;
-                    changed = true;
-                } else {
-                    ++p_i;
-                }
-            }
-        }
-    }
-    return changed;
-}
-
-bool scalar_cleanup(Function& fn) {
-    bool changed = fold_constants(fn);
-    changed |= dominator_cse(fn);
-    changed |= eliminate_dead_code(fn);
-    return changed;
-}
-
-bool loop_cleanup(Function& fn, const LoopCleanupOptions& options) {
-    bool any_changed = false;
-    auto cleanups = [&] {
-        bool c = fold_constants(fn);
-        c |= dominator_cse(fn);
-        c |= eliminate_dead_code(fn);
-        c |= eliminate_dead_induction_cycles(fn);
-        c |= eliminate_dead_code(fn);
-        return c;
-    };
-    for (size_t iter = 0; iter < options.max_iterations; ++iter) {
-        bool iter_changed = false;
-        if (options.fold_and_dce) iter_changed |= cleanups();
-        // The second cleanup is for what hoisting exposed: after a round
-        // LICM left alone the next iteration's first one is the same run.
-        const bool hoisted = options.licm && hoist_loop_invariants(fn);
-        iter_changed |= hoisted;
-        if (hoisted && options.fold_and_dce) iter_changed |= cleanups();
-        fn.rebuild_cfg_predecessors();
-        any_changed |= iter_changed;
-        // Without LICM a second round would find nothing the first missed.
-        if (!iter_changed || !options.licm) break;
-    }
-    return any_changed;
 }
 
 } // namespace brass

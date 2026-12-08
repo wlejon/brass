@@ -287,7 +287,13 @@ void KernelJit::run_kernel_optimizations(Module& mod) const {
             optimize_function(*fn, loop_opts);
             if (options_.opt_level >= 2) {
                 if (options_.enable_smt_guard_elim) {
-                    run_smt_guard_elimination(*fn, mod);
+                    SmtGuardElimOptions smt_opts;
+                    if (options_.opt_level < 3) {
+                        smt_opts.max_function_insts = 4000;
+                        smt_opts.max_total_queries = 96;
+                        smt_opts.max_sat_conflicts = 1000;
+                    }
+                    run_smt_guard_elimination(*fn, mod, smt_opts);
                 }
                 bool superopt_changed = false;
                 if (options_.enable_superopt) {
