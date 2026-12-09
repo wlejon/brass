@@ -7,12 +7,36 @@
 #if defined(__linux__)
 #include <sched.h>
 #endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace brass::gc::detail {
 
 void MarkThreadsDeleter::operator()(MarkThreads* threads) const noexcept { delete threads; }
 
 namespace {
+
+#if defined(_WIN32)
+// True once ExitProcess has begun: every other thread is already gone, so a
+// helper never reaches the end of its loop. A heap destroyed then (a DLL's
+// static, run in its process detach, even under _exit) must not wait for it.
+bool process_exiting() noexcept {
+    using ShutdownInProgress = BOOLEAN(NTAPI*)();
+    static const auto fn = [] {
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<ShutdownInProgress>(GetProcAddress(ntdll, "RtlDllShutdownInProgress"))
+                     : nullptr;
+    }();
+    return fn && fn();
+}
+#endif
 
 // The cores this process may run on: its affinity mask where the platform has
 // one (a process pinned to one core gains nothing from helpers, and pays a
@@ -65,7 +89,10 @@ MarkThreads::~MarkThreads() {
     // that lock in its own thread detach: a join there never returns (bro's
     // worker tests hung in it). So the helpers are waited for until they have
     // left the loop, the last thing they do with this pool, and detached.
-    while (exited_.load(std::memory_order_acquire) < threads_.size()) std::this_thread::yield();
+    // At process exit they are already gone and are only detached.
+    if (!process_exiting()) {
+        while (exited_.load(std::memory_order_acquire) < threads_.size()) std::this_thread::yield();
+    }
     for (std::thread& t : threads_) t.detach();
 #else
     for (std::thread& t : threads_) t.join();
