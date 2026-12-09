@@ -48,6 +48,13 @@ struct NativeOptions {
     bool enable_post_ra_schedule = false;
     bool enable_software_pipelining = false;
     bool enable_trace_layout = false;
+    // The storage key names brass by its codegen fingerprint alone
+    // (KeyBuilder::add_brass_codegen), not the binary it is linked into, so a
+    // relink keeps the module. Only for a client whose own key names
+    // everything its MIR is built from (its front end's sources included); by
+    // default the binary is in the key, which covers a front end that keys
+    // on less.
+    bool key_by_codegen = false;
 };
 
 // A loaded image. Its code stays valid for as long as the NativeModule lives,

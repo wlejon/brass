@@ -84,7 +84,15 @@ NativeModuleCache::Stats NativeModuleCache::stats() const {
 CacheKey NativeModuleCache::storage_key(const CacheKey& key, const NativeOptions& options) const {
     KeyBuilder kb("brass.native/1");
     kb.add_key("client", key);
-    kb.add_brass_build(Target::host());
+    // A client whose key names all its MIR is built from asks for brass by its
+    // codegen alone, so a relink keeps its modules; any other gets the binary
+    // too, which covers a front end its key leaves out.
+    if (options.key_by_codegen) {
+        kb.add_brass_codegen(Target::host());
+        kb.add_bool("key_by_codegen", true);
+    } else {
+        kb.add_brass_build(Target::host());
+    }
     kb.add_u64("imports", options.imports.size());
     for (const target::ImportLibrary& lib : options.imports) {
         kb.add("import.library", lib.library);

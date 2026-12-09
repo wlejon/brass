@@ -185,6 +185,20 @@ TEST_CASE("native_module_cache: keys, link options and failures") {
     REQUIRE(exported != nullptr);
     CHECK_EQ(exported->function<MixFn>("mix")(1, 1), 4);
 
+    // key_by_codegen names brass by its codegen alone (no binary): another
+    // key space from the default, the same every time, and it builds and loads.
+    NativeOptions by_codegen;
+    by_codegen.key_by_codegen = true;
+    const CacheKey kc = natives.storage_key(client_key("k3"), by_codegen);
+    CHECK(kc.valid);
+    CHECK(kc != natives.storage_key(client_key("k3"), {}));
+    CHECK(kc == natives.storage_key(client_key("k3"), by_codegen));
+    auto coded = natives.get_or_build(client_key("k3"), [](Module& mod, std::string& e) { return build_mix(mod, 3, e); },
+                                      by_codegen, &err);
+    REQUIRE(coded != nullptr);
+    CHECK_EQ(coded->function<MixFn>("mix")(10, 0), 30);
+    CHECK(natives.find(client_key("k3"), by_codegen) != nullptr);
+
     // A failed build: an error, nothing stored, and the next call tries again.
     auto failed = natives.get_or_build(client_key("bad"), [](Module&, std::string& e) {
         e = "no such kernel";
