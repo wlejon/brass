@@ -468,6 +468,7 @@ const SpirvISel::Intrinsics::Table& SpirvISel::Intrinsics::table() {
         { "spirv_buffer_atomic_cas_u32",  &buffer_atomic<Atom::cas> },
         { "spirv_set_vertex_position", &set_vertex_position },
         { "spirv_front_facing",        &front_facing },
+        { "spirv_is_helper_invocation", &is_helper_invocation },
         { "spirv_demote_to_helper",    &demote_to_helper },
         { "spirv_dpdx_f32",            &derivative<spv::OpDPdx> },
         { "spirv_dpdy_f32",            &derivative<spv::OpDPdy> },

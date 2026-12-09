@@ -176,6 +176,7 @@ struct SpirvISel::Intrinsics {
     template <spv::Op O>
     static void derivative(SpirvISel& isel, const brass::Instruction& inst);  // f32 -> f32
     static void front_facing(SpirvISel& isel, const brass::Instruction& inst); // -> i32 0/1
+    static void is_helper_invocation(SpirvISel& isel, const brass::Instruction& inst); // -> i32 0/1
     static void demote_to_helper(SpirvISel& isel, const brass::Instruction& inst);
     static Id find_or_emit_op(SpirvISel& isel, spv::Op op, Id type, const std::vector<Id>& operands);
     static Id pack_fvec(SpirvISel& isel, const brass::Instruction& inst, size_t at, uint32_t lanes);

@@ -734,6 +734,19 @@ void SpirvISel::Intrinsics::demote_to_helper(SpirvISel& isel, const brass::Instr
     isel.emit(Inst(spv::OpDemoteToHelperInvocation));
 }
 
+// OpIsHelperInvocationEXT: i32 1 while the invocation is a helper (a quad's
+// padding, or one demoted by discard), else 0. Asked anew at each call (a
+// demote between two calls changes it), never cached in the prologue. A
+// helper's stores and atomics touch no memory, so a compare-and-swap loop
+// asks it to stop rather than wait on a swap that never lands.
+void SpirvISel::Intrinsics::is_helper_invocation(SpirvISel& isel, const brass::Instruction& inst) {
+    require_fragment(isel, inst);
+    isel.m_.add_capability(spv::CapabilityDemoteToHelperInvocation);
+    if (isel.opts_.spirv_version < 0x00010600) isel.m_.add_extension("SPV_EXT_demote_to_helper_invocation");
+    Id helper = isel.op(spv::OpIsHelperInvocationEXT, isel.t_bool(), {});
+    isel.define(inst.result(), isel.op(spv::OpSelect, isel.t_u32(), {helper, isel.m_.c_u32(1), isel.m_.c_u32(0)}));
+}
+
 // BuiltIn FrontFacing is a bool input; the call yields i32 1 (front) or 0.
 void SpirvISel::Intrinsics::front_facing(SpirvISel& isel, const brass::Instruction& inst) {
     require_fragment(isel, inst);
