@@ -10,6 +10,7 @@
 #include <brass/mir/sccp.hpp>
 #include <brass/mir/smt_guard_elim.hpp>
 #include <brass/mir/superopt.hpp>
+#include <brass/mir/uses.hpp>
 
 #include <chrono>
 #include <cstdio>
@@ -204,6 +205,49 @@ bool hoist_pure_gpu_loop_invariants(Function& fn) {
     return changed;
 }
 
+// The GPU math intrinsics SPIR-V and PTX lower to one GLSL.std.450 / PTX
+// instruction: they read only their operands and never trap, so a call whose
+// result nobody reads can go. DCE keeps every call (on the CPU these names are
+// embedder externals), which left e.g. normalize's rsqrtf behind once the
+// multiplies that read it had folded away.
+bool is_pure_gpu_math_call(std::string_view sym) noexcept {
+    static constexpr std::string_view kPure[] = {
+        "rsqrtf", "rsqrt", "ptx_rsqrt", "sqrtf", "sqrt", "ptx_sqrt", "ptx_sqrt_rn",
+        "sinf", "sin", "ptx_sin", "cosf", "cos", "ptx_cos", "tanf", "asinf", "acosf", "atanf",
+        "atan2f", "sinhf", "coshf", "tanhf", "ptx_tanh", "ex2f", "ex2", "ptx_ex2", "expf", "exp",
+        "ptx_exp", "lg2f", "ptx_lg2", "logf", "log", "ptx_log", "powf", "fabsf", "fabs", "ptx_fabs",
+        "fminf", "fmin", "ptx_fmin", "fmaxf", "fmax", "ptx_fmax", "signf", "ptx_sign", "fractf",
+        "ptx_fract", "stepf", "ptx_step", "clampf", "ptx_clamp", "mixf", "ptx_mix", "smoothstepf",
+        "ptx_smoothstep",
+    };
+    for (std::string_view k : kPure) {
+        if (sym == k) return true;
+    }
+    return false;
+}
+
+bool remove_dead_pure_gpu_math_calls(Function& fn) {
+    bool changed = false;
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        const UseCounts uses = compute_use_counts(fn);
+        for (BasicBlock* bb : fn.blocks()) {
+            if (!bb) continue;
+            for (Instruction* cur = bb->tail(); cur;) {
+                Instruction* prev = cur->prev();
+                if (cur->opcode() == Opcode::call && cur->result() && uses.value_or(cur->result(), 0) == 0 &&
+                    is_pure_gpu_math_call(cur->symbol())) {
+                    bb->remove_instruction(cur);
+                    progress = changed = true;
+                }
+                cur = prev;
+            }
+        }
+    }
+    return changed;
+}
+
 // BRASS_GPU_OPT_TIMING=1: one stderr line per optimize_gpu_function call with
 // the milliseconds each pass took.
 bool gpu_opt_timing_enabled() {
@@ -333,6 +377,11 @@ bool optimize_gpu_function(Function& fn, Module& mod, const GpuOptOptions& opts)
     }
     if (opts.enable_scalar_cleanup) {
         changed |= pt.run("cleanup", [&] { return scalar_cleanup(fn); });
+        // After cleanup, whose folds are what usually orphan these calls.
+        if (pt.run("deadmath", [&] { return remove_dead_pure_gpu_math_calls(fn); })) {
+            changed = true;
+            eliminate_dead_code(fn);
+        }
     }
 
     fn.rebuild_cfg_predecessors();
