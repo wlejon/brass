@@ -342,6 +342,7 @@ Same MIR names and signatures as the PTX table
 | `spirv_subgroup_size` / `spirv_subgroup_local_id` | `BuiltIn SubgroupSize` / `SubgroupLocalInvocationId` (unmasked) |
 | `spirv_dpdx_f32`, `spirv_dpdy_f32`, `spirv_fwidth_f32` | `OpDPdx`, `OpDPdy`, `OpFwidth` (fragment stage only; any other stage fails) |
 | `spirv_front_facing` | `BuiltIn FrontFacing` as i32 1 / 0 (fragment stage only) |
+| `spirv_is_helper_invocation` | `OpIsHelperInvocationEXT` as i32 1 / 0, asked anew at each call: 1 for a quad's padding or an invocation demoted by discard, whose stores and atomics touch no memory (fragment stage only) |
 | `spirv_demote_to_helper` | `OpDemoteToHelperInvocation` (`DemoteToHelperInvocation`; `SPV_EXT_demote_to_helper_invocation` below SPIR-V 1.6): the fragment's outputs are dropped, it is not a terminator (fragment stage only) |
 
 **Shuffles** keep PTX semantics on 32-lane segments of the subgroup: the
