@@ -1,4 +1,5 @@
 #include "test_framework.hpp"
+#include "typed_array_mock.hpp"
 #include <brass/brass.hpp>
 #include <brass/mir/builder.hpp>
 #include <brass/mir/verifier.hpp>
@@ -13,6 +14,7 @@
 #include <cmath>
 
 using namespace brass;
+using namespace brass::test;
 
 TEST_CASE("BCE - Local Constant Bounds Check Elimination (In Bounds)") {
     Module mod("test_bce_local_in_bounds");
@@ -344,9 +346,9 @@ std::pair<BasicBlock*, Value*> build_elem_get_f64_diamond(
 
     fn->append_block(bb_idx_ok);
     b.position_at_end(bb_idx_ok);
-    Value* data_ptr = b.build_load(Type::i64(), ta_ptr, 24);
+    Value* data_ptr = mock_header_load(b, ta_ptr,24);
     Value* not_detached = b.build_ne(data_ptr, zero64);
-    Value* byte_len = b.build_load(Type::i64(), ta_ptr, 32);
+    Value* byte_len = mock_header_load(b, ta_ptr,32);
     Value* byte_off = b.build_shl(idx_i64, b.build_iconst_i64(3));
     Value* in_bounds = b.build_ult(byte_off, byte_len);
     Value* fast_ok = b.build_and(not_detached, in_bounds);
@@ -354,7 +356,7 @@ std::pair<BasicBlock*, Value*> build_elem_get_f64_diamond(
 
     fn->append_block(bb_load);
     b.position_at_end(bb_load);
-    Value* raw_val = b.build_load_indexed(Type::f64(), data_ptr, idx_i64, 8, 0);
+    Value* raw_val = mock_element_load_f64(b, data_ptr, idx_i64);
     // Canonical NaN boxing pattern emitted by il_elem_lowering.cpp:
     // select(eq(raw, raw), bitcast_i64_f64(raw), kCanonicalNaNBits) -> bitcast_f64_i64
     Value* is_num = b.build_eq(raw_val, raw_val);
@@ -393,9 +395,9 @@ BasicBlock* build_elem_set_f64_diamond(
 
     fn->append_block(bb_idx_ok);
     b.position_at_end(bb_idx_ok);
-    Value* data_ptr = b.build_load(Type::i64(), ta_ptr, 24);
+    Value* data_ptr = mock_header_load(b, ta_ptr,24);
     Value* not_detached = b.build_ne(data_ptr, zero64);
-    Value* byte_len = b.build_load(Type::i64(), ta_ptr, 32);
+    Value* byte_len = mock_header_load(b, ta_ptr,32);
     Value* byte_off = b.build_shl(idx_i64, b.build_iconst_i64(3));
     Value* in_bounds = b.build_ult(byte_off, byte_len);
     Value* fast_ok = b.build_and(not_detached, in_bounds);
@@ -403,7 +405,7 @@ BasicBlock* build_elem_set_f64_diamond(
 
     fn->append_block(bb_store);
     b.position_at_end(bb_store);
-    b.build_store_indexed(Type::f64(), data_ptr, idx_i64, 8, 0, val_f64);
+    mock_element_store_f64(b, data_ptr, idx_i64, val_f64);
     b.build_br(bb_merge, {});
 
     fn->append_block(bb_slow);
@@ -432,13 +434,13 @@ TEST_CASE("BCE - TypedArray 5-Block Diamond Collapses When Bound Derived From By
     BasicBlock* loop_body = b.create_block("loop_body");
     BasicBlock* exit_bb = b.create_block("exit");
 
-    Value* data0 = b.build_load(Type::i64(), ta, 24);
+    Value* data0 = mock_header_load(b, ta,24);
     Value* valid_data = b.build_ne(data0, b.build_iconst_i64(0));
     b.build_br_if(valid_data, preheader, {}, exit_bb, {});
 
     fn->append_block(preheader);
     b.position_at_end(preheader);
-    Value* byte_len0 = b.build_load(Type::i64(), ta, 32);
+    Value* byte_len0 = mock_header_load(b, ta,32);
     Value* len64 = b.build_lshr(byte_len0, b.build_iconst_i64(3));
     Value* len32 = b.build_trunc_i32(len64);
     b.build_br(loop_hdr, {b.build_iconst_i32(0)});
@@ -672,9 +674,9 @@ std::pair<BasicBlock*, Value*> build_elem_get_f64_idx_diamond(
     fn->append_block(bb_idx_ok);
     b.position_at_end(bb_idx_ok);
     Value* zero64 = b.build_iconst_i64(0);
-    Value* data_ptr = b.build_load(Type::i64(), ta_ptr, 24);
+    Value* data_ptr = mock_header_load(b, ta_ptr,24);
     Value* not_detached = b.build_ne(data_ptr, zero64);
-    Value* byte_len = b.build_load(Type::i64(), ta_ptr, 32);
+    Value* byte_len = mock_header_load(b, ta_ptr,32);
     Value* idx_i64 = b.build_sext_i64(idx_i32);
     Value* byte_off = b.build_shl(idx_i64, b.build_iconst_i64(3));
     Value* in_bounds = b.build_ult(byte_off, byte_len);
@@ -683,7 +685,7 @@ std::pair<BasicBlock*, Value*> build_elem_get_f64_idx_diamond(
 
     fn->append_block(bb_load);
     b.position_at_end(bb_load);
-    Value* raw_val = b.build_load_indexed(Type::f64(), data_ptr, idx_i64, 8, 0);
+    Value* raw_val = mock_element_load_f64(b, data_ptr, idx_i64);
     Value* is_num = b.build_eq(raw_val, raw_val);
     Value* raw_bits = b.build_bitcast_i64_f64(raw_val);
     Value* canon_nan = b.build_iconst_i64(0x7FF8000000000000LL);
@@ -723,9 +725,9 @@ BasicBlock* build_elem_set_f64_idx_diamond(
     fn->append_block(bb_idx_ok);
     b.position_at_end(bb_idx_ok);
     Value* zero64 = b.build_iconst_i64(0);
-    Value* data_ptr = b.build_load(Type::i64(), ta_ptr, 24);
+    Value* data_ptr = mock_header_load(b, ta_ptr,24);
     Value* not_detached = b.build_ne(data_ptr, zero64);
-    Value* byte_len = b.build_load(Type::i64(), ta_ptr, 32);
+    Value* byte_len = mock_header_load(b, ta_ptr,32);
     Value* idx_i64 = b.build_sext_i64(idx_i32);
     Value* byte_off = b.build_shl(idx_i64, b.build_iconst_i64(3));
     Value* in_bounds = b.build_ult(byte_off, byte_len);
@@ -734,7 +736,7 @@ BasicBlock* build_elem_set_f64_idx_diamond(
 
     fn->append_block(bb_store);
     b.position_at_end(bb_store);
-    b.build_store_indexed(Type::f64(), data_ptr, idx_i64, 8, 0, val_f64);
+    mock_element_store_f64(b, data_ptr, idx_i64, val_f64);
     b.build_br(bb_merge, {});
 
     fn->append_block(bb_slow);

@@ -1,4 +1,5 @@
 #include "test_framework.hpp"
+#include "typed_array_mock.hpp"
 #include <brass/brass.hpp>
 #include <brass/mir/f64_demote.hpp>
 #include <brass/mir/loop_opt.hpp>
@@ -429,9 +430,9 @@ std::pair<BasicBlock*, Value*> build_ta_get_f64_idx_diamond(
     fn->append_block(bb_idx_ok);
     b.position_at_end(bb_idx_ok);
     Value* zero64 = b.build_iconst_i64(0);
-    Value* data_ptr = b.build_load(Type::i64(), ta_ptr, 24);
+    Value* data_ptr = mock_header_load(b, ta_ptr,24);
     Value* not_detached = b.build_ne(data_ptr, zero64);
-    Value* byte_len = b.build_load(Type::i64(), ta_ptr, 32);
+    Value* byte_len = mock_header_load(b, ta_ptr,32);
     Value* idx_i64 = b.build_sext_i64(idx_i32);
     Value* byte_off = b.build_shl(idx_i64, b.build_iconst_i64(3));
     Value* in_bounds = b.build_ult(byte_off, byte_len);
@@ -440,7 +441,7 @@ std::pair<BasicBlock*, Value*> build_ta_get_f64_idx_diamond(
 
     fn->append_block(bb_load);
     b.position_at_end(bb_load);
-    Value* raw_val = b.build_load_indexed(Type::f64(), data_ptr, idx_i64, 8, 0);
+    Value* raw_val = mock_element_load_f64(b, data_ptr, idx_i64);
     Value* is_num = b.build_eq(raw_val, raw_val);
     Value* raw_bits = b.build_bitcast_i64_f64(raw_val);
     Value* canon_nan = b.build_iconst_i64(0x7FF8000000000000LL);
@@ -479,9 +480,9 @@ BasicBlock* build_ta_set_f64_idx_diamond(
     fn->append_block(bb_idx_ok);
     b.position_at_end(bb_idx_ok);
     Value* zero64 = b.build_iconst_i64(0);
-    Value* data_ptr = b.build_load(Type::i64(), ta_ptr, 24);
+    Value* data_ptr = mock_header_load(b, ta_ptr,24);
     Value* not_detached = b.build_ne(data_ptr, zero64);
-    Value* byte_len = b.build_load(Type::i64(), ta_ptr, 32);
+    Value* byte_len = mock_header_load(b, ta_ptr,32);
     Value* idx_i64 = b.build_sext_i64(idx_i32);
     Value* byte_off = b.build_shl(idx_i64, b.build_iconst_i64(3));
     Value* in_bounds = b.build_ult(byte_off, byte_len);
@@ -490,7 +491,7 @@ BasicBlock* build_ta_set_f64_idx_diamond(
 
     fn->append_block(bb_store);
     b.position_at_end(bb_store);
-    b.build_store_indexed(Type::f64(), data_ptr, idx_i64, 8, 0, val_f64);
+    mock_element_store_f64(b, data_ptr, idx_i64, val_f64);
     b.build_br(bb_merge, {});
 
     fn->append_block(bb_slow);
@@ -772,12 +773,12 @@ std::pair<BasicBlock*, Value*> build_bronze_ta_get_f64_diamond(
     b.position_at_end(bb_idx_ok);
     Value* payload_mask = b.build_iconst_i64(0x0000FFFFFFFFFFFFLL);
     Value* zero64 = b.build_iconst_i64(0);
-    Value* buf_boxed = b.build_load(Type::i64(), ta_ptr, 16);
+    Value* buf_boxed = mock_header_load(b, ta_ptr,16);
     Value* buf = b.build_and(buf_boxed, payload_mask);
-    Value* flags_boxed = b.build_load(Type::i64(), buf, 8);
+    Value* flags_boxed = mock_header_load(b, buf,8);
     Value* flags = b.build_sext_i64(b.build_trunc_i32(flags_boxed));
     Value* not_detached = b.build_eq(b.build_and(flags, b.build_iconst_i64(1)), zero64);
-    Value* byte_len_boxed = b.build_load(Type::i64(), ta_ptr, 32);
+    Value* byte_len_boxed = mock_header_load(b, ta_ptr,32);
     Value* byte_len = b.build_sext_i64(b.build_trunc_i32(byte_len_boxed));
     Value* idx_i64 = b.build_sext_i64(idx_i32);
     Value* byte_off_idx = b.build_shl(idx_i64, b.build_iconst_i64(3));
@@ -787,14 +788,14 @@ std::pair<BasicBlock*, Value*> build_bronze_ta_get_f64_diamond(
 
     fn->append_block(bb_load);
     b.position_at_end(bb_load);
-    Value* ext = b.build_load(Type::i64(), buf, 16);
+    Value* ext = mock_header_load(b, buf,16);
     Value* has_ext = b.build_ne(ext, zero64);
     Value* inline_data = b.build_add(buf, b.build_iconst_i64(24));
     Value* base_data = b.build_select(has_ext, ext, inline_data);
-    Value* ta_byte_off_boxed = b.build_load(Type::i64(), ta_ptr, 24);
+    Value* ta_byte_off_boxed = mock_header_load(b, ta_ptr,24);
     Value* ta_byte_off = b.build_sext_i64(b.build_trunc_i32(ta_byte_off_boxed));
     Value* data_ptr = b.build_add(base_data, ta_byte_off);
-    Value* raw_val = b.build_load_indexed(Type::f64(), data_ptr, idx_i64, 8, 0);
+    Value* raw_val = mock_element_load_f64(b, data_ptr, idx_i64);
     Value* is_num = b.build_eq(raw_val, raw_val);
     Value* raw_bits = b.build_bitcast_i64_f64(raw_val);
     Value* canon_nan = b.build_iconst_i64(0x7FF8000000000000LL);
@@ -834,12 +835,12 @@ BasicBlock* build_bronze_ta_set_f64_diamond(
     b.position_at_end(bb_idx_ok);
     Value* payload_mask = b.build_iconst_i64(0x0000FFFFFFFFFFFFLL);
     Value* zero64 = b.build_iconst_i64(0);
-    Value* buf_boxed = b.build_load(Type::i64(), ta_ptr, 16);
+    Value* buf_boxed = mock_header_load(b, ta_ptr,16);
     Value* buf = b.build_and(buf_boxed, payload_mask);
-    Value* flags_boxed = b.build_load(Type::i64(), buf, 8);
+    Value* flags_boxed = mock_header_load(b, buf,8);
     Value* flags = b.build_sext_i64(b.build_trunc_i32(flags_boxed));
     Value* not_detached = b.build_eq(b.build_and(flags, b.build_iconst_i64(1)), zero64);
-    Value* byte_len_boxed = b.build_load(Type::i64(), ta_ptr, 32);
+    Value* byte_len_boxed = mock_header_load(b, ta_ptr,32);
     Value* byte_len = b.build_sext_i64(b.build_trunc_i32(byte_len_boxed));
     Value* idx_i64 = b.build_sext_i64(idx_i32);
     Value* byte_off_idx = b.build_shl(idx_i64, b.build_iconst_i64(3));
@@ -849,14 +850,14 @@ BasicBlock* build_bronze_ta_set_f64_diamond(
 
     fn->append_block(bb_store);
     b.position_at_end(bb_store);
-    Value* ext = b.build_load(Type::i64(), buf, 16);
+    Value* ext = mock_header_load(b, buf,16);
     Value* has_ext = b.build_ne(ext, zero64);
     Value* inline_data = b.build_add(buf, b.build_iconst_i64(24));
     Value* base_data = b.build_select(has_ext, ext, inline_data);
-    Value* ta_byte_off_boxed = b.build_load(Type::i64(), ta_ptr, 24);
+    Value* ta_byte_off_boxed = mock_header_load(b, ta_ptr,24);
     Value* ta_byte_off = b.build_sext_i64(b.build_trunc_i32(ta_byte_off_boxed));
     Value* data_ptr = b.build_add(base_data, ta_byte_off);
-    b.build_store_indexed(Type::f64(), data_ptr, idx_i64, 8, 0, val_f64);
+    mock_element_store_f64(b, data_ptr, idx_i64, val_f64);
     b.build_br(bb_merge, {});
 
     fn->append_block(bb_slow);

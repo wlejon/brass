@@ -159,6 +159,48 @@ bb0:
     check_transform_preserves(text, "f", [](Module& m) { gvn_module(m); }, {{ptr, i64(1)}, {ptr, i64(0)}});
 }
 
+// Two objects whose word 8 holds the address of their data. A read of an
+// element at a constant index is a load at a small fixed offset, which an
+// object's header read also is: nothing about the address tells them apart.
+constexpr std::string_view kSharedPayload = R"(
+func @f(%v: ptr, %w: ptr, %i: i64) -> i32 {
+bb0:
+  %dv = load.ptr %v, 8
+  %dw = load.ptr %w, 8
+  %one = iconst.i32 1
+  store.i32 %dw, 0, %one
+  %a = load.i32 %dw, 0
+  %two = iconst.i32 2
+  store_indexed.i32 %dv, %i, 4, %two
+  %b = load.i32 %dw, 0
+  %ten = iconst.i32 10
+  %s = mul.i32 %a, %ten
+  %r = add.i32 %s, %b
+  ret %r
+}
+)";
+
+TEST_CASE("Soundness - alias analysis: an indexed store through a loaded pointer reaches the first element read through another") {
+    auto mod = parse(kSharedPayload);
+    Function* fn = find_fn(*mod, "f");
+    Instruction* store_idx = nullptr;
+    Instruction* last_load = nullptr;
+    for (Instruction* inst : *fn->entry_block()) {
+        if (inst->opcode() == Opcode::store_indexed) store_idx = inst;
+        if (inst->opcode() == Opcode::load) last_load = inst;
+    }
+    REQUIRE(store_idx && last_load);
+    AliasAnalysis aa(*fn);
+    CHECK(aa.can_clobber(store_idx, last_load));
+
+    alignas(8) int32_t data[4] = {};
+    alignas(8) uint64_t v[2] = {0, reinterpret_cast<uintptr_t>(data)};
+    alignas(8) uint64_t w[2] = {0, reinterpret_cast<uintptr_t>(data)};
+    const auto pv = RuntimeValue::from_ptr(reinterpret_cast<uintptr_t>(v));
+    const auto pw = RuntimeValue::from_ptr(reinterpret_cast<uintptr_t>(w));
+    check_transform_preserves(kSharedPayload, "f", [](Module& m) { gvn_module(m); }, {{pv, pw, i64(0)}, {pv, pw, i64(1)}});
+}
+
 // ---------------------------------------------------------------------------
 // Constant folding: the loop pipeline, SCCP and the machine must agree.
 
