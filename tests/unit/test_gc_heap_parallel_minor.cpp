@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <random>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -91,10 +92,16 @@ HeapConfig config(ParallelMinor mode, unsigned threads, size_t survivor_bytes = 
     return c;
 }
 
+// Without padding: one lies in the test's own frame while the heaps run,
+// above what scrub_stack clears, and the stack scan reads all of its words. A
+// 4-byte count of 8 beside 4 stale bytes that hold the top of a heap address
+// is the address of the first object of a block on a 4 GB boundary, and kept
+// that object alive.
 struct Options {
     bool cycle = false;  // a marking cycle open through the rounds
     bool lazy = false;   // the old generation's sweep pending at the first round
     bool weak = false;   // weak cells, ephemeron tables, finalizers
+    uint8_t unused[5] = {};
     // Room for every survivor when nonzero. An overflowing survivor space
     // promotes what is copied once it is full, and which objects that is
     // depends on the order of the copy, which threads change: a weak cell
@@ -103,8 +110,9 @@ struct Options {
     // cleared the cell at the next minor. The graph from the roots is the
     // same either way; what weak cells and ephemerons name is not.
     size_t survivor_bytes = 0;
-    int rounds = 8;
+    size_t rounds = 8;
 };
+static_assert(std::has_unique_object_representations_v<Options>, "Options has padding");
 
 struct Outcome {
     std::vector<uint64_t> graph;       // after the rounds' minor collections
@@ -328,7 +336,7 @@ BRASS_TEST_NOINLINE Outcome run_in_scrubbed_frame(ParallelMinor mode, unsigned t
         scrub_stack();
         REQUIRE(w.h.start_marking());
     }
-    for (int r = 0; r < o.rounds; ++r) {
+    for (size_t r = 0; r < o.rounds; ++r) {
         w.round(o.weak);
         if (o.cycle) (void)w.h.mark_slice(20'000);
     }
