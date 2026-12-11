@@ -248,6 +248,20 @@ Id Module::t_coop_mat(Id elem_type, uint32_t scope, uint32_t rows, uint32_t cols
                   &ti);
 }
 
+Id Module::t_acceleration_structure() {
+    add_capability(spv::CapabilityRayQueryKHR);
+    add_extension("SPV_KHR_ray_query");
+    TypeInfo ti{spv::OpTypeAccelerationStructureKHR, 0};
+    return intern(Inst(spv::OpTypeAccelerationStructureKHR), &ti);
+}
+
+Id Module::t_ray_query() {
+    add_capability(spv::CapabilityRayQueryKHR);
+    add_extension("SPV_KHR_ray_query");
+    TypeInfo ti{spv::OpTypeRayQueryKHR, 0};
+    return intern(Inst(spv::OpTypeRayQueryKHR), &ti);
+}
+
 Id Module::t_function(Id ret, const std::vector<Id>& params) {
     Inst inst(spv::OpTypeFunction);
     inst.id(ret);

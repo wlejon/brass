@@ -553,6 +553,97 @@ Instruction* KernelBuilder::set_vertex_position_vec4(Value* xyzw) {
 }
 
 // ---------------------------------------------------------------------------
+// SPIR-V hardware ray queries (SPV_KHR_ray_query)
+// ---------------------------------------------------------------------------
+
+Value* KernelBuilder::rq_alloc() {
+    return b_.build_call("spirv_rq_alloc", Type::ptr());
+}
+
+Instruction* KernelBuilder::rq_init(Value* rq, uint32_t set, uint32_t binding, Value* flags, Value* mask,
+                                    Value* ox, Value* oy, Value* oz, Value* tmin,
+                                    Value* dx, Value* dy, Value* dz, Value* tmax) {
+    b_.build_call("spirv_rq_init", Type::void_type(), {
+        rq, const_i32(static_cast<int32_t>(set)), const_i32(static_cast<int32_t>(binding)),
+        flags, mask, ox, oy, oz, tmin, dx, dy, dz, tmax
+    });
+    return b_.current_block()->tail();
+}
+
+Value* KernelBuilder::rq_proceed(Value* rq) {
+    return b_.build_call("spirv_rq_proceed", Type::i32(), {rq});
+}
+
+Instruction* KernelBuilder::rq_terminate(Value* rq) {
+    b_.build_call("spirv_rq_terminate", Type::void_type(), {rq});
+    return b_.current_block()->tail();
+}
+
+Instruction* KernelBuilder::rq_confirm(Value* rq) {
+    b_.build_call("spirv_rq_confirm", Type::void_type(), {rq});
+    return b_.current_block()->tail();
+}
+
+Instruction* KernelBuilder::rq_generate(Value* rq, Value* hit_t) {
+    b_.build_call("spirv_rq_generate", Type::void_type(), {rq, hit_t});
+    return b_.current_block()->tail();
+}
+
+Value* KernelBuilder::rq_type(Value* rq, bool committed) {
+    return b_.build_call("spirv_rq_type", Type::i32(), {rq, const_i32(committed ? 1 : 0)});
+}
+
+Value* KernelBuilder::rq_t(Value* rq, bool committed) {
+    return b_.build_call("spirv_rq_t", Type::f32(), {rq, const_i32(committed ? 1 : 0)});
+}
+
+Value* KernelBuilder::rq_instance_custom_index(Value* rq, bool committed) {
+    return b_.build_call("spirv_rq_instance_custom_index", Type::i32(), {rq, const_i32(committed ? 1 : 0)});
+}
+
+Value* KernelBuilder::rq_instance_id(Value* rq, bool committed) {
+    return b_.build_call("spirv_rq_instance_id", Type::i32(), {rq, const_i32(committed ? 1 : 0)});
+}
+
+Value* KernelBuilder::rq_geometry_index(Value* rq, bool committed) {
+    return b_.build_call("spirv_rq_geometry_index", Type::i32(), {rq, const_i32(committed ? 1 : 0)});
+}
+
+Value* KernelBuilder::rq_primitive_index(Value* rq, bool committed) {
+    return b_.build_call("spirv_rq_primitive_index", Type::i32(), {rq, const_i32(committed ? 1 : 0)});
+}
+
+Value* KernelBuilder::rq_barycentrics(Value* rq, bool committed) {
+    return b_.build_call("spirv_rq_barycentrics", Type::f32x4(), {rq, const_i32(committed ? 1 : 0)});
+}
+
+Value* KernelBuilder::rq_front_face(Value* rq, bool committed) {
+    return b_.build_call("spirv_rq_front_face", Type::i32(), {rq, const_i32(committed ? 1 : 0)});
+}
+
+Value* KernelBuilder::rq_candidate_aabb_opaque(Value* rq) {
+    return b_.build_call("spirv_rq_candidate_aabb_opaque", Type::i32(), {rq});
+}
+
+Value* KernelBuilder::rq_object_ray_origin(Value* rq, bool committed) {
+    return b_.build_call("spirv_rq_object_ray_origin", Type::f32x4(), {rq, const_i32(committed ? 1 : 0)});
+}
+
+Value* KernelBuilder::rq_object_ray_direction(Value* rq, bool committed) {
+    return b_.build_call("spirv_rq_object_ray_direction", Type::f32x4(), {rq, const_i32(committed ? 1 : 0)});
+}
+
+Value* KernelBuilder::rq_object_to_world_col(Value* rq, bool committed, uint32_t col) {
+    return b_.build_call("spirv_rq_object_to_world_col", Type::f32x4(),
+                         {rq, const_i32(committed ? 1 : 0), const_i32(static_cast<int32_t>(col))});
+}
+
+Value* KernelBuilder::rq_world_to_object_col(Value* rq, bool committed, uint32_t col) {
+    return b_.build_call("spirv_rq_world_to_object_col", Type::f32x4(),
+                         {rq, const_i32(committed ? 1 : 0), const_i32(static_cast<int32_t>(col))});
+}
+
+// ---------------------------------------------------------------------------
 // Structured control flow
 // ---------------------------------------------------------------------------
 

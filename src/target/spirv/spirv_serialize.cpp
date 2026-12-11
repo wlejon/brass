@@ -217,7 +217,7 @@ bool deserialize_spirv_kernel(std::span<const uint8_t> bytes,
         d.multisampled = (shape & 2u) != 0;
         d.depth = r.boolean();
         uint8_t scalar = r.u8();
-        if (kind > static_cast<uint8_t>(SpirvDescriptorKind::StorageBuffer) ||
+        if (kind > static_cast<uint8_t>(SpirvDescriptorKind::AccelerationStructure) ||
             dim > static_cast<uint8_t>(SpirvImageDim::Cube) ||
             scalar > static_cast<uint8_t>(SpirvImageScalar::I32)) {
             r.set_err("invalid descriptor enum in SpirvKernel stream");

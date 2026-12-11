@@ -185,6 +185,26 @@ struct SpirvISel::Intrinsics {
     static void matrix_times_vector(SpirvISel& isel, const brass::Instruction& inst);
     static void vector_times_matrix(SpirvISel& isel, const brass::Instruction& inst);
     static void matrix_times_matrix(SpirvISel& isel, const brass::Instruction& inst);
+
+    // ---- ray queries (SPV_KHR_ray_query, spirv_isel_rayquery.cpp) ----------
+    static Id rq_var(SpirvISel& isel, const Value* v, const char* what);
+    static Id rq_intersection_kind(SpirvISel& isel, const brass::Instruction& inst, size_t op_idx);
+    static void rq_alloc(SpirvISel& isel, const brass::Instruction& inst);
+    static void rq_init(SpirvISel& isel, const brass::Instruction& inst);
+    static void rq_proceed(SpirvISel& isel, const brass::Instruction& inst);
+    static void rq_terminate(SpirvISel& isel, const brass::Instruction& inst);
+    static void rq_confirm(SpirvISel& isel, const brass::Instruction& inst);
+    static void rq_generate(SpirvISel& isel, const brass::Instruction& inst);
+    template <spv::Op O>
+    static void rq_get_u32(SpirvISel& isel, const brass::Instruction& inst);
+    static void rq_get_t(SpirvISel& isel, const brass::Instruction& inst);
+    static void rq_get_barycentrics(SpirvISel& isel, const brass::Instruction& inst);
+    static void rq_get_front_face(SpirvISel& isel, const brass::Instruction& inst);
+    static void rq_get_candidate_aabb_opaque(SpirvISel& isel, const brass::Instruction& inst);
+    template <spv::Op O>
+    static void rq_get_vec3(SpirvISel& isel, const brass::Instruction& inst);
+    template <spv::Op O>
+    static void rq_get_mat4x3_col(SpirvISel& isel, const brass::Instruction& inst);
 };
 
 } // namespace brass::spirv

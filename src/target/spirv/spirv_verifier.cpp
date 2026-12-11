@@ -367,6 +367,10 @@ private:
                 !m_.has_capability(spv::CapabilityFloat64)) {
                 report("", 0, 0, "64-bit float type without the Float64 capability", &g);
             }
+            if ((g.op == spv::OpTypeRayQueryKHR || g.op == spv::OpTypeAccelerationStructureKHR) &&
+                !m_.has_capability(spv::CapabilityRayQueryKHR)) {
+                report("", 0, 0, "ray-query or acceleration-structure type without the RayQueryKHR capability", &g);
+            }
         }
     }
 };

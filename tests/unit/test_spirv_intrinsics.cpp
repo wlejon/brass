@@ -39,6 +39,7 @@ enum class Sig {
     buf_atom_i32, buf_atom_f32, buf_atom_cas_i32,
     frag_f32_f32, frag_i32, frag_void, i32_i32,
     mat_times_vec, vec_times_mat, mat_times_mat,
+    rq_alloc, rq_init, rq_void, rq_i32, rq_gen, rq_get_i32, rq_get_f32, rq_get_v4, rq_get_mat_col,
 };
 
 const std::map<std::string, Sig>& signatures() {
@@ -210,6 +211,26 @@ const std::map<std::string, Sig>& signatures() {
         {"spirv_subgroup_broadcast_first_f32", Sig::f32_f32},
         {"spirv_subgroup_broadcast_first_i32", Sig::i32_i32},
         {"spirv_subgroup_size", Sig::void_i32}, {"spirv_subgroup_local_id", Sig::void_i32},
+
+        {"spirv_rq_alloc", Sig::rq_alloc},
+        {"spirv_rq_init", Sig::rq_init},
+        {"spirv_rq_proceed", Sig::rq_i32},
+        {"spirv_rq_terminate", Sig::rq_void},
+        {"spirv_rq_confirm", Sig::rq_void},
+        {"spirv_rq_generate", Sig::rq_gen},
+        {"spirv_rq_type", Sig::rq_get_i32},
+        {"spirv_rq_t", Sig::rq_get_f32},
+        {"spirv_rq_instance_custom_index", Sig::rq_get_i32},
+        {"spirv_rq_instance_id", Sig::rq_get_i32},
+        {"spirv_rq_geometry_index", Sig::rq_get_i32},
+        {"spirv_rq_primitive_index", Sig::rq_get_i32},
+        {"spirv_rq_barycentrics", Sig::rq_get_v4},
+        {"spirv_rq_front_face", Sig::rq_get_i32},
+        {"spirv_rq_candidate_aabb_opaque", Sig::rq_i32},
+        {"spirv_rq_object_ray_origin", Sig::rq_get_v4},
+        {"spirv_rq_object_ray_direction", Sig::rq_get_v4},
+        {"spirv_rq_object_to_world_col", Sig::rq_get_mat_col},
+        {"spirv_rq_world_to_object_col", Sig::rq_get_mat_col},
     };
     return kSigs;
 }
@@ -499,6 +520,52 @@ Function* build(Module& mod, const std::string& name, Sig sig) {
                              {b.build_iconst_i32(2), b.build_iconst_i32(2), b.build_iconst_i32(2), b.build_iconst_i32(0),
                               x, x, x, x, x, x, x, x});
             break;
+        case Sig::rq_alloc: {
+            Value* rq = b.build_call("spirv_rq_alloc", Type::ptr());
+            b.build_call("spirv_rq_terminate", Type::void_type(), {rq});
+            break;
+        }
+        case Sig::rq_init: {
+            Value* rq = b.build_call("spirv_rq_alloc", Type::ptr());
+            b.build_call(name, Type::void_type(),
+                         {rq, b.build_iconst_i32(0), b.build_iconst_i32(0), i, i, x, x, x, x, x, x, x, x});
+            break;
+        }
+        case Sig::rq_void: {
+            Value* rq = b.build_call("spirv_rq_alloc", Type::ptr());
+            b.build_call(name, Type::void_type(), {rq});
+            break;
+        }
+        case Sig::rq_i32: {
+            Value* rq = b.build_call("spirv_rq_alloc", Type::ptr());
+            r = b.build_call(name, Type::i32(), {rq});
+            break;
+        }
+        case Sig::rq_gen: {
+            Value* rq = b.build_call("spirv_rq_alloc", Type::ptr());
+            b.build_call(name, Type::void_type(), {rq, x});
+            break;
+        }
+        case Sig::rq_get_i32: {
+            Value* rq = b.build_call("spirv_rq_alloc", Type::ptr());
+            r = b.build_call(name, Type::i32(), {rq, b.build_iconst_i32(1)});
+            break;
+        }
+        case Sig::rq_get_f32: {
+            Value* rq = b.build_call("spirv_rq_alloc", Type::ptr());
+            r = b.build_call(name, Type::f32(), {rq, b.build_iconst_i32(1)});
+            break;
+        }
+        case Sig::rq_get_v4: {
+            Value* rq = b.build_call("spirv_rq_alloc", Type::ptr());
+            r = b.build_call(name, Type::f32x4(), {rq, b.build_iconst_i32(1)});
+            break;
+        }
+        case Sig::rq_get_mat_col: {
+            Value* rq = b.build_call("spirv_rq_alloc", Type::ptr());
+            r = b.build_call(name, Type::f32x4(), {rq, b.build_iconst_i32(1), b.build_iconst_i32(0)});
+            break;
+        }
     }
     if (r) {
         if (r->type().is_vector()) b.build_vstore(r->type(), p, 0, r);
@@ -626,6 +693,11 @@ TEST_CASE("SPIR-V intrinsics - families lower to the expected SPIR-V (spirv-dis)
         {"spirv_matrix_times_vector", {"OpTypeMatrix", "OpMatrixTimesVector"}},
         {"spirv_vector_times_matrix", {"OpTypeMatrix", "OpVectorTimesMatrix"}},
         {"spirv_matrix_times_matrix", {"OpTypeMatrix", "OpMatrixTimesMatrix"}},
+        {"spirv_rq_init", {"OpTypeAccelerationStructureKHR", "OpTypeRayQueryKHR", "OpRayQueryInitializeKHR", "SPV_KHR_ray_query"}},
+        {"spirv_rq_proceed", {"OpRayQueryProceedKHR", "OpCapability RayQueryKHR"}},
+        {"spirv_rq_t", {"OpRayQueryGetIntersectionTKHR"}},
+        {"spirv_rq_barycentrics", {"OpRayQueryGetIntersectionBarycentricsKHR"}},
+        {"spirv_rq_object_to_world_col", {"OpRayQueryGetIntersectionObjectToWorldKHR"}},
     };
     for (const Expect& ex : expects) {
         std::string dis;
@@ -715,6 +787,68 @@ TEST_CASE("SPIR-V intrinsics - KernelBuilder warp and block reductions validate"
     CHECK(d2.find("OpSelect") != std::string::npos);
     std::string dis2 = disassemble(k2.words);
     if (!dis2.empty()) CHECK(dis2.find("Tanh") != std::string::npos);
+}
+
+TEST_CASE("SPIR-V ray queries - traversal loop, binary round-trip, and serialization") {
+    Module mod("rq_loop");
+    Function* f = mod.create_function("trace_ray", Type::void_type(), {Type::ptr()});
+    KernelBuilder kb(mod, f);
+    Builder& b = kb.builder();
+    BasicBlock* entry = b.append_block("entry");
+    BasicBlock* loop_head = b.append_block("loop_head");
+    BasicBlock* loop_body = b.append_block("loop_body");
+    BasicBlock* loop_exit = b.append_block("loop_exit");
+
+    b.position_at_end(entry);
+    Value* out = b.add_block_param(entry, Type::ptr());
+    Value* rq = kb.rq_alloc();
+    Value* zero = kb.const_f32(0.0f);
+    Value* one = kb.const_f32(1.0f);
+    kb.rq_init(rq, 1, 22, kb.const_i32(0), kb.const_i32(0xFF),
+               zero, zero, zero, kb.const_f32(0.01f),
+               zero, zero, one, kb.const_f32(100.0f));
+    b.build_br(loop_head);
+
+    b.position_at_end(loop_head);
+    Value* more = kb.rq_proceed(rq);
+    b.build_br_if(b.build_ne(more, kb.const_i32(0)), loop_body, loop_exit);
+
+    b.position_at_end(loop_body);
+    Value* ctype = kb.rq_type(rq, false);
+    kb.if_then(b.build_eq(ctype, kb.const_i32(1)), [&] {
+        kb.rq_generate(rq, kb.const_f32(2.5f));
+    });
+    kb.if_then(b.build_eq(ctype, kb.const_i32(0)), [&] {
+        kb.rq_confirm(rq);
+    });
+    b.build_br(loop_head);
+
+    b.position_at_end(loop_exit);
+    Value* hit_t = kb.rq_t(rq, true);
+    Value* bary = kb.rq_barycentrics(rq, true);
+    Value* col0 = kb.rq_object_to_world_col(rq, true, 0);
+    Value* sum = b.build_add(hit_t, b.build_add(b.build_vextract_lane(bary, 0), b.build_vextract_lane(col0, 0)));
+    kb.store_f32(out, sum);
+    b.build_ret_void();
+
+    target::SpirvKernel k = compile_checked(*f);
+    REQUIRE_EQ(k.descriptors.size(), 1u);
+    CHECK_EQ(k.descriptors[0].set, 1u);
+    CHECK_EQ(k.descriptors[0].binding, 22u);
+    CHECK(k.descriptors[0].kind == target::SpirvDescriptorKind::AccelerationStructure);
+
+    // Binary parse + verify round-trip.
+    std::string err;
+    CHECK(brass::spirv::verify_spirv_module(k.words, &err));
+    if (!err.empty()) std::cerr << "verify_spirv_module failed: " << err << "\n";
+
+    // SpirvKernel serialize / deserialize round-trip.
+    std::vector<uint8_t> blob = target::serialize_spirv_kernel(k);
+    target::SpirvKernel restored;
+    CHECK(target::deserialize_spirv_kernel(blob, restored, &err));
+    REQUIRE_EQ(restored.descriptors.size(), 1u);
+    CHECK(restored.descriptors[0].kind == target::SpirvDescriptorKind::AccelerationStructure);
+    CHECK_EQ(restored.words.size(), k.words.size());
 }
 
 } // namespace

@@ -490,6 +490,27 @@ const SpirvISel::Intrinsics::Table& SpirvISel::Intrinsics::table() {
         { "spirv_subgroup_any",                 &subgroup_vote<false> },
         { "spirv_subgroup_size",                &subgroup_size },
         { "spirv_subgroup_local_id",            &subgroup_local_id },
+
+        // Ray queries (SPV_KHR_ray_query)
+        { "spirv_rq_alloc",                     &rq_alloc },
+        { "spirv_rq_init",                      &rq_init },
+        { "spirv_rq_proceed",                   &rq_proceed },
+        { "spirv_rq_terminate",                 &rq_terminate },
+        { "spirv_rq_confirm",                   &rq_confirm },
+        { "spirv_rq_generate",                  &rq_generate },
+        { "spirv_rq_type",                      &rq_get_u32<spv::OpRayQueryGetIntersectionTypeKHR> },
+        { "spirv_rq_t",                         &rq_get_t },
+        { "spirv_rq_instance_custom_index",     &rq_get_u32<spv::OpRayQueryGetIntersectionInstanceCustomIndexKHR> },
+        { "spirv_rq_instance_id",               &rq_get_u32<spv::OpRayQueryGetIntersectionInstanceIdKHR> },
+        { "spirv_rq_geometry_index",            &rq_get_u32<spv::OpRayQueryGetIntersectionGeometryIndexKHR> },
+        { "spirv_rq_primitive_index",           &rq_get_u32<spv::OpRayQueryGetIntersectionPrimitiveIndexKHR> },
+        { "spirv_rq_barycentrics",              &rq_get_barycentrics },
+        { "spirv_rq_front_face",                &rq_get_front_face },
+        { "spirv_rq_candidate_aabb_opaque",     &rq_get_candidate_aabb_opaque },
+        { "spirv_rq_object_ray_origin",         &rq_get_vec3<spv::OpRayQueryGetIntersectionObjectRayOriginKHR> },
+        { "spirv_rq_object_ray_direction",      &rq_get_vec3<spv::OpRayQueryGetIntersectionObjectRayDirectionKHR> },
+        { "spirv_rq_object_to_world_col",       &rq_get_mat4x3_col<spv::OpRayQueryGetIntersectionObjectToWorldKHR> },
+        { "spirv_rq_world_to_object_col",       &rq_get_mat4x3_col<spv::OpRayQueryGetIntersectionWorldToObjectKHR> },
     };
     return kIntrinsics;
 }

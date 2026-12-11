@@ -42,6 +42,7 @@ enum class SpirvDescriptorKind : uint8_t {
     StorageImage = 3,
     UniformBuffer = 4,
     StorageBuffer = 5,
+    AccelerationStructure = 6,
 };
 
 // An image's shape (SPIR-V Dim; a cube's coordinates are a direction).

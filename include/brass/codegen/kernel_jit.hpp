@@ -584,6 +584,31 @@ public:
     Value* buffer_atomic_cas_i32(uint32_t set, uint32_t binding, Value* offset, Value* cmp, Value* value);
     Value* buffer_atomic_cas_u32(uint32_t set, uint32_t binding, Value* offset, Value* cmp, Value* value);
 
+    // ------------------------------------------------------------------
+    // SPIR-V hardware ray queries (SPV_KHR_ray_query)
+    // ------------------------------------------------------------------
+    Value* rq_alloc();
+    Instruction* rq_init(Value* rq, uint32_t set, uint32_t binding, Value* flags, Value* mask,
+                         Value* ox, Value* oy, Value* oz, Value* tmin,
+                         Value* dx, Value* dy, Value* dz, Value* tmax);
+    Value* rq_proceed(Value* rq);
+    Instruction* rq_terminate(Value* rq);
+    Instruction* rq_confirm(Value* rq);
+    Instruction* rq_generate(Value* rq, Value* hit_t);
+    Value* rq_type(Value* rq, bool committed);
+    Value* rq_t(Value* rq, bool committed);
+    Value* rq_instance_custom_index(Value* rq, bool committed);
+    Value* rq_instance_id(Value* rq, bool committed);
+    Value* rq_geometry_index(Value* rq, bool committed);
+    Value* rq_primitive_index(Value* rq, bool committed);
+    Value* rq_barycentrics(Value* rq, bool committed);
+    Value* rq_front_face(Value* rq, bool committed);
+    Value* rq_candidate_aabb_opaque(Value* rq);
+    Value* rq_object_ray_origin(Value* rq, bool committed);
+    Value* rq_object_ray_direction(Value* rq, bool committed);
+    Value* rq_object_to_world_col(Value* rq, bool committed, uint32_t col);
+    Value* rq_world_to_object_col(Value* rq, bool committed, uint32_t col);
+
     // Structured control flow. All leave the builder positioned in the
     // join/exit block they create. `body` receives the induction variable
     // (same type as `start`, i32 or i64); the loop runs while i < end (signed).
