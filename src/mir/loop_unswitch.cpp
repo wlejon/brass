@@ -95,6 +95,7 @@ bool unswitch_loops_in_function(Function& fn, const LoopUnswitchOptions& opts, L
         }
     }
 
+    if (changed && !fn.guard_elim_certs().empty()) fn.reconcile_guard_elim_certs();
     return changed;
 }
 

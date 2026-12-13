@@ -1,4 +1,5 @@
 #include <brass/mir/function.hpp>
+#include <brass/mir/dominators.hpp>
 #include <brass/mir/module.hpp>
 #include <brass/mir/instruction.hpp>
 #include <algorithm>
@@ -75,6 +76,7 @@ void Function::reconcile_guard_elim_certs() {
             if (inst && inst->result()) live_vals[inst->result()->id()] = inst->result();
         }
     }
+    bool has_dom_cert = false;
     std::erase_if(guard_elim_certs_, [&](GuardElimCert& c) {
         const BasicBlock* bb = get_block_by_id(c.block_id);
         if (!bb) return true;
@@ -85,7 +87,73 @@ void Function::reconcile_guard_elim_certs() {
                 return true;
             }
         }
+        if (c.reason == GuardElimCert::Reason::DominatedSameCond) has_dom_cert = true;
         return false;
+    });
+    if (!has_dom_cert || blocks_.empty()) return;
+
+    rebuild_cfg_predecessors();
+    DominatorTree dom(*this);
+    auto const_zero = [](const Value* v) -> bool {
+        if (!v || !v->is_instruction()) return false;
+        const Instruction* d = v->defining_instruction();
+        return d && (d->opcode() == Opcode::iconst_i32 || d->opcode() == Opcode::iconst_i64) && d->imm_i64() == 0;
+    };
+    auto guard_est = [](auto& self, const Value* cond, const Value* target, int depth) -> bool {
+        if (!cond || !target || depth > 8) return false;
+        if (cond == target) return true;
+        const Instruction* def = cond->is_instruction() ? cond->defining_instruction() : nullptr;
+        if (def && def->opcode() == Opcode::and_ && def->operand_count() == 2) {
+            return self(self, def->operand(0), target, depth + 1) ||
+                   self(self, def->operand(1), target, depth + 1);
+        }
+        return false;
+    };
+    auto false_edge_est = [](auto& self, const Value* cond, const Value* target, int depth) -> bool {
+        if (!cond || !target || depth > 8) return false;
+        if (cond == target) return true;
+        const Instruction* def = cond->is_instruction() ? cond->defining_instruction() : nullptr;
+        if (def && def->opcode() == Opcode::or_ && def->operand_count() == 2) {
+            return self(self, def->operand(0), target, depth + 1) ||
+                   self(self, def->operand(1), target, depth + 1);
+        }
+        return false;
+    };
+    std::erase_if(guard_elim_certs_, [&](const GuardElimCert& c) {
+        if (c.reason != GuardElimCert::Reason::DominatedSameCond) return false;
+        const BasicBlock* bb = get_block_by_id(c.block_id);
+        auto it = live_vals.find(c.witness_inst_or_val_id);
+        if (!bb || it == live_vals.end()) return true;
+        const Value* w_val = it->second;
+        const bool always_leaves = const_zero(w_val);
+        auto edge_dom = [&](const BasicBlock* from, const BasicBlock* target) -> bool {
+            if (!from || !target || target == from || !dom.dominates(target, bb)) return false;
+            for (const BasicBlock* pred : target->predecessors()) {
+                if (pred != from && !dom.dominates(target, pred)) return false;
+            }
+            return true;
+        };
+        for (const BasicBlock* dbb : blocks_) {
+            if (!dbb || !dom.dominates(dbb, bb)) continue;
+            for (const Instruction* inst : *dbb) {
+                if (!inst) continue;
+                if (inst->opcode() == Opcode::guard &&
+                    (guard_est(guard_est, inst->operand(0), w_val, 0) ||
+                     (always_leaves && const_zero(inst->operand(0))))) {
+                    return false;
+                }
+                if (inst->opcode() == Opcode::br_if && dbb != bb && !always_leaves &&
+                    inst->true_target().block != inst->false_target().block) {
+                    if ((edge_dom(dbb, inst->true_target().block) &&
+                         guard_est(guard_est, inst->operand(0), w_val, 0)) ||
+                        (edge_dom(dbb, inst->false_target().block) &&
+                         false_edge_est(false_edge_est, inst->operand(0), w_val, 0))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     });
 }
 

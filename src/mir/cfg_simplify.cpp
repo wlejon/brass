@@ -766,7 +766,9 @@ bool cfg_simplify_function(Function& fn) {
 bool cfg_simplify_function(Function& fn, const CfgSimplifyOptions& options) {
     if (fn.name().starts_with("__wrapper_")) return false;
     CfgSimplifier simplifier(fn, options);
-    return simplifier.run();
+    const bool changed = simplifier.run();
+    if (changed && !fn.guard_elim_certs().empty()) fn.reconcile_guard_elim_certs();
+    return changed;
 }
 
 bool cfg_simplify_module(Module& mod) {

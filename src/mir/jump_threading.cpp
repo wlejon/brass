@@ -556,6 +556,7 @@ bool run_jump_threading(Function& fn, const JumpThreadingOptions& opts, JumpThre
         if (!iter_changed) break;
     }
 
+    if (changed && !fn.guard_elim_certs().empty()) fn.reconcile_guard_elim_certs();
     return changed;
 }
 

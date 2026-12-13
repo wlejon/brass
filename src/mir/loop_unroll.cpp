@@ -726,6 +726,7 @@ bool loop_unroll_pass(
         }
         if (!round_changed) break;
     }
+    if (any_changed && !fn.guard_elim_certs().empty()) fn.reconcile_guard_elim_certs();
     return any_changed;
 }
 
