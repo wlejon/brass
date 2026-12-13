@@ -389,6 +389,10 @@ Function* ImageBuilder::build_fused_preproc_function(std::string_view name, int 
         Type::ptr(), // mean: const float*
         Type::ptr()  // inv_std: const float*
     });
+    fn->set_param_noalias(0, true);
+    fn->set_param_noalias(1, true);
+    fn->set_param_noalias(8, true);
+    fn->set_param_noalias(9, true);
     builder().set_function(fn);
     BasicBlock* entry = builder().append_block("entry");
     builder().position_at_end(entry);
@@ -423,6 +427,8 @@ Function* ImageBuilder::build_resize_rgba8_function(std::string_view name) {
         Type::i32(), // y_end: int32_t
         Type::i32()  // premultiply_alpha: bool (as i32)
     });
+    fn->set_param_noalias(0, true);
+    fn->set_param_noalias(1, true);
     builder().set_function(fn);
     BasicBlock* entry = builder().append_block("entry");
     builder().position_at_end(entry);

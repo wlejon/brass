@@ -1,9 +1,11 @@
 #include <brass/codegen/kernel_jit.hpp>
 #include <brass/target/target.hpp>
+#include <brass/target/host_cpu.hpp>
 #include <brass/mir/printer.hpp>
 #include <iostream>
 #include <brass/mir/loop_opt.hpp>
 #include <brass/mir/pass_catalog.hpp>
+#include <brass/mir/pass_pipeline.hpp>
 #include <brass/mir/smt_guard_elim.hpp>
 #include <brass/mir/superopt.hpp>
 #include <brass/mir/scalar_opt.hpp>
@@ -249,8 +251,12 @@ bool KernelJit::auto_parallelize(Function& fn, const ParallelLoopOptions& option
 }
 
 void KernelJit::run_kernel_optimizations(Module& mod) const {
-    // 1. Polyhedral auto-parallelization pass if configured
-    if (options_.enable_parallel) {
+    const bool is_host = (target_ == Target::host());
+    const bool use_avx2 = options_.enable_avx2 && target_.is_x64() && (!is_host || host_has_avx2());
+    const bool use_fma = options_.enable_fma && (!is_host || host_has_fma());
+
+    // When MIR optimizations are off, still allow standalone auto-parallelization.
+    if ((!options_.enable_optimizations || options_.opt_level < 1) && options_.enable_parallel) {
         std::vector<Function*> fns;
         for (Function* fn : mod.functions()) {
             if (fn) fns.push_back(fn);
@@ -261,34 +267,64 @@ void KernelJit::run_kernel_optimizations(Module& mod) const {
             ParallelLoopOptions par_opts;
             par_opts.parallel_threshold = options_.parallel_threshold;
             par_opts.parallel_workers = options_.parallel_workers;
-            par_opts.allow_fp_reassociation = options_.enable_fp_reassociation || fn->allow_fp_reassociation() || mod.allow_fp_reassociation();
+            par_opts.allow_fp_reassociation =
+                options_.enable_fp_reassociation || fn->allow_fp_reassociation() || mod.allow_fp_reassociation();
             par_opts.stats = options_.parallel_stats;
             auto_parallelize_function(*fn, dom, par_opts);
         }
+        return;
     }
 
-    // 2. Compute kernel optimization pass (FMA fusion, Vectorization, Unrolling, DCE, GVN)
+    // Production module pass pipeline (SROA, GVN, GVN-PRE, SCCP, unswitch,
+    // jump threading, BCE, LICM, auto-parallelize after BCE/LICM, SLP,
+    // vectorize, FMA, unroll, fdiv_pow2, topology_opt, hotloop_opt).
     if (options_.enable_optimizations && options_.opt_level >= 1) {
-        LoopOptOptions loop_opts;
-        loop_opts.enable_sroa = options_.enable_sroa && (options_.opt_level >= 2);
-        loop_opts.enable_bce = options_.enable_bce && (options_.opt_level >= 2);
-        loop_opts.enable_avx2 = options_.enable_avx2 && target_.is_x64();
-        loop_opts.enable_fma = options_.enable_fma;
+        const bool opt2 = options_.opt_level >= 2;
+        PassPipelineOptions p_opts;
+        p_opts.enable_sroa = options_.enable_sroa && opt2;
+        p_opts.enable_inlining = false;
+        p_opts.enable_speculative_inlining = false;
+        p_opts.enable_gvn = true;
+        p_opts.enable_gvn_pre = opt2;
+        p_opts.enable_sccp = true;
+        p_opts.enable_guard_elim = true;
+        p_opts.enable_cfg_simplify = true;
+        p_opts.enable_loop_unswitch = opt2;
+        p_opts.enable_jump_threading = opt2;
+        p_opts.enable_bce = options_.enable_bce && opt2;
+        p_opts.enable_wbe = false; // numeric kernels have no GC write barriers
+        p_opts.enable_float_rem_inline = true;
+        p_opts.enable_fdiv_pow2 = true;
+        p_opts.enable_topology_opt = opt2;
+        p_opts.enable_hotloop_opt = opt2;
+        p_opts.enable_smt_guard_elim = false;
+        p_opts.enable_superopt = false;
+
+        LoopOptOptions& loop_opts = p_opts.loop;
+        loop_opts.enable_sroa = false; // already run at module level
+        loop_opts.enable_bce = options_.enable_bce && opt2;
+        loop_opts.enable_avx2 = use_avx2;
+        loop_opts.enable_fma = use_fma;
+        loop_opts.vector_width = use_avx2 ? 256u : 128u;
         loop_opts.enable_fp_reassociation = options_.enable_fp_reassociation || mod.allow_fp_reassociation();
         loop_opts.enable_vectorize = options_.enable_vectorize;
         loop_opts.enable_slp = options_.enable_slp;
         loop_opts.enable_unroll = options_.enable_unroll;
         loop_opts.unroll_factor = options_.unroll_factor;
-        loop_opts.enable_f64_demote = false; // numerical kernels preserve precise types
-        loop_opts.enable_parallel_loops = false; // already executed if enabled
+        loop_opts.enable_f64_demote = false; // numerical kernels preserve explicit f64
+        loop_opts.enable_parallel_loops = options_.enable_parallel;
+        loop_opts.parallel_threshold = options_.parallel_threshold;
+        loop_opts.parallel_workers = options_.parallel_workers;
+        loop_opts.parallel_stats = options_.parallel_stats;
 
-        std::vector<Function*> fns;
-        for (Function* fn : mod.functions()) {
-            if (fn) fns.push_back(fn);
-        }
-        for (Function* fn : fns) {
-            optimize_function(*fn, loop_opts);
-            if (options_.opt_level >= 2) {
+        run_pass_pipeline(mod, p_opts);
+
+        if (opt2 && (options_.enable_smt_guard_elim || options_.enable_superopt)) {
+            std::vector<Function*> fns;
+            for (Function* fn : mod.functions()) {
+                if (fn) fns.push_back(fn);
+            }
+            for (Function* fn : fns) {
                 if (options_.enable_smt_guard_elim) {
                     SmtGuardElimOptions smt_opts;
                     if (options_.opt_level < 3) {

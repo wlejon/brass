@@ -651,4 +651,35 @@ bool version_bounded_sum_overflow_loops(Function& fn) {
     return changed;
 }
 
+Value* match_signed_shift_fits_i64(const Instruction* cmp, int64_t& bound_out) {
+    if (!cmp || cmp->opcode() != Opcode::eq || cmp->operand_count() != 2) return nullptr;
+    Value* a = cmp->operand(0);
+    Value* b = cmp->operand(1);
+    if (!a || !b || a->type() != Type::i64() || b->type() != Type::i64()) return nullptr;
+    auto check_pair = [&](Value* shifted, Value* raw) -> Value* {
+        if (!shifted || !shifted->is_instruction()) return nullptr;
+        const Instruction* ashr_i = shifted->defining_instruction();
+        if (!ashr_i || ashr_i->opcode() != Opcode::ashr || ashr_i->operand_count() != 2) return nullptr;
+        Value* shl_v = ashr_i->operand(0);
+        if (!shl_v || !shl_v->is_instruction()) return nullptr;
+        const Instruction* shl_i = shl_v->defining_instruction();
+        if (!shl_i || shl_i->opcode() != Opcode::shl || shl_i->operand_count() != 2) return nullptr;
+        if (shl_i->operand(0) != raw) return nullptr;
+        auto as_const_i64 = [](Value* v, int64_t& out) -> bool {
+            if (!v || !v->is_instruction()) return false;
+            const Instruction* d = v->defining_instruction();
+            if (!d || d->opcode() != Opcode::iconst_i64) return false;
+            out = d->imm_i64();
+            return true;
+        };
+        int64_t k1 = 0, k2 = 0;
+        if (!as_const_i64(shl_i->operand(1), k1) || !as_const_i64(ashr_i->operand(1), k2)) return nullptr;
+        if (k1 != k2 || k1 < 1 || k1 > 62) return nullptr;
+        bound_out = (int64_t{1} << (63 - k1)) - 1;
+        return raw;
+    };
+    if (Value* r = check_pair(a, b)) return r;
+    return check_pair(b, a);
+}
+
 } // namespace brass::detail

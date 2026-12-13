@@ -14,4 +14,10 @@ namespace brass::detail {
 // with exact semantics.
 bool version_bounded_sum_overflow_loops(Function& fn);
 
+// Matches `eq.i64(ashr.i64(shl.i64(x, k), k), x)` (either operand order,
+// 1 <= k <= 62), e.g. inline tagged integer range checks like Int47 (k = 16).
+// Returns `x` and sets `bound_out = (1LL << (63 - k)) - 1` so `|x| <= bound_out`
+// implies the check passes.
+Value* match_signed_shift_fits_i64(const Instruction* cmp, int64_t& bound_out);
+
 } // namespace brass::detail

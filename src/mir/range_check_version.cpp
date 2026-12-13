@@ -389,11 +389,17 @@ bool version_loop(Function& fn, LoopInfo& loop) {
             else if (const_i64(add_d->operand(0), shift_c)) raw = add_d->operand(1);
             else return false;
             const bool is_fits32 = (shift_c == (int64_t{1} << 31) && bound_c == (int64_t{1} << 32) - 1);
-            const bool is_within = ((shift_c == kIvBound || shift_c == kTermBound) && bound_c == 2 * shift_c);
+            const bool is_within = ((shift_c == kIvBound || shift_c == kTermBound ||
+                                     shift_c == ((int64_t{1} << 47) - 1)) && bound_c == 2 * shift_c);
             if (!is_fits32 && !is_within) return false;
             if (!match_exact_i64(raw, m, loop, c.idx, c.i32_reqs)) return false;
             c.kind = is_fits32 ? Check::Kind::FitsInt32 : Check::Kind::WithinBound;
             c.bound_val = shift_c;
+            c.pass_on_true = true;
+        } else if (int64_t shift_bound = 0; Value* raw = detail::match_signed_shift_fits_i64(cmp, shift_bound)) {
+            if (!match_exact_i64(raw, m, loop, c.idx, c.i32_reqs)) return false;
+            c.kind = Check::Kind::WithinBound;
+            c.bound_val = shift_bound;
             c.pass_on_true = true;
         } else if (cmp->opcode() == Opcode::sge || cmp->opcode() == Opcode::slt || cmp->opcode() == Opcode::sle) {
             Value* lhs = cmp->operand(0);
