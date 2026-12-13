@@ -1,4 +1,7 @@
 #include <atomic>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include "fast_interpreter_impl.hpp"
 #include <brass/runtime/parallel_runtime.hpp>
 #include <brass/runtime/coroutine.hpp>
@@ -174,7 +177,7 @@ void FastInterpreter::handle_atomic_op(FastFrame& frame, BytecodeWord inst) {
     const uint32_t sub = d & 0xFu;
     if (sub == 9u) {
 #if defined(__x86_64__) || defined(_M_X64)
-        asm volatile("pause" ::: "memory");
+        _mm_pause();
 #elif defined(__aarch64__)
         asm volatile("isb" ::: "memory");
 #endif
