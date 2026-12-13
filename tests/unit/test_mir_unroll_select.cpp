@@ -7,9 +7,12 @@
 #include <brass/mir/select_opt.hpp>
 #include <brass/mir/loop_unroll.hpp>
 #include <brass/mir/loop_opt.hpp>
+#include <brass/mir/scalar_opt.hpp>
 #include <brass/interpreter/interpreter.hpp>
 #include <brass/codegen/jit_exec.hpp>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <vector>
 
 using namespace brass;
@@ -566,6 +569,115 @@ TEST_CASE("Diamond to Select - Boolean 1/0 diamonds from comparison omit select"
     for (const BasicBlock* bb : fn->blocks()) {
         for (const Instruction* inst : *bb) {
             CHECK(inst->opcode() != Opcode::select);
+        }
+    }
+}
+
+TEST_CASE("Loop Unrolling - tight store-free loop-carried hash with dynamic limit") {
+    const char* text = R"(
+module @unroll_dynamic_carried
+
+func @hash_loop(%n: i32) -> i32 {
+entry:
+  %zero = iconst.i32 0
+  %one = iconst.i32 1
+  %init = iconst.i32 -1
+  %sh = iconst.i32 8
+  %mask = iconst.i32 255
+  br hdr(%zero, %init)
+
+hdr(%i: i32, %h: i32):
+  %c = slt.i32 %i, %n
+  br_if %c, body, exit(%h)
+
+body:
+  %x = xor.i32 %h, %i
+  %m = and.i32 %x, %mask
+  %s = lshr.i32 %h, %sh
+  %hn = xor.i32 %s, %m
+  %in = add.i32 %i, %one
+  br hdr(%in, %hn)
+
+exit(%out: i32):
+  ret %out
+}
+)";
+    DiagnosticReporter diag;
+    auto mod = parse_module(text, &diag);
+    REQUIRE(mod != nullptr);
+    Function* fn = mod->get_function("hash_loop");
+    REQUIRE(fn != nullptr);
+
+    const std::vector<int32_t> inputs = {-1, 0, 1, 2, 3, 4, 5, 7, 8, 13, 17};
+    std::vector<int32_t> expected;
+    {
+        Interpreter interp;
+        for (int32_t n : inputs) expected.push_back(interp.run(*fn, {RuntimeValue::from_i32(n)}).as_i32());
+    }
+
+    DominatorTree dom(*fn);
+    CHECK(loop_unroll_pass(*fn, dom, LoopUnrollOptions{}));
+    DiagnosticReporter vdiag;
+    REQUIRE(verify_module(*mod, &vdiag));
+
+    bool has_unroll = false;
+    for (const BasicBlock* bb : fn->blocks()) {
+        if (bb && bb->name().find("_unroll_hdr") != std::string_view::npos) has_unroll = true;
+    }
+    CHECK(has_unroll);
+
+    Interpreter interp;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        CHECK_EQ(interp.run(*fn, {RuntimeValue::from_i32(inputs[i])}).as_i32(), expected[i]);
+    }
+}
+
+TEST_CASE("ScalarOpt - f64 mul by 2.0 folds to add with IEEE-754 bit exactness") {
+    const char* text = R"(
+module @mul_two_exact
+
+func @dbl(%x: f64) -> f64 {
+entry:
+  %two = fconst.f64 2.0
+  %r = mul.f64 %x, %two
+  ret %r
+}
+)";
+    DiagnosticReporter diag;
+    auto mod = parse_module(text, &diag);
+    REQUIRE(mod != nullptr);
+    Function* fn = mod->get_function("dbl");
+    REQUIRE(fn != nullptr);
+
+    CHECK(fold_constants(*fn));
+    DiagnosticReporter vdiag;
+    REQUIRE(verify_module(*mod, &vdiag));
+
+    bool has_add = false;
+    bool has_mul = false;
+    for (const BasicBlock* bb : fn->blocks()) {
+        for (const Instruction* inst : *bb) {
+            if (inst->opcode() == Opcode::add) has_add = true;
+            if (inst->opcode() == Opcode::mul) has_mul = true;
+        }
+    }
+    CHECK(has_add);
+    CHECK_FALSE(has_mul);
+
+    Interpreter interp;
+    const double vals[] = {0.0, -0.0, 1.5, -3.25, std::numeric_limits<double>::denorm_min(),
+                           std::numeric_limits<double>::max(), std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()};
+    for (double v : vals) {
+        const double got = interp.run(*fn, {RuntimeValue::from_f64(v)}).as_f64();
+        const double want = v * 2.0;
+        if (std::isnan(want)) {
+            CHECK(std::isnan(got));
+        } else {
+            uint64_t gb = 0, wb = 0;
+            std::memcpy(&gb, &got, sizeof(gb));
+            std::memcpy(&wb, &want, sizeof(wb));
+            CHECK_EQ(gb, wb);
         }
     }
 }

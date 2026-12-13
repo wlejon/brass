@@ -111,6 +111,11 @@ bool drop_unprovable_exact_values(const Function& fn, const DominatorTree& dom, 
                                   std::unordered_set<const Value*>& exact_ints,
                                   std::unordered_set<const Value*>* i32_bounded = nullptr);
 
+class Builder;
+
+void fix_demoted_branch_target(Function& fn, Builder& b, BasicBlock* bb, Instruction* term,
+                               BranchTarget& target, bool split_i64_to_f64);
+
 void record_loop_stats(
     Function& fn,
     const LoopAnalysis& loops,

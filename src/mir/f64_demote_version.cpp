@@ -276,4 +276,53 @@ BasicBlock* version_on_entry_params(Function& fn, const std::vector<Value*>& ass
     return old_entry;
 }
 
+void fix_demoted_branch_target(Function& fn, Builder& b, BasicBlock* bb, Instruction* term,
+                               BranchTarget& target, bool split_i64_to_f64) {
+    if (!target.block) return;
+    bool needs_i64_to_f64 = false;
+    for (size_t i = 0; i < target.args.size() && i < target.block->param_count(); ++i) {
+        Value* arg = target.args[i];
+        Value* param = target.block->param(i);
+        if (arg && param && arg->type() == Type::i64() && param->type() == Type::f64()) {
+            needs_i64_to_f64 = true;
+            break;
+        }
+    }
+    if (split_i64_to_f64 && needs_i64_to_f64 && target.block != bb) {
+        // Place i64->f64 exit conversions on an edge block so loop headers do
+        // not execute sitofp on every iteration or expose a header-defined exit
+        // value that blocks loop unrolling and vectorization.
+        BasicBlock* orig_dest = target.block;
+        BasicBlock* edge = ir::new_block(fn, std::string(bb->name()) + "_" + std::string(orig_dest->name()) + "_f64_exit");
+        if (bb->is_cold() || orig_dest->is_cold()) edge->set_cold();
+        b.position_at_end(edge);
+        std::vector<Value*> new_args = target.args;
+        for (size_t i = 0; i < new_args.size() && i < orig_dest->param_count(); ++i) {
+            Value* arg = new_args[i];
+            Value* param = orig_dest->param(i);
+            if (!arg || !param) continue;
+            if (arg->type() == Type::i64() && param->type() == Type::f64()) {
+                new_args[i] = b.build_sitofp_f64_i64(arg);
+            } else if (arg->type() == Type::f64() && param->type() == Type::i64()) {
+                new_args[i] = b.build_fptosi_i64(arg);
+            }
+        }
+        b.build_br(orig_dest, Span<Value* const>(new_args.data(), new_args.size()));
+        target = BranchTarget(edge, {});
+        return;
+    }
+    for (size_t i = 0; i < target.args.size() && i < target.block->param_count(); ++i) {
+        Value* arg = target.args[i];
+        Value* param = target.block->param(i);
+        if (!arg || !param) continue;
+        if (arg->type() == Type::i64() && param->type() == Type::f64()) {
+            b.position_before(term);
+            target.args[i] = b.build_sitofp_f64_i64(arg);
+        } else if (arg->type() == Type::f64() && param->type() == Type::i64()) {
+            b.position_before(term);
+            target.args[i] = b.build_fptosi_i64(arg);
+        }
+    }
+}
+
 } // namespace brass

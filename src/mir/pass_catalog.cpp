@@ -237,7 +237,13 @@ PassStep jump_threading(const LoopOptOptions& options, bool cfg_follow_up, std::
 PassStep bce(std::string name, bool dump_stats, RangeAnalysisStats* stats, bool cleanup_follow_up,
              FunctionFilter filter) {
     std::function<bool(Function&)> follow;
-    if (cleanup_follow_up) follow = [](Function& fn) { return brass::loop_cleanup(fn); };
+    if (cleanup_follow_up) {
+        follow = [](Function& fn) {
+            bool c = cfg_simplify_function(fn, CfgSimplifyOptions{});
+            c |= brass::loop_cleanup(fn);
+            return c;
+        };
+    }
     return serial_when(dump_stats || stats != nullptr, function_step(std::move(name), filter, [=](Function& fn) {
         if (!fn.parent()) return false;
         RangeAnalysisOptions o;

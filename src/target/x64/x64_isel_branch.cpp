@@ -236,11 +236,30 @@ void X64ISel::count_peeled_folds(const PeeledBranch& pb, std::unordered_map<cons
     }
 }
 
+bool X64ISel::can_fold_target_arg_imm(const Value* arg, const Value* param) const {
+    if (!arg || !param) return false;
+    const Type pt = param->type();
+    if (pt.is_float() || pt.is_vector() || pt.is_gcref()) return false;
+    const ImmIntInfo ii = get_imm_int_info(arg);
+    if (!ii.is_imm || !ii.fits_i32) return false;
+    const size_t sz = pt.size_in_bytes();
+    return sz == 4 || sz == 8;
+}
+
 void X64ISel::emit_target_args(LirBlock& bb, const BranchTarget& target) {
     if (target.args.empty()) return;
     if (target.args.size() == 1) {
-        VReg arg_v = get_vreg(target.args[0]);
         VReg param_v = get_vreg(target.block->param(0));
+        if (can_fold_target_arg_imm(target.args[0], target.block->param(0))) {
+            const ImmIntInfo ii = get_imm_int_info(target.args[0]);
+            const uint8_t sz = param_v.size == 4 ? uint8_t{4} : uint8_t{8};
+            auto mov_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Mov32 : LirOpcode::Mov);
+            mov_inst->add_def(LirOperand::vreg(param_v, sz));
+            mov_inst->add_use(LirOperand::imm(ii.val, sz));
+            bb.append_inst(std::move(mov_inst));
+            return;
+        }
+        VReg arg_v = get_vreg(target.args[0]);
         uint8_t sz = param_v.size;
         // A block parameter's upper half is never read as zero (a zext of
         // one zero-extends itself, having no defining instruction to rely
@@ -257,11 +276,16 @@ void X64ISel::emit_target_args(LirBlock& bb, const BranchTarget& target) {
     } else {
         auto pcopy = std::make_unique<LirInst>(LirOpcode::ParallelCopy);
         for (size_t i = 0; i < target.args.size(); ++i) {
-            VReg arg_v = get_vreg(target.args[i]);
             VReg param_v = get_vreg(target.block->param(i));
             uint8_t sz = param_v.size;
             pcopy->add_def(LirOperand::vreg(param_v, sz));
-            pcopy->add_use(LirOperand::vreg(arg_v, sz));
+            if (can_fold_target_arg_imm(target.args[i], target.block->param(i))) {
+                const ImmIntInfo ii = get_imm_int_info(target.args[i]);
+                pcopy->add_use(LirOperand::imm(ii.val, sz));
+            } else {
+                VReg arg_v = get_vreg(target.args[i]);
+                pcopy->add_use(LirOperand::vreg(arg_v, sz));
+            }
         }
         bb.append_inst(std::move(pcopy));
     }

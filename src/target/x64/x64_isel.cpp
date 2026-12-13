@@ -361,7 +361,21 @@ void X64ISel::analyze_function(const Function& mir_fn) {
                     continue;
                 }
             }
+            auto count_target_arg_folds = [&](const BranchTarget& target) {
+                if (!target.block) return;
+                for (size_t i = 0; i < target.args.size(); ++i) {
+                    if (can_fold_target_arg_imm(target.args[i], target.block->param(i))) {
+                        folded_uses[target.args[i]]++;
+                    }
+                }
+            };
+            if (inst->opcode() == Opcode::br) {
+                count_target_arg_folds(inst->branch_target());
+                continue;
+            }
             if (inst->opcode() == Opcode::br_if) {
+                count_target_arg_folds(inst->true_target());
+                count_target_arg_folds(inst->false_target());
                 if (auto peeled = peeled_branches_.find(inst); peeled != peeled_branches_.end()) {
                     count_peeled_folds(peeled->second, folded_uses);
                     if (!peeled->second.parity && is_comparison(peeled->second.cmp->opcode())) {

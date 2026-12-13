@@ -197,11 +197,13 @@ bool analyze_loop(
     }
 
     size_t body_store_count = 0;
+    size_t body_inst_count = 0;
     auto is_unrollable_store = [](Opcode op) {
         return op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore;
     };
     for (BasicBlock* bb : loop.blocks()) {
         for (Instruction* inst : *bb) {
+            if (bb != header && inst != latch_term) ++body_inst_count;
             if (inst->is_call()) return false;
             if (inst->has_side_effects() && inst != latch_term && inst != hdr_term) {
                 if (bb == header || !is_unrollable_store(inst->opcode())) {
@@ -212,6 +214,7 @@ bool analyze_loop(
         }
     }
     if (body_store_count > 1) return false;
+    if (body_store_count > 0 && body_inst_count > 16) return false;
     for (Instruction* inst : *header) {
         if (inst == hdr_term) continue;
         if (inst->produces_value()) {
@@ -329,11 +332,21 @@ bool analyze_loop(
 
     int64_t const_limit = 0;
     const bool has_const_limit = get_const_int(cla.limit_val, const_limit);
+    bool has_safe_const_step = false;
+    {
+        int64_t step_c = 0;
+        const ParamAnalysis& piv = cla.params[cla.primary_iv_index];
+        const int64_t max_safe = (piv.type == Type::i32() ? int64_t{INT32_MAX} : INT64_MAX) / 8;
+        has_safe_const_step = get_const_int(piv.step_val, step_c) && step_c > 0 && step_c <= max_safe;
+    }
 
     for (size_t i = 0; i < header->param_count(); ++i) {
         ParamAnalysis& pa = cla.params[i];
         if (pa.latch_next_val != pa.header_param && pa.role == ParamRole::Invariant) {
-            if (options.enable_general_unroll && !has_serial_reduction && has_const_limit) {
+            const bool tight_dynamic_carried =
+                body_store_count == 0 && body_inst_count <= 24 && has_safe_const_step;
+            if (options.enable_general_unroll && !has_serial_reduction &&
+                (has_const_limit || tight_dynamic_carried)) {
                 pa.role = ParamRole::LoopCarried;
             } else {
                 return false;
@@ -376,7 +389,7 @@ bool analyze_loop(
         return false;
     }
 
-    size_t body_inst_count = 0;
+    body_inst_count = 0;
     for (Instruction* inst = body_bb->head(); inst != nullptr; inst = inst->next()) {
         if (inst->is_terminator()) continue;
         ++body_inst_count;

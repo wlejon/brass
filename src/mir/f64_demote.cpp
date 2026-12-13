@@ -750,7 +750,8 @@ bool f64_demote_pass(Function& fn, const F64DemoteOptions& options) {
         }
     }
 
-    for (BasicBlock* bb : fn.blocks()) {
+    const std::vector<BasicBlock*> orig_blocks = fn.blocks();
+    for (BasicBlock* bb : orig_blocks) {
         if (!bb) continue;
         Instruction* inst = bb->head();
         while (inst) {
@@ -853,27 +854,14 @@ bool f64_demote_pass(Function& fn, const F64DemoteOptions& options) {
                 }
             }
 
-            auto fix_target_args = [&](BranchTarget& target) {
-                if (!target.block) return;
-                for (size_t i = 0; i < target.args.size() && i < target.block->param_count(); ++i) {
-                    Value* arg = target.args[i];
-                    Value* param = target.block->param(i);
-                    if (!arg || !param) continue;
-                    if (arg->type() == Type::i64() && param->type() == Type::f64()) {
-                        b.position_before(inst);
-                        target.args[i] = b.build_sitofp_f64_i64(arg);
-                    } else if (arg->type() == Type::f64() && param->type() == Type::i64()) {
-                        b.position_before(inst);
-                        target.args[i] = b.build_fptosi_i64(arg);
-                    }
-                }
-            };
-
-            if (op == Opcode::br) fix_target_args(inst->branch_target());
-            else if (op == Opcode::br_if) { fix_target_args(inst->true_target()); fix_target_args(inst->false_target()); }
-            else if (op == Opcode::switch_) {
-                fix_target_args(inst->default_target());
-                for (auto& sc : inst->switch_cases()) fix_target_args(sc.target);
+            if (op == Opcode::br) {
+                fix_demoted_branch_target(fn, b, bb, inst, inst->branch_target(), false);
+            } else if (op == Opcode::br_if) {
+                fix_demoted_branch_target(fn, b, bb, inst, inst->true_target(), true);
+                fix_demoted_branch_target(fn, b, bb, inst, inst->false_target(), true);
+            } else if (op == Opcode::switch_) {
+                fix_demoted_branch_target(fn, b, bb, inst, inst->default_target(), false);
+                for (auto& sc : inst->switch_cases()) fix_demoted_branch_target(fn, b, bb, inst, sc.target, false);
             }
             inst = next;
         }

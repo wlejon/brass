@@ -370,6 +370,14 @@ bool fold_constants(Function& fn) {
                         replacement = op0;
                     } else if (f0 && static_cast<float>(d0->imm_f64()) == 1.0f && op == Opcode::mul) {
                         replacement = op1;
+                    } else if (!fn.allow_fp_reassociation() && op == Opcode::mul && f1 &&
+                               static_cast<float>(d1->imm_f64()) == 2.0f) {
+                        b.position_before(cur);
+                        replacement = b.build_add(op0, op0);
+                    } else if (!fn.allow_fp_reassociation() && op == Opcode::mul && f0 &&
+                               static_cast<float>(d0->imm_f64()) == 2.0f) {
+                        b.position_before(cur);
+                        replacement = b.build_add(op1, op1);
                     }
                 } else if (res_type == Type::f64() && op0 && op1 &&
                            op0->type() == Type::f64() && op1->type() == Type::f64()) {
@@ -390,6 +398,12 @@ bool fold_constants(Function& fn) {
                         replacement = op0;
                     } else if (f0 && d0->imm_f64() == 1.0 && op == Opcode::mul) {
                         replacement = op1;
+                    } else if (!fn.allow_fp_reassociation() && op == Opcode::mul && f1 && d1->imm_f64() == 2.0) {
+                        b.position_before(cur);
+                        replacement = b.build_add(op0, op0);
+                    } else if (!fn.allow_fp_reassociation() && op == Opcode::mul && f0 && d0->imm_f64() == 2.0) {
+                        b.position_before(cur);
+                        replacement = b.build_add(op1, op1);
                     }
                 }
                 if (!replacement && has_c1 && width != 0) {
