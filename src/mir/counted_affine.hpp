@@ -10,6 +10,10 @@
 // induction variable, for the passes that reason about which element an
 // access reads on a given iteration (range-check versioning, carrying a
 // stored element to the next iteration's load of it).
+namespace brass {
+class Builder;
+}
+
 namespace brass::counted_affine {
 
 constexpr int64_t kMaxCoef = 64;
@@ -57,6 +61,7 @@ struct Counted {
     Value* iv = nullptr;
     Value* init = nullptr;
     Value* last = nullptr;  // lim, the last value being last - 1 (slt) or last (sle)
+    int64_t step = 1;       // positive constant stride (1 by default, up to 64 when allow_step)
     bool inclusive = false;
     bool iv_is_i32 = false;
     bool wide_cmp = false;  // header compares sext_i64(iv_i32) against i64 lim
@@ -68,10 +73,15 @@ struct Counted {
 // passes for it (an interrupt poll on the way back takes the value through).
 const Value* back_edge_value(const Value* arg);
 
-// `for (iv = init; iv < lim (or <=); iv += 1)`, lim loop-invariant, entered
-// from `preheader`. The header may test the other way round (`iv > lim`
-// leaving the loop), and the loop may have several back edges, each
-// carrying iv + 1 (itself or through a block that passes it on).
-bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out, bool allow_i32 = false);
+// `for (iv = init; iv < lim (or <=); iv += step)`, lim loop-invariant, entered
+// from `preheader`. When `allow_step` is false, requires `step == 1`; when
+// true, accepts any positive constant `1 <= step <= 64`.
+bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out, bool allow_i32 = false,
+                  bool allow_step = false);
+
+// Exact last visited induction variable value for a loop starting at `init`
+// with inclusive upper limit `lim_hi` and positive constant `step` (valid when
+// `init <= lim_hi`). Returns `lim_hi` unchanged when `step == 1`.
+Value* emit_last_iv(Builder& b, Value* init, Value* lim_hi, int64_t step);
 
 } // namespace brass::counted_affine

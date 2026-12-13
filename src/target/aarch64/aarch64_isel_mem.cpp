@@ -421,6 +421,12 @@ void AArch64ISel::name_tagged_sources(const Function& mir_fn) {
 
 void AArch64ISel::lower_atomic(const Instruction& inst, LirBlock& lir_bb) {
     const Opcode op = inst.opcode();
+    if (op == Opcode::cpu_pause) {
+        auto li = std::make_unique<LirInst>(LirOpcode::CpuPause);
+        li->mir_origin = &inst;
+        lir_bb.append_inst(std::move(li));
+        return;
+    }
     const Type mt = op == Opcode::atomic_store ? inst.memory_type() : inst.type();
     const uint8_t sz = mt == Type::i32() ? 4 : 8;
     const bool is32 = (sz == 4);

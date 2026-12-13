@@ -105,6 +105,7 @@ public:
     void ldaxr32(GPR rt, GPR rn);
     void stlxr(GPR rs, GPR rt, GPR rn);
     void stlxr32(GPR rs, GPR rt, GPR rn);
+    void isb();
 
     // Logical Immediates (ARMv8 Bitmask)
     static bool encode_logical_immediate(uint64_t val, bool is_64bit, uint32_t& n, uint32_t& immr, uint32_t& imms) noexcept {

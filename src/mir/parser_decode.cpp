@@ -234,7 +234,7 @@ bool decode_opcode_string(std::string_view str, Opcode& op, Type& type_suffix, T
         {"atomic_add", Opcode::atomic_add}, {"atomic_sub", Opcode::atomic_sub},
         {"atomic_and", Opcode::atomic_and}, {"atomic_or", Opcode::atomic_or},
         {"atomic_xor", Opcode::atomic_xor}, {"atomic_xchg", Opcode::atomic_xchg},
-        {"atomic_cmpxchg", Opcode::atomic_cmpxchg},
+        {"atomic_cmpxchg", Opcode::atomic_cmpxchg}, {"cpu_pause", Opcode::cpu_pause},
         {"switch", Opcode::switch_}
     };
     if (base == "fma") {

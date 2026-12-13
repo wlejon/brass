@@ -95,6 +95,7 @@ void FunctionCompilerContext::lower_instruction(const Instruction& inst) {
         case Opcode::atomic_load: case Opcode::atomic_store: case Opcode::atomic_add:
         case Opcode::atomic_sub: case Opcode::atomic_and: case Opcode::atomic_or:
         case Opcode::atomic_xor: case Opcode::atomic_xchg: case Opcode::atomic_cmpxchg:
+        case Opcode::cpu_pause:
             lower_memory(inst);
             break;
 
@@ -462,8 +463,13 @@ void FunctionCompilerContext::lower_memory(const Instruction& inst) {
         case Opcode::atomic_or:
         case Opcode::atomic_xor:
         case Opcode::atomic_xchg:
-        case Opcode::atomic_cmpxchg: {
+        case Opcode::atomic_cmpxchg:
+        case Opcode::cpu_pause: {
             const Opcode aop = inst.opcode();
+            if (aop == Opcode::cpu_pause) {
+                emit(BytecodeOp::atomic_op, 0, 0, 0, 9);
+                break;
+            }
             uint32_t sub = 0;
             switch (aop) {
                 case Opcode::atomic_load:    sub = 0; break;

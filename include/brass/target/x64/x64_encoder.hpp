@@ -121,6 +121,7 @@ public:
     void lock_xadd32(const MemAddress& mem, GPR reg);
     void lock_cmpxchg(const MemAddress& mem, GPR desired);
     void lock_cmpxchg32(const MemAddress& mem, GPR desired);
+    void pause();
 
     // Multiply & Divide (MUL, IMUL, DIV, IDIV)
     void mul(GPR src);

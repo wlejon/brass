@@ -463,6 +463,10 @@ namespace brass::mir_parser {
                 res_val = b.build_atomic_cmpxchg(t, ptr, expected, desired);
                 break;
             }
+            case Opcode::cpu_pause: {
+                b.build_cpu_pause();
+                break;
+            }
 
             case Opcode::call: {
                 std::string_view callee = parse_symbol_name();

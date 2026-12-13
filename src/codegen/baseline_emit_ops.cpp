@@ -335,8 +335,13 @@ bool emit_baseline_x64_op(X64BaselineEmitter& emitter, const Instruction& inst) 
         case Opcode::atomic_or:
         case Opcode::atomic_xor:
         case Opcode::atomic_xchg:
-        case Opcode::atomic_cmpxchg: {
+        case Opcode::atomic_cmpxchg:
+        case Opcode::cpu_pause: {
             const Opcode op = inst.opcode();
+            if (op == Opcode::cpu_pause) {
+                enc.pause();
+                return true;
+            }
             const Type mt = op == Opcode::atomic_store ? inst.memory_type() : inst.type();
             const bool is64 = (mt == Type::i64());
             enc.mov(GPR::RCX, slot_addr(inst.operand(0)));

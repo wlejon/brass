@@ -172,6 +172,14 @@ void FastInterpreter::handle_atomic_op(FastFrame& frame, BytecodeWord inst) {
     const uint32_t c = decode_c(inst);
     const uint32_t d = decode_d(inst);
     const uint32_t sub = d & 0xFu;
+    if (sub == 9u) {
+#if defined(__x86_64__) || defined(_M_X64)
+        asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+        asm volatile("isb" ::: "memory");
+#endif
+        return;
+    }
     const bool is64 = (d & 16u) != 0;
     const uintptr_t addr = static_cast<uintptr_t>(frame.registers[b]);
     auto run = [&](auto* ptr) {

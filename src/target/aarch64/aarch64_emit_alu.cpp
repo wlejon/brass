@@ -778,8 +778,13 @@ void AArch64EmitContext::emit_alu_instruction(const LirInst& inst) {
         case LirOpcode::AtomicXchg:
         case LirOpcode::AtomicXchg32:
         case LirOpcode::AtomicCmpxchg:
-        case LirOpcode::AtomicCmpxchg32: {
+        case LirOpcode::AtomicCmpxchg32:
+        case LirOpcode::CpuPause: {
             const LirOpcode op = inst.opcode;
+            if (op == LirOpcode::CpuPause) {
+                enc_.isb();
+                return;
+            }
             const bool is64 = (op == LirOpcode::AtomicLoad || op == LirOpcode::AtomicStore ||
                                op == LirOpcode::AtomicAdd || op == LirOpcode::AtomicSub ||
                                op == LirOpcode::AtomicAnd || op == LirOpcode::AtomicOr ||

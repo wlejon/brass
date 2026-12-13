@@ -376,8 +376,13 @@ bool emit_baseline_aarch64_op(AArch64BaselineEmitter& emitter, const Instruction
         case Opcode::atomic_or:
         case Opcode::atomic_xor:
         case Opcode::atomic_xchg:
-        case Opcode::atomic_cmpxchg: {
+        case Opcode::atomic_cmpxchg:
+        case Opcode::cpu_pause: {
             const Opcode op = inst.opcode();
+            if (op == Opcode::cpu_pause) {
+                enc.isb();
+                return true;
+            }
             const Type mt = op == Opcode::atomic_store ? inst.memory_type() : inst.type();
             const bool is64 = (mt == Type::i64());
             auto save_res = [&]() {

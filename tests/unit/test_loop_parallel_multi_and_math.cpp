@@ -551,3 +551,100 @@ exit(%res: f64):
          {ptr_arg(data.data()), i64(1), RuntimeValue::from_f64(inf), RuntimeValue::from_f64(-inf)},
          {ptr_arg(data.data()), i64(0), RuntimeValue::from_f64(5.0), RuntimeValue::from_f64(12.0)}});
 }
+
+TEST_CASE("Soundness - step-4 RGBA loop RCV + 2D interleaved RGBA auto-parallelization") {
+    const char* mir = R"(
+func @rgba_2d(%src: ptr, %dst: ptr, %w: i32, %h: i32) -> i32 {
+entry:
+  %c1 = iconst.i32 1
+  %c2 = iconst.i32 2
+  %c3 = iconst.i32 3
+  %c4 = iconst.i32 4
+  %c255 = iconst.i32 255
+  %h1 = sub.i32 %h, %c1
+  %w1 = sub.i32 %w, %c1
+  br y_hdr(%c1)
+
+y_hdr(%y: i32):
+  %yc = slt.i32 %y, %h1
+  br_if %yc, y_body, done
+
+y_body:
+  %yw = mul.i32 %y, %w
+  br x_hdr(%c1)
+
+x_hdr(%x: i32):
+  %xc = slt.i32 %x, %w1
+  br_if %xc, x_body, y_latch
+
+x_body:
+  %px = add.i32 %yw, %x
+  %p = mul.i32 %px, %c4
+  %p1 = add.i32 %p, %c1
+  %p2 = add.i32 %p, %c2
+  %p3 = add.i32 %p, %c3
+  %p64 = zext.i64 %p
+  %p164 = zext.i64 %p1
+  %p264 = zext.i64 %p2
+  %p364 = zext.i64 %p3
+  %r8 = load_indexed.i8 %src, %p64, 1
+  %g8 = load_indexed.i8 %src, %p164, 1
+  %b8 = load_indexed.i8 %src, %p264, 1
+  %r64 = zext.i64 %r8
+  %g64 = zext.i64 %g8
+  %b64 = zext.i64 %b8
+  %r = trunc.i32 %r64
+  %g = trunc.i32 %g64
+  %b = trunc.i32 %b64
+  %s0 = add.i32 %r, %g
+  %s1 = add.i32 %s0, %b
+  %avg = ashr.i32 %s1, %c2
+  store_indexed.i8 %dst, %p64, 1, %avg
+  store_indexed.i8 %dst, %p164, 1, %avg
+  store_indexed.i8 %dst, %p264, 1, %avg
+  store_indexed.i8 %dst, %p364, 1, %c255
+  %xn = add.i32 %x, %c1
+  br x_hdr(%xn)
+
+y_latch:
+  %yn = add.i32 %y, %c1
+  br y_hdr(%yn)
+
+done:
+  %res8 = load.i8 %dst, 0
+  %res64 = zext.i64 %res8
+  %res = trunc.i32 %res64
+  ret %res
+}
+)";
+    auto mod = parse(mir);
+    Function* fn = find_fn(*mod, "rgba_2d");
+    REQUIRE(parallelize_all(*fn) >= 1);
+    CHECK(calls_symbol(*fn, "brass_parallel_for"));
+    DiagnosticReporter diag;
+    if (!verify_module(*mod, &diag)) {
+        for (const auto& d : diag.diagnostics()) std::cerr << "verify: " << d.message << "\n";
+        REQUIRE(false);
+    }
+
+    constexpr int32_t W = 64, H = 64;
+    std::vector<uint8_t> src(W * H * 4), dst(W * H * 4, 0), ref(W * H * 4, 0);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>((i * 37) & 255);
+    for (int32_t y = 1; y < H - 1; ++y) {
+        for (int32_t x = 1; x < W - 1; ++x) {
+            int32_t p = (y * W + x) * 4;
+            int32_t r = src[p];
+            int32_t g = src[p + 1];
+            int32_t b = src[p + 2];
+            uint8_t avg = static_cast<uint8_t>((r + g + b) >> 2);
+            ref[p] = ref[p + 1] = ref[p + 2] = avg;
+            ref[p + 3] = 255;
+        }
+    }
+    codegen::JitExecutionEngine jit(Target::host());
+    REQUIRE(jit.compile_and_load(*mod));
+    auto f = jit.get_function_ptr<int32_t (*)(uint8_t*, uint8_t*, int32_t, int32_t)>("rgba_2d");
+    REQUIRE(f != nullptr);
+    f(src.data(), dst.data(), W, H);
+    CHECK(dst == ref);
+}

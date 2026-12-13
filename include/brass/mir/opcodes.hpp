@@ -124,6 +124,7 @@ enum class Opcode : uint16_t {
     atomic_xor,
     atomic_xchg,
     atomic_cmpxchg,
+    cpu_pause,
 
     // Pinned-register reads and writes. `pinned_tls_read` yields the address
     // held in the register the module pins for its thread-local block (x64:

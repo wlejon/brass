@@ -455,8 +455,16 @@ void emit_row_disjoint_guard(Builder& b, const ParallelLoopInfo& pli,
         Value* r1 = fold_mul_i64(b, o_last, stride);
         require_i32_range(b, ok, r0, g.i32_zext);
         require_i32_range(b, ok, r1, g.i32_zext);
-        require_i32_range(b, ok, fold_add_i64(b, r0, c_lo), g.i32_zext);
-        require_i32_range(b, ok, fold_add_i64(b, r1, c_hi), g.i32_zext);
+        Value* lo_idx = fold_add_i64(b, r0, c_lo);
+        Value* hi_idx = fold_add_i64(b, r1, c_hi);
+        require_i32_range(b, ok, lo_idx, g.i32_zext);
+        require_i32_range(b, ok, hi_idx, g.i32_zext);
+        if (g.i32_factor > 1) {
+            Value* f = b.build_iconst_i64(g.i32_factor);
+            require_i32_range(b, ok, fold_mul_i64(b, lo_idx, f), g.i32_zext);
+            require_i32_range(b, ok, fold_add_i64(b, fold_mul_i64(b, hi_idx, f), b.build_iconst_i64(g.i32_factor - 1)),
+                              g.i32_zext);
+        }
     }
 }
 
@@ -514,6 +522,12 @@ std::pair<Value*, Value*> emit_buffer_range(Builder& b, const ParallelLoopInfo::
         require_i32_range(b, ok, row_hi_mul, br.i32_zext);
         require_i32_range(b, ok, lo_elem, br.i32_zext);
         require_i32_range(b, ok, hi_elem, br.i32_zext);
+        if (br.i32_factor > 1) {
+            Value* f = b.build_iconst_i64(br.i32_factor);
+            require_i32_range(b, ok, fold_mul_i64(b, lo_elem, f), br.i32_zext);
+            require_i32_range(b, ok, fold_add_i64(b, fold_mul_i64(b, hi_elem, f), b.build_iconst_i64(br.i32_factor - 1)),
+                              br.i32_zext);
+        }
     }
 
     Value* lo_scaled = br.scale == 1 ? lo_elem : fold_mul_i64(b, lo_elem, b.build_iconst_i64(br.scale));

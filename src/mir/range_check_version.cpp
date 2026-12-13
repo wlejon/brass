@@ -279,7 +279,7 @@ bool version_loop(Function& fn, LoopInfo& loop) {
     if (!preheader) preheader = LoopAnalysis::ensure_preheader(fn, loop);
     if (!preheader) return false;
     Counted cl;
-    if (!counted_loop(loop, preheader, cl, /*allow_i32=*/true)) return false;
+    if (!counted_loop(loop, preheader, cl, /*allow_i32=*/true, /*allow_step=*/true)) return false;
 
     size_t instructions = 0;
     for (const BasicBlock* bb : loop.blocks()) {
@@ -682,7 +682,8 @@ bool version_loop(Function& fn, LoopInfo& loop) {
     b.position_before(ph_term);
     Value* init = at_preheader_i64(b, cl.init);
     Value* lim = at_preheader_i64(b, cl.last);
-    Value* hi = cl.inclusive ? lim : b.build_sub(lim, b.build_iconst_i64(1));
+    Value* lim_hi = cl.inclusive ? lim : b.build_sub(lim, b.build_iconst_i64(1));
+    Value* hi = counted_affine::emit_last_iv(b, init, lim_hi, cl.step);
     Value* ok = nullptr;
     auto require = [&](Value* cond) { ok = ok ? b.build_and(ok, cond) : cond; };
     auto bound = [&](Value* v, int64_t by) {
@@ -692,24 +693,17 @@ bool version_loop(Function& fn, LoopInfo& loop) {
     bound(lim, kIvBound);
     Value* narrow_lim = nullptr;
     if (cl.iv_is_i32) {
-        // Ensure iv + 1 on the last iteration cannot wrap signed int32, and if the
-        // header compared sext_i64(iv) against an i64 lim, ensure lim fits in int32
-        // so the fast copy can narrow the header compare to i32.
-        require(b.build_slt(hi, b.build_iconst_i64(INT32_MAX)));
+        // Ensure iv + step on the last iteration cannot wrap signed int32.
+        require(b.build_sle(hi, b.build_iconst_i64(static_cast<int64_t>(INT32_MAX) - cl.step)));
         if (cl.wide_cmp) {
             Value* shifted = b.build_add(lim, b.build_iconst_i64(int64_t{1} << 31));
             require(b.build_ule(shifted, b.build_iconst_i64((int64_t{1} << 32) - 1)));
             narrow_lim = b.build_trunc_i32(lim);
         }
     }
-    // An index that only grows with iv is lowest at the first iteration and
-    // highest at the last, so with a first iteration not after the last one
-    // each end needs one side tested; any other index is tested whole at
-    // both. `ult` tests both sides at once, which is what a length's check
-    // is: a length is not negative.
     bool ordered_ends = false;
-    if (cl.iv_is_i32) {
-        require(b.build_sle(init, hi));
+    if (cl.iv_is_i32 || cl.step > 1) {
+        require(b.build_sle(init, lim_hi));
         ordered_ends = true;
     }
     std::unordered_set<const Value*> bounded;

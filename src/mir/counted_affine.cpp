@@ -1,4 +1,5 @@
 #include "counted_affine.hpp"
+#include <brass/mir/builder.hpp>
 #include <brass/mir/opcodes.hpp>
 #include <brass/mir/uses.hpp>
 #include <algorithm>
@@ -226,7 +227,7 @@ const Value* back_edge_value(const Value* arg) {
     return edges == 1 && found ? found : arg;
 }
 
-bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out, bool allow_i32) {
+bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out, bool allow_i32, bool allow_step) {
     BasicBlock* header = loop.header();
     const Instruction* ph_term = preheader->terminator();
     const Instruction* hdr_term = header->terminator();
@@ -287,18 +288,21 @@ bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out, boo
         if (!same || !next) return false;
         const Instruction* step = next->is_instruction() ? next->defining_instruction() : nullptr;
         if (!step || step->opcode() != Opcode::add) return false;
-        const Value* one = step->operand(0) == iv ? step->operand(1) : step->operand(1) == iv ? step->operand(0) : nullptr;
+        const Value* step_val = step->operand(0) == iv ? step->operand(1) : step->operand(1) == iv ? step->operand(0) : nullptr;
+        int64_t stride = 0;
         if (iv_is_i32) {
             int32_t k32 = 0;
-            if (!const_i32(one, k32) || k32 != 1) return false;
+            if (!const_i32(step_val, k32)) return false;
+            stride = k32;
         } else {
-            int64_t k = 0;
-            if (!const_i64(one, k) || k != 1) return false;
+            if (!const_i64(step_val, stride)) return false;
         }
+        if (stride < 1 || (!allow_step && stride != 1) || stride > kMaxCoef) return false;
         out.iv_idx = i;
         out.iv = iv;
         out.init = ph_term->branch_target().args[i];
         out.last = lim;
+        out.step = stride;
         out.inclusive = stays == Opcode::sle;
         out.iv_is_i32 = iv_is_i32;
         out.wide_cmp = wide_cmp;
@@ -306,6 +310,21 @@ bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out, boo
         return true;
     }
     return false;
+}
+
+Value* emit_last_iv(Builder& b, Value* init, Value* lim_hi, int64_t step) {
+    if (step <= 1) return lim_hi;
+    Value* diff = b.build_sub(lim_hi, init);
+    Value* zero = b.build_iconst_i64(0);
+    Value* nonneg = b.build_select(b.build_sge(diff, zero), diff, zero);
+    Value* aligned = nullptr;
+    if ((step & (step - 1)) == 0) {
+        aligned = b.build_and(nonneg, b.build_iconst_i64(~(step - 1)));
+    } else {
+        Value* s = b.build_iconst_i64(step);
+        aligned = b.build_mul(b.build_udiv(nonneg, s), s);
+    }
+    return b.build_add(init, aligned);
 }
 
 } // namespace brass::counted_affine

@@ -567,6 +567,14 @@ RuntimeValue Interpreter::run(const Module& mod, std::string_view entry_name, co
 
 void execute_atomic_instruction(const Instruction& inst, InterpreterFrame& frame) {
     const Opcode aop = inst.opcode();
+    if (aop == Opcode::cpu_pause) {
+#if defined(__x86_64__) || defined(_M_X64)
+        asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+        asm volatile("isb" ::: "memory");
+#endif
+        return;
+    }
     const uintptr_t addr = static_cast<uintptr_t>(frame.get_value(inst.operand(0)).raw_bits());
     const Type mt = aop == Opcode::atomic_store ? inst.memory_type() : inst.type();
     auto do_atomic = [&](auto* ptr) {

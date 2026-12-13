@@ -67,6 +67,7 @@ entry:
   %t6 = add.i32 %t5, %cm0
   %t7 = add.i32 %t6, %cm1
   %t8 = add.i32 %t7, %l1
+  cpu_pause
   ret %t8
 }
 
@@ -245,7 +246,11 @@ body:
 spin:
   %prev = atomic_cmpxchg.i32 %lock, %zero, %one
   %got = eq.i32 %prev, %zero
-  br_if %got, crit, spin
+  br_if %got, crit, backoff
+
+backoff:
+  cpu_pause
+  br spin
 
 crit:
   %gv = load.i32 %guarded, 0

@@ -775,4 +775,9 @@ void X64Encoder::shrd32(GPR dst, GPR src, uint8_t imm) {
     buffer_.emit8(imm);
 }
 
+void X64Encoder::pause() {
+    buffer_.emit8(0xF3);
+    buffer_.emit8(0x90);
+}
+
 } // namespace brass::x64

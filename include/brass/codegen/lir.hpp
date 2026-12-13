@@ -533,6 +533,7 @@ enum class LirOpcode : uint16_t {
     AtomicXchg32,
     AtomicCmpxchg,
     AtomicCmpxchg32,
+    CpuPause,
     GuardExit,
     Trap,
     Ud2 = Trap
@@ -549,6 +550,7 @@ constexpr bool is_atomic_lir(LirOpcode op) noexcept {
         case LirOpcode::AtomicXor: case LirOpcode::AtomicXor32:
         case LirOpcode::AtomicXchg: case LirOpcode::AtomicXchg32:
         case LirOpcode::AtomicCmpxchg: case LirOpcode::AtomicCmpxchg32:
+        case LirOpcode::CpuPause:
             return true;
         default:
             return false;

@@ -693,6 +693,12 @@ void fold_reserved_register_copies(LirFunction& fn, uint32_t pinned_mask) {
 
 void X64ISel::lower_atomic(const Instruction& inst, LirBlock& lir_bb) {
     const Opcode op = inst.opcode();
+    if (op == Opcode::cpu_pause) {
+        auto li = std::make_unique<LirInst>(LirOpcode::CpuPause);
+        li->mir_origin = &inst;
+        lir_bb.append_inst(std::move(li));
+        return;
+    }
     const Type mt = op == Opcode::atomic_store ? inst.memory_type() : inst.type();
     const uint8_t sz = mt == Type::i32() ? 4 : 8;
     const bool is32 = (sz == 4);

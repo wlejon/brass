@@ -108,6 +108,7 @@ struct ParallelLoopInfo {
         int64_t min_byte_off = 0;
         int64_t max_byte_off = 0;
         int64_t scale = 1;
+        int64_t i32_factor = 1;
         int64_t max_elem_size = 1;
         bool row_inclusive = false;
         bool col_inclusive = false;
@@ -126,6 +127,7 @@ struct ParallelLoopInfo {
         bool col_unsigned = false;
         int64_t min_col_off = 0;
         int64_t max_col_off = 0;
+        int64_t i32_factor = 1;
         bool needs_i32_nowrap = false;
         bool i32_zext = false;
     };

@@ -174,5 +174,8 @@ void AArch64Encoder::stlxr(GPR rs, GPR rt, GPR rn) {
 void AArch64Encoder::stlxr32(GPR rs, GPR rt, GPR rn) {
     buffer_.emit_inst(0x8800FC00u | (reg_code(rs) << 16) | (reg_code(rn) << 5) | reg_code(rt));
 }
+void AArch64Encoder::isb() {
+    buffer_.emit_inst(0xD5033FDFu);
+}
 
 } // namespace brass::aarch64

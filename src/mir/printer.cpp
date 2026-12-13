@@ -399,6 +399,10 @@ public:
                     << ", " << value_name(inst.operand(2));
                 break;
 
+            case Opcode::cpu_pause:
+                os_ << "cpu_pause";
+                break;
+
             case Opcode::call:
                 if (!inst.type().is_void()) {
                     os_ << "call." << inst.type().name() << " ";

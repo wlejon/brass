@@ -773,6 +773,7 @@ void AArch64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
         case Opcode::atomic_xor:
         case Opcode::atomic_xchg:
         case Opcode::atomic_cmpxchg:
+        case Opcode::cpu_pause:
             lower_atomic(inst, lir_bb);
             break;
 

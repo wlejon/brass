@@ -188,6 +188,7 @@ public:
     Value* build_atomic_xor(Type type, Value* ptr, Value* val);
     Value* build_atomic_xchg(Type type, Value* ptr, Value* val);
     Value* build_atomic_cmpxchg(Type type, Value* ptr, Value* expected, Value* desired);
+    Instruction* build_cpu_pause();
 
     // Vector Arithmetic & Logic
     Value* build_vadd(Value* lhs, Value* rhs);

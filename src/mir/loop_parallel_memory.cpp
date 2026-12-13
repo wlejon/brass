@@ -341,6 +341,7 @@ struct StructAccess {
     int64_t col_off = 0;
     int64_t byte_off = 0;
     int64_t scale = 1;
+    int64_t i32_factor = 1;
     int64_t elem_size = 1;
     bool uses_i32 = false;
     bool i32_zext = false;
@@ -461,6 +462,38 @@ bool classify_mem_access(const Instruction& inst, const LoopInfo& outer, const V
     }
 
     if (has_outer) {
+        if (outer_sym != nullptr && outer_coef > 1 && outer_coef <= 16 && !inner_col) {
+            // Interleaved channel 2D access, e.g. RGBA `(y * w + x) * 4 + c`.
+            const int64_t K = outer_coef;
+            const InnerIV* scaled_col = nullptr;
+            if (inner_row) {
+                if (inner_row_sym != nullptr || inner_row_coef != K) return false;
+                scaled_col = inner_row;
+            }
+            int64_t row_off = 0;
+            for (const auto& [sym, c] : lin.inv_terms) {
+                if (sym != outer_sym || c % K != 0) return false;
+                row_off += c / K;
+            }
+            int64_t new_scale = 0;
+            if (!affine::checked_mul(scale, K, new_scale) || new_scale > 64) return false;
+            const int64_t col_off = lin.c >= 0 ? (lin.c / K) : -((-lin.c + K - 1) / K);
+            const int64_t sub_off = lin.c - col_off * K;
+            int64_t extra_bytes = 0;
+            if (!affine::checked_mul(sub_off, scale, extra_bytes) ||
+                !affine::checked_add(out.byte_off, extra_bytes, out.byte_off)) {
+                return false;
+            }
+            out.scale = new_scale;
+            out.i32_factor = K;
+            out.kind = StructAccess::Kind::Row2D;
+            out.row_stride = outer_sym;
+            out.const_stride = 0;
+            out.row_off = row_off;
+            out.col_iv = scaled_col;
+            out.col_off = col_off;
+            return true;
+        }
         if (inner_row) return false;
         if (outer_sym == nullptr && outer_coef == 1 && !inner_col && lin.inv_terms.empty()) {
             out.kind = StructAccess::Kind::Linear1D;
@@ -579,6 +612,7 @@ bool analyze_structured_parallel_memory(
         ParallelLoopInfo::BufferRange br;
         br.base = a.base;
         br.scale = a.scale;
+        br.i32_factor = a.i32_factor;
         br.max_elem_size = a.elem_size;
         br.min_byte_off = a.byte_off;
         br.max_byte_off = a.byte_off;
@@ -641,7 +675,7 @@ bool analyze_structured_parallel_memory(
                x.row_limit == y.row_limit && x.row_inclusive == y.row_inclusive && x.row_unsigned == y.row_unsigned &&
                x.row_stride == y.row_stride && x.const_stride == y.const_stride && x.col_init == y.col_init &&
                x.col_limit == y.col_limit && x.col_inclusive == y.col_inclusive && x.col_unsigned == y.col_unsigned &&
-               x.scale == y.scale;
+               x.scale == y.scale && x.i32_factor == y.i32_factor;
     };
 
     struct BaseInfo {
@@ -666,8 +700,11 @@ bool analyze_structured_parallel_memory(
             bool any_i32 = false, any_zext = false;
             for (size_t i : idxs) {
                 const StructAccess& a = accesses[i];
-                if (a.kind != first.kind || a.scale != first.scale || a.byte_off != first.byte_off ||
-                    a.elem_size != first.elem_size) {
+                const bool sub_slot_ok = (a.byte_off == first.byte_off) ||
+                                         (first.byte_off >= 0 && first.byte_off + first.elem_size <= first.scale &&
+                                          a.byte_off >= 0 && a.byte_off + a.elem_size <= a.scale);
+                if (a.kind != first.kind || a.scale != first.scale || !sub_slot_ok ||
+                    a.elem_size != first.elem_size || a.i32_factor != first.i32_factor) {
                     return false;
                 }
                 if (a.kind == StructAccess::Kind::Row2D) {
@@ -701,7 +738,8 @@ bool analyze_structured_parallel_memory(
                     bool uns = a.col_iv ? a.col_iv->is_unsigned : false;
                     bool merged = false;
                     for (auto& g : local_guards) {
-                        if (g.col_init == ci && g.col_limit == cl && g.col_inclusive == inc && g.col_unsigned == uns) {
+                        if (g.col_init == ci && g.col_limit == cl && g.col_inclusive == inc &&
+                            g.col_unsigned == uns && g.i32_factor == a.i32_factor) {
                             g.min_col_off = std::min(g.min_col_off, a.col_off);
                             g.max_col_off = std::max(g.max_col_off, a.col_off);
                             g.needs_i32_nowrap |= a.uses_i32;
@@ -720,6 +758,7 @@ bool analyze_structured_parallel_memory(
                         g.col_unsigned = uns;
                         g.min_col_off = a.col_off;
                         g.max_col_off = a.col_off;
+                        g.i32_factor = a.i32_factor;
                         g.needs_i32_nowrap = a.uses_i32;
                         g.i32_zext = a.i32_zext;
                         local_guards.push_back(g);

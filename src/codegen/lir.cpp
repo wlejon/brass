@@ -270,6 +270,7 @@ std::string_view to_string(LirOpcode op) noexcept {
         case LirOpcode::AtomicXchg32: return "atomic_xchg32";
         case LirOpcode::AtomicCmpxchg: return "atomic_cmpxchg";
         case LirOpcode::AtomicCmpxchg32: return "atomic_cmpxchg32";
+        case LirOpcode::CpuPause: return "cpu_pause";
         case LirOpcode::GuardExit: return "guard_exit";
         case LirOpcode::Trap: return "trap";
     }

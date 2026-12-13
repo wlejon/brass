@@ -514,6 +514,12 @@ Value* Builder::build_atomic_cmpxchg(Type type, Value* ptr, Value* expected, Val
     return res;
 }
 
+Instruction* Builder::build_cpu_pause() {
+    Instruction* inst = get_arena().make<Instruction>(Opcode::cpu_pause, Type::void_type());
+    insert(inst);
+    return inst;
+}
+
 Value* Builder::build_sqrt(Value* val) {
     if (val && val->type() == Type::f32()) return build_sqrt_f32(val);
     return build_sqrt_f64(val);

@@ -164,6 +164,7 @@ bb0:
   %7 = atomic_xor.i32 %0, %1
   %8 = atomic_xchg.i32 %0, %1
   %9 = atomic_cmpxchg.i32 %0, %2, %1
+  cpu_pause
   ret %9
 }
 

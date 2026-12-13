@@ -97,6 +97,10 @@ void verify_atomic_instruction(
     const std::function<void(const std::string&)>& report_error
 ) {
     const Opcode op = inst.opcode();
+    if (op == Opcode::cpu_pause) {
+        if (inst.operand_count() != 0) report_error(inst_prefix + "cpu_pause takes no operands.");
+        return;
+    }
     const size_t want_ops = op == Opcode::atomic_load ? 1 : (op == Opcode::atomic_cmpxchg ? 3 : 2);
     if (inst.operand_count() != want_ops || !inst.operand(0)) {
         report_error(inst_prefix + "Atomic instruction has wrong operand count.");

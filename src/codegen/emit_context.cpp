@@ -785,6 +785,7 @@ void EmitContext::emit_instruction(const LirInst& inst, bool is_entry_block, boo
         case LirOpcode::AtomicXchg32:
         case LirOpcode::AtomicCmpxchg:
         case LirOpcode::AtomicCmpxchg32:
+        case LirOpcode::CpuPause:
             emit_alu_instruction(inst);
             break;
         case LirOpcode::Movsd:

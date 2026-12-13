@@ -106,6 +106,7 @@ std::string_view opcode_name(Opcode op) noexcept {
         case Opcode::atomic_xor: return "atomic_xor";
         case Opcode::atomic_xchg: return "atomic_xchg";
         case Opcode::atomic_cmpxchg: return "atomic_cmpxchg";
+        case Opcode::cpu_pause: return "cpu_pause";
 
         case Opcode::pinned_tls_read: return "pinned_tls_read";
         case Opcode::pinned_tls_write: return "pinned_tls_write";
@@ -345,6 +346,7 @@ bool is_atomic(Opcode op) noexcept {
         case Opcode::atomic_xor:
         case Opcode::atomic_xchg:
         case Opcode::atomic_cmpxchg:
+        case Opcode::cpu_pause:
             return true;
         default:
             return false;
