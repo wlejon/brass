@@ -174,3 +174,99 @@ b_exit:
         }
     }
 }
+
+TEST_CASE("range check versioning - i32 counter with overflow and sge/slt checks") {
+    constexpr std::string_view kI32Stencil = R"(
+func @f(%src: i64, %len: i32, %len64: i64, %row: i32, %lim: i64) -> i64 {
+b0:
+  %init = iconst.i32 1
+  %z64 = iconst.i64 0
+  %one32 = iconst.i32 1
+  %one64 = iconst.i64 1
+  br b1(%init, %z64)
+
+b1(%x: i32, %acc: i64):
+  %x64 = sext.i64 %x
+  %c = slt.i64 %x64, %lim
+  br_if %c, b2, b_exit
+
+b2:
+  %ovf = sadd_overflow.i32 %row, %x
+  %ovf1 = and.i32 %ovf, %one32
+  br_if %ovf1, b_fail, b3
+
+b3:
+  %idx = add.i32 %row, %x
+  %idx64 = sext.i64 %idx
+  %ge0 = sge.i64 %idx64, %z64
+  %idxp1 = add.i64 %idx64, %one64
+  %ltlen = slt.i64 %idxp1, %len64
+  %ok = and.i32 %ge0, %ltlen
+  br_if %ok, b4, b_fail
+
+b4:
+  %ovf2 = ssub_overflow.i32 %idx, %one32
+  %ovf2m = and.i32 %ovf2, %one32
+  br_if %ovf2m, b_fail, b5
+
+b5:
+  %im1 = sub.i32 %idx, %one32
+  %in = ult.i32 %im1, %len
+  br_if %in, b6, b_fail
+
+b6:
+  %z0 = zext.i64 %idx
+  %zm1 = zext.i64 %im1
+  %v0 = load_indexed.i64 %src, %z0, 8
+  %vm1 = load_indexed.i64 %src, %zm1, 8
+  %s = add.i64 %v0, %vm1
+  %acc2 = add.i64 %acc, %s
+  %x2 = add.i32 %x, %one32
+  br b1(%x2, %acc2)
+
+b_fail cold:
+  %neg = iconst.i64 -1
+  ret %neg
+
+b_exit:
+  ret %acc
+}
+)";
+    auto mod = parse(kI32Stencil);
+    Function* fn = mod->get_function("f");
+    REQUIRE(fn != nullptr);
+    version(*mod, *fn);
+
+    // Fast copy must exist and contain no overflow checks or ult bounds checks.
+    bool saw_fast = false;
+    for (const BasicBlock* bb : fn->blocks()) {
+        if (!bb || bb->name().find("_rcv") == std::string_view::npos) continue;
+        saw_fast = true;
+        for (const Instruction* inst : *bb) {
+            CHECK(inst->opcode() != Opcode::sadd_overflow);
+            CHECK(inst->opcode() != Opcode::ssub_overflow);
+            CHECK(inst->opcode() != Opcode::ult);
+        }
+    }
+    CHECK(saw_fast);
+
+    codegen::JitExecutionEngine jit(Target::host());
+    REQUIRE(jit.compile_and_load(*mod));
+    auto f = jit.get_function_ptr<int64_t (*)(int64_t, int32_t, int64_t, int32_t, int64_t)>("f");
+    REQUIRE(f != nullptr);
+
+    std::vector<int64_t> data(32);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<int64_t>(i * 3 + 1);
+    const auto p = static_cast<int64_t>(reinterpret_cast<intptr_t>(data.data()));
+
+    // Fast path: row=4, lim=20 -> idx in [5, 23], idx-1 in [4, 22], idx+1 in [6, 24] < 32
+    int64_t want = 0;
+    for (int x = 1; x < 20; ++x) want += data[4 + x] + data[4 + x - 1];
+    CHECK_EQ(f(p, 32, 32, 4, 20), want);
+    // Fallback path: out-of-bounds idx+1 >= len
+    CHECK_EQ(f(p, 16, 16, 4, 15), -1);
+    // Fallback path: signed int32 overflow in row + x
+    CHECK_EQ(f(p, 32, 32, INT32_MAX - 2, 5), -1);
+    // Zero-trip loop: lim <= 1
+    CHECK_EQ(f(p, 32, 32, 4, 1), 0);
+}

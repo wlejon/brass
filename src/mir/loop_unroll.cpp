@@ -703,24 +703,28 @@ bool unroll_loop(
 
 bool loop_unroll_pass(
     Function& fn,
-    const DominatorTree& dom,
+    const DominatorTree& /*dom*/,
     const LoopUnrollOptions& options
 ) {
     LoopUnrollOptions effective_opts = options;
     if (fn.allow_fp_reassociation() || (fn.parent() && fn.parent()->allow_fp_reassociation())) {
         effective_opts.enable_fp_reduction_jam = true;
     }
-    LoopAnalysis loops(fn, dom);
-    std::vector<LoopInfo*> post_order = loops.post_order_loops();
-
     bool any_changed = false;
-    for (LoopInfo* loop : post_order) {
-        if (!loop) continue;
-        if (unroll_loop(fn, *loop, dom, effective_opts)) {
-            any_changed = true;
-            fn.rebuild_cfg_predecessors();
-            break; // restart loop analysis after transforming a loop
+    for (int round = 0; round < 16; ++round) {
+        fn.rebuild_cfg_predecessors();
+        DominatorTree cur_dom(fn);
+        LoopAnalysis loops(fn, cur_dom);
+        bool round_changed = false;
+        for (LoopInfo* loop : loops.post_order_loops()) {
+            if (!loop) continue;
+            if (unroll_loop(fn, *loop, cur_dom, effective_opts)) {
+                any_changed = true;
+                round_changed = true;
+                break;
+            }
         }
+        if (!round_changed) break;
     }
     return any_changed;
 }

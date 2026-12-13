@@ -840,20 +840,23 @@ bool vectorize_loop(
 
 bool loop_vectorize_pass(
     Function& fn,
-    const DominatorTree& dom,
+    const DominatorTree& /*dom*/,
     const LoopVectorizeOptions& options
 ) {
-    LoopAnalysis loops(fn, dom);
-    std::vector<LoopInfo*> post_order = loops.post_order_loops();
-
     bool any_changed = false;
-    for (LoopInfo* loop : post_order) {
-        if (loop) {
-            if (vectorize_loop(fn, *loop, dom, options)) {
+    for (int round = 0; round < 16; ++round) {
+        fn.rebuild_cfg_predecessors();
+        DominatorTree cur_dom(fn);
+        LoopAnalysis loops(fn, cur_dom);
+        bool round_changed = false;
+        for (LoopInfo* loop : loops.post_order_loops()) {
+            if (loop && vectorize_loop(fn, *loop, cur_dom, options)) {
                 any_changed = true;
+                round_changed = true;
                 break;
             }
         }
+        if (!round_changed) break;
     }
     return any_changed;
 }

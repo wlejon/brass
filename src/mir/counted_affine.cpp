@@ -87,6 +87,13 @@ bool Matcher::match(Value* v, Affine& out, int depth) const {
         out.iv_coef = 1;
         return true;
     }
+    if (iv_ && iv_->type() == Type::i32() && v->is_instruction()) {
+        const Instruction* d = v->defining_instruction();
+        if (d && d->opcode() == Opcode::sext_i64 && d->operand_count() == 1 && d->operand(0) == iv_) {
+            out.iv_coef = 1;
+            return true;
+        }
+    }
     int64_t k = 0;
     if (const_i64(v, k)) {
         if (std::llabs(k) > kMaxConst) return false;
@@ -140,6 +147,10 @@ bool Matcher::match(Value* v, Affine& out, int depth) const {
 bool Matcher::match32(Value* v, Affine& out, int depth) const {
     out = Affine{};
     if (!v || v->type() != Type::i32() || depth > 12) return false;
+    if (v == iv_) {
+        out.iv_coef = 1;
+        return true;
+    }
     int32_t k = 0;
     if (const_i32(v, k)) {
         out.c = k;
@@ -205,7 +216,7 @@ const Value* back_edge_value(const Value* arg) {
     return edges == 1 && found ? found : arg;
 }
 
-bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out) {
+bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out, bool allow_i32) {
     BasicBlock* header = loop.header();
     const Instruction* ph_term = preheader->terminator();
     const Instruction* hdr_term = header->terminator();
@@ -215,7 +226,7 @@ bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out) {
     if (stays_on_true == loop.contains(hdr_term->false_target().block)) return false;
     const Value* cond = hdr_term->operand(0);
     if (!cond || !cond->is_instruction()) return false;
-    const Instruction* cmp = cond->defining_instruction();
+    Instruction* cmp = const_cast<Instruction*>(cond->defining_instruction());
     if (!cmp || cmp->operand_count() != 2) return false;
     // The test under which the loop goes on.
     Opcode stays = cmp->opcode();
@@ -225,10 +236,28 @@ bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out) {
         else return false;
     }
     if (stays != Opcode::slt && stays != Opcode::sle) return false;
-    Value* iv = cmp->operand(0);
+    Value* lhs = cmp->operand(0);
     Value* lim = cmp->operand(1);
-    if (!iv || iv->type() != Type::i64() || !iv->is_block_param() || iv->defining_block() != header) return false;
-    if (!lim || lim->type() != Type::i64() || !loop.is_loop_invariant(lim)) return false;
+    Value* iv = lhs;
+    bool wide_cmp = false;
+    if (allow_i32 && lhs && lhs->type() == Type::i64() && lhs->is_instruction()) {
+        const Instruction* ld = lhs->defining_instruction();
+        if (ld && ld->opcode() == Opcode::sext_i64 && ld->operand_count() == 1 &&
+            ld->operand(0) && ld->operand(0)->type() == Type::i32()) {
+            iv = ld->operand(0);
+            wide_cmp = true;
+        }
+    }
+    if (!iv || !iv->is_block_param() || iv->defining_block() != header) return false;
+    const bool iv_is_i32 = (iv->type() == Type::i32());
+    if (iv_is_i32) {
+        if (!allow_i32) return false;
+        if (!lim || !loop.is_loop_invariant(lim)) return false;
+        if (wide_cmp ? (lim->type() != Type::i64()) : (lim->type() != Type::i32())) return false;
+    } else {
+        if (iv->type() != Type::i64()) return false;
+        if (!lim || lim->type() != Type::i64() || !loop.is_loop_invariant(lim)) return false;
+    }
     if (loop.latches().empty()) return false;
     for (size_t i = 0; i < header->param_count(); ++i) {
         if (header->param(i) != iv) continue;
@@ -249,13 +278,21 @@ bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out) {
         const Instruction* step = next->is_instruction() ? next->defining_instruction() : nullptr;
         if (!step || step->opcode() != Opcode::add) return false;
         const Value* one = step->operand(0) == iv ? step->operand(1) : step->operand(1) == iv ? step->operand(0) : nullptr;
-        int64_t k = 0;
-        if (!const_i64(one, k) || k != 1) return false;
+        if (iv_is_i32) {
+            int32_t k32 = 0;
+            if (!const_i32(one, k32) || k32 != 1) return false;
+        } else {
+            int64_t k = 0;
+            if (!const_i64(one, k) || k != 1) return false;
+        }
         out.iv_idx = i;
         out.iv = iv;
         out.init = ph_term->branch_target().args[i];
         out.last = lim;
         out.inclusive = stays == Opcode::sle;
+        out.iv_is_i32 = iv_is_i32;
+        out.wide_cmp = wide_cmp;
+        out.hdr_cmp = cmp;
         return true;
     }
     return false;

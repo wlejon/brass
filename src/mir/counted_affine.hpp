@@ -58,6 +58,9 @@ struct Counted {
     Value* init = nullptr;
     Value* last = nullptr;  // lim, the last value being last - 1 (slt) or last (sle)
     bool inclusive = false;
+    bool iv_is_i32 = false;
+    bool wide_cmp = false;  // header compares sext_i64(iv_i32) against i64 lim
+    Instruction* hdr_cmp = nullptr;
 };
 
 // What a back edge's argument for a header parameter is: itself, or, when
@@ -69,6 +72,6 @@ const Value* back_edge_value(const Value* arg);
 // from `preheader`. The header may test the other way round (`iv > lim`
 // leaving the loop), and the loop may have several back edges, each
 // carrying iv + 1 (itself or through a block that passes it on).
-bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out);
+bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out, bool allow_i32 = false);
 
 } // namespace brass::counted_affine
