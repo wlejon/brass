@@ -9,6 +9,7 @@ namespace brass::codegen {
 using namespace brass::x64;
 
 void EmitContext::emit_vec_instruction(const LirInst& inst) {
+    const bool avx = fn_.x64_avx;
     switch (inst.opcode) {
         case LirOpcode::Movaps: {
             const auto& dst = inst.defs[0];
@@ -18,12 +19,22 @@ void EmitContext::emit_vec_instruction(const LirInst& inst) {
             }
             if (dst.is_preg()) {
                 XMM dst_x = dst.preg_val.as_xmm();
-                if (src.is_preg()) enc_.movaps(dst_x, src.preg_val.as_xmm());
-                else enc_.movups(dst_x, to_mem_address(src));
+                if (src.is_preg()) {
+                    if (avx) enc_.vmovaps128(dst_x, src.preg_val.as_xmm());
+                    else enc_.movaps(dst_x, src.preg_val.as_xmm());
+                } else {
+                    if (avx) enc_.vmovups128(dst_x, to_mem_address(src));
+                    else enc_.movups(dst_x, to_mem_address(src));
+                }
             } else {
                 MemAddress dst_mem = to_mem_address(dst);
-                if (src.is_preg()) enc_.movups(dst_mem, src.preg_val.as_xmm());
-                else {
+                if (src.is_preg()) {
+                    if (avx) enc_.vmovups128(dst_mem, src.preg_val.as_xmm());
+                    else enc_.movups(dst_mem, src.preg_val.as_xmm());
+                } else if (avx) {
+                    enc_.vmovups128(XMM::XMM15, to_mem_address(src));
+                    enc_.vmovups128(dst_mem, XMM::XMM15);
+                } else {
                     enc_.movups(XMM::XMM15, to_mem_address(src));
                     enc_.movups(dst_mem, XMM::XMM15);
                 }
@@ -35,12 +46,22 @@ void EmitContext::emit_vec_instruction(const LirInst& inst) {
             const auto& src = inst.uses[0];
             if (dst.is_preg()) {
                 XMM dst_x = dst.preg_val.as_xmm();
-                if (src.is_preg()) enc_.movups(dst_x, src.preg_val.as_xmm());
-                else enc_.movups(dst_x, to_mem_address(src));
+                if (src.is_preg()) {
+                    if (avx) enc_.vmovaps128(dst_x, src.preg_val.as_xmm());
+                    else enc_.movups(dst_x, src.preg_val.as_xmm());
+                } else {
+                    if (avx) enc_.vmovups128(dst_x, to_mem_address(src));
+                    else enc_.movups(dst_x, to_mem_address(src));
+                }
             } else {
                 MemAddress dst_mem = to_mem_address(dst);
-                if (src.is_preg()) enc_.movups(dst_mem, src.preg_val.as_xmm());
-                else {
+                if (src.is_preg()) {
+                    if (avx) enc_.vmovups128(dst_mem, src.preg_val.as_xmm());
+                    else enc_.movups(dst_mem, src.preg_val.as_xmm());
+                } else if (avx) {
+                    enc_.vmovups128(XMM::XMM15, to_mem_address(src));
+                    enc_.vmovups128(dst_mem, XMM::XMM15);
+                } else {
                     enc_.movups(XMM::XMM15, to_mem_address(src));
                     enc_.movups(dst_mem, XMM::XMM15);
                 }

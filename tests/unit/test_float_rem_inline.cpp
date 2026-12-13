@@ -182,3 +182,72 @@ TEST_CASE("Float rem inline - a constant dividend: integral ones take the path, 
     }
     CHECK_EQ(mismatches, 0);
 }
+
+TEST_CASE("Float rem inline - hoists loop-invariant divisor check once into preheader") {
+    Module mod("frem_hoist");
+    mod.add_symbol_role("host_fmod", SymbolRole::FloatRem);
+    Builder b(mod);
+    Function* fn = mod.create_function("loop_rem", Type::f64(), {Type::i64(), Type::f64()});
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    Value* n = b.add_block_param(entry, Type::i64());
+    Value* d = b.add_block_param(entry, Type::f64());
+    BasicBlock* header = b.append_block("header");
+    Value* i = b.add_block_param(header, Type::i64());
+    Value* acc = b.add_block_param(header, Type::f64());
+    BasicBlock* body = b.append_block("body");
+    BasicBlock* done = b.append_block("done");
+
+    b.position_at_end(entry);
+    b.build_br(header, {b.build_iconst_i64(0), b.build_fconst_f64(0.0)});
+
+    b.position_at_end(header);
+    b.build_br_if(b.build_slt(i, n), body, {}, done, {});
+
+    b.position_at_end(body);
+    Value* fi = b.build_sitofp_f64_i64(i);
+    Value* r1 = b.build_call("host_fmod", Type::f64(), {fi, d});
+    Value* r2 = b.build_call("host_fmod", Type::f64(), {b.build_fadd(fi, b.build_fconst_f64(1.0)), d});
+    Value* next_acc = b.build_fadd(acc, b.build_fadd(r1, r2));
+    Value* next_i = b.build_add(i, b.build_iconst_i64(1));
+    b.build_br(header, {next_i, next_acc});
+
+    b.position_at_end(done);
+    b.build_ret(acc);
+    fn->rebuild_cfg_predecessors();
+
+    CHECK_EQ(inline_float_rem(*fn), 2u);
+    DiagnosticReporter diag;
+    REQUIRE(verify_function(*fn, &diag));
+
+    // Entry (loop preheader) should hold exactly one hoisted fptosi_i64 and one ugt for `d`.
+    size_t preheader_fptosi = 0, preheader_ugt = 0, body_ugt = 0;
+    for (const Instruction* inst : *entry) {
+        if (inst->opcode() == Opcode::fptosi_i64) ++preheader_fptosi;
+        if (inst->opcode() == Opcode::ugt) ++preheader_ugt;
+    }
+    for (const BasicBlock* blk : fn->blocks()) {
+        if (blk == entry) continue;
+        for (const Instruction* inst : *blk) {
+            if (inst->opcode() == Opcode::ugt) ++body_ugt;
+        }
+    }
+    CHECK_EQ(preheader_fptosi, 1u);
+    CHECK_EQ(preheader_ugt, 1u);
+    CHECK_EQ(body_ugt, 0u);
+
+    codegen::JitExecutionEngine jit(Target::host());
+    jit.register_external_symbol("host_fmod", reinterpret_cast<void*>(&host_fmod));
+    REQUIRE(jit.compile_and_load(mod));
+    auto loop_rem = jit.get_function_ptr<double (*)(int64_t, double)>("loop_rem");
+    REQUIRE(loop_rem != nullptr);
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (double dv : {7.0, -3.0, 1.0, 0.0, -1.0, 2.5, nan}) {
+        double want = 0.0;
+        for (int64_t k = 0; k < 20; ++k) {
+            want += std::fmod(static_cast<double>(k), dv) + std::fmod(static_cast<double>(k + 1), dv);
+        }
+        CHECK(same(loop_rem(20, dv), want));
+    }
+}

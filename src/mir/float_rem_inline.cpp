@@ -1,11 +1,13 @@
 #include <brass/mir/float_rem_inline.hpp>
 #include <brass/mir/block.hpp>
 #include <brass/mir/builder.hpp>
+#include <brass/mir/loop_analysis.hpp>
 #include <brass/mir/runtime_symbols.hpp>
 #include <brass/mir/uses.hpp>
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace brass {
@@ -92,6 +94,54 @@ size_t inline_float_rem(Function& fn) {
     }
     if (sites.empty()) return 0;
 
+    fn.rebuild_cfg_predecessors();
+    DominatorTree dom(fn);
+    LoopAnalysis loops(fn, dom);
+    const std::vector<LoopInfo*> all_loops = loops.post_order_loops();
+
+    auto find_preheader_for = [&](BasicBlock* use_bb, Value* v) -> BasicBlock* {
+        const LoopInfo* best = nullptr;
+        BasicBlock* best_ph = nullptr;
+        for (const LoopInfo* lp : all_loops) {
+            if (!lp || !lp->contains(use_bb) || !lp->is_loop_invariant(v)) continue;
+            BasicBlock* hdr = lp->header();
+            if (!hdr) continue;
+            BasicBlock* ph = nullptr;
+            size_t out_preds = 0;
+            for (BasicBlock* p : hdr->predecessors()) {
+                if (lp->contains(p)) continue;
+                ph = p;
+                ++out_preds;
+            }
+            if (out_preds != 1 || !ph || !ph->terminator() || ph->terminator()->opcode() != Opcode::br) continue;
+            if (!dom.dominates(ph, use_bb)) continue;
+            if (!best || lp->depth() < best->depth()) {
+                best = lp;
+                best_ph = ph;
+            }
+        }
+        return best_ph;
+    };
+
+    std::unordered_map<Instruction*, BasicBlock*> site_preheader;
+    for (Instruction* call : sites) {
+        if (BasicBlock* ph = find_preheader_for(call->parent(), call->operand(1))) {
+            site_preheader.emplace(call, ph);
+        }
+    }
+
+    struct HoistedDivisor {
+        Value* i64 = nullptr;
+        Value* ok = nullptr;
+        bool is_const = false;
+    };
+    struct PairHash {
+        size_t operator()(const std::pair<BasicBlock*, Value*>& p) const noexcept {
+            return std::hash<const void*>()(p.first) ^ (std::hash<const void*>()(p.second) * 1315423911ULL);
+        }
+    };
+    std::unordered_map<std::pair<BasicBlock*, Value*>, HoistedDivisor, PairHash> hoisted_divisors;
+
     Builder b(fn);
     for (Instruction* call : sites) {
         BasicBlock* bb = call->parent();
@@ -118,18 +168,44 @@ size_t inline_float_rem(Function& fn) {
 
         Value* a = call->operand(0);
         Value* d = call->operand(1);
-        b.position_at_end(bb);
         IntOperand ai, di;
+        Value* div_ok = nullptr;
+        auto ph_it = site_preheader.find(call);
+        if (ph_it != site_preheader.end()) {
+            BasicBlock* ph = ph_it->second;
+            auto key = std::make_pair(ph, d);
+            auto it = hoisted_divisors.find(key);
+            if (it == hoisted_divisors.end()) {
+                b.position_before(ph->terminator());
+                operand_int(b, d, di);
+                Value* dok = di.ok;
+                if (!di.is_const) {
+                    Value* nz = b.build_ugt(b.build_add(di.i64, b.build_iconst_i64(1)), b.build_iconst_i64(1));
+                    dok = dok ? b.build_and(dok, nz) : nz;
+                }
+                it = hoisted_divisors.emplace(key, HoistedDivisor{di.i64, dok, di.is_const}).first;
+            }
+            di.i64 = it->second.i64;
+            di.is_const = it->second.is_const;
+            div_ok = it->second.ok;
+        }
+        b.position_at_end(bb);
         operand_int(b, a, ai);
-        operand_int(b, d, di);
+        if (!di.i64) {
+            operand_int(b, d, di);
+            div_ok = di.ok;
+            if (!di.is_const) {
+                Value* nz = b.build_ugt(b.build_add(di.i64, b.build_iconst_i64(1)), b.build_iconst_i64(1));
+                div_ok = div_ok ? b.build_and(div_ok, nz) : nz;
+            }
+        }
         // srem traps on a zero divisor and on INT64_MIN / -1; fmod answers
         // NaN for the first, and -1 is cheap enough to leave to the call.
         // (d + 1) >u 1 is d not in {0, -1}.
         Value* ok = nullptr;
         auto conj = [&](Value* c) { ok = ok ? b.build_and(ok, c) : c; };
         if (ai.ok) conj(ai.ok);
-        if (di.ok) conj(di.ok);
-        if (!di.is_const) conj(b.build_ugt(b.build_add(di.i64, b.build_iconst_i64(1)), b.build_iconst_i64(1)));
+        if (div_ok) conj(div_ok);
         if (ok) {
             b.build_br_if(ok, fast, slow);
         } else {

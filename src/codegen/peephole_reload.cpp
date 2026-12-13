@@ -161,7 +161,15 @@ static std::vector<char> fallthrough_only(const LirFunction& fn) {
         if (!last || !last->is_terminator()) {
             falls_in = refs == 0;
         } else if (last->opcode == LirOpcode::Jcc) {
-            falls_in = refs == 0;
+            uint32_t tail_jcc_refs = 0;
+            for (auto it = prev.instructions.rbegin(); it != prev.instructions.rend(); ++it) {
+                if (!*it) continue;
+                if ((*it)->opcode != LirOpcode::Jcc) break;
+                for (const auto& u : (*it)->uses) {
+                    if (u.is_label() && u.label_id == cur.id) ++tail_jcc_refs;
+                }
+            }
+            falls_in = refs == tail_jcc_refs;
         } else if (last->opcode == LirOpcode::Jmp && !last->uses.empty() && last->uses[0].is_label() &&
                    last->uses[0].label_id == cur.id) {
             falls_in = refs == 1;
@@ -786,10 +794,42 @@ bool PeepholeOptimizer::eliminate_redundant_compares() {
         return false;
     };
     struct SavedCmp {
-        bool valid = false;
+        bool valid = false, symmetric_only = false;
         LirOpcode opcode = LirOpcode::Nop;
-        LirOperand use0;
-        LirOperand use1;
+        LirOperand use0, use1;
+        LirInst* inst = nullptr;
+    };
+    auto is_symmetric_cond = [](x64::Condition c) noexcept {
+        return c == x64::Condition::E || c == x64::Condition::NE || c == x64::Condition::P || c == x64::Condition::NP;
+    };
+    auto is_swappable_cmp = [](LirOpcode op) noexcept {
+        return op == LirOpcode::Ucomisd || op == LirOpcode::Ucomiss || op == LirOpcode::Cmp || op == LirOpcode::Cmp32;
+    };
+    auto target_flags_dead = [&](uint32_t lid) noexcept {
+        for (int hops = 0; hops < 4; ++hops) {
+            size_t tbi = fn_.blocks.size();
+            for (size_t k = 0; k < fn_.blocks.size(); ++k)
+                if (fn_.blocks[k] && fn_.blocks[k]->id == lid) { tbi = k; break; }
+            if (tbi >= fn_.blocks.size()) return false;
+            bool jumped = false;
+            for (const auto& up : fn_.blocks[tbi]->instructions) {
+                if (!up) continue;
+                const LirInst& inst = *up;
+                if (lir_reads_flags(inst, Arch::x64)) return false;
+                if (lir_kills_flags(inst, Arch::x64) || inst.is_call() || inst.opcode == LirOpcode::Safepoint ||
+                    inst.opcode == LirOpcode::GuardExit || inst.opcode == LirOpcode::WriteBarrier ||
+                    inst.opcode == LirOpcode::Trap || inst.opcode == LirOpcode::Ret) return true;
+                if (inst.opcode == LirOpcode::Jmp && !inst.uses.empty() && inst.uses[0].is_label()) {
+                    lid = inst.uses[0].label_id; jumped = true; break;
+                }
+                if (inst.is_branch() || inst.is_terminator()) return false;
+            }
+            if (!jumped) {
+                if (tbi + 1 >= fn_.blocks.size()) return false;
+                lid = fn_.blocks[tbi + 1]->id;
+            }
+        }
+        return false;
     };
     auto operand_invalidated = [&](const LirOperand& u, const LirInst& cur) noexcept {
         if (u.is_preg()) return defines_register(cur, u.preg_val) || implicitly_clobbers_scratch(cur, u.preg_val);
@@ -891,14 +931,24 @@ bool PeepholeOptimizer::eliminate_redundant_compares() {
             const bool matches_cmp =
                 last_cmp.valid && is_pure_compare(cur) && cur.opcode == last_cmp.opcode &&
                 operands_equal(cur.uses[0], last_cmp.use0) && operands_equal(cur.uses[1], last_cmp.use1);
+            const bool matches_swapped_cmp =
+                !matches_cmp && !a64 && last_cmp.valid && last_cmp.symmetric_only && last_cmp.inst != nullptr &&
+                is_pure_compare(cur) && cur.opcode == last_cmp.opcode && is_swappable_cmp(cur.opcode) &&
+                last_cmp.use0.is_preg() && last_cmp.use1.is_preg() &&
+                operands_equal(cur.uses[0], last_cmp.use1) && operands_equal(cur.uses[1], last_cmp.use0);
             const bool matches_alu =
-                !matches_cmp && alu_flags.valid && is_pure_compare(cur) &&
+                !matches_cmp && !matches_swapped_cmp && alu_flags.valid && is_pure_compare(cur) &&
                 ((cur.opcode == LirOpcode::Test32 && !alu_flags.is_64) ||
                  (cur.opcode == LirOpcode::Test && alu_flags.is_64)) &&
                 cur.uses[0].is_preg() && cur.uses[1].is_preg() &&
                 cur.uses[0].preg_val == alu_flags.reg && cur.uses[1].preg_val == alu_flags.reg &&
                 (alu_flags.exact || only_reads_zf_sf_until_kill(bi, i + 1));
-            if (matches_cmp || matches_alu) {
+            if (matches_cmp || matches_swapped_cmp || matches_alu) {
+                if (matches_swapped_cmp) {
+                    std::swap(last_cmp.inst->uses[0], last_cmp.inst->uses[1]);
+                    std::swap(last_cmp.use0, last_cmp.use1);
+                    last_cmp.symmetric_only = false;
+                }
                 block.instructions[i].reset();
                 stats_.arithmetic_simplified++;
                 block_changed = changed = true;
@@ -911,11 +961,25 @@ bool PeepholeOptimizer::eliminate_redundant_compares() {
                 last_cmp.valid = false;
                 alu_flags.valid = false;
                 if (is_pure_compare(cur) && !uses_implicit_scratch(cur)) {
-                    last_cmp = {true, cur.opcode, cur.uses[0], cur.uses[1]};
+                    const bool sym = !a64 && is_swappable_cmp(cur.opcode) &&
+                                     cur.uses[0].is_preg() && cur.uses[1].is_preg();
+                    last_cmp = {true, sym, cur.opcode, cur.uses[0], cur.uses[1], block.instructions[i].get()};
                 } else if (arch == Arch::x64) {
                     alu_flags = alu_result_flags(cur);
                 }
             } else {
+                if (last_cmp.valid && last_cmp.symmetric_only && lir_reads_flags(cur, arch)) {
+                    if (a64 || (cur.opcode != LirOpcode::Jcc && cur.opcode != LirOpcode::Setcc &&
+                                cur.opcode != LirOpcode::Cmovcc) ||
+                        !is_symmetric_cond(cur.condition)) {
+                        last_cmp.symmetric_only = false;
+                    } else if (cur.opcode == LirOpcode::Jcc) {
+                        const bool has_lbl = !cur.uses.empty() && cur.uses[0].is_label();
+                        const uint32_t tid = has_lbl ? cur.uses[0].label_id : 0;
+                        const bool is_next = has_lbl && bi + 1 < fn_.blocks.size() && fn_.blocks[bi + 1]->id == tid;
+                        if (!has_lbl || (!is_next && !target_flags_dead(tid))) last_cmp.symmetric_only = false;
+                    }
+                }
                 if (last_cmp.valid &&
                     (operand_invalidated(last_cmp.use0, cur) || operand_invalidated(last_cmp.use1, cur))) {
                     last_cmp.valid = false;

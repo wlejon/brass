@@ -268,3 +268,48 @@ TEST_CASE("Linear Scan - a value defined twice is not stored back to the slot it
         }
     }
 }
+
+TEST_CASE("x64 AVX - Movaps and Movups emit 128-bit VEX encodings under AVX") {
+    LirFunction fn;
+    fn.x64_avx = true;
+    fn.calling_conv = CallingConvention::sysv64();
+    LirBlock* bb = fn.create_block("entry");
+
+    auto m_rr = std::make_unique<LirInst>(LirOpcode::Movaps);
+    m_rr->add_def(LirOperand::preg_xmm(XMM::XMM3, 16));
+    m_rr->add_use(LirOperand::preg_xmm(XMM::XMM0, 16));
+    bb->append_inst(std::move(m_rr));
+
+    auto m_load = std::make_unique<LirInst>(LirOpcode::Movups);
+    m_load->add_def(LirOperand::preg_xmm(XMM::XMM1, 16));
+    m_load->add_use(LirOperand::mem(PReg::gpr(GPR::RDI), 0, 16));
+    bb->append_inst(std::move(m_load));
+
+    auto m_store = std::make_unique<LirInst>(LirOpcode::Movaps);
+    m_store->add_def(LirOperand::mem(PReg::gpr(GPR::RDI), 16, 16));
+    m_store->add_use(LirOperand::preg_xmm(XMM::XMM3, 16));
+    bb->append_inst(std::move(m_store));
+
+    auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
+    bb->append_inst(std::move(ret));
+
+    EmitContext ctx(fn, Target::x64_linux());
+    CompilationResult res = ctx.compile();
+    const auto& bytes = res.code_buffer.bytes();
+    // Expect VEX prefixes (C5 F8 28 D8 for vmovaps xmm3, xmm0; C5 F8 10 0F for vmovups xmm1, [rdi];
+    // C5 F8 11 5F 10 for vmovups [rdi+16], xmm3) and zero legacy 0x0F 28/10/11 SSE encodings.
+    size_t vex_count = 0;
+    bool has_legacy_sse = false;
+    for (size_t i = 0; i + 2 < bytes.size(); ++i) {
+        if (bytes[i] == 0xC5 && bytes[i + 1] == 0xF8 &&
+            (bytes[i + 2] == 0x28 || bytes[i + 2] == 0x10 || bytes[i + 2] == 0x11)) {
+            ++vex_count;
+        }
+        if (bytes[i] == 0x0F && (bytes[i + 1] == 0x28 || bytes[i + 1] == 0x10 || bytes[i + 1] == 0x11) &&
+            (i == 0 || bytes[i - 1] != 0xF8)) {
+            has_legacy_sse = true;
+        }
+    }
+    CHECK_EQ(vex_count, 3u);
+    CHECK_FALSE(has_legacy_sse);
+}

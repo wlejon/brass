@@ -374,3 +374,131 @@ TEST_CASE("x64_lower_select_int64_min_equality_f64") {
     CHECK_EQ(f(-1.5, 2.5), std::bit_cast<uint64_t>(2.5));
 #endif
 }
+
+TEST_CASE("Peephole - Swapped Ucomisd elimination across trailing jp and je with IEEE-754 JIT check") {
+    // Positive: ucomisd xmm0, xmm1; jp b1; je b2 | b1: ucomisd xmm1, xmm0; cmova ... | b2: mov eax, 0; ret
+    {
+        LirFunction fn;
+        LirBlock* b0 = fn.create_block("b0");
+        LirBlock* b1 = fn.create_block("b1");
+        LirBlock* b2 = fn.create_block("b2");
+
+        auto c1 = std::make_unique<LirInst>(LirOpcode::Ucomisd);
+        c1->add_use(LirOperand::preg_xmm(XMM::XMM0, 8));
+        c1->add_use(LirOperand::preg_xmm(XMM::XMM1, 8));
+        b0->append_inst(std::move(c1));
+
+        auto jp = std::make_unique<LirInst>(LirOpcode::Jcc);
+        jp->condition = Condition::P;
+        jp->add_use(LirOperand::label(b1->id));
+        b0->append_inst(std::move(jp));
+
+        auto je = std::make_unique<LirInst>(LirOpcode::Jcc);
+        je->condition = Condition::E;
+        je->add_use(LirOperand::label(b2->id));
+        b0->append_inst(std::move(je));
+
+        auto c2 = std::make_unique<LirInst>(LirOpcode::Ucomisd);
+        c2->add_use(LirOperand::preg_xmm(XMM::XMM1, 8));
+        c2->add_use(LirOperand::preg_xmm(XMM::XMM0, 8));
+        b1->append_inst(std::move(c2));
+
+        auto cmov = std::make_unique<LirInst>(LirOpcode::Cmovcc);
+        cmov->condition = Condition::A;
+        cmov->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        cmov->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        cmov->add_use(LirOperand::preg_gpr(GPR::RCX, 8));
+        b1->append_inst(std::move(cmov));
+
+        auto ret1 = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret1->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        b1->append_inst(std::move(ret1));
+
+        auto ret2 = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret2->add_use(LirOperand::preg_gpr(GPR::RDX, 8));
+        b2->append_inst(std::move(ret2));
+
+        run_lir_peephole_optimizations(fn);
+        CHECK_EQ(count_op(fn, LirOpcode::Ucomisd), 1u);
+        CHECK(b0->instructions[0]->uses[0].preg_val.as_xmm() == XMM::XMM1);
+        CHECK(b0->instructions[0]->uses[1].preg_val.as_xmm() == XMM::XMM0);
+    }
+
+    // Negative: taken target b2 reads flags (cmova) -> must NOT swap ucomisd.
+    {
+        LirFunction fn;
+        LirBlock* b0 = fn.create_block("b0");
+        LirBlock* b1 = fn.create_block("b1");
+        LirBlock* b2 = fn.create_block("b2");
+
+        auto c1 = std::make_unique<LirInst>(LirOpcode::Ucomisd);
+        c1->add_use(LirOperand::preg_xmm(XMM::XMM0, 8));
+        c1->add_use(LirOperand::preg_xmm(XMM::XMM1, 8));
+        b0->append_inst(std::move(c1));
+
+        auto je = std::make_unique<LirInst>(LirOpcode::Jcc);
+        je->condition = Condition::E;
+        je->add_use(LirOperand::label(b2->id));
+        b0->append_inst(std::move(je));
+
+        auto c2 = std::make_unique<LirInst>(LirOpcode::Ucomisd);
+        c2->add_use(LirOperand::preg_xmm(XMM::XMM1, 8));
+        c2->add_use(LirOperand::preg_xmm(XMM::XMM0, 8));
+        b1->append_inst(std::move(c2));
+
+        auto ret1 = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret1->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        b1->append_inst(std::move(ret1));
+
+        auto bad_cmov = std::make_unique<LirInst>(LirOpcode::Cmovcc);
+        bad_cmov->condition = Condition::A;
+        bad_cmov->add_def(LirOperand::preg_gpr(GPR::RAX, 8));
+        bad_cmov->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        bad_cmov->add_use(LirOperand::preg_gpr(GPR::RCX, 8));
+        b2->append_inst(std::move(bad_cmov));
+
+        auto ret2 = std::make_unique<LirInst>(LirOpcode::Ret);
+        ret2->add_use(LirOperand::preg_gpr(GPR::RAX, 8));
+        b2->append_inst(std::move(ret2));
+
+        run_lir_peephole_optimizations(fn);
+        CHECK_EQ(count_op(fn, LirOpcode::Ucomisd), 2u);
+    }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    // End-to-end BST compare pattern: if (a == b) return 0; return (a < b) ? -1 : 1;
+    const char* kBstCmp = R"(module @bst_cmp
+func @cmp3(%a: f64, %b: f64) -> i32 {
+entry:
+  %eq = eq.f64 %a, %b
+  br_if %eq, equal, neq
+equal:
+  %z = iconst.i32 0
+  ret %z
+neq:
+  %lt = slt.f64 %a, %b
+  %m1 = iconst.i32 -1
+  %p1 = iconst.i32 1
+  %r = select.i32 %lt, %m1, %p1
+  ret %r
+}
+)";
+    auto mod = parse_module(kBstCmp);
+    REQUIRE(mod != nullptr);
+    JitExecutionEngine jit(Target::host());
+    REQUIRE(jit.compile_and_load(*mod));
+    auto cmp3 = jit.get_function_ptr<int32_t (*)(double, double)>("cmp3");
+    REQUIRE(cmp3 != nullptr);
+
+    const double qnan1 = std::bit_cast<double>(uint64_t{0x7ff8000000000123ull});
+    const double qnan2 = std::bit_cast<double>(uint64_t{0xfff8000000000456ull});
+    const double inf = std::numeric_limits<double>::infinity();
+    const double vals[] = {-inf, -3.5, -0.0, 0.0, 1.5, inf, qnan1, qnan2};
+    for (double a : vals) {
+        for (double b : vals) {
+            const int32_t want = (a == b) ? 0 : ((a < b) ? -1 : 1);
+            CHECK_EQ(cmp3(a, b), want);
+        }
+    }
+#endif
+}
