@@ -591,7 +591,8 @@ bool analyze_structured_parallel_memory(
         if (a.kind == StructAccess::Kind::Linear1D) {
             br.row_init = pli.init_iv;
             br.row_limit = pli.limit_val;
-            br.row_unsigned = (pli.cmp_opcode == Opcode::ult);
+            br.row_inclusive = (pli.cmp_opcode == Opcode::sle || pli.cmp_opcode == Opcode::ule);
+            br.row_unsigned = (pli.cmp_opcode == Opcode::ult || pli.cmp_opcode == Opcode::ule);
             br.const_stride = 1;
             br.min_col_off = a.col_off;
             br.max_col_off = a.col_off;
@@ -600,7 +601,8 @@ bool analyze_structured_parallel_memory(
         if (a.kind == StructAccess::Kind::Row2D) {
             br.row_init = pli.init_iv;
             br.row_limit = pli.limit_val;
-            br.row_unsigned = (pli.cmp_opcode == Opcode::ult);
+            br.row_inclusive = (pli.cmp_opcode == Opcode::sle || pli.cmp_opcode == Opcode::ule);
+            br.row_unsigned = (pli.cmp_opcode == Opcode::ult || pli.cmp_opcode == Opcode::ule);
             br.row_stride = a.row_stride;
             br.const_stride = a.const_stride;
             br.min_row_off = a.row_off;

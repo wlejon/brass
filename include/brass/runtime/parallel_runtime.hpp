@@ -26,6 +26,9 @@ enum class ReductionKind : uint32_t {
     MinF64 = 6,
     MaxI64 = 7,
     MaxF64 = 8,
+    BitAndI64 = 9,
+    BitOrI64 = 10,
+    BitXorI64 = 11,
 
     // Aliases
     Sum = SumI64,
@@ -52,6 +55,9 @@ inline int64_t combine_reduction_i64(ReductionKind kind, int64_t acc, int64_t va
             return static_cast<int64_t>(static_cast<uint64_t>(acc) * static_cast<uint64_t>(val));
         case ReductionKind::MinI64: return (std::min)(acc, val);
         case ReductionKind::MaxI64: return (std::max)(acc, val);
+        case ReductionKind::BitAndI64: return acc & val;
+        case ReductionKind::BitOrI64: return acc | val;
+        case ReductionKind::BitXorI64: return acc ^ val;
         default: return acc;
     }
 }

@@ -37,6 +37,9 @@ int64_t get_initial_reduction_i64(ReductionKind kind) noexcept {
         case ReductionKind::ProdI64: return 1;
         case ReductionKind::MinI64: return std::numeric_limits<int64_t>::max();
         case ReductionKind::MaxI64: return std::numeric_limits<int64_t>::min();
+        case ReductionKind::BitAndI64: return ~int64_t{0};
+        case ReductionKind::BitOrI64: return 0;
+        case ReductionKind::BitXorI64: return 0;
         default: return 0;
     }
 }

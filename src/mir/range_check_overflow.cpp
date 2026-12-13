@@ -233,14 +233,46 @@ bool find_single_add_guard(const LoopInfo& outer, const LoopInfo& container, Val
     const size_t acc_idx = acc->param_index();
     if (acc_idx >= lt->branch_target().args.size()) return false;
     Value* next = lt->branch_target().args[acc_idx];
-    Instruction* add_i = next && next->is_instruction() ? next->defining_instruction() : nullptr;
-    if (!add_i || add_i->opcode() != Opcode::add || add_i->type() != Type::i32() || add_i->operand_count() != 2) {
-        return false;
+
+    // Extract the `add.i32(acc, delta)` instruction from:
+    //  - direct `next = add.i32(acc, delta)`,
+    //  - `select(cond, add.i32(acc, delta), acc)` (either arm), or
+    //  - 2-pred merge block param `{acc, add.i32(acc, delta)}` (e.g. `if (c) count++`).
+    Instruction* add_i = nullptr;
+    auto as_acc_add = [acc](Value* v) -> Instruction* {
+        Instruction* i = v && v->is_instruction() ? v->defining_instruction() : nullptr;
+        if (!i || i->opcode() != Opcode::add || i->type() != Type::i32() || i->operand_count() != 2) return nullptr;
+        return (i->operand(0) == acc || i->operand(1) == acc) ? i : nullptr;
+    };
+    add_i = as_acc_add(next);
+    if (!add_i && next && next->is_instruction() && next->defining_instruction() &&
+        next->defining_instruction()->opcode() == Opcode::select &&
+        next->defining_instruction()->operand_count() == 3) {
+        const Instruction* sel = next->defining_instruction();
+        if (sel->operand(1) == acc) add_i = as_acc_add(sel->operand(2));
+        else if (sel->operand(2) == acc) add_i = as_acc_add(sel->operand(1));
     }
-    Value* delta = nullptr;
-    if (add_i->operand(0) == acc) delta = add_i->operand(1);
-    else if (add_i->operand(1) == acc) delta = add_i->operand(0);
-    else return false;
+    if (!add_i && next && next->is_block_param() && next->defining_block()) {
+        BasicBlock* join = next->defining_block();
+        if (container.contains(join) && join != hdr && join->predecessors().size() == 2) {
+            const size_t pidx = next->param_index();
+            Value* in_vals[2] = {nullptr, nullptr};
+            int n_edges = 0;
+            for (BasicBlock* pred : join->predecessors()) {
+                if (!pred || !container.contains(pred) || !pred->terminator()) break;
+                for_each_edge(*pred->terminator(), [&](const BranchTarget& bt) {
+                    if (bt.block != join) return;
+                    if (n_edges < 2 && pidx < bt.args.size()) in_vals[n_edges] = bt.args[pidx];
+                    ++n_edges;
+                });
+            }
+            if (n_edges == 2 && (in_vals[0] == acc) != (in_vals[1] == acc)) {
+                add_i = as_acc_add(in_vals[0] == acc ? in_vals[1] : in_vals[0]);
+            }
+        }
+    }
+    if (!add_i) return false;
+    Value* delta = (add_i->operand(0) == acc) ? add_i->operand(1) : add_i->operand(0);
 
     // Find the matching `sadd_overflow.i32(acc, delta)` branch inside `container`
     // (outside sub-loops) whose overflow edge enters a dead-end `tails` block.

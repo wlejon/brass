@@ -61,23 +61,136 @@ bool in_sub_loop(const LoopInfo& loop, const BasicBlock* bb) {
     return false;
 }
 
-// Recursively match a loop-carried sum/product reduction carried through
-// nested single-entry/single-latch sub-loops (e.g. 2D `total += delta` inside
-// `for y { for x { total += delta } }`).
-bool match_nested_reduction(const Function& fn, const LoopInfo& outer, const LoopInfo& cur,
-                            Value* param, Value* next, Instruction*& out_op, int depth = 0) {
-    if (depth > 3 || !param || !next) return false;
-    // Base case: direct `add`/`mul` update inside `cur` (not in header or sub-loop).
+// Match a single reduction step updating `param` inside `cur` (outside
+// `cur.header()` and sub-loops). Recognizes:
+//   - direct associative ops (`add`, `mul`, `and_`, `or_`, `xor_`, `fmin_f64`, `fmax_f64`),
+//   - integer min/max (`select(slt|sle|sgt|sge(a, b), ...)`),
+//   - conditional update (`select(cond, op(param, d), param)`),
+//   - 2-pred merge block param `{param, op(param, d)}` (e.g. `if (c) acc += d`).
+bool match_direct_reduction_step(const Function& fn, const LoopInfo& cur, Value* param, Value* next,
+                                 bool is_fp, runtime::ReductionKind& out_kind, Instruction*& out_op) {
+    auto is_assoc_binop = [is_fp](Opcode op, runtime::ReductionKind& k) -> bool {
+        if (is_fp) {
+            if (op == Opcode::add) { k = runtime::ReductionKind::SumF64; return true; }
+            if (op == Opcode::mul) { k = runtime::ReductionKind::ProdF64; return true; }
+            if (op == Opcode::fmin_f64) { k = runtime::ReductionKind::MinF64; return true; }
+            if (op == Opcode::fmax_f64) { k = runtime::ReductionKind::MaxF64; return true; }
+            return false;
+        }
+        switch (op) {
+            case Opcode::add: k = runtime::ReductionKind::SumI64; return true;
+            case Opcode::mul: k = runtime::ReductionKind::ProdI64; return true;
+            case Opcode::and_: k = runtime::ReductionKind::BitAndI64; return true;
+            case Opcode::or_: k = runtime::ReductionKind::BitOrI64; return true;
+            case Opcode::xor_: k = runtime::ReductionKind::BitXorI64; return true;
+            default: return false;
+        }
+    };
+    auto in_cur_body = [&cur](const Instruction* i) {
+        return i && i->parent() && cur.contains(i->parent()) &&
+               i->parent() != cur.header() && !in_sub_loop(cur, i->parent());
+    };
+
+    // 1. Direct binary op: `next = op(param, delta)`
     Instruction* def = next->is_instruction() ? next->defining_instruction() : nullptr;
-    if (def && def->parent() && cur.contains(def->parent()) &&
-        def->parent() != cur.header() && !in_sub_loop(cur, def->parent()) &&
-        (def->opcode() == Opcode::add || def->opcode() == Opcode::mul) &&
-        (def->operand(0) == param) != (def->operand(1) == param) &&
-        uses_in_loop(cur, param) == 1 && uses_in_loop(cur, next) == 1 &&
-        !affine::used_outside(fn, cur, next)) {
-        out_op = def;
-        return true;
+    if (in_cur_body(def)) {
+        runtime::ReductionKind kind = runtime::ReductionKind::None;
+        if (is_assoc_binop(def->opcode(), kind) && def->operand_count() == 2 &&
+            (def->operand(0) == param) != (def->operand(1) == param) &&
+            uses_in_loop(cur, param) == 1 && uses_in_loop(cur, next) == 1 &&
+            !affine::used_outside(fn, cur, next)) {
+            out_kind = kind;
+            out_op = def;
+            return true;
+        }
+        // 2. Select-based min/max or conditional associative update.
+        if (def->opcode() == Opcode::select && def->operand_count() == 3 &&
+            uses_in_loop(cur, next) == 1 && !affine::used_outside(fn, cur, next)) {
+            Value* cond = def->operand(0);
+            Value* tval = def->operand(1);
+            Value* fval = def->operand(2);
+            // 2a. Conditional update: `select(cond, op(param, d), param)` or swapped.
+            if ((tval == param) != (fval == param)) {
+                Value* other = (tval == param) ? fval : tval;
+                Instruction* op_i = other && other->is_instruction() ? other->defining_instruction() : nullptr;
+                if (in_cur_body(op_i) && is_assoc_binop(op_i->opcode(), kind) && op_i->operand_count() == 2 &&
+                    (op_i->operand(0) == param) != (op_i->operand(1) == param) &&
+                    uses_in_loop(cur, param) == 2 && uses_in_loop(cur, other) == 1 &&
+                    !affine::used_outside(fn, cur, other)) {
+                    out_kind = kind;
+                    out_op = def;
+                    return true;
+                }
+            }
+            // 2b. Signed integer min/max: `select(cmp(x, param), x, param)` (4 variants).
+            if (!is_fp && (tval == param) != (fval == param)) {
+                Value* cand = (tval == param) ? fval : tval;
+                const bool take_cand_on_true = (tval == cand);
+                Instruction* cmp = cond && cond->is_instruction() ? cond->defining_instruction() : nullptr;
+                if (in_cur_body(cmp) && cmp->operand_count() == 2 &&
+                    (cmp->opcode() == Opcode::slt || cmp->opcode() == Opcode::sle ||
+                     cmp->opcode() == Opcode::sgt || cmp->opcode() == Opcode::sge) &&
+                    uses_in_loop(cur, param) == 2 && uses_in_loop(cur, cond) == 1 &&
+                    !affine::used_outside(fn, cur, cond)) {
+                    Value* c0 = cmp->operand(0);
+                    Value* c1 = cmp->operand(1);
+                    if ((c0 == cand && c1 == param) || (c0 == param && c1 == cand)) {
+                        // True means cand < param (or <=) when cand_lt_param is true.
+                        bool cmp_lt = (cmp->opcode() == Opcode::slt || cmp->opcode() == Opcode::sle);
+                        bool cand_lt = (c0 == cand) ? cmp_lt : !cmp_lt;
+                        // Taking `cand` when `cand < param` (or keeping `param` when `cand > param`) is Min.
+                        const bool is_min = (take_cand_on_true == cand_lt);
+                        out_kind = is_min ? runtime::ReductionKind::MinI64 : runtime::ReductionKind::MaxI64;
+                        out_op = def;
+                        return true;
+                    }
+                }
+            }
+        }
     }
+
+    // 3. 2-predecessor conditional merge block param `{param, op(param, delta)}`.
+    if (next->is_block_param() && next->defining_block()) {
+        BasicBlock* join = next->defining_block();
+        if (cur.contains(join) && join != cur.header() && !in_sub_loop(cur, join) &&
+            join->predecessors().size() == 2 && uses_in_loop(cur, next) == 1 &&
+            !affine::used_outside(fn, cur, next)) {
+            const size_t pidx = next->param_index();
+            Value* in_vals[2] = {nullptr, nullptr};
+            int n_edges = 0;
+            for (BasicBlock* pred : join->predecessors()) {
+                if (!pred || !cur.contains(pred) || in_sub_loop(cur, pred) || !pred->terminator()) return false;
+                for_each_edge(*pred->terminator(), [&](const BranchTarget& bt) {
+                    if (bt.block != join) return;
+                    if (n_edges < 2 && pidx < bt.args.size()) in_vals[n_edges] = bt.args[pidx];
+                    ++n_edges;
+                });
+            }
+            if (n_edges == 2 && in_vals[0] && in_vals[1] && (in_vals[0] == param) != (in_vals[1] == param)) {
+                Value* upd = (in_vals[0] == param) ? in_vals[1] : in_vals[0];
+                Instruction* op_i = upd->is_instruction() ? upd->defining_instruction() : nullptr;
+                runtime::ReductionKind kind = runtime::ReductionKind::None;
+                if (in_cur_body(op_i) && is_assoc_binop(op_i->opcode(), kind) && op_i->operand_count() == 2 &&
+                    (op_i->operand(0) == param) != (op_i->operand(1) == param) &&
+                    uses_in_loop(cur, param) == 2 && uses_in_loop(cur, upd) == 1 &&
+                    !affine::used_outside(fn, cur, upd)) {
+                    out_kind = kind;
+                    out_op = op_i;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Recursively match a loop-carried reduction carried through nested
+// single-entry/single-latch sub-loops.
+bool match_nested_reduction(const Function& fn, const LoopInfo& outer, const LoopInfo& cur,
+                            Value* param, Value* next, bool is_fp,
+                            runtime::ReductionKind& out_kind, Instruction*& out_op, int depth = 0) {
+    if (depth > 3 || !param || !next) return false;
+    if (match_direct_reduction_step(fn, cur, param, next, is_fp, out_kind, out_op)) return true;
     // Recursive case: `param` enters a single direct sub-loop `sub` as header
     // param `next`, and `next` is returned to `cur`'s latch.
     if (!next->is_block_param() || !next->defining_block()) return false;
@@ -106,35 +219,37 @@ bool match_nested_reduction(const Function& fn, const LoopInfo& outer, const Loo
     }
     const size_t sub_idx = next->param_index();
     if (sub_pht->branch_target().args[sub_idx] != param) return false;
-    // `param` may only flow into `sub`'s preheader; `next` may only be read
-    // inside `sub` (verified recursively) and on `cur`'s latch edge.
     if (uses_in_loop(cur, param) != 1) return false;
     const size_t uses_in_sub = uses_in_loop(*sub, next);
     const size_t uses_in_cur = uses_in_loop(cur, next);
     if (uses_in_cur != uses_in_sub + 1) return false;
     if (affine::used_outside(fn, outer, next)) return false;
     Value* sub_next = sub_lt->branch_target().args[sub_idx];
-    return match_nested_reduction(fn, outer, *sub, next, sub_next, out_op, depth + 1);
+    return match_nested_reduction(fn, outer, *sub, next, sub_next, is_fp, out_kind, out_op, depth + 1);
 }
 
-// The largest limit (signed for slt, unsigned for ult, as a bit pattern of
-// the iv's width) for which the step cannot wrap: the largest iv value that
-// passes the test is limit - 1, so limit - 1 + step must still fit.
+// The largest limit (signed for slt/sle, unsigned for ult/ule, as a bit pattern
+// of the iv's width) for which the step cannot wrap: for slt/ult the largest iv
+// entering the body is limit - 1 (needs limit - 1 + step <= MAX); for sle/ule
+// the largest iv is limit (needs limit + step <= MAX).
 int64_t max_wrap_free_limit(Opcode cmp, Type iv_type, int64_t step) {
     const bool wide = iv_type == Type::i64();
-    if (cmp == Opcode::slt) {
+    const bool is_signed = (cmp == Opcode::slt || cmp == Opcode::sle);
+    const bool inclusive = (cmp == Opcode::sle || cmp == Opcode::ule);
+    const int64_t margin = inclusive ? step : (step - 1);
+    if (is_signed) {
         const int64_t max = wide ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int32_t>::max();
-        return max - (step - 1);
+        return max - margin;
     }
     const uint64_t umax = wide ? std::numeric_limits<uint64_t>::max() : std::numeric_limits<uint32_t>::max();
-    const uint64_t lim = umax - static_cast<uint64_t>(step - 1);
+    const uint64_t lim = umax - static_cast<uint64_t>(margin);
     return wide ? static_cast<int64_t>(lim) : static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(lim)));
 }
 
 bool const_limit_wrap_free(Opcode cmp, Type iv_type, int64_t lim, int64_t step) {
     const int64_t max = max_wrap_free_limit(cmp, iv_type, step);
     const bool wide = iv_type == Type::i64();
-    if (cmp == Opcode::slt) return (wide ? lim : static_cast<int32_t>(lim)) <= max;
+    if (cmp == Opcode::slt || cmp == Opcode::sle) return (wide ? lim : static_cast<int32_t>(lim)) <= max;
     const uint64_t ul = wide ? static_cast<uint64_t>(lim) : static_cast<uint32_t>(lim);
     const uint64_t um = wide ? static_cast<uint64_t>(max) : static_cast<uint32_t>(max);
     return ul <= um;
@@ -151,19 +266,21 @@ bool const_trip_count(const ParallelLoopInfo& pli, uint64_t& out) {
     int64_t init = 0, lim = 0;
     if (!affine::is_int_constant(pli.init_iv, init) || !affine::is_int_constant(pli.limit_val, lim)) return false;
     const bool wide = pli.iv_type == Type::i64();
+    const bool is_signed = (pli.cmp_opcode == Opcode::slt || pli.cmp_opcode == Opcode::sle);
+    const bool inclusive = (pli.cmp_opcode == Opcode::sle || pli.cmp_opcode == Opcode::ule);
     uint64_t diff = 0;
-    if (pli.cmp_opcode == Opcode::slt) {
+    if (is_signed) {
         if (!wide) { init = static_cast<int32_t>(init); lim = static_cast<int32_t>(lim); }
-        if (init >= lim) { out = 0; return true; }
+        if (inclusive ? (init > lim) : (init >= lim)) { out = 0; return true; }
         diff = static_cast<uint64_t>(lim) - static_cast<uint64_t>(init);
     } else {
         const uint64_t ui = wide ? static_cast<uint64_t>(init) : static_cast<uint32_t>(init);
         const uint64_t ul = wide ? static_cast<uint64_t>(lim) : static_cast<uint32_t>(lim);
-        if (ui >= ul) { out = 0; return true; }
+        if (inclusive ? (ui > ul) : (ui >= ul)) { out = 0; return true; }
         diff = ul - ui;
     }
     const uint64_t step = static_cast<uint64_t>(pli.step);
-    out = diff / step + (diff % step != 0 ? 1 : 0);
+    out = inclusive ? (diff / step + 1) : (diff / step + (diff % step != 0 ? 1 : 0));
     return true;
 }
 
@@ -258,7 +375,9 @@ bool analyze_parallel_loop(
 
     Value* cond = hdr_term->operand(0);
     Instruction* cmp = cond && cond->is_instruction() ? cond->defining_instruction() : nullptr;
-    if (!cmp || cmp->parent() != header || (cmp->opcode() != Opcode::slt && cmp->opcode() != Opcode::ult)) {
+    if (!cmp || cmp->parent() != header ||
+        (cmp->opcode() != Opcode::slt && cmp->opcode() != Opcode::sle &&
+         cmp->opcode() != Opcode::ult && cmp->opcode() != Opcode::ule)) {
         return reject("unsupported loop condition comparison");
     }
     Value* iv = cmp->operand(0);
@@ -283,7 +402,8 @@ bool analyze_parallel_loop(
         return reject("could not identify countable induction variable");
     }
     int64_t const_limit = 0;
-    if (step != 1) {
+    const bool inclusive = (cmp->opcode() == Opcode::sle || cmp->opcode() == Opcode::ule);
+    if (step != 1 || inclusive) {
         pli.wrap_free_limit_max = max_wrap_free_limit(cmp->opcode(), iv->type(), step);
         if (affine::is_int_constant(limit, const_limit)) {
             if (!const_limit_wrap_free(cmp->opcode(), iv->type(), const_limit, step)) {
@@ -346,15 +466,14 @@ bool analyze_parallel_loop(
         const bool int_red = t == Type::i32() || t == Type::i64();
         const bool fp_red = t == Type::f64();
         Instruction* def = nullptr;
+        runtime::ReductionKind rkind = runtime::ReductionKind::None;
         if (pli.has_reduction || (!int_red && !fp_red) ||
-            !match_nested_reduction(fn, loop, loop, param, next, def)) {
+            !match_nested_reduction(fn, loop, loop, param, next, fp_red, rkind, def)) {
             return reject("unsupported loop-carried value");
         }
         if (fp_red && !allow_fp) return reject("FP reduction requires opt-in FP reassociation");
-        const bool sum = def->opcode() == Opcode::add;
         pli.has_reduction = true;
-        pli.reduction_kind = fp_red ? (sum ? runtime::ReductionKind::SumF64 : runtime::ReductionKind::ProdF64)
-                                    : (sum ? runtime::ReductionKind::SumI64 : runtime::ReductionKind::ProdI64);
+        pli.reduction_kind = rkind;
         pli.reduction_param_index = i;
         pli.reduction_param = param;
         pli.reduction_init_val = ph_term->branch_target().args[i];

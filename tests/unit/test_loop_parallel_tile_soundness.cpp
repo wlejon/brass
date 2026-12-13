@@ -732,3 +732,158 @@ done:
     CHECK_EQ(compiled(10, 0), int64_t{0});
     CHECK_EQ(compiled(-5, 10), int64_t{0});
 }
+
+// Signed integer min/max and bitwise and/or/xor reductions (including i32 with
+// empty trip count n=0 where INT64_MAX/MIN must NOT leak via trunc_i32), plus
+// inclusive `sle` bounds and conditional `if (cond) acc += 1` reductions.
+TEST_CASE("Soundness - min/max/bitwise/conditional reductions and inclusive sle loops") {
+    const char* mir = R"(
+func @min_i32(%a: ptr, %n: i32, %init: i32) -> i64 {
+entry:
+  %zero = iconst.i32 0
+  %one = iconst.i32 1
+  br hdr(%zero, %init)
+hdr(%i: i32, %acc: i32):
+  %c = slt.i32 %i, %n
+  br_if %c, body, done
+body:
+  %i64 = zext.i64 %i
+  %v = load_indexed.i32 %a, %i64, 4
+  %lt = slt.i32 %v, %acc
+  %acc2 = select.i32 %lt, %v, %acc
+  %in = add.i32 %i, %one
+  br hdr(%in, %acc2)
+done:
+  %r = sext.i64 %acc
+  ret %r
+}
+
+func @max_i32(%a: ptr, %n: i32, %init: i32) -> i64 {
+entry:
+  %zero = iconst.i32 0
+  %one = iconst.i32 1
+  br hdr(%zero, %init)
+hdr(%i: i32, %acc: i32):
+  %c = slt.i32 %i, %n
+  br_if %c, body, done
+body:
+  %i64 = zext.i64 %i
+  %v = load_indexed.i32 %a, %i64, 4
+  %gt = sgt.i32 %v, %acc
+  %acc2 = select.i32 %gt, %v, %acc
+  %in = add.i32 %i, %one
+  br hdr(%in, %acc2)
+done:
+  %r = sext.i64 %acc
+  ret %r
+}
+
+func @bitxor_i32(%a: ptr, %n: i32, %init: i32) -> i64 {
+entry:
+  %zero = iconst.i32 0
+  %one = iconst.i32 1
+  br hdr(%zero, %init)
+hdr(%i: i32, %acc: i32):
+  %c = slt.i32 %i, %n
+  br_if %c, body, done
+body:
+  %i64 = zext.i64 %i
+  %v = load_indexed.i32 %a, %i64, 4
+  %acc2 = xor.i32 %acc, %v
+  %in = add.i32 %i, %one
+  br hdr(%in, %acc2)
+done:
+  %r = sext.i64 %acc
+  ret %r
+}
+
+func @bitand_i64(%a: ptr, %n: i64, %init: i64) -> i64 {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  br hdr(%zero, %init)
+hdr(%i: i64, %acc: i64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, done
+body:
+  %v = load_indexed.i64 %a, %i, 8
+  %acc2 = and.i64 %acc, %v
+  %in = add.i64 %i, %one
+  br hdr(%in, %acc2)
+done:
+  ret %acc
+}
+
+func @cond_count_sle(%a: ptr, %last: i32) -> i64 {
+entry:
+  %zero = iconst.i32 0
+  %one = iconst.i32 1
+  br hdr(%zero, %zero)
+hdr(%i: i32, %cnt: i32):
+  %c = sle.i32 %i, %last
+  br_if %c, body, done(%cnt)
+body:
+  %i64 = zext.i64 %i
+  %v = load_indexed.i32 %a, %i64, 4
+  %nz = ne.i32 %v, %zero
+  br_if %nz, inc_bb, skip_bb
+inc_bb:
+  %cnt2 = add.i32 %cnt, %one
+  br join_bb(%cnt2)
+skip_bb:
+  br join_bb(%cnt)
+join_bb(%cnt_j: i32):
+  %in = add.i32 %i, %one
+  br hdr(%in, %cnt_j)
+done(%res: i32):
+  %r = sext.i64 %res
+  ret %r
+}
+)";
+    auto mod = parse(mir);
+    for (const char* name : {"min_i32", "max_i32", "bitxor_i32", "bitand_i64", "cond_count_sle"}) {
+        CHECK_EQ(parallelize_all(*find_fn(*mod, name)), size_t{1});
+    }
+    CHECK(verifies(*mod));
+
+    codegen::JitExecutionEngine jit(Target::host());
+    REQUIRE(jit.compile_and_load(*mod));
+
+    std::vector<int32_t> a32(256);
+    for (size_t i = 0; i < a32.size(); ++i) a32[i] = static_cast<int32_t>((i * 73) % 199) - 100;
+    std::vector<int64_t> a64(128);
+    for (size_t i = 0; i < a64.size(); ++i) a64[i] = ~int64_t{0} ^ (int64_t{1} << (i % 5));
+
+    using Fn32 = int64_t (*)(int32_t*, int32_t, int32_t);
+    auto fmin = jit.get_function_ptr<Fn32>("min_i32");
+    auto fmax = jit.get_function_ptr<Fn32>("max_i32");
+    auto fxor = jit.get_function_ptr<Fn32>("bitxor_i32");
+    using Fn64 = int64_t (*)(int64_t*, int64_t, int64_t);
+    auto fand = jit.get_function_ptr<Fn64>("bitand_i64");
+    using FnCnt = int64_t (*)(int32_t*, int32_t);
+    auto fcnt = jit.get_function_ptr<FnCnt>("cond_count_sle");
+
+    int32_t exp_min = 50, exp_max = -500, exp_xor = 0x123456;
+    int32_t exp_cnt = 0;
+    for (size_t i = 0; i < a32.size(); ++i) {
+        if (a32[i] < exp_min) exp_min = a32[i];
+        if (a32[i] > exp_max) exp_max = a32[i];
+        exp_xor ^= a32[i];
+        if (a32[i] != 0) ++exp_cnt;
+    }
+    CHECK_EQ(fmin(a32.data(), 256, 50), static_cast<int64_t>(exp_min));
+    CHECK_EQ(fmin(a32.data(), 0, 10), int64_t{10}); // empty loop keeps init!
+    CHECK_EQ(fmax(a32.data(), 256, -500), static_cast<int64_t>(exp_max));
+    CHECK_EQ(fmax(a32.data(), 0, -5), int64_t{-5}); // empty loop keeps negative init!
+    CHECK_EQ(fxor(a32.data(), 256, 0x123456), static_cast<int64_t>(exp_xor));
+    CHECK_EQ(fxor(a32.data(), 0, 0x123456), int64_t{0x123456});
+
+    int64_t exp_and = ~int64_t{0};
+    for (int64_t v : a64) exp_and &= v;
+    CHECK_EQ(fand(a64.data(), 128, ~int64_t{0}), exp_and);
+    CHECK_EQ(fand(a64.data(), 0, 0x55AA), int64_t{0x55AA});
+
+    CHECK_EQ(fcnt(a32.data(), 255), static_cast<int64_t>(exp_cnt));
+    CHECK_EQ(fcnt(a32.data(), 0), static_cast<int64_t>(a32[0] != 0 ? 1 : 0));
+    CHECK_EQ(fcnt(a32.data(), -1), int64_t{0});
+}

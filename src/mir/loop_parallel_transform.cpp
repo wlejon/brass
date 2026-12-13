@@ -24,16 +24,58 @@ namespace {
 
 using runtime::ReductionKind;
 
-bool is_fp_kind(ReductionKind k) { return k == ReductionKind::SumF64 || k == ReductionKind::ProdF64; }
-bool is_sum_kind(ReductionKind k) { return k == ReductionKind::SumF64 || k == ReductionKind::SumI64; }
+bool is_fp_kind(ReductionKind k) {
+    return k == ReductionKind::SumF64 || k == ReductionKind::ProdF64 ||
+           k == ReductionKind::MinF64 || k == ReductionKind::MaxF64;
+}
 
 // The value that leaves a partial result unchanged. -0.0 for a
 // floating-point sum, so that init + identity == init even for init == -0.0.
 Value* build_identity(Builder& b, const ParallelLoopInfo& pli, bool wide_int) {
-    if (is_fp_kind(pli.reduction_kind)) return b.build_fconst_f64(is_sum_kind(pli.reduction_kind) ? -0.0 : 1.0);
-    const int64_t id = is_sum_kind(pli.reduction_kind) ? 0 : 1;
-    if (!wide_int && pli.reduction_type == Type::i32()) return b.build_iconst_i32(static_cast<int32_t>(id));
+    switch (pli.reduction_kind) {
+        case ReductionKind::SumF64: return b.build_fconst_f64(-0.0);
+        case ReductionKind::ProdF64: return b.build_fconst_f64(1.0);
+        case ReductionKind::MinF64: return b.build_fconst_f64(std::numeric_limits<double>::infinity());
+        case ReductionKind::MaxF64: return b.build_fconst_f64(-std::numeric_limits<double>::infinity());
+        default: break;
+    }
+    const bool i32 = !wide_int && pli.reduction_type == Type::i32();
+    int64_t id = 0;
+    switch (pli.reduction_kind) {
+        case ReductionKind::SumI64:
+        case ReductionKind::BitOrI64:
+        case ReductionKind::BitXorI64: id = 0; break;
+        case ReductionKind::ProdI64: id = 1; break;
+        case ReductionKind::BitAndI64: id = -1; break;
+        case ReductionKind::MinI64:
+            id = i32 ? static_cast<int64_t>(std::numeric_limits<int32_t>::max())
+                     : std::numeric_limits<int64_t>::max();
+            break;
+        case ReductionKind::MaxI64:
+            id = i32 ? static_cast<int64_t>(std::numeric_limits<int32_t>::min())
+                     : std::numeric_limits<int64_t>::min();
+            break;
+        default: id = 0; break;
+    }
+    if (i32) return b.build_iconst_i32(static_cast<int32_t>(id));
     return b.build_iconst_i64(id);
+}
+
+Value* build_combine(Builder& b, ReductionKind kind, Value* lhs, Value* rhs) {
+    switch (kind) {
+        case ReductionKind::SumI64:
+        case ReductionKind::SumF64: return b.build_add(lhs, rhs);
+        case ReductionKind::ProdI64:
+        case ReductionKind::ProdF64: return b.build_mul(lhs, rhs);
+        case ReductionKind::BitAndI64: return b.build_and(lhs, rhs);
+        case ReductionKind::BitOrI64: return b.build_or(lhs, rhs);
+        case ReductionKind::BitXorI64: return b.build_xor(lhs, rhs);
+        case ReductionKind::MinI64: return b.build_select(b.build_slt(lhs, rhs), lhs, rhs);
+        case ReductionKind::MaxI64: return b.build_select(b.build_sgt(lhs, rhs), lhs, rhs);
+        case ReductionKind::MinF64: return b.build_fmin_f64(lhs, rhs);
+        case ReductionKind::MaxF64: return b.build_fmax_f64(lhs, rhs);
+        default: return lhs;
+    }
 }
 
 Value* build_int_const(Builder& b, Type t, int64_t v) {
@@ -184,11 +226,25 @@ Function* outline_kernel(Function& fn, const ParallelLoopInfo& pli, const std::s
 // an unsigned value whenever the loop runs at all).
 Value* build_trip_count(Builder& b, const ParallelLoopInfo& pli, Value* limit) {
     Value* init = pli.init_iv;
-    Value* runs = pli.cmp_opcode == Opcode::slt ? b.build_slt(init, limit) : b.build_ult(init, limit);
+    const bool inclusive = (pli.cmp_opcode == Opcode::sle || pli.cmp_opcode == Opcode::ule);
+    const bool is_signed = (pli.cmp_opcode == Opcode::slt || pli.cmp_opcode == Opcode::sle);
+    Value* runs = nullptr;
+    if (inclusive) {
+        runs = is_signed ? b.build_sle(init, limit) : b.build_ule(init, limit);
+    } else {
+        runs = is_signed ? b.build_slt(init, limit) : b.build_ult(init, limit);
+    }
     Value* diff = b.build_sub(limit, init);
     Value* wide = pli.iv_type == Type::i32() ? b.build_zext_i64(diff) : diff;
     Value* trips = wide;
-    if (pli.step != 1) {
+    if (inclusive) {
+        if (pli.step != 1) {
+            Value* step = b.build_iconst_i64(pli.step);
+            trips = b.build_add(b.build_udiv(wide, step), b.build_iconst_i64(1));
+        } else {
+            trips = b.build_add(wide, b.build_iconst_i64(1));
+        }
+    } else if (pli.step != 1) {
         Value* step = b.build_iconst_i64(pli.step);
         Value* q = b.build_udiv(wide, step);
         Value* r = b.build_umod(wide, step);
@@ -252,10 +308,11 @@ void require_i32_range(Builder& b, Value*& ok, Value* v, bool zext) {
 void emit_row_disjoint_guard(Builder& b, const ParallelLoopInfo& pli,
                              const ParallelLoopInfo::RowDisjointGuard& g, Value*& ok) {
     constexpr int64_t kDimBound = int64_t{1} << 27;
-    const bool outer_uns = (pli.cmp_opcode == Opcode::ult);
+    const bool outer_uns = (pli.cmp_opcode == Opcode::ult || pli.cmp_opcode == Opcode::ule);
+    const bool outer_inc = (pli.cmp_opcode == Opcode::sle || pli.cmp_opcode == Opcode::ule);
     Value* o_init = preheader_i64(b, pli.init_iv, outer_uns);
     Value* o_lim = preheader_i64(b, pli.limit_val, outer_uns);
-    Value* o_last = b.build_sub(o_lim, b.build_iconst_i64(1));
+    Value* o_last = outer_inc ? o_lim : b.build_sub(o_lim, b.build_iconst_i64(1));
     require_cond(b, ok, b.build_sle(o_init, o_last));
 
     if (!g.row_stride && g.const_stride == 1 && !g.col_init) {
@@ -422,7 +479,8 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
         Value* ok = nullptr;
         if (pli.needs_wrap_guard) {
             Value* max = build_int_const(b, pli.iv_type, pli.wrap_free_limit_max);
-            ok = pli.cmp_opcode == Opcode::slt ? b.build_sle(limit, max) : b.build_ule(limit, max);
+            const bool is_signed = (pli.cmp_opcode == Opcode::slt || pli.cmp_opcode == Opcode::sle);
+            ok = is_signed ? b.build_sle(limit, max) : b.build_ule(limit, max);
         }
         if (use_trip_guard) {
             Value* enough = b.build_uge(trips, b.build_iconst_i64(static_cast<int64_t>(min_par_trips)));
@@ -466,7 +524,9 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
         Value* part = b.build_load(fp ? Type::f64() : Type::i64(), red, 0);
         if (pli.reduction_type == Type::i32()) part = b.build_trunc_i32(part);
         Value* init = pli.reduction_init_val;
-        final_values[pli.reduction_param] = is_sum_kind(pli.reduction_kind) ? b.build_add(init, part) : b.build_mul(init, part);
+        Value* combined = build_combine(b, pli.reduction_kind, init, part);
+        Value* ran = b.build_ne(trips, b.build_iconst_i64(0));
+        final_values[pli.reduction_param] = b.build_select(ran, combined, init);
     }
     for (size_t i : pli.invariant_param_indices) final_values[pli.header->param(i)] = ph_bt.args[i];
 
