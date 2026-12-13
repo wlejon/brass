@@ -208,8 +208,12 @@ void X64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
                     if (sh.is_imm && (static_cast<uint64_t>(sh.val) & 63u) >= 32u) upper_zero = true;
                 }
             }
+            // No user reads the upper half (a zext of a trunc zero-extends
+            // itself), so the copy need not clear it: allocated to the same
+            // register, it is nothing.
+            if (!wide_read_i32_.count(inst.result())) upper_zero = true;
             if (upper_zero) {
-                // Upper 32 bits are already zero, so trunc_i32 coalesces to a copy.
+                // Upper 32 bits are already zero, or unread, so trunc_i32 coalesces to a copy.
                 auto lir_inst = std::make_unique<LirInst>(LirOpcode::Mov);
                 lir_inst->add_def(LirOperand::vreg(dst, 8));
                 lir_inst->add_use(LirOperand::vreg(src, 8));

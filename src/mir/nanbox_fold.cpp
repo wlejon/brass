@@ -74,7 +74,9 @@ const Value* strip_single_tagged_roundtrip(const Value* v) noexcept {
     return v;
 }
 
-bool is_i32_to_f64_bits(const Value* v) noexcept {
+// The bits of an integer converted to a double. Zero converts to +0.0 and
+// rounding a nonzero integer keeps its sign, so these are never -0.0's bits.
+bool is_int_to_f64_bits(const Value* v) noexcept {
     v = strip_single_tagged_roundtrip(v);
     if (!v || !v->is_instruction()) return false;
     const Instruction* d = v->defining_instruction();
@@ -82,7 +84,7 @@ bool is_i32_to_f64_bits(const Value* v) noexcept {
     const Value* f = d->operand(0);
     if (!f || !f->is_instruction()) return false;
     const Instruction* fd = f->defining_instruction();
-    return fd && fd->opcode() == Opcode::sitofp_f64_i32;
+    return fd && (fd->opcode() == Opcode::sitofp_f64_i32 || fd->opcode() == Opcode::sitofp_f64_i64);
 }
 
 bool extract_known_tag(const Value* v, uint64_t& out_tag) noexcept {
@@ -112,13 +114,13 @@ std::optional<int32_t> try_fold(const Instruction* cur) noexcept {
     const Value* op1 = cur->operand(1);
     if (!op0 || !op1 || op0->type() != Type::i64() || op1->type() != Type::i64()) return std::nullopt;
 
-    // `sitofp_f64_i32` can never produce `-0.0` (0x8000000000000000ULL).
+    // An integer converted to a double is never `-0.0` (0x8000000000000000ULL).
     if (op == Opcode::ne || op == Opcode::eq) {
         uint64_t c = 0;
         const Value* x = nullptr;
         if (const_u64(op1, c) && c == kNegZeroBits) x = op0;
         else if (const_u64(op0, c) && c == kNegZeroBits) x = op1;
-        if (x && is_i32_to_f64_bits(x)) {
+        if (x && is_int_to_f64_bits(x)) {
             return (op == Opcode::ne) ? 1 : 0;
         }
     }

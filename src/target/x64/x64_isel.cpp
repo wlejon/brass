@@ -61,11 +61,30 @@ void X64ISel::analyze_function(const Function& mir_fn) {
     use_span_.clear();
     inst_order_.clear();
     skipped_insts_.clear();
+    wide_read_i32_.clear();
 
     auto note_non_op_use = [&](const Value* v) {
         if (!v) return;
         use_count_[v]++;
         use_span_[v].multi_bb_or_non_op = true;
+        if (v->type() == Type::i32()) wide_read_i32_.insert(v);
+    };
+    // Users that read an i32 operand's low half only.
+    auto reads_low_half = [](Opcode op) {
+        switch (op) {
+            case Opcode::store: case Opcode::store_indexed:
+            case Opcode::add: case Opcode::sub: case Opcode::mul:
+            case Opcode::and_: case Opcode::or_: case Opcode::xor_:
+            case Opcode::eq: case Opcode::ne: case Opcode::slt: case Opcode::sle:
+            case Opcode::sgt: case Opcode::sge: case Opcode::ult: case Opcode::ule:
+            case Opcode::ugt: case Opcode::uge:
+            case Opcode::sadd_overflow: case Opcode::ssub_overflow:
+            case Opcode::select: case Opcode::sext_i64: case Opcode::zext_i64:
+            case Opcode::trunc_i8: case Opcode::sitofp_f64_i32:
+                return true;
+            default:
+                return false;
+        }
     };
 
     uint32_t inst_idx = 0;
@@ -76,6 +95,7 @@ void X64ISel::analyze_function(const Function& mir_fn) {
             for (const auto* op : inst->operands()) {
                 if (!op) continue;
                 use_count_[op]++;
+                if (op->type() == Type::i32() && !reads_low_half(inst->opcode())) wide_read_i32_.insert(op);
                 ValueUseSpan& sp = use_span_[op];
                 if (!sp.multi_bb_or_non_op) {
                     if (!sp.single_bb) sp.single_bb = bb;
@@ -83,9 +103,15 @@ void X64ISel::analyze_function(const Function& mir_fn) {
                     sp.last_inst_idx = cur_idx;
                 }
             }
-            for (const auto* arg : inst->branch_target().args) note_non_op_use(arg);
-            for (const auto* arg : inst->true_target().args) note_non_op_use(arg);
-            for (const auto* arg : inst->false_target().args) note_non_op_use(arg);
+            // A block argument is not read as zero-extended (emit_target_args).
+            auto note_arg = [&](const Value* v) {
+                const bool wide = v && wide_read_i32_.count(v);
+                note_non_op_use(v);
+                if (v && !wide) wide_read_i32_.erase(v);
+            };
+            for (const auto* arg : inst->branch_target().args) note_arg(arg);
+            for (const auto* arg : inst->true_target().args) note_arg(arg);
+            for (const auto* arg : inst->false_target().args) note_arg(arg);
             // Switch case arguments are uses too: without them a constant
             // also folded into an ALU immediate looks fully folded, gets no
             // register, and the case edge copies an unassigned value.
@@ -828,29 +854,7 @@ void X64ISel::lower_branch(const Instruction& inst, LirBlock& lir_bb) {
     const auto& target = inst.branch_target();
     if (!target.block) return;
 
-    if (!target.args.empty()) {
-        if (target.args.size() == 1) {
-            VReg arg_v = get_vreg(target.args[0]);
-            VReg param_v = get_vreg(target.block->param(0));
-            uint8_t sz = param_v.size;
-            if (arg_v != param_v) {
-                auto mov_inst = std::make_unique<LirInst>(copy_opcode(param_v.is_xmm(), sz));
-                mov_inst->add_def(LirOperand::vreg(param_v, sz));
-                mov_inst->add_use(LirOperand::vreg(arg_v, sz));
-                lir_bb.append_inst(std::move(mov_inst));
-            }
-        } else {
-            auto pcopy = std::make_unique<LirInst>(LirOpcode::ParallelCopy);
-            for (size_t i = 0; i < target.args.size(); ++i) {
-                VReg arg_v = get_vreg(target.args[i]);
-                VReg param_v = get_vreg(target.block->param(i));
-                uint8_t sz = param_v.size;
-                pcopy->add_def(LirOperand::vreg(param_v, sz));
-                pcopy->add_use(LirOperand::vreg(arg_v, sz));
-            }
-            lir_bb.append_inst(std::move(pcopy));
-        }
-    }
+    emit_target_args(lir_bb, target);
 
     auto jmp_inst = std::make_unique<LirInst>(LirOpcode::Jmp);
     jmp_inst->add_use(LirOperand::label(target.block->id()));

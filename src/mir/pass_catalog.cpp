@@ -1,4 +1,6 @@
 #include <brass/mir/pass_catalog.hpp>
+#include "carry_stored_element.hpp"
+#include "minmax_reassociate.hpp"
 #include <brass/mir/allocation_sinking.hpp>
 #include <brass/mir/array_contraction.hpp>
 #include <brass/mir/bounds_check_elim.hpp>
@@ -267,6 +269,14 @@ PassStep split_critical_edges() {
 PassStep split_branch_conditions() {
     return function_step("split_branch_conditions", FunctionFilter::All,
                          [](Function& fn) { return brass::split_branch_conditions(fn); });
+}
+
+PassStep carry_stored_elements() {
+    return loop_step("carry_stored_elements", [](Function& fn) { return brass::carry_stored_elements(fn); });
+}
+
+PassStep reassociate_loop_minmax() {
+    return loop_step("reassociate_loop_minmax", [](Function& fn) { return brass::reassociate_loop_minmax(fn); });
 }
 
 PassStep unbox_double_params() {

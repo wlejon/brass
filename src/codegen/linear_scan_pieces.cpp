@@ -828,19 +828,34 @@ void LinearScanAllocator::settle_call_spanning(std::vector<uint32_t>& unhandled)
                                        std::lower_bound(calls.begin(), calls.end(), sg.start));
             if (n >= kManyCalls) break;
         }
-        if (n >= kManyCalls) unsplittable_[v.id] = 1;
-        // No register holds a GC reference across a call.
-        if (v.is_gcref) continue;
-        if (allow_fpr && n == 0) continue;
         double w = 0;
         bool fixed = false;
+        uint32_t use_level = 0;
         for (const UsePosition& u : p.base->use_positions) {
             if (u.fixed_reg.is_valid()) fixed = true;
             // A guard's state reads the value wherever it is.
             if (!u.is_def && !u.requires_reg) continue;
             w += weight_at(u.inst_id);
+            const uint32_t si = span_at_or_before(u.inst_id);
+            if (si != kNever) use_level = std::max(use_level, spans_[si].level);
         }
-        if (fixed || w < kPreassignWeight) continue;
+        // One that lives through a loop hotter than any place it is read (an
+        // outer loop's counter, a function-wide address, across an inner
+        // loop) is left to the scan, which can split it around that loop:
+        // held whole, it kept its register through the inner loop from the
+        // values that loop reads, and they were stored and reloaded each
+        // iteration.
+        bool idle_in_hotter = false;
+        for (const BlockSpan& s : spans_) {
+            if (s.level > use_level && piece_covers(p, s.start)) { idle_in_hotter = true; break; }
+        }
+        // A GC reference stays whole across its calls: its slot is where a
+        // collection finds it.
+        if (n >= kManyCalls && (v.is_gcref || !idle_in_hotter)) unsplittable_[v.id] = 1;
+        // No register holds a GC reference across a call.
+        if (v.is_gcref) continue;
+        if (allow_fpr && n == 0) continue;
+        if (fixed || w < kPreassignWeight || idle_in_hotter) continue;
         cands.push_back(Cand{idx, w});
     }
     if (cands.empty()) return;

@@ -242,6 +242,12 @@ void X64ISel::emit_target_args(LirBlock& bb, const BranchTarget& target) {
         VReg arg_v = get_vreg(target.args[0]);
         VReg param_v = get_vreg(target.block->param(0));
         uint8_t sz = param_v.size;
+        // A block parameter's upper half is never read as zero (a zext of
+        // one zero-extends itself, having no defining instruction to rely
+        // on), so an i32 argument moves as the whole register: allocated to
+        // the same one, the copy is nothing, where a `mov32` to itself stays
+        // to zero the upper half, a cycle on a loop-carried chain.
+        if (!param_v.is_xmm() && sz == 4) sz = 8;
         if (arg_v != param_v) {
             auto mov_inst = std::make_unique<LirInst>(copy_opcode(param_v.is_xmm(), sz));
             mov_inst->add_def(LirOperand::vreg(param_v, sz));

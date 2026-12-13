@@ -64,6 +64,9 @@ private:
     const Function* mir_fn_ = nullptr;
     std::unordered_map<const Value*, codegen::VReg> val_to_vreg_;
     std::unordered_map<const Value*, uint32_t> use_count_;
+    // i32 values some user may read as a whole register (a call argument, a
+    // guard's state): their definition must leave the upper half zero.
+    std::unordered_set<const Value*> wide_read_i32_;
     struct ValueUseSpan {
         const BasicBlock* single_bb = nullptr;
         uint32_t last_inst_idx = 0;

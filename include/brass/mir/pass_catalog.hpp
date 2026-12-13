@@ -59,6 +59,10 @@ PassStep allocation_sinking(PartialEscapeStats* stats, FunctionFilter filter, bo
 PassStep dce(std::string name = "dce", FunctionFilter filter = FunctionFilter::LoopEligible);
 PassStep split_critical_edges();
 PassStep split_branch_conditions();
+// A counted loop's element stored on one iteration and loaded on the next,
+// carried in a header parameter (carry_stored_element.hpp).
+PassStep carry_stored_elements();
+PassStep reassociate_loop_minmax();
 PassStep unbox_double_params();
 // Every function: the integer path of each remaining `frem` call
 // (float_rem_inline.hpp).

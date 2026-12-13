@@ -671,6 +671,12 @@ public:
     // loop before register allocation, so the scan's positions after its
     // calls are not the hot path's, and placed at the end by the block layout.
     bool cold = false;
+    // Set by the block layout's loop rotation: the top of a rotated loop's
+    // body, which the moved exit test branches back to (aligned as a loop's
+    // head), and the moved test itself, which the latch falls into (not
+    // aligned: the padding would run every iteration).
+    bool rotated_loop_top = false;
+    bool rotated_loop_test = false;
 
     LirBlock() = default;
     LirBlock(uint32_t id, std::string name) : id(id), name(std::move(name)) {}

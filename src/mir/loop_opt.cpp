@@ -46,6 +46,11 @@ Pipeline loop_pipeline(const LoopOptOptions& o) {
     if (o.enable_slp) p.add(passes::slp_vectorize(o));
     if (o.enable_vectorize) p.add(passes::loop_vectorize(o));
     if (o.enable_fma) p.add(passes::fma(o));
+    // Before IVSR, whose byte-offset addressing it does not read, and after
+    // the vectorizer, which a loop-carried value would stop.
+    p.add(passes::carry_stored_elements());
+    // After the carry, which makes a stored element a loop-carried value.
+    p.add(passes::reassociate_loop_minmax());
     // After the vectorizer: IVSR turns `load_indexed a, i, 8` into a
     // byte-offset form it does not match. Before the unroller, so the
     // unrolled copies address off one scaled variable per access with

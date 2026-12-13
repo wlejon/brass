@@ -132,6 +132,87 @@ bool has_call(const LirBlock& block) {
 
 } // namespace
 
+// A loop laid out test first (`top: cmp; jcc exit; body...; jmp top`) runs
+// two branches an iteration, the test's and the jump back. With the test
+// moved after the block that jumps back to it, that block falls into the
+// test, whose branch goes back to the body, taken while the loop runs:
+// one branch an iteration, and a jump in only on entry. Every block still
+// ends in its explicit jumps here (only a jump to the next block is dropped
+// once the order is final), so any order is correct; this picks the one.
+//
+// The test block moves when it ends in a two-way branch to the block placed
+// after it and to a block outside the run of hot, at-least-as-deep blocks
+// that follows it, and the last block of that run that only jumps back to it
+// is the latch it moves behind.
+constexpr size_t kMaxRotatedRun = 64;
+constexpr size_t kMaxLoopBlocks = 512;
+
+void rotate_loop_tests(std::vector<LirBlock*>& layout, const std::unordered_set<uint32_t>& cold_blocks) {
+    for (size_t i = 1; i + 2 < layout.size(); ++i) {
+        LirBlock* h = layout[i];
+        if (!h || h->loop_depth == 0 || cold_blocks.count(h->id) || h->instructions.size() < 2) continue;
+        LirInst& jcc = *h->instructions[h->instructions.size() - 2];
+        LirInst& jmp = *h->instructions.back();
+        if (jcc.opcode != LirOpcode::Jcc || jmp.opcode != LirOpcode::Jmp || jcc.uses.empty() ||
+            jmp.uses.empty() || !jcc.uses[0].is_label() || !jmp.uses[0].is_label()) {
+            continue;
+        }
+        bool other_branch = false;
+        for (size_t k = 0; k + 2 < h->instructions.size(); ++k) {
+            const LirOpcode op = h->instructions[k]->opcode;
+            if (op == LirOpcode::Jcc || op == LirOpcode::Jmp) other_branch = true;
+        }
+        if (other_branch) continue;
+        const uint32_t body = layout[i + 1]->id;
+        const uint32_t t_true = jcc.uses[0].label_id, t_false = jmp.uses[0].label_id;
+        if ((t_true == body) == (t_false == body)) continue;
+        const uint32_t exit = t_true == body ? t_false : t_true;
+        // Depth counts back edges, so a loop's latch on one of two back
+        // edges (the other an interrupt poll's) is shallower than its body:
+        // the run ends at the exit or out of every loop, not at a depth.
+        // The latch is a block the header dominates: every way back from it
+        // reaches the header before a block nothing enters (the entry). Not
+        // the loop's preheader, which jumps to the header too and may be
+        // placed after the body.
+        auto dominated = [&](const LirBlock* from) {
+            std::unordered_set<const LirBlock*> seen{from};
+            std::vector<const LirBlock*> work{from};
+            while (!work.empty()) {
+                const LirBlock* b = work.back();
+                work.pop_back();
+                if (b->predecessors.empty()) return false;
+                for (const LirBlock* p : b->predecessors) {
+                    if (!p || p == h || !seen.insert(p).second) continue;
+                    if (seen.size() > kMaxLoopBlocks) return false;
+                    work.push_back(p);
+                }
+            }
+            return true;
+        };
+        size_t latch = 0;
+        for (size_t j = i + 1; j < layout.size() && j <= i + kMaxRotatedRun; ++j) {
+            LirBlock* b = layout[j];
+            if (!b || cold_blocks.count(b->id) || b->loop_depth == 0 || b->id == exit) break;
+            const BlockBranchTargets bt = get_branch_targets(*b);
+            if (bt.single_unconditional_jump && bt.targets.size() == 1 && bt.targets[0] == h->id &&
+                dominated(b)) {
+                latch = j;
+            }
+        }
+        if (latch == 0) continue;
+        if (t_true != body) {
+            jcc.condition = x64::invert(jcc.condition);
+            jcc.uses[0] = LirOperand::label(body);
+            jmp.uses[0] = LirOperand::label(exit);
+        }
+        layout[i + 1]->rotated_loop_top = true;
+        h->rotated_loop_test = true;
+        layout.erase(layout.begin() + static_cast<std::ptrdiff_t>(i));
+        layout.insert(layout.begin() + static_cast<std::ptrdiff_t>(latch), h);
+        i = latch;
+    }
+}
+
 void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
     if (fn.blocks.size() <= 1) return;
 
@@ -413,6 +494,8 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
             }
         }
     }
+
+    rotate_loop_tests(layout, cold_blocks);
 
     // Place cold blocks (and any other remaining unplaced blocks) at the end
     if (opts.cold_block_at_end) {

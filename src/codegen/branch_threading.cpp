@@ -143,6 +143,8 @@ BranchThreading::BranchThreading(const LirFunction& fn) {
     for (size_t i = 1; i < n; ++i) {
         const LirBlock& b = *fn.blocks[i];
         if (hop[b.id] != UINT32_MAX && !entered[b.id]) skip_[i] = 1;
+        if (b.rotated_loop_top) head_[i] = 1;
+        if (b.rotated_loop_test) head_[i] = 0;
     }
 }
 

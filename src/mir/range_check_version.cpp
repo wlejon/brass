@@ -1,5 +1,6 @@
 #include "range_check_version.hpp"
 #include "ir_clone.hpp"
+#include "counted_affine.hpp"
 #include <brass/mir/builder.hpp>
 #include <brass/mir/dominators.hpp>
 #include <brass/mir/loop_analysis.hpp>
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -37,140 +39,45 @@
 // the ends it computes are the exact integers, and the loop's own index
 // arithmetic, wrapping or not, computes the same values modulo 2^64, which
 // are exact because they lie in [0, len).
+//
+// A check may also be made at 32 bits, as a front end that keeps its numbers
+// as i64 and indexes with their low halves does: `ult.i32 idx, len` with idx
+// built from `trunc` of an affine i64, i32 adds, and invariant i32s. The loop
+// computes idx modulo 2^32, so when the exact value lies in [0, zext(len))
+// at both ends it lies there throughout, below 2^32, and the 32 bits the loop
+// holds are that value. The same front end tests that an index fits in an
+// int32 before using its low half: `eq(sext(a32), a64)` with a32 and a64 the
+// same affine function, at 32 and 64 bits. That holds wherever the exact
+// value is an int32, which the ends decide the same way.
+//
+// The loop's back edges may be several (an interrupt poll on the way back is
+// a second latch), so long as each carries iv + 1 back to the header, itself
+// or through the parameter of a block with one predecessor that passes it.
 
 namespace brass {
 
 namespace {
 
-constexpr int64_t kMaxCoef = 64;
-constexpr size_t kMaxTerms = 8;
-constexpr int64_t kMaxConst = int64_t{1} << 40;
+using counted_affine::Affine;
+using counted_affine::const_i64;
+using counted_affine::Counted;
+using counted_affine::Matcher;
+using counted_affine::counted_loop;
+using counted_affine::same_function;
+
 constexpr int64_t kTermBound = int64_t{1} << 52;
 constexpr int64_t kIvBound = int64_t{1} << 31;
 constexpr size_t kMaxLoopInstructions = 2000;
 constexpr const char* kCopySuffix = "_rcv";
 
-bool const_i64(const Value* v, int64_t& out) {
-    if (!v || !v->is_instruction()) return false;
-    const Instruction* d = v->defining_instruction();
-    if (!d) return false;
-    if (d->opcode() == Opcode::iconst_i64) {
-        out = d->imm_i64();
-        return true;
-    }
-    return false;
-}
-
-// a*iv + s*iv + sum(coef * term) + c, every value an i64.
-struct Affine {
-    int64_t iv_coef = 0;
-    Value* iv_scale = nullptr;  // an invariant multiplying iv, coefficient 1
-    std::vector<std::pair<Value*, int64_t>> terms;
-    int64_t c = 0;
-
-    bool add_term(Value* v, int64_t coef) {
-        for (auto& t : terms) {
-            if (t.first == v) {
-                t.second += coef;
-                return std::llabs(t.second) <= kMaxCoef;
-            }
-        }
-        terms.emplace_back(v, coef);
-        return terms.size() <= kMaxTerms;
-    }
-    bool plus(const Affine& o, int64_t sign) {
-        if (o.iv_scale) {
-            if (iv_scale || sign != 1) return false;
-            iv_scale = o.iv_scale;
-        }
-        iv_coef += sign * o.iv_coef;
-        for (const auto& t : o.terms) {
-            if (!add_term(t.first, sign * t.second)) return false;
-        }
-        c += sign * o.c;
-        return std::llabs(iv_coef) <= kMaxCoef && std::llabs(c) <= kMaxConst;
-    }
-    bool scale(int64_t k) {
-        if (iv_scale && k != 1) return false;
-        iv_coef *= k;
-        for (auto& t : terms) {
-            t.second *= k;
-            if (std::llabs(t.second) > kMaxCoef) return false;
-        }
-        c *= k;
-        return std::llabs(iv_coef) <= kMaxCoef && std::llabs(c) <= kMaxConst;
-    }
-    bool is_iv() const { return iv_coef == 1 && !iv_scale && terms.empty() && c == 0; }
-    bool is_invariant() const { return iv_coef == 0 && !iv_scale; }
-};
-
-class Matcher {
-public:
-    Matcher(const LoopInfo& loop, const Value* iv) : loop_(loop), iv_(iv) {}
-
-    bool match(Value* v, Affine& out, int depth = 0) const {
-        out = Affine{};
-        if (!v || v->type() != Type::i64() || depth > 12) return false;
-        if (v == iv_) {
-            out.iv_coef = 1;
-            return true;
-        }
-        int64_t k = 0;
-        if (const_i64(v, k)) {
-            if (std::llabs(k) > kMaxConst) return false;
-            out.c = k;
-            return true;
-        }
-        if (loop_.is_loop_invariant(v)) return out.add_term(v, 1);
-        if (!v->is_instruction()) return false;
-        const Instruction* d = v->defining_instruction();
-        if (!d || d->operand_count() != 2) return false;
-        Affine a, b;
-        switch (d->opcode()) {
-            case Opcode::add:
-            case Opcode::sub:
-                if (!match(d->operand(0), a, depth + 1) || !match(d->operand(1), b, depth + 1)) return false;
-                out = a;
-                return out.plus(b, d->opcode() == Opcode::add ? 1 : -1);
-            case Opcode::mul: {
-                for (int i = 0; i < 2; ++i) {
-                    Value* other = d->operand(1 - i);
-                    if (const_i64(d->operand(i), k)) {
-                        if (std::llabs(k) > kMaxCoef || !match(other, out, depth + 1)) return false;
-                        return out.scale(k);
-                    }
-                }
-                for (int i = 0; i < 2; ++i) {
-                    Value* s = d->operand(i);
-                    if (!loop_.is_loop_invariant(s) || s->type() != Type::i64()) continue;
-                    if (!match(d->operand(1 - i), a, depth + 1)) return false;
-                    if (a.is_iv()) {
-                        out.iv_scale = s;
-                        return true;
-                    }
-                    return false;
-                }
-                return false;
-            }
-            case Opcode::shl:
-                if (!const_i64(d->operand(1), k) || k < 0 || k > 6 || !match(d->operand(0), out, depth + 1)) {
-                    return false;
-                }
-                return out.scale(int64_t{1} << k);
-            default:
-                return false;
-        }
-    }
-
-private:
-    const LoopInfo& loop_;
-    const Value* iv_;
-};
-
 struct Check {
-    Instruction* term;  // br_if on `ult idx, len`, in bounds on its true edge
+    enum class Kind { Below, FitsInt32 };
+    Instruction* term;  // br_if
     Affine idx;
-    Value* len;
+    Value* len;         // Below: idx ult len (an i64, or an i32 compared at 32 bits)
+    Value* narrow_index = nullptr;  // Below at 32 bits: the i32 index compared
+    Kind kind = Kind::Below;
+    bool pass_on_true = true;
 };
 
 // A loop value used past the loop, under `exit`, and the exit's parameter
@@ -180,51 +87,6 @@ struct Escape {
     Value* value;
     Value* param;
 };
-
-struct Counted {
-    size_t iv_idx = 0;
-    Value* iv = nullptr;
-    Value* init = nullptr;
-    Value* last = nullptr;  // lim, the last value being last - 1 (slt) or last (sle)
-    bool inclusive = false;
-};
-
-// `for (iv = init; iv < lim (or <=); iv += 1)`, lim loop-invariant.
-bool counted_loop(const LoopInfo& loop, BasicBlock* preheader, Counted& out) {
-    BasicBlock* header = loop.header();
-    if (loop.latches().size() != 1) return false;
-    const Instruction* ph_term = preheader->terminator();
-    const Instruction* latch_term = loop.latches()[0]->terminator();
-    const Instruction* hdr_term = header->terminator();
-    if (!ph_term || ph_term->opcode() != Opcode::br || ph_term->branch_target().block != header) return false;
-    if (!latch_term || latch_term->opcode() != Opcode::br || latch_term->branch_target().block != header) return false;
-    if (!hdr_term || hdr_term->opcode() != Opcode::br_if) return false;
-    if (!loop.contains(hdr_term->true_target().block) || loop.contains(hdr_term->false_target().block)) return false;
-    const Value* cond = hdr_term->operand(0);
-    if (!cond || !cond->is_instruction()) return false;
-    const Instruction* cmp = cond->defining_instruction();
-    if (!cmp || (cmp->opcode() != Opcode::slt && cmp->opcode() != Opcode::sle)) return false;
-    Value* iv = cmp->operand(0);
-    Value* lim = cmp->operand(1);
-    if (!iv || iv->type() != Type::i64() || !iv->is_block_param() || iv->defining_block() != header) return false;
-    if (!lim || lim->type() != Type::i64() || !loop.is_loop_invariant(lim)) return false;
-    int64_t k = 0;
-    for (size_t i = 0; i < header->param_count(); ++i) {
-        if (header->param(i) != iv) continue;
-        const Value* next = latch_term->branch_target().args[i];
-        const Instruction* step = next && next->is_instruction() ? next->defining_instruction() : nullptr;
-        if (!step || step->opcode() != Opcode::add) return false;
-        const Value* one = step->operand(0) == iv ? step->operand(1) : step->operand(1) == iv ? step->operand(0) : nullptr;
-        if (!const_i64(one, k) || k != 1) return false;
-        out.iv_idx = i;
-        out.iv = iv;
-        out.init = ph_term->branch_target().args[i];
-        out.last = lim;
-        out.inclusive = cmp->opcode() == Opcode::sle;
-        return true;
-    }
-    return false;
-}
 
 // A value the preheader can use: a constant is built again there (a constant
 // defined in the loop counts as invariant but does not dominate it).
@@ -252,11 +114,27 @@ bool is_int32(const Value* v) {
 Value* affine_at(Builder& b, const Affine& a, Value* x) {
     Value* sum = b.build_iconst_i64(a.c);
     for (const auto& [t, coef] : a.terms) {
-        Value* tv = at_preheader(b, t);
+        Value* tv = t->type() == Type::i32() ? b.build_sext_i64(t) : at_preheader(b, t);
         sum = b.build_add(sum, coef == 1 ? tv : b.build_mul(tv, b.build_iconst_i64(coef)));
     }
     if (a.iv_coef != 0) sum = b.build_add(sum, b.build_mul(x, b.build_iconst_i64(a.iv_coef)));
     if (a.iv_scale) sum = b.build_add(sum, b.build_mul(x, at_preheader(b, a.iv_scale)));
+    return sum;
+}
+
+// a(iv) in the loop, without the zero terms affine_at builds for the
+// preheader.
+Value* exact_at(Builder& b, const Affine& a, Value* iv) {
+    Value* sum = nullptr;
+    auto plus = [&](Value* v) { sum = sum ? b.build_add(sum, v) : v; };
+    for (const auto& [t, coef] : a.terms) {
+        if (coef == 0) continue;
+        Value* tv = t->type() == Type::i32() ? b.build_sext_i64(t) : at_preheader(b, t);
+        plus(coef == 1 ? tv : b.build_mul(tv, b.build_iconst_i64(coef)));
+    }
+    if (a.iv_coef != 0) plus(a.iv_coef == 1 ? iv : b.build_mul(iv, b.build_iconst_i64(a.iv_coef)));
+    if (a.iv_scale) plus(b.build_mul(iv, at_preheader(b, a.iv_scale)));
+    if (a.c != 0 || !sum) plus(b.build_iconst_i64(a.c));
     return sum;
 }
 
@@ -287,31 +165,72 @@ bool version_loop(Function& fn, LoopInfo& loop) {
         if (!term || term->opcode() != Opcode::br_if) continue;
         const Value* cond = term->operand(0);
         const Instruction* cmp = cond && cond->is_instruction() ? cond->defining_instruction() : nullptr;
-        if (!cmp || cmp->opcode() != Opcode::ult || cmp->operand_count() != 2) continue;
-        Value* len = cmp->operand(1);
-        if (!len || len->type() != Type::i64() || !loop.is_loop_invariant(len)) continue;
-        Affine idx;
-        if (!m.match(cmp->operand(0), idx) || idx.is_invariant()) continue;
-        checks.push_back({term, idx, len});
+        if (!cmp || cmp->operand_count() != 2) continue;
+        Check c{term, {}, nullptr};
+        if (cmp->opcode() == Opcode::ult) {
+            Value* len = cmp->operand(1);
+            if (!len || !loop.is_loop_invariant(len)) continue;
+            const bool narrow = len->type() == Type::i32();
+            if (!narrow && len->type() != Type::i64()) continue;
+            if (!(narrow ? m.match32(cmp->operand(0), c.idx) : m.match(cmp->operand(0), c.idx))) continue;
+            c.len = len;
+            if (narrow) c.narrow_index = cmp->operand(0);
+        } else if (cmp->opcode() == Opcode::eq || cmp->opcode() == Opcode::ne) {
+            // eq(sext(a32), a64): passing on the edge where they agree.
+            Affine wide, low;
+            bool found = false;
+            for (int i = 0; i < 2 && !found; ++i) {
+                Value* s = cmp->operand(i);
+                const Instruction* sd = s && s->is_instruction() ? s->defining_instruction() : nullptr;
+                if (!sd || sd->opcode() != Opcode::sext_i64 || sd->operand_count() != 1) continue;
+                found = m.match32(sd->operand(0), low) && m.match(cmp->operand(1 - i), wide) &&
+                        same_function(low, wide);
+            }
+            if (!found) continue;
+            c.idx = wide;
+            c.kind = Check::Kind::FitsInt32;
+            c.pass_on_true = cmp->opcode() == Opcode::eq;
+        } else {
+            continue;
+        }
+        if (c.idx.is_invariant()) continue;
+        checks.push_back(c);
     }
     if (checks.empty()) return false;
 
     // The loop's values used past it (a sum read after the loop): each must
     // be under one exit, whose predecessors are all in the loop, so the exit
     // can take it as a parameter from either copy.
+    //
+    // A cold exit that ends there (a guard leaving for the generic code),
+    // entered only from the loop, is copied with it instead: each
+    // copy of the loop then enters its own. Shared, one exit entered from
+    // both copies reads its state in one place for both, so the register
+    // allocator keeps every value it reads in one place for that value's
+    // whole life, through the loop too.
     fn.rebuild_cfg_predecessors();
     const DominatorTree dom(fn);
     std::vector<BasicBlock*> exits;
+    std::unordered_set<const BasicBlock*> tails;
     for (BasicBlock* bb : loop.blocks()) {
         Instruction* term = bb->terminator();
         if (!term) continue;
         for_each_edge(*term, [&](BranchTarget& bt) {
-            if (bt.block && !loop.contains(bt.block) &&
-                std::find(exits.begin(), exits.end(), bt.block) == exits.end()) {
-                exits.push_back(bt.block);
+            if (!bt.block || loop.contains(bt.block) || tails.count(bt.block) ||
+                std::find(exits.begin(), exits.end(), bt.block) != exits.end()) {
+                return;
             }
+            const Instruction* et = bt.block->terminator();
+            bool ends = bt.block->is_cold() && et && et->opcode() != Opcode::invoke && bt.block->param_count() == 0;
+            if (ends) for_each_edge(*et, [&](const BranchTarget&) { ends = false; });
+            for (const BasicBlock* p : bt.block->predecessors()) {
+                if (!loop.contains(p)) ends = false;
+            }
+            if (ends) tails.insert(bt.block);
+            else exits.push_back(bt.block);
         });
     }
+    auto in_region = [&](const BasicBlock* bb) { return loop.contains(bb) || tails.count(bb) != 0; };
     auto defined_in_loop = [&](const Value* v) {
         if (!v) return false;
         if (v->is_block_param()) return loop.contains(v->defining_block());
@@ -319,7 +238,7 @@ bool version_loop(Function& fn, LoopInfo& loop) {
     };
     std::vector<Escape> escapes;
     for (BasicBlock* bb : fn.blocks()) {
-        if (!bb || loop.contains(bb)) continue;
+        if (!bb || in_region(bb)) continue;
         for (Instruction* inst : *bb) {
             if (!inst) continue;
             bool ok_use = true;
@@ -371,10 +290,25 @@ bool version_loop(Function& fn, LoopInfo& loop) {
     std::unordered_set<const Value*> bounded;
     for (const Check& c : checks) {
         for (const auto& t : c.idx.terms) {
-            if (bounded.insert(t.first).second) bound(at_preheader(b, t.first), kTermBound);
+            if (t.first->type() == Type::i64() && bounded.insert(t.first).second) {
+                bound(at_preheader(b, t.first), kTermBound);
+            }
         }
         if (c.idx.iv_scale && bounded.insert(c.idx.iv_scale).second) bound(at_preheader(b, c.idx.iv_scale), kIvBound);
+        if (c.kind == Check::Kind::FitsInt32) {
+            for (Value* x : {init, hi}) {
+                Value* e = b.build_add(affine_at(b, c.idx, x), b.build_iconst_i64(int64_t{1} << 31));
+                require(b.build_ule(e, b.build_iconst_i64((int64_t{1} << 32) - 1)));
+            }
+            continue;
+        }
         Value* len = at_preheader(b, c.len);
+        if (len->type() == Type::i32()) {
+            const Instruction* ld = len->is_instruction() ? len->defining_instruction() : nullptr;
+            len = ld && ld->opcode() == Opcode::iconst_i32
+                      ? b.build_iconst_i64(static_cast<int64_t>(static_cast<uint32_t>(ld->imm_i32())))
+                      : b.build_zext_i64(len);
+        }
         if (c.idx.iv_coef > 0 && !c.idx.iv_scale) {
             if (!ordered_ends) require(b.build_sle(init, hi));
             ordered_ends = true;
@@ -395,7 +329,7 @@ bool version_loop(Function& fn, LoopInfo& loop) {
     // The copy, its checks taken as passed.
     std::vector<BasicBlock*> ordered;
     for (BasicBlock* bb : fn.blocks()) {
-        if (bb && loop.contains(bb)) ordered.push_back(bb);
+        if (bb && in_region(bb)) ordered.push_back(bb);
     }
     ir::BlockMap blocks;
     ir::ValueMap values;
@@ -408,21 +342,22 @@ bool version_loop(Function& fn, LoopInfo& loop) {
         }
     }
     std::vector<std::pair<const Instruction*, Instruction*>> pairs;
-    std::unordered_set<const Instruction*> checked;
-    for (const Check& c : checks) checked.insert(c.term);
-    std::vector<Instruction*> to_fold;
+    std::unordered_map<const Instruction*, bool> checked;  // its passing edge is the true one
+    for (const Check& c : checks) checked[c.term] = c.pass_on_true;
+    std::vector<std::pair<Instruction*, bool>> to_fold;
     for (BasicBlock* bb : ordered) {
         for (const Instruction* inst : *bb) {
             if (!inst) continue;
             Instruction* shell = ir::clone_shell(fn, *inst, values);
             blocks[bb]->append_instruction(shell);
             pairs.emplace_back(inst, shell);
-            if (checked.count(inst)) to_fold.push_back(shell);
+            auto it = checked.find(inst);
+            if (it != checked.end()) to_fold.emplace_back(shell, it->second);
         }
     }
     for (auto& [orig, copy] : pairs) ir::clone_uses(*orig, *copy, values, blocks);
-    for (Instruction* term : to_fold) {
-        const BranchTarget kept = term->true_target();
+    for (auto [term, on_true] : to_fold) {
+        const BranchTarget kept = on_true ? term->true_target() : term->false_target();
         b.position_before(term);
         b.build_br(kept.block, Span<Value* const>(kept.args.data(), kept.args.size()));
         term->parent()->remove_instruction(term);
@@ -450,7 +385,7 @@ bool version_loop(Function& fn, LoopInfo& loop) {
     for (const auto& [orig, copy] : blocks) copies.insert(copy);
     std::vector<std::pair<Value**, Value*>> rewritten;  // slot, what it held
     for (BasicBlock* bb : fn.blocks()) {
-        if (!bb || loop.contains(bb) || copies.count(bb)) continue;
+        if (!bb || in_region(bb) || copies.count(bb)) continue;
         for (Instruction* inst : *bb) {
             if (!inst) continue;
             for_each_use_slot(*inst, [&](Value*& slot) {
@@ -475,6 +410,38 @@ bool version_loop(Function& fn, LoopInfo& loop) {
         // The cloned loop is the fast check-free path; the original loop
         // runs only when the preheader range check fails, so mark it cold.
         for (BasicBlock* bb : ordered) bb->set_cold();
+        // The copies of exits only a folded check led to.
+        bool removed = false;
+        for (BasicBlock* bb : ordered) {
+            if (tails.count(bb) && blocks[bb]->predecessors().empty()) {
+                fn.remove_block(blocks[bb]);
+                removed = true;
+            }
+        }
+        if (removed) fn.rebuild_cfg_predecessors();
+        // In the copy each index a 32-bit check bounds is its exact value,
+        // which lies in [0, len): its zero extension is that value computed
+        // at 64 bits, whose invariant part the loop need not recompute and
+        // whose constant part addressing absorbs.
+        Value* copy_iv = values.at(cl.iv);
+        for (const Check& c : checks) {
+            if (!c.narrow_index) continue;
+            auto mapped = values.find(c.narrow_index);
+            if (mapped == values.end()) continue;
+            std::vector<Instruction*> widen;
+            for (BasicBlock* bb : ordered) {
+                for (Instruction* inst : *blocks[bb]) {
+                    if (inst && inst->opcode() == Opcode::zext_i64 && inst->operand(0) == mapped->second) {
+                        widen.push_back(inst);
+                    }
+                }
+            }
+            for (Instruction* z : widen) {
+                b.position_before(z);
+                replace_all_uses(fn, z->result(), exact_at(b, c.idx, copy_iv));
+                z->parent()->remove_instruction(z);
+            }
+        }
         return true;
     }
 
