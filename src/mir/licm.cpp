@@ -155,8 +155,8 @@ void Licm::scan() {
         if (!bb || bb == preheader_) continue;
         for (Instruction* inst : *bb) {
             const Opcode wop = inst->opcode();
-            if (wop == Opcode::store || wop == Opcode::store_indexed || wop == Opcode::vstore || inst->is_call() ||
-                may_trigger_gc(*inst)) {
+            if (wop == Opcode::store || wop == Opcode::store_indexed || wop == Opcode::vstore ||
+                is_atomic(wop) || inst->is_call() || may_trigger_gc(*inst)) {
                 writers_.push_back(inst);
             }
             if (may_trigger_gc(*inst)) gc_points_.push_back(inst);

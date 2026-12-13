@@ -57,12 +57,12 @@ struct Access {
 
 bool is_memory_reader(Opcode op) noexcept {
     return op == Opcode::load || op == Opcode::load_indexed || op == Opcode::vload ||
-           is_call(op) || is_coro_op(op);
+           is_atomic(op) || is_call(op) || is_coro_op(op);
 }
 
 bool is_memory_writer(Opcode op) noexcept {
     return op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore ||
-           is_call(op) || is_coro_op(op);
+           is_atomic(op) || is_call(op) || is_coro_op(op);
 }
 
 bool is_plain_access(Opcode op) noexcept {

@@ -244,6 +244,7 @@ RuntimeValue FastInterpreter::execute_frame(FastFrame& frame) {
         TENTRY(add_imm_i32); TENTRY(add_imm_i64);
         TENTRY(load8_indexed); TENTRY(load16_indexed); TENTRY(load32_indexed); TENTRY(load64_indexed);
         TENTRY(store8_indexed); TENTRY(store16_indexed); TENTRY(store32_indexed); TENTRY(store64_indexed);
+        TENTRY(atomic_op);
 #undef TENTRY
         table_inited.store(true, std::memory_order_release);
         }
@@ -625,6 +626,7 @@ loop_start:
             NEXT();
         }
         OP_CASE(write_barrier) { handle_write_barrier(frame, decode_b(inst), decode_c(inst)); NEXT(); }
+        OP_CASE(atomic_op) { handle_atomic_op(frame, inst); NEXT(); }
 
         OP_CASE(guard) {
             if (BRASS_LIKELY(RA != 0) &&

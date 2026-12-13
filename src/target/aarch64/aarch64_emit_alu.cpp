@@ -761,6 +761,116 @@ void AArch64EmitContext::emit_alu_instruction(const LirInst& inst) {
             }
             break;
         }
+        case LirOpcode::AtomicLoad:
+        case LirOpcode::AtomicLoad32:
+        case LirOpcode::AtomicStore:
+        case LirOpcode::AtomicStore32:
+        case LirOpcode::AtomicAdd:
+        case LirOpcode::AtomicAdd32:
+        case LirOpcode::AtomicSub:
+        case LirOpcode::AtomicSub32:
+        case LirOpcode::AtomicAnd:
+        case LirOpcode::AtomicAnd32:
+        case LirOpcode::AtomicOr:
+        case LirOpcode::AtomicOr32:
+        case LirOpcode::AtomicXor:
+        case LirOpcode::AtomicXor32:
+        case LirOpcode::AtomicXchg:
+        case LirOpcode::AtomicXchg32:
+        case LirOpcode::AtomicCmpxchg:
+        case LirOpcode::AtomicCmpxchg32: {
+            const LirOpcode op = inst.opcode;
+            const bool is64 = (op == LirOpcode::AtomicLoad || op == LirOpcode::AtomicStore ||
+                               op == LirOpcode::AtomicAdd || op == LirOpcode::AtomicSub ||
+                               op == LirOpcode::AtomicAnd || op == LirOpcode::AtomicOr ||
+                               op == LirOpcode::AtomicXor || op == LirOpcode::AtomicXchg ||
+                               op == LirOpcode::AtomicCmpxchg);
+            auto load_op = [&](const LirOperand& operand, GPR scratch, bool wide) -> GPR {
+                if (operand.is_preg()) return to_gpr(operand);
+                if (wide) enc_.ldr(scratch, ensure_accessible_mem(to_mem_address(operand)));
+                else enc_.ldr32(scratch, ensure_accessible_mem(to_mem_address(operand)));
+                return scratch;
+            };
+            auto store_dst = [&](const LirOperand& dst, GPR val, bool wide) {
+                if (dst.is_preg()) {
+                    GPR d = to_gpr(dst);
+                    if (d != val) { if (wide) enc_.mov(d, val); else enc_.mov32(d, val); }
+                } else {
+                    if (wide) enc_.str(val, ensure_accessible_mem(to_mem_address(dst)));
+                    else enc_.str32(val, ensure_accessible_mem(to_mem_address(dst)));
+                }
+            };
+            const bool has_rmw_x9 =
+                (op == LirOpcode::AtomicAdd || op == LirOpcode::AtomicAdd32 ||
+                 op == LirOpcode::AtomicSub || op == LirOpcode::AtomicSub32 ||
+                 op == LirOpcode::AtomicAnd || op == LirOpcode::AtomicAnd32 ||
+                 op == LirOpcode::AtomicOr  || op == LirOpcode::AtomicOr32  ||
+                 op == LirOpcode::AtomicXor || op == LirOpcode::AtomicXor32 ||
+                 op == LirOpcode::AtomicXchg || op == LirOpcode::AtomicXchg32);
+            const size_t ptr_idx = has_rmw_x9 ? 1u : 0u;
+            GPR addr = load_op(inst.uses[ptr_idx], GPR::X16, true);
+            if (addr != GPR::X16) { enc_.mov(GPR::X16, addr); addr = GPR::X16; }
+
+            if (op == LirOpcode::AtomicLoad || op == LirOpcode::AtomicLoad32) {
+                if (is64) enc_.ldar(GPR::X15, addr); else enc_.ldar32(GPR::X15, addr);
+                store_dst(inst.defs[0], GPR::X15, is64);
+                break;
+            }
+            if (op == LirOpcode::AtomicStore || op == LirOpcode::AtomicStore32) {
+                GPR v = load_op(inst.uses[1], GPR::X15, is64);
+                if (is64) enc_.stlr(v, addr); else enc_.stlr32(v, addr);
+                break;
+            }
+            if (op == LirOpcode::AtomicCmpxchg || op == LirOpcode::AtomicCmpxchg32) {
+                Label loop = buffer_.create_label();
+                Label done = buffer_.create_label();
+                buffer_.bind(loop);
+                if (is64) enc_.ldaxr(GPR::X15, addr); else enc_.ldaxr32(GPR::X15, addr);
+                GPR exp_r = load_op(inst.uses[1], GPR::X17, is64);
+                if (is64) enc_.cmp(GPR::X15, exp_r); else enc_.cmp32(GPR::X15, exp_r);
+                enc_.b(Condition::NE, done);
+                if (inst.uses[2].is_preg()) {
+                    GPR des_r = to_gpr(inst.uses[2]);
+                    if (is64) enc_.stlxr(GPR::X17, des_r, addr);
+                    else enc_.stlxr32(GPR::X17, des_r, addr);
+                    enc_.cbnz32(GPR::X17, loop);
+                } else {
+                    if (is64) enc_.ldr(GPR::X15, ensure_accessible_mem(to_mem_address(inst.uses[2])));
+                    else enc_.ldr32(GPR::X15, ensure_accessible_mem(to_mem_address(inst.uses[2])));
+                    if (is64) enc_.stlxr(GPR::X17, GPR::X15, addr);
+                    else enc_.stlxr32(GPR::X17, GPR::X15, addr);
+                    enc_.cbnz32(GPR::X17, loop);
+                    GPR e2 = load_op(inst.uses[1], GPR::X15, is64);
+                    if (e2 != GPR::X15) { if (is64) enc_.mov(GPR::X15, e2); else enc_.mov32(GPR::X15, e2); }
+                }
+                buffer_.bind(done);
+                store_dst(inst.defs[0], GPR::X15, is64);
+                break;
+            }
+            // Add / Sub / And / Or / Xor / Xchg via LL/SC loop:
+            // X16 = addr, X15 = old, X9 = new (reserved by ISel), X17 = status / rhs spill.
+            Label loop = buffer_.create_label();
+            buffer_.bind(loop);
+            if (is64) enc_.ldaxr(GPR::X15, addr); else enc_.ldaxr32(GPR::X15, addr);
+            GPR rhs = load_op(inst.uses[ptr_idx + 1], GPR::X17, is64);
+            if (op == LirOpcode::AtomicAdd || op == LirOpcode::AtomicAdd32) {
+                if (is64) enc_.add(GPR::X9, GPR::X15, rhs); else enc_.add32(GPR::X9, GPR::X15, rhs);
+            } else if (op == LirOpcode::AtomicSub || op == LirOpcode::AtomicSub32) {
+                if (is64) enc_.sub(GPR::X9, GPR::X15, rhs); else enc_.sub32(GPR::X9, GPR::X15, rhs);
+            } else if (op == LirOpcode::AtomicAnd || op == LirOpcode::AtomicAnd32) {
+                if (is64) enc_.and_(GPR::X9, GPR::X15, rhs); else enc_.and32(GPR::X9, GPR::X15, rhs);
+            } else if (op == LirOpcode::AtomicOr || op == LirOpcode::AtomicOr32) {
+                if (is64) enc_.orr(GPR::X9, GPR::X15, rhs); else enc_.orr32(GPR::X9, GPR::X15, rhs);
+            } else if (op == LirOpcode::AtomicXor || op == LirOpcode::AtomicXor32) {
+                if (is64) enc_.eor(GPR::X9, GPR::X15, rhs); else enc_.eor32(GPR::X9, GPR::X15, rhs);
+            } else {
+                if (is64) enc_.mov(GPR::X9, rhs); else enc_.mov32(GPR::X9, rhs);
+            }
+            if (is64) enc_.stlxr(GPR::X17, GPR::X9, addr); else enc_.stlxr32(GPR::X17, GPR::X9, addr);
+            enc_.cbnz32(GPR::X17, loop);
+            store_dst(inst.defs[0], GPR::X15, is64);
+            break;
+        }
 
         default:
             throw_unsupported("aarch64 emit (alu)", to_string(inst.opcode));

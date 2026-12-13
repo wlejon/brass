@@ -691,4 +691,77 @@ void fold_reserved_register_copies(LirFunction& fn, uint32_t pinned_mask) {
     }
 }
 
+void X64ISel::lower_atomic(const Instruction& inst, LirBlock& lir_bb) {
+    const Opcode op = inst.opcode();
+    const Type mt = op == Opcode::atomic_store ? inst.memory_type() : inst.type();
+    const uint8_t sz = mt == Type::i32() ? 4 : 8;
+    const bool is32 = (sz == 4);
+    VReg ptr = get_vreg(inst.operand(0));
+
+    if (op == Opcode::atomic_load) {
+        auto li = std::make_unique<LirInst>(is32 ? LirOpcode::AtomicLoad32 : LirOpcode::AtomicLoad);
+        li->add_def(LirOperand::vreg(get_vreg(inst.result()), sz));
+        li->add_use(LirOperand::vreg(ptr, 8));
+        li->mir_origin = &inst;
+        lir_bb.append_inst(std::move(li));
+        return;
+    }
+    if (op == Opcode::atomic_store) {
+        auto li = std::make_unique<LirInst>(is32 ? LirOpcode::AtomicStore32 : LirOpcode::AtomicStore);
+        li->add_use(LirOperand::vreg(ptr, 8));
+        li->add_use(LirOperand::vreg(get_vreg(inst.operand(1)), sz));
+        li->mir_origin = &inst;
+        lir_bb.append_inst(std::move(li));
+        return;
+    }
+    if (op == Opcode::atomic_add || op == Opcode::atomic_sub || op == Opcode::atomic_xchg) {
+        LirOpcode lop = LirOpcode::AtomicAdd;
+        if (op == Opcode::atomic_add) lop = is32 ? LirOpcode::AtomicAdd32 : LirOpcode::AtomicAdd;
+        else if (op == Opcode::atomic_sub) lop = is32 ? LirOpcode::AtomicSub32 : LirOpcode::AtomicSub;
+        else lop = is32 ? LirOpcode::AtomicXchg32 : LirOpcode::AtomicXchg;
+        auto li = std::make_unique<LirInst>(lop);
+        li->add_def(LirOperand::vreg(get_vreg(inst.result()), sz));
+        li->add_use(LirOperand::vreg(ptr, 8));
+        li->add_use(LirOperand::vreg(get_vreg(inst.operand(1)), sz));
+        li->mir_origin = &inst;
+        lir_bb.append_inst(std::move(li));
+        return;
+    }
+    // And / Or / Xor / Cmpxchg use RAX for `lock cmpxchg`.
+    if (op == Opcode::atomic_cmpxchg) {
+        auto mv_exp = std::make_unique<LirInst>(is32 ? LirOpcode::Mov32 : LirOpcode::Mov);
+        mv_exp->add_def(LirOperand::preg_gpr(GPR::RAX, sz), FixedConstraint::gpr(GPR::RAX));
+        mv_exp->add_use(LirOperand::vreg(get_vreg(inst.operand(1)), sz));
+        mv_exp->mir_origin = &inst;
+        lir_bb.append_inst(std::move(mv_exp));
+    } else {
+        auto clr = std::make_unique<LirInst>(LirOpcode::Mov32);
+        clr->add_def(LirOperand::preg_gpr(GPR::RAX, 4), FixedConstraint::gpr(GPR::RAX));
+        clr->add_use(LirOperand::imm(0, 4));
+        clr->mir_origin = &inst;
+        lir_bb.append_inst(std::move(clr));
+    }
+    LirOpcode lop = LirOpcode::AtomicCmpxchg;
+    switch (op) {
+        case Opcode::atomic_and: lop = is32 ? LirOpcode::AtomicAnd32 : LirOpcode::AtomicAnd; break;
+        case Opcode::atomic_or:  lop = is32 ? LirOpcode::AtomicOr32  : LirOpcode::AtomicOr;  break;
+        case Opcode::atomic_xor: lop = is32 ? LirOpcode::AtomicXor32 : LirOpcode::AtomicXor; break;
+        case Opcode::atomic_cmpxchg: lop = is32 ? LirOpcode::AtomicCmpxchg32 : LirOpcode::AtomicCmpxchg; break;
+        default: break;
+    }
+    auto li = std::make_unique<LirInst>(lop);
+    li->add_def(LirOperand::preg_gpr(GPR::RAX, sz), FixedConstraint::gpr(GPR::RAX));
+    li->add_use(LirOperand::preg_gpr(GPR::RAX, sz), FixedConstraint::gpr(GPR::RAX));
+    li->add_use(LirOperand::vreg(ptr, 8));
+    li->add_use(LirOperand::vreg(get_vreg(inst.operand(op == Opcode::atomic_cmpxchg ? 2 : 1)), sz));
+    li->mir_origin = &inst;
+    lir_bb.append_inst(std::move(li));
+
+    auto mv_res = std::make_unique<LirInst>(is32 ? LirOpcode::Mov32 : LirOpcode::Mov);
+    mv_res->add_def(LirOperand::vreg(get_vreg(inst.result()), sz));
+    mv_res->add_use(LirOperand::preg_gpr(GPR::RAX, sz), FixedConstraint::gpr(GPR::RAX));
+    mv_res->mir_origin = &inst;
+    lir_bb.append_inst(std::move(mv_res));
+}
+
 } // namespace brass::x64

@@ -252,6 +252,24 @@ std::string_view to_string(LirOpcode op) noexcept {
         case LirOpcode::ParallelCopy: return "parallel_copy";
         case LirOpcode::Safepoint: return "safepoint";
         case LirOpcode::WriteBarrier: return "write_barrier";
+        case LirOpcode::AtomicLoad: return "atomic_load";
+        case LirOpcode::AtomicLoad32: return "atomic_load32";
+        case LirOpcode::AtomicStore: return "atomic_store";
+        case LirOpcode::AtomicStore32: return "atomic_store32";
+        case LirOpcode::AtomicAdd: return "atomic_add";
+        case LirOpcode::AtomicAdd32: return "atomic_add32";
+        case LirOpcode::AtomicSub: return "atomic_sub";
+        case LirOpcode::AtomicSub32: return "atomic_sub32";
+        case LirOpcode::AtomicAnd: return "atomic_and";
+        case LirOpcode::AtomicAnd32: return "atomic_and32";
+        case LirOpcode::AtomicOr: return "atomic_or";
+        case LirOpcode::AtomicOr32: return "atomic_or32";
+        case LirOpcode::AtomicXor: return "atomic_xor";
+        case LirOpcode::AtomicXor32: return "atomic_xor32";
+        case LirOpcode::AtomicXchg: return "atomic_xchg";
+        case LirOpcode::AtomicXchg32: return "atomic_xchg32";
+        case LirOpcode::AtomicCmpxchg: return "atomic_cmpxchg";
+        case LirOpcode::AtomicCmpxchg32: return "atomic_cmpxchg32";
         case LirOpcode::GuardExit: return "guard_exit";
         case LirOpcode::Trap: return "trap";
     }

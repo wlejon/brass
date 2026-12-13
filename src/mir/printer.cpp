@@ -374,6 +374,31 @@ public:
                 os_ << "write_barrier " << value_name(inst.operand(0)) << ", " << value_name(inst.operand(1));
                 break;
 
+            case Opcode::atomic_load:
+                os_ << "atomic_load." << inst.type().name() << " " << value_name(inst.operand(0));
+                break;
+
+            case Opcode::atomic_store:
+                os_ << "atomic_store." << inst.memory_type().name() << " "
+                    << value_name(inst.operand(0)) << ", " << value_name(inst.operand(1));
+                break;
+
+            case Opcode::atomic_add:
+            case Opcode::atomic_sub:
+            case Opcode::atomic_and:
+            case Opcode::atomic_or:
+            case Opcode::atomic_xor:
+            case Opcode::atomic_xchg:
+                os_ << opcode_name(inst.opcode()) << "." << inst.type().name() << " "
+                    << value_name(inst.operand(0)) << ", " << value_name(inst.operand(1));
+                break;
+
+            case Opcode::atomic_cmpxchg:
+                os_ << "atomic_cmpxchg." << inst.type().name() << " "
+                    << value_name(inst.operand(0)) << ", " << value_name(inst.operand(1))
+                    << ", " << value_name(inst.operand(2));
+                break;
+
             case Opcode::call:
                 if (!inst.type().is_void()) {
                     os_ << "call." << inst.type().name() << " ";

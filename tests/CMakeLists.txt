@@ -271,6 +271,7 @@ add_executable(brass_unit_tests
     unit/test_optimizer_soundness_passes.cpp
     unit/test_loop_parallel_tile_soundness.cpp
     unit/test_loop_parallel_multi_and_math.cpp
+    unit/test_cpu_atomics.cpp
     unit/test_fuzz_pipelines.cpp
     unit/test_mir_roundtrip_all.cpp
     unit/test_pass_manager.cpp

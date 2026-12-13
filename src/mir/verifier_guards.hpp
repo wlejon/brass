@@ -18,4 +18,10 @@ void verify_guard_resume_state(
     const std::function<void(const std::string&)>& report_error
 );
 
+void verify_atomic_instruction(
+    const Instruction& inst,
+    const std::string& inst_prefix,
+    const std::function<void(const std::string&)>& report_error
+);
+
 } // namespace brass

@@ -514,10 +514,46 @@ enum class LirOpcode : uint16_t {
     ParallelCopy,
     Safepoint,
     WriteBarrier,
+    // Sequentially-consistent CPU atomics
+    AtomicLoad,
+    AtomicLoad32,
+    AtomicStore,
+    AtomicStore32,
+    AtomicAdd,
+    AtomicAdd32,
+    AtomicSub,
+    AtomicSub32,
+    AtomicAnd,
+    AtomicAnd32,
+    AtomicOr,
+    AtomicOr32,
+    AtomicXor,
+    AtomicXor32,
+    AtomicXchg,
+    AtomicXchg32,
+    AtomicCmpxchg,
+    AtomicCmpxchg32,
     GuardExit,
     Trap,
     Ud2 = Trap
 };
+
+constexpr bool is_atomic_lir(LirOpcode op) noexcept {
+    switch (op) {
+        case LirOpcode::AtomicLoad: case LirOpcode::AtomicLoad32:
+        case LirOpcode::AtomicStore: case LirOpcode::AtomicStore32:
+        case LirOpcode::AtomicAdd: case LirOpcode::AtomicAdd32:
+        case LirOpcode::AtomicSub: case LirOpcode::AtomicSub32:
+        case LirOpcode::AtomicAnd: case LirOpcode::AtomicAnd32:
+        case LirOpcode::AtomicOr: case LirOpcode::AtomicOr32:
+        case LirOpcode::AtomicXor: case LirOpcode::AtomicXor32:
+        case LirOpcode::AtomicXchg: case LirOpcode::AtomicXchg32:
+        case LirOpcode::AtomicCmpxchg: case LirOpcode::AtomicCmpxchg32:
+            return true;
+        default:
+            return false;
+    }
+}
 
 std::string_view to_string(LirOpcode op) noexcept;
 

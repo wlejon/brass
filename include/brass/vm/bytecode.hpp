@@ -276,6 +276,7 @@ enum class BytecodeOp : uint8_t {
     store16_indexed, // ABCD  *(b + c * d8) <- trunc16(a)
     store32_indexed, // ABCD  *(b + c * d8) <- trunc32(a)
     store64_indexed, // ABCD  *(b + c * d8) <- a
+    atomic_op,       // ABCD  seq_cst atomic op on *(b): d = subop | (is64 << 4)
 
     op_count_
 };

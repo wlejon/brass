@@ -197,7 +197,7 @@ bool run_dse_pass(Function& fn, const AliasAnalysis& aa, GvnStats* stats) {
                     }
                 }
             } else if (op == Opcode::guard || op == Opcode::throw_ ||
-                       op == Opcode::resume_point || is_coro_op(op) || op == Opcode::resume) {
+                       op == Opcode::resume_point || is_coro_op(op) || is_atomic(op) || op == Opcode::resume) {
                 pending.clear();
             } else if (op == Opcode::ret || op == Opcode::safepoint) {
                 for (auto it = pending.begin(); it != pending.end(); ) {

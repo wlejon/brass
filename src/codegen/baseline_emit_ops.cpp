@@ -327,6 +327,70 @@ bool emit_baseline_x64_op(X64BaselineEmitter& emitter, const Instruction& inst) 
         case Opcode::store_indexed:
             emit_mem_store(emitter, inst, indexed_address(emitter, inst), inst.operand(2));
             return true;
+        case Opcode::atomic_load:
+        case Opcode::atomic_store:
+        case Opcode::atomic_add:
+        case Opcode::atomic_sub:
+        case Opcode::atomic_and:
+        case Opcode::atomic_or:
+        case Opcode::atomic_xor:
+        case Opcode::atomic_xchg:
+        case Opcode::atomic_cmpxchg: {
+            const Opcode op = inst.opcode();
+            const Type mt = op == Opcode::atomic_store ? inst.memory_type() : inst.type();
+            const bool is64 = (mt == Type::i64());
+            enc.mov(GPR::RCX, slot_addr(inst.operand(0)));
+            MemAddress m = MemAddress::base_disp(GPR::RCX, 0);
+            if (op == Opcode::atomic_load) {
+                if (is64) { enc.mov(GPR::RAX, m); enc.mov(slot_addr(inst.result()), GPR::RAX); }
+                else { enc.mov32(GPR::RAX, m); enc.mov32(slot_addr(inst.result()), GPR::RAX); }
+                return true;
+            }
+            if (op == Opcode::atomic_store) {
+                if (is64) { enc.mov(GPR::RAX, slot_addr(inst.operand(1))); enc.xchg(m, GPR::RAX); }
+                else { enc.mov32(GPR::RAX, slot_addr(inst.operand(1))); enc.xchg32(m, GPR::RAX); }
+                return true;
+            }
+            if (op == Opcode::atomic_add || op == Opcode::atomic_sub || op == Opcode::atomic_xchg) {
+                if (is64) enc.mov(GPR::RAX, slot_addr(inst.operand(1)));
+                else enc.mov32(GPR::RAX, slot_addr(inst.operand(1)));
+                if (op == Opcode::atomic_sub) { if (is64) enc.neg(GPR::RAX); else enc.neg32(GPR::RAX); }
+                if (op == Opcode::atomic_xchg) { if (is64) enc.xchg(m, GPR::RAX); else enc.xchg32(m, GPR::RAX); }
+                else { if (is64) enc.lock_xadd(m, GPR::RAX); else enc.lock_xadd32(m, GPR::RAX); }
+                if (is64) enc.mov(slot_addr(inst.result()), GPR::RAX);
+                else enc.mov32(slot_addr(inst.result()), GPR::RAX);
+                return true;
+            }
+            if (op == Opcode::atomic_cmpxchg) {
+                if (is64) {
+                    enc.mov(GPR::RAX, slot_addr(inst.operand(1)));
+                    enc.mov(GPR::RDX, slot_addr(inst.operand(2)));
+                    enc.lock_cmpxchg(m, GPR::RDX);
+                    enc.mov(slot_addr(inst.result()), GPR::RAX);
+                } else {
+                    enc.mov32(GPR::RAX, slot_addr(inst.operand(1)));
+                    enc.mov32(GPR::RDX, slot_addr(inst.operand(2)));
+                    enc.lock_cmpxchg32(m, GPR::RDX);
+                    enc.mov32(slot_addr(inst.result()), GPR::RAX);
+                }
+                return true;
+            }
+            // atomic_and / atomic_or / atomic_xor CAS loop
+            if (is64) enc.mov(GPR::RDX, slot_addr(inst.operand(1)));
+            else enc.mov32(GPR::RDX, slot_addr(inst.operand(1)));
+            if (is64) enc.mov(GPR::RAX, m); else enc.mov32(GPR::RAX, m);
+            Label loop = emitter.buffer.create_label();
+            emitter.buffer.bind(loop);
+            if (is64) enc.mov(GPR::R11, GPR::RAX); else enc.mov32(GPR::R11, GPR::RAX);
+            if (op == Opcode::atomic_and) { if (is64) enc.and_(GPR::R11, GPR::RDX); else enc.and32(GPR::R11, GPR::RDX); }
+            else if (op == Opcode::atomic_or) { if (is64) enc.or_(GPR::R11, GPR::RDX); else enc.or32(GPR::R11, GPR::RDX); }
+            else { if (is64) enc.xor_(GPR::R11, GPR::RDX); else enc.xor32(GPR::R11, GPR::RDX); }
+            if (is64) enc.lock_cmpxchg(m, GPR::R11); else enc.lock_cmpxchg32(m, GPR::R11);
+            enc.jne_short(loop);
+            if (is64) enc.mov(slot_addr(inst.result()), GPR::RAX);
+            else enc.mov32(slot_addr(inst.result()), GPR::RAX);
+            return true;
+        }
         case Opcode::write_barrier: {
             // brass_gc_write_barrier(obj, val) in the C convention, through
             // the symbol table so a host's barrier, when it has one, is the one

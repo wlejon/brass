@@ -153,6 +153,20 @@ resume_table {
 }
 }
 
+func @atomics(%0: ptr, %1: i32) -> i32 {
+bb0:
+  %2 = atomic_load.i32 %0
+  atomic_store.i32 %0, %1
+  %3 = atomic_add.i32 %0, %1
+  %4 = atomic_sub.i32 %0, %1
+  %5 = atomic_and.i32 %0, %1
+  %6 = atomic_or.i32 %0, %1
+  %7 = atomic_xor.i32 %0, %1
+  %8 = atomic_xchg.i32 %0, %1
+  %9 = atomic_cmpxchg.i32 %0, %2, %1
+  ret %9
+}
+
 func @tagged(%0: tagged, %1: i64) -> tagged {
 bb0:
   %2 = alloca.tagged 16, 8

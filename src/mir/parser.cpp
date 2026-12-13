@@ -423,6 +423,47 @@ namespace brass::mir_parser {
                 break;
             }
 
+            case Opcode::atomic_load: {
+                Value* ptr = parse_val(); if (!ptr) return false;
+                Type t = !type_suffix.is_void() ? type_suffix : Type::i64();
+                res_val = b.build_atomic_load(t, ptr);
+                break;
+            }
+
+            case Opcode::atomic_store: {
+                Value* ptr = parse_val(); if (!ptr) return false;
+                if (!expect(TokenKind::Comma, "','")) return false;
+                Value* val = parse_val(); if (!val) return false;
+                Type t = !type_suffix.is_void() ? type_suffix : val->type();
+                res_inst = b.build_atomic_store(t, ptr, val);
+                break;
+            }
+
+            case Opcode::atomic_add:
+            case Opcode::atomic_sub:
+            case Opcode::atomic_and:
+            case Opcode::atomic_or:
+            case Opcode::atomic_xor:
+            case Opcode::atomic_xchg: {
+                Value* ptr = parse_val(); if (!ptr) return false;
+                if (!expect(TokenKind::Comma, "','")) return false;
+                Value* val = parse_val(); if (!val) return false;
+                Type t = !type_suffix.is_void() ? type_suffix : val->type();
+                res_val = b.build_atomic_rmw(op, t, ptr, val);
+                break;
+            }
+
+            case Opcode::atomic_cmpxchg: {
+                Value* ptr = parse_val(); if (!ptr) return false;
+                if (!expect(TokenKind::Comma, "','")) return false;
+                Value* expected = parse_val(); if (!expected) return false;
+                if (!expect(TokenKind::Comma, "','")) return false;
+                Value* desired = parse_val(); if (!desired) return false;
+                Type t = !type_suffix.is_void() ? type_suffix : expected->type();
+                res_val = b.build_atomic_cmpxchg(t, ptr, expected, desired);
+                break;
+            }
+
             case Opcode::call: {
                 std::string_view callee = parse_symbol_name();
                 if (has_error_) return false;

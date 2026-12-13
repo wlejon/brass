@@ -43,6 +43,7 @@ bool PeepholeOptimizer::is_protected(const LirInst& inst) noexcept {
     if (inst.opcode == LirOpcode::Safepoint) return true;
     if (inst.opcode == LirOpcode::GuardExit || inst.opcode == LirOpcode::Trap) return true;
     if (inst.opcode == LirOpcode::Call || inst.opcode == LirOpcode::CallIndirect) return true;
+    if (is_atomic_lir(inst.opcode)) return true;
     if (!inst.live_gcrefs.empty()) return true;
     return false;
 }
@@ -303,7 +304,8 @@ bool PeepholeOptimizer::eliminate_load_after_store(LirBlock& block) {
             auto& candidate = *block.instructions[j];
             if (is_protected(candidate)) break;
             if (candidate.is_call() || candidate.is_branch() || candidate.is_terminator()) break;
-            if (candidate.opcode == LirOpcode::ParallelCopy || candidate.opcode == LirOpcode::WriteBarrier) break;
+            if (candidate.opcode == LirOpcode::ParallelCopy || candidate.opcode == LirOpcode::WriteBarrier ||
+                is_atomic_lir(candidate.opcode)) break;
 
             bool same_op_load = (candidate.opcode == store_inst.opcode ||
                                  (store_inst.opcode == LirOpcode::Vmovups && candidate.opcode == LirOpcode::Vmovaps) ||

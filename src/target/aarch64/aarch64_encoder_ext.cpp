@@ -150,4 +150,29 @@ void AArch64Encoder::add_lsl(GPR dst, GPR src1, GPR src2, uint8_t amount) {
     add_shifted(dst, src1, src2, ShiftType::LSL, amount);
 }
 
+void AArch64Encoder::ldar(GPR rt, GPR rn) {
+    buffer_.emit_inst(0xC8DFFC00u | (reg_code(rn) << 5) | reg_code(rt));
+}
+void AArch64Encoder::ldar32(GPR rt, GPR rn) {
+    buffer_.emit_inst(0x88DFFC00u | (reg_code(rn) << 5) | reg_code(rt));
+}
+void AArch64Encoder::stlr(GPR rt, GPR rn) {
+    buffer_.emit_inst(0xC89FFC00u | (reg_code(rn) << 5) | reg_code(rt));
+}
+void AArch64Encoder::stlr32(GPR rt, GPR rn) {
+    buffer_.emit_inst(0x889FFC00u | (reg_code(rn) << 5) | reg_code(rt));
+}
+void AArch64Encoder::ldaxr(GPR rt, GPR rn) {
+    buffer_.emit_inst(0xC85FFC00u | (reg_code(rn) << 5) | reg_code(rt));
+}
+void AArch64Encoder::ldaxr32(GPR rt, GPR rn) {
+    buffer_.emit_inst(0x885FFC00u | (reg_code(rn) << 5) | reg_code(rt));
+}
+void AArch64Encoder::stlxr(GPR rs, GPR rt, GPR rn) {
+    buffer_.emit_inst(0xC800FC00u | (reg_code(rs) << 16) | (reg_code(rn) << 5) | reg_code(rt));
+}
+void AArch64Encoder::stlxr32(GPR rs, GPR rt, GPR rn) {
+    buffer_.emit_inst(0x8800FC00u | (reg_code(rs) << 16) | (reg_code(rn) << 5) | reg_code(rt));
+}
+
 } // namespace brass::aarch64

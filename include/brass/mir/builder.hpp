@@ -177,6 +177,18 @@ public:
     Instruction* build_store_indexed(Type type, Value* base, Value* index, uint8_t scale, Value* val);
     Instruction* build_write_barrier(Value* obj, Value* val);
 
+    // Sequentially-consistent CPU atomics (i32 and i64)
+    Value* build_atomic_load(Type type, Value* ptr);
+    Instruction* build_atomic_store(Type type, Value* ptr, Value* val);
+    Value* build_atomic_rmw(Opcode op, Type type, Value* ptr, Value* val);
+    Value* build_atomic_add(Type type, Value* ptr, Value* val);
+    Value* build_atomic_sub(Type type, Value* ptr, Value* val);
+    Value* build_atomic_and(Type type, Value* ptr, Value* val);
+    Value* build_atomic_or(Type type, Value* ptr, Value* val);
+    Value* build_atomic_xor(Type type, Value* ptr, Value* val);
+    Value* build_atomic_xchg(Type type, Value* ptr, Value* val);
+    Value* build_atomic_cmpxchg(Type type, Value* ptr, Value* expected, Value* desired);
+
     // Vector Arithmetic & Logic
     Value* build_vadd(Value* lhs, Value* rhs);
     Value* build_vsub(Value* lhs, Value* rhs);

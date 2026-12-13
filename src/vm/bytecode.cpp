@@ -249,6 +249,7 @@ std::string_view bytecode_op_name(BytecodeOp op) noexcept {
         case BytecodeOp::store16_indexed: return "store16_indexed";
         case BytecodeOp::store32_indexed: return "store32_indexed";
         case BytecodeOp::store64_indexed: return "store64_indexed";
+        case BytecodeOp::atomic_op: return "atomic_op";
         case BytecodeOp::op_count_: break;
     }
     return "unknown";

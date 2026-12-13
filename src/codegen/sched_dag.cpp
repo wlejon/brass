@@ -20,7 +20,7 @@ std::string_view to_string(EdgeKind kind) noexcept {
 }
 
 bool is_scheduling_barrier(const LirInst& inst) noexcept {
-    if (inst.is_call() || inst.is_terminator()) {
+    if (inst.is_call() || inst.is_terminator() || is_atomic_lir(inst.opcode)) {
         return true;
     }
     switch (inst.opcode) {

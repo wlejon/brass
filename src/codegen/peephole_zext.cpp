@@ -33,7 +33,7 @@ bool is_zero_ext32_def(const LirInst& inst, PReg reg) noexcept {
 }
 
 bool ends_all_zext(const LirInst& inst) {
-    if (inst.is_call() || inst.resume_id != 0) return true;
+    if (inst.is_call() || inst.resume_id != 0 || is_atomic_lir(inst.opcode)) return true;
     if (inst.safepoint_id != 0 || inst.clobbered_gprs != 0 || inst.clobbered_xmms != 0) return true;
     switch (inst.opcode) {
         case LirOpcode::Safepoint:

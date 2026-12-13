@@ -96,6 +96,16 @@ public:
     void mvn(GPR dst, GPR src);
     void mvn32(GPR dst, GPR src);
 
+    // Sequentially-consistent atomics (ARMv8.0 base: LDAR/STLR/LDAXR/STLXR)
+    void ldar(GPR rt, GPR rn);
+    void ldar32(GPR rt, GPR rn);
+    void stlr(GPR rt, GPR rn);
+    void stlr32(GPR rt, GPR rn);
+    void ldaxr(GPR rt, GPR rn);
+    void ldaxr32(GPR rt, GPR rn);
+    void stlxr(GPR rs, GPR rt, GPR rn);
+    void stlxr32(GPR rs, GPR rt, GPR rn);
+
     // Logical Immediates (ARMv8 Bitmask)
     static bool encode_logical_immediate(uint64_t val, bool is_64bit, uint32_t& n, uint32_t& immr, uint32_t& imms) noexcept {
         return ::brass::aarch64::encode_logical_immediate(val, is_64bit, n, immr, imms);

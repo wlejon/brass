@@ -1,3 +1,4 @@
+#include <atomic>
 #include "fast_interpreter_impl.hpp"
 #include <brass/runtime/parallel_runtime.hpp>
 #include <brass/runtime/coroutine.hpp>
@@ -163,6 +164,42 @@ void FastInterpreter::handle_write_barrier(FastFrame& frame, uint32_t obj_reg, u
 
 void FastInterpreter::handle_safepoint(FastFrame& /*frame*/) {
     heap_->safepoint_at(0, 0);
+}
+
+void FastInterpreter::handle_atomic_op(FastFrame& frame, BytecodeWord inst) {
+    const uint32_t a = decode_a(inst);
+    const uint32_t b = decode_b(inst);
+    const uint32_t c = decode_c(inst);
+    const uint32_t d = decode_d(inst);
+    const uint32_t sub = d & 0xFu;
+    const bool is64 = (d & 16u) != 0;
+    const uintptr_t addr = static_cast<uintptr_t>(frame.registers[b]);
+    auto run = [&](auto* ptr) {
+        using U = std::remove_pointer_t<decltype(ptr)>;
+        std::atomic_ref<U> ref(*ptr);
+        const U v = static_cast<U>(frame.registers[c]);
+        U old = 0;
+        switch (sub) {
+            case 0: old = ref.load(std::memory_order_seq_cst); break;
+            case 1: ref.store(v, std::memory_order_seq_cst); return;
+            case 2: old = ref.fetch_add(v, std::memory_order_seq_cst); break;
+            case 3: old = ref.fetch_sub(v, std::memory_order_seq_cst); break;
+            case 4: old = ref.fetch_and(v, std::memory_order_seq_cst); break;
+            case 5: old = ref.fetch_or(v, std::memory_order_seq_cst); break;
+            case 6: old = ref.fetch_xor(v, std::memory_order_seq_cst); break;
+            case 7: old = ref.exchange(v, std::memory_order_seq_cst); break;
+            case 8: {
+                U exp = static_cast<U>(frame.registers[a]);
+                ref.compare_exchange_strong(exp, v, std::memory_order_seq_cst);
+                old = exp;
+                break;
+            }
+            default: return;
+        }
+        frame.registers[a] = static_cast<uint64_t>(old);
+    };
+    if (is64) run(reinterpret_cast<uint64_t*>(addr));
+    else run(reinterpret_cast<uint32_t*>(addr));
 }
 
 // Vector instructions run through the reference interpreter's value

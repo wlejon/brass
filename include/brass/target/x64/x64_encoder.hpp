@@ -114,6 +114,14 @@ public:
     void neg(const MemAddress& dst);
     void neg32(const MemAddress& dst);
 
+    // Atomic RMW (implicit LOCK on XCHG with memory; explicit LOCK prefix on XADD/CMPXCHG)
+    void xchg(const MemAddress& mem, GPR reg);
+    void xchg32(const MemAddress& mem, GPR reg);
+    void lock_xadd(const MemAddress& mem, GPR reg);
+    void lock_xadd32(const MemAddress& mem, GPR reg);
+    void lock_cmpxchg(const MemAddress& mem, GPR desired);
+    void lock_cmpxchg32(const MemAddress& mem, GPR desired);
+
     // Multiply & Divide (MUL, IMUL, DIV, IDIV)
     void mul(GPR src);
     void mul32(GPR src);

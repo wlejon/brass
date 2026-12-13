@@ -97,6 +97,15 @@ std::string_view opcode_name(Opcode op) noexcept {
         case Opcode::load_indexed: return "load_indexed";
         case Opcode::store_indexed: return "store_indexed";
         case Opcode::write_barrier: return "write_barrier";
+        case Opcode::atomic_load: return "atomic_load";
+        case Opcode::atomic_store: return "atomic_store";
+        case Opcode::atomic_add: return "atomic_add";
+        case Opcode::atomic_sub: return "atomic_sub";
+        case Opcode::atomic_and: return "atomic_and";
+        case Opcode::atomic_or: return "atomic_or";
+        case Opcode::atomic_xor: return "atomic_xor";
+        case Opcode::atomic_xchg: return "atomic_xchg";
+        case Opcode::atomic_cmpxchg: return "atomic_cmpxchg";
 
         case Opcode::pinned_tls_read: return "pinned_tls_read";
         case Opcode::pinned_tls_write: return "pinned_tls_write";
@@ -310,6 +319,7 @@ bool is_comparison(Opcode op) noexcept {
 }
 
 bool is_memory(Opcode op) noexcept {
+    if (is_atomic(op)) return true;
     switch (op) {
         case Opcode::alloca_:
         case Opcode::load:
@@ -318,6 +328,23 @@ bool is_memory(Opcode op) noexcept {
         case Opcode::store_indexed:
         case Opcode::vload:
         case Opcode::vstore:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_atomic(Opcode op) noexcept {
+    switch (op) {
+        case Opcode::atomic_load:
+        case Opcode::atomic_store:
+        case Opcode::atomic_add:
+        case Opcode::atomic_sub:
+        case Opcode::atomic_and:
+        case Opcode::atomic_or:
+        case Opcode::atomic_xor:
+        case Opcode::atomic_xchg:
+        case Opcode::atomic_cmpxchg:
             return true;
         default:
             return false;
@@ -401,6 +428,7 @@ bool has_side_effects(Opcode op) noexcept {
     if (is_terminator(op)) return true;
     if (is_call(op)) return true;
     if (is_coro_op(op)) return true;
+    if (is_atomic(op)) return true;
     switch (op) {
         case Opcode::alloca_:
         case Opcode::store:

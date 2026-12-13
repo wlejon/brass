@@ -113,6 +113,18 @@ enum class Opcode : uint16_t {
     store_indexed,
     write_barrier,
 
+    // Sequentially-consistent CPU atomics (i32 and i64).
+    // All act as full memory barriers and carry side effects.
+    atomic_load,
+    atomic_store,
+    atomic_add,
+    atomic_sub,
+    atomic_and,
+    atomic_or,
+    atomic_xor,
+    atomic_xchg,
+    atomic_cmpxchg,
+
     // Pinned-register reads and writes. `pinned_tls_read` yields the address
     // held in the register the module pins for its thread-local block (x64:
     // R13, aarch64: X28), `pinned_tls_write` stores one into it — only the
@@ -223,6 +235,7 @@ bool is_arithmetic(Opcode op) noexcept;
 bool is_bitwise(Opcode op) noexcept;
 bool is_comparison(Opcode op) noexcept;
 bool is_memory(Opcode op) noexcept;
+bool is_atomic(Opcode op) noexcept;
 bool is_write_barrier(Opcode op) noexcept;
 bool is_select(Opcode op) noexcept;
 bool is_vector_op(Opcode op) noexcept;

@@ -14,6 +14,8 @@
 
 namespace brass {
 
+void execute_atomic_instruction(const Instruction& inst, InterpreterFrame& frame);
+
 namespace {
 
 // Deopt stress (runtime/deopt_stress.hpp): whether this evaluation of a
@@ -933,6 +935,10 @@ RuntimeValue Interpreter::execute_function_from_block(const Function& fn, BasicB
                     break;
                 }
                 default:
+                    if (is_atomic(inst->opcode())) {
+                        execute_atomic_instruction(*inst, frame);
+                        break;
+                    }
                     throw InterpreterException("Unsupported opcode in interpreter: " +
                                                std::string(opcode_name(inst->opcode())));
             }

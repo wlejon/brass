@@ -238,6 +238,50 @@ void X64Encoder::neg32(const MemAddress& dst) {
     emit_mem_operand(3, dst);
 }
 
+void X64Encoder::xchg(const MemAddress& mem, GPR reg) {
+    emit_rex(true, is_extended(reg), is_extended(mem.index), is_extended(mem.base));
+    buffer_.emit8(0x87);
+    emit_mem_operand(reg_code(reg), mem);
+}
+
+void X64Encoder::xchg32(const MemAddress& mem, GPR reg) {
+    emit_rex(false, is_extended(reg), is_extended(mem.index), is_extended(mem.base));
+    buffer_.emit8(0x87);
+    emit_mem_operand(reg_code(reg), mem);
+}
+
+void X64Encoder::lock_xadd(const MemAddress& mem, GPR reg) {
+    buffer_.emit8(0xF0);
+    emit_rex(true, is_extended(reg), is_extended(mem.index), is_extended(mem.base));
+    buffer_.emit8(0x0F);
+    buffer_.emit8(0xC1);
+    emit_mem_operand(reg_code(reg), mem);
+}
+
+void X64Encoder::lock_xadd32(const MemAddress& mem, GPR reg) {
+    buffer_.emit8(0xF0);
+    emit_rex(false, is_extended(reg), is_extended(mem.index), is_extended(mem.base));
+    buffer_.emit8(0x0F);
+    buffer_.emit8(0xC1);
+    emit_mem_operand(reg_code(reg), mem);
+}
+
+void X64Encoder::lock_cmpxchg(const MemAddress& mem, GPR desired) {
+    buffer_.emit8(0xF0);
+    emit_rex(true, is_extended(desired), is_extended(mem.index), is_extended(mem.base));
+    buffer_.emit8(0x0F);
+    buffer_.emit8(0xB1);
+    emit_mem_operand(reg_code(desired), mem);
+}
+
+void X64Encoder::lock_cmpxchg32(const MemAddress& mem, GPR desired) {
+    buffer_.emit8(0xF0);
+    emit_rex(false, is_extended(desired), is_extended(mem.index), is_extended(mem.base));
+    buffer_.emit8(0x0F);
+    buffer_.emit8(0xB1);
+    emit_mem_operand(reg_code(desired), mem);
+}
+
 // Multiplication & Division
 void X64Encoder::mul(GPR src) {
     emit_rex(true, false, false, is_extended(src));

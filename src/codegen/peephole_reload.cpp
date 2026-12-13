@@ -84,7 +84,7 @@ bool is_zero_ext32_def(const LirInst& inst, PReg reg) noexcept {
 // anything: they run code the LIR does not describe (a call, the runtime, an
 // exit record built in R11) or are reached from elsewhere.
 bool ends_all(const LirInst& inst) {
-    if (inst.is_call() || inst.resume_id != 0) return true;
+    if (inst.is_call() || inst.resume_id != 0 || is_atomic_lir(inst.opcode)) return true;
     // A safepoint of any kind may let a moving collection rewrite the root
     // a spill slot holds, leaving the register's copy stale; and a clobber
     // mask may name a tracked scratch without a LIR def for it.
@@ -785,7 +785,7 @@ bool PeepholeOptimizer::eliminate_redundant_compares() {
     };
     auto writes_memory = [](const LirInst& inst) noexcept {
         if (inst.is_call() || inst.opcode == LirOpcode::WriteBarrier || inst.opcode == LirOpcode::Safepoint ||
-            inst.opcode == LirOpcode::Push) {
+            inst.opcode == LirOpcode::Push || is_atomic_lir(inst.opcode)) {
             return true;
         }
         for (const LirOperand& d : inst.defs) {

@@ -935,6 +935,8 @@ bool Verifier::verify_function(const Function& fn) {
                 default:
                     if (is_vector_op(inst->opcode())) {
                         verify_vector_instruction(inst, inst_prefix, [this](const std::string& msg) { report_error(msg); });
+                    } else if (is_atomic(inst->opcode())) {
+                        verify_atomic_instruction(*inst, inst_prefix, [this](const std::string& msg) { report_error(msg); });
                     } else if (is_coro_op(inst->opcode())) {
                         verify_coro_instruction(inst, bb, inst_prefix, [this](const std::string& msg) { report_error(msg); });
                     } else if (verify_tagged_bitcast(*inst, inst_prefix, [this](const std::string& msg) { report_error(msg); })) {
@@ -969,24 +971,16 @@ bool Verifier::verify_function(const Function& fn) {
     return !has_error_;
 }
 
-bool verify_module(const Module& mod, DiagnosticReporter* diag) {
-    Verifier v(diag);
-    return v.verify_module(mod);
-}
-
-bool verify_function(const Function& fn, DiagnosticReporter* diag) {
-    Verifier v(diag);
-    return v.verify_function(fn);
-}
+bool verify_module(const Module& mod, DiagnosticReporter* diag) { return Verifier(diag).verify_module(mod); }
+bool verify_function(const Function& fn, DiagnosticReporter* diag) { return Verifier(diag).verify_function(fn); }
 
 bool verify_certificates(const Function& fn, DiagnosticReporter* diag) {
     if (fn.is_lazy() || fn.blocks().empty()) return true;
     bool ok = true;
-    verify_proof_certificates(fn, "Function '" + std::string(fn.name()) + "': ",
-                              [&](const std::string& msg) {
-                                  ok = false;
-                                  if (diag) diag->error("proof certificate refused: " + msg);
-                              });
+    verify_proof_certificates(fn, "Function '" + std::string(fn.name()) + "': ", [&](const std::string& msg) {
+        ok = false;
+        if (diag) diag->error("proof certificate refused: " + msg);
+    });
     return ok;
 }
 

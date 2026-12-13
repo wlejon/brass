@@ -197,6 +197,22 @@ void EscapeAnalysis::run() {
                     break;
                 }
 
+                case Opcode::atomic_load:
+                case Opcode::atomic_store:
+                case Opcode::atomic_add:
+                case Opcode::atomic_sub:
+                case Opcode::atomic_and:
+                case Opcode::atomic_or:
+                case Opcode::atomic_xor:
+                case Opcode::atomic_xchg:
+                case Opcode::atomic_cmpxchg: {
+                    if (inst->operand_count() > 0 && inst->operand(0) && is_pointer_like(inst->operand(0))) {
+                        CGNode* ref = graph_->get_or_create_ref_node(inst->operand(0));
+                        graph_->mark_escape_state(ref, EscapeState::GlobalEscape);
+                    }
+                    break;
+                }
+
                 case Opcode::load: {
                     const Value* base = inst->operand(0);
                     const Value* res = inst->result();

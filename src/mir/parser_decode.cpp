@@ -230,6 +230,11 @@ bool decode_opcode_string(std::string_view str, Opcode& op, Type& type_suffix, T
         {"sadd_overflow", Opcode::sadd_overflow}, {"ssub_overflow", Opcode::ssub_overflow},
         {"smul_overflow", Opcode::smul_overflow}, {"uadd_overflow", Opcode::uadd_overflow},
         {"usub_overflow", Opcode::usub_overflow}, {"umul_overflow", Opcode::umul_overflow},
+        {"atomic_load", Opcode::atomic_load}, {"atomic_store", Opcode::atomic_store},
+        {"atomic_add", Opcode::atomic_add}, {"atomic_sub", Opcode::atomic_sub},
+        {"atomic_and", Opcode::atomic_and}, {"atomic_or", Opcode::atomic_or},
+        {"atomic_xor", Opcode::atomic_xor}, {"atomic_xchg", Opcode::atomic_xchg},
+        {"atomic_cmpxchg", Opcode::atomic_cmpxchg},
         {"switch", Opcode::switch_}
     };
     if (base == "fma") {

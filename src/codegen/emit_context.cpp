@@ -767,6 +767,24 @@ void EmitContext::emit_instruction(const LirInst& inst, bool is_entry_block, boo
         case LirOpcode::Test32:
         case LirOpcode::Setcc:
         case LirOpcode::Cmovcc:
+        case LirOpcode::AtomicLoad:
+        case LirOpcode::AtomicLoad32:
+        case LirOpcode::AtomicStore:
+        case LirOpcode::AtomicStore32:
+        case LirOpcode::AtomicAdd:
+        case LirOpcode::AtomicAdd32:
+        case LirOpcode::AtomicSub:
+        case LirOpcode::AtomicSub32:
+        case LirOpcode::AtomicAnd:
+        case LirOpcode::AtomicAnd32:
+        case LirOpcode::AtomicOr:
+        case LirOpcode::AtomicOr32:
+        case LirOpcode::AtomicXor:
+        case LirOpcode::AtomicXor32:
+        case LirOpcode::AtomicXchg:
+        case LirOpcode::AtomicXchg32:
+        case LirOpcode::AtomicCmpxchg:
+        case LirOpcode::AtomicCmpxchg32:
             emit_alu_instruction(inst);
             break;
         case LirOpcode::Movsd:

@@ -195,7 +195,7 @@ void MemorySSA::build() {
                 def_blocks.insert(bb);
                 break;
             }
-            if ((is_call(op) && !is_allocation_call(inst)) || is_coro_op(op)) {
+            if ((is_call(op) && !is_allocation_call(inst)) || is_coro_op(op) || is_atomic(op)) {
                 def_blocks.insert(bb);
                 break;
             }
@@ -263,9 +263,9 @@ void MemorySSA::build() {
                 inst_to_access_[inst] = def.get();
                 version_stack.push_back(def.get());
                 all_accesses_.push_back(std::move(def));
-            } else if (is_call(op) || is_coro_op(op)) {
-                // Coroutine operations run the coroutine body, which may write anything.
-                if (is_coro_op(op) || !is_allocation_call(inst)) {
+            } else if (is_call(op) || is_coro_op(op) || is_atomic(op)) {
+                // Coroutine and atomic operations act as full memory clobbers.
+                if (is_coro_op(op) || is_atomic(op) || !is_allocation_call(inst)) {
                     MemoryAccess* current_def = version_stack.back();
                     auto def = std::make_unique<MemoryDef>(next_access_id_++, const_cast<BasicBlock*>(bb), inst, current_def);
                     inst_to_access_[inst] = def.get();

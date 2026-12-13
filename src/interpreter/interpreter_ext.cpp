@@ -1,3 +1,4 @@
+#include <atomic>
 #include <brass/interpreter/interpreter.hpp>
 #include <brass/interpreter/twin_exit.hpp>
 #include <brass/gc/runtime_gc.hpp>
@@ -562,6 +563,50 @@ RuntimeValue Interpreter::run(const Module& mod, std::string_view entry_name, co
         throw InterpreterException("Entry function not found in module: " + std::string(entry_name));
     }
     return execute_function(*fn, args);
+}
+
+void execute_atomic_instruction(const Instruction& inst, InterpreterFrame& frame) {
+    const Opcode aop = inst.opcode();
+    const uintptr_t addr = static_cast<uintptr_t>(frame.get_value(inst.operand(0)).raw_bits());
+    const Type mt = aop == Opcode::atomic_store ? inst.memory_type() : inst.type();
+    auto do_atomic = [&](auto* ptr) {
+        using U = std::remove_pointer_t<decltype(ptr)>;
+        std::atomic_ref<U> ref(*ptr);
+        if (aop == Opcode::atomic_load) {
+            U old = ref.load(std::memory_order_seq_cst);
+            frame.set_value(inst.result(), mt == Type::i32()
+                ? RuntimeValue::from_i32(static_cast<int32_t>(old))
+                : RuntimeValue::from_i64(static_cast<int64_t>(old)));
+            return;
+        }
+        const U v = static_cast<U>(frame.get_value(inst.operand(1)).raw_bits());
+        if (aop == Opcode::atomic_store) {
+            ref.store(v, std::memory_order_seq_cst);
+            return;
+        }
+        U old = 0;
+        switch (aop) {
+            case Opcode::atomic_add:  old = ref.fetch_add(v, std::memory_order_seq_cst); break;
+            case Opcode::atomic_sub:  old = ref.fetch_sub(v, std::memory_order_seq_cst); break;
+            case Opcode::atomic_and:  old = ref.fetch_and(v, std::memory_order_seq_cst); break;
+            case Opcode::atomic_or:   old = ref.fetch_or(v, std::memory_order_seq_cst); break;
+            case Opcode::atomic_xor:  old = ref.fetch_xor(v, std::memory_order_seq_cst); break;
+            case Opcode::atomic_xchg: old = ref.exchange(v, std::memory_order_seq_cst); break;
+            case Opcode::atomic_cmpxchg: {
+                U expected = v;
+                const U desired = static_cast<U>(frame.get_value(inst.operand(2)).raw_bits());
+                ref.compare_exchange_strong(expected, desired, std::memory_order_seq_cst);
+                old = expected;
+                break;
+            }
+            default: break;
+        }
+        frame.set_value(inst.result(), mt == Type::i32()
+            ? RuntimeValue::from_i32(static_cast<int32_t>(old))
+            : RuntimeValue::from_i64(static_cast<int64_t>(old)));
+    };
+    if (mt == Type::i32()) do_atomic(reinterpret_cast<uint32_t*>(addr));
+    else do_atomic(reinterpret_cast<uint64_t*>(addr));
 }
 
 } // namespace brass

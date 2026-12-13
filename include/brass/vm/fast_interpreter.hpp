@@ -270,6 +270,7 @@ public:
     void execute_call_indirect(FastFrame& frame, uint32_t cs_idx);
     void execute_vector_op(FastFrame& frame, BytecodeWord inst, const BytecodeWord* pc);
     void handle_write_barrier(FastFrame& frame, uint32_t obj_reg, uint32_t val_reg);
+    void handle_atomic_op(FastFrame& frame, BytecodeWord inst);
     void handle_safepoint(FastFrame& frame);
 
     // Per-function runtime state (call-site caches, tiering counters) of a

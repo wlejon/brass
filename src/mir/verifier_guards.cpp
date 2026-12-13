@@ -91,4 +91,30 @@ void verify_guard_resume_state(
     }
 }
 
+void verify_atomic_instruction(
+    const Instruction& inst,
+    const std::string& inst_prefix,
+    const std::function<void(const std::string&)>& report_error
+) {
+    const Opcode op = inst.opcode();
+    const size_t want_ops = op == Opcode::atomic_load ? 1 : (op == Opcode::atomic_cmpxchg ? 3 : 2);
+    if (inst.operand_count() != want_ops || !inst.operand(0)) {
+        report_error(inst_prefix + "Atomic instruction has wrong operand count.");
+        return;
+    }
+    const Type pt = inst.operand(0)->type();
+    if (!pt.is_pointer_or_gcref() && pt != Type::i64()) {
+        report_error(inst_prefix + "Atomic address operand must be ptr, gcref, or i64.");
+    }
+    const Type mt = op == Opcode::atomic_store ? inst.memory_type() : inst.type();
+    if (mt != Type::i32() && mt != Type::i64()) {
+        report_error(inst_prefix + "Atomic type must be i32 or i64.");
+    }
+    for (size_t k = 1; k < want_ops; ++k) {
+        if (!inst.operand(k) || inst.operand(k)->type() != mt) {
+            report_error(inst_prefix + "Atomic value operand type must match atomic width.");
+        }
+    }
+}
+
 } // namespace brass

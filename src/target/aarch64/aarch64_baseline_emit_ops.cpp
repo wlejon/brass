@@ -368,6 +368,65 @@ bool emit_baseline_aarch64_op(AArch64BaselineEmitter& emitter, const Instruction
             indexed_base(emitter, inst);
             emit_mem_store(emitter, inst, inst.offset(), inst.operand(2));
             return true;
+        case Opcode::atomic_load:
+        case Opcode::atomic_store:
+        case Opcode::atomic_add:
+        case Opcode::atomic_sub:
+        case Opcode::atomic_and:
+        case Opcode::atomic_or:
+        case Opcode::atomic_xor:
+        case Opcode::atomic_xchg:
+        case Opcode::atomic_cmpxchg: {
+            const Opcode op = inst.opcode();
+            const Type mt = op == Opcode::atomic_store ? inst.memory_type() : inst.type();
+            const bool is64 = (mt == Type::i64());
+            auto save_res = [&]() {
+                if (is64) enc.str(GPR::X0, emitter.slot_addr(inst.result(), 8));
+                else enc.str32(GPR::X0, emitter.slot_addr(inst.result(), 4));
+            };
+            // Baseline AArch64 has X0, X1, X2, X3, X4 all free as scratch registers!
+            enc.ldr(GPR::X1, emitter.slot_addr(inst.operand(0), 8));
+            if (op == Opcode::atomic_load) {
+                if (is64) enc.ldar(GPR::X0, GPR::X1); else enc.ldar32(GPR::X0, GPR::X1);
+                save_res();
+                return true;
+            }
+            emitter.load_gpr(GPR::X2, inst.operand(1));
+            if (op == Opcode::atomic_store) {
+                if (is64) enc.stlr(GPR::X2, GPR::X1); else enc.stlr32(GPR::X2, GPR::X1);
+                return true;
+            }
+            if (op == Opcode::atomic_cmpxchg) {
+                emitter.load_gpr(GPR::X3, inst.operand(2));
+                Label loop = emitter.buffer.create_label();
+                Label done = emitter.buffer.create_label();
+                emitter.buffer.bind(loop);
+                if (is64) enc.ldaxr(GPR::X0, GPR::X1); else enc.ldaxr32(GPR::X0, GPR::X1);
+                if (is64) enc.cmp(GPR::X0, GPR::X2); else enc.cmp32(GPR::X0, GPR::X2);
+                enc.b(Condition::NE, done);
+                if (is64) enc.stlxr(GPR::X4, GPR::X3, GPR::X1); else enc.stlxr32(GPR::X4, GPR::X3, GPR::X1);
+                enc.cbnz32(GPR::X4, loop);
+                emitter.buffer.bind(done);
+                save_res();
+                return true;
+            }
+            Label loop = emitter.buffer.create_label();
+            emitter.buffer.bind(loop);
+            if (is64) enc.ldaxr(GPR::X0, GPR::X1); else enc.ldaxr32(GPR::X0, GPR::X1);
+            switch (op) {
+                case Opcode::atomic_add:  if (is64) enc.add(GPR::X3, GPR::X0, GPR::X2); else enc.add32(GPR::X3, GPR::X0, GPR::X2); break;
+                case Opcode::atomic_sub:  if (is64) enc.sub(GPR::X3, GPR::X0, GPR::X2); else enc.sub32(GPR::X3, GPR::X0, GPR::X2); break;
+                case Opcode::atomic_and:  if (is64) enc.and_(GPR::X3, GPR::X0, GPR::X2); else enc.and32(GPR::X3, GPR::X0, GPR::X2); break;
+                case Opcode::atomic_or:   if (is64) enc.orr(GPR::X3, GPR::X0, GPR::X2); else enc.orr32(GPR::X3, GPR::X0, GPR::X2); break;
+                case Opcode::atomic_xor:  if (is64) enc.eor(GPR::X3, GPR::X0, GPR::X2); else enc.eor32(GPR::X3, GPR::X0, GPR::X2); break;
+                case Opcode::atomic_xchg: if (is64) enc.mov(GPR::X3, GPR::X2); else enc.mov32(GPR::X3, GPR::X2); break;
+                default: break;
+            }
+            if (is64) enc.stlxr(GPR::X4, GPR::X3, GPR::X1); else enc.stlxr32(GPR::X4, GPR::X3, GPR::X1);
+            enc.cbnz32(GPR::X4, loop);
+            save_res();
+            return true;
+        }
         case Opcode::write_barrier: {
             // brass_gc_write_barrier(obj, val), through the symbol table so
             // a host's barrier, when it has one, is the one called, as it is from

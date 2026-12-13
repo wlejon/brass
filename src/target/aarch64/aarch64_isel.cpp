@@ -764,6 +764,17 @@ void AArch64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
         case Opcode::write_barrier:
             lower_write_barrier(inst, lir_bb);
             break;
+        case Opcode::atomic_load:
+        case Opcode::atomic_store:
+        case Opcode::atomic_add:
+        case Opcode::atomic_sub:
+        case Opcode::atomic_and:
+        case Opcode::atomic_or:
+        case Opcode::atomic_xor:
+        case Opcode::atomic_xchg:
+        case Opcode::atomic_cmpxchg:
+            lower_atomic(inst, lir_bb);
+            break;
 
         case Opcode::call:
         case Opcode::call_indirect:

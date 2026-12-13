@@ -450,6 +450,70 @@ Instruction* Builder::build_write_barrier(Value* obj, Value* val) {
     return inst;
 }
 
+Value* Builder::build_atomic_load(Type type, Value* ptr) {
+    Instruction* inst = get_arena().make<Instruction>(Opcode::atomic_load, type);
+    inst->add_operand(ptr);
+    inst->set_memory_type(type);
+    Value* res = create_value(type);
+    res->set_defining_instruction(inst);
+    inst->set_result(res);
+    insert(inst);
+    return res;
+}
+
+Instruction* Builder::build_atomic_store(Type type, Value* ptr, Value* val) {
+    Instruction* inst = get_arena().make<Instruction>(Opcode::atomic_store, Type::void_type());
+    inst->add_operand(ptr);
+    inst->add_operand(val);
+    inst->set_memory_type(type);
+    insert(inst);
+    return inst;
+}
+
+Value* Builder::build_atomic_rmw(Opcode op, Type type, Value* ptr, Value* val) {
+    Instruction* inst = get_arena().make<Instruction>(op, type);
+    inst->add_operand(ptr);
+    inst->add_operand(val);
+    inst->set_memory_type(type);
+    Value* res = create_value(type);
+    res->set_defining_instruction(inst);
+    inst->set_result(res);
+    insert(inst);
+    return res;
+}
+
+Value* Builder::build_atomic_add(Type type, Value* ptr, Value* val) {
+    return build_atomic_rmw(Opcode::atomic_add, type, ptr, val);
+}
+Value* Builder::build_atomic_sub(Type type, Value* ptr, Value* val) {
+    return build_atomic_rmw(Opcode::atomic_sub, type, ptr, val);
+}
+Value* Builder::build_atomic_and(Type type, Value* ptr, Value* val) {
+    return build_atomic_rmw(Opcode::atomic_and, type, ptr, val);
+}
+Value* Builder::build_atomic_or(Type type, Value* ptr, Value* val) {
+    return build_atomic_rmw(Opcode::atomic_or, type, ptr, val);
+}
+Value* Builder::build_atomic_xor(Type type, Value* ptr, Value* val) {
+    return build_atomic_rmw(Opcode::atomic_xor, type, ptr, val);
+}
+Value* Builder::build_atomic_xchg(Type type, Value* ptr, Value* val) {
+    return build_atomic_rmw(Opcode::atomic_xchg, type, ptr, val);
+}
+
+Value* Builder::build_atomic_cmpxchg(Type type, Value* ptr, Value* expected, Value* desired) {
+    Instruction* inst = get_arena().make<Instruction>(Opcode::atomic_cmpxchg, type);
+    inst->add_operand(ptr);
+    inst->add_operand(expected);
+    inst->add_operand(desired);
+    inst->set_memory_type(type);
+    Value* res = create_value(type);
+    res->set_defining_instruction(inst);
+    inst->set_result(res);
+    insert(inst);
+    return res;
+}
+
 Value* Builder::build_sqrt(Value* val) {
     if (val && val->type() == Type::f32()) return build_sqrt_f32(val);
     return build_sqrt_f64(val);

@@ -8,9 +8,8 @@ namespace brass::x64 {
 using namespace brass::codegen;
 
 void X64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
-    if (skipped_insts_.count(&inst)) {
-        return;
-    }
+    if (skipped_insts_.count(&inst)) return;
+    if (is_atomic(inst.opcode())) { lower_atomic(inst, lir_bb); return; }
 
     switch (inst.opcode()) {
         case Opcode::vadd: case Opcode::vsub: case Opcode::vmul: case Opcode::vdiv:

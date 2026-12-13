@@ -419,5 +419,53 @@ void AArch64ISel::name_tagged_sources(const Function& mir_fn) {
     }
 }
 
+void AArch64ISel::lower_atomic(const Instruction& inst, LirBlock& lir_bb) {
+    const Opcode op = inst.opcode();
+    const Type mt = op == Opcode::atomic_store ? inst.memory_type() : inst.type();
+    const uint8_t sz = mt == Type::i32() ? 4 : 8;
+    const bool is32 = (sz == 4);
+    LirOpcode lop = LirOpcode::AtomicLoad;
+    switch (op) {
+        case Opcode::atomic_load:    lop = is32 ? LirOpcode::AtomicLoad32    : LirOpcode::AtomicLoad; break;
+        case Opcode::atomic_store:   lop = is32 ? LirOpcode::AtomicStore32   : LirOpcode::AtomicStore; break;
+        case Opcode::atomic_add:     lop = is32 ? LirOpcode::AtomicAdd32     : LirOpcode::AtomicAdd; break;
+        case Opcode::atomic_sub:     lop = is32 ? LirOpcode::AtomicSub32     : LirOpcode::AtomicSub; break;
+        case Opcode::atomic_and:     lop = is32 ? LirOpcode::AtomicAnd32     : LirOpcode::AtomicAnd; break;
+        case Opcode::atomic_or:      lop = is32 ? LirOpcode::AtomicOr32      : LirOpcode::AtomicOr; break;
+        case Opcode::atomic_xor:     lop = is32 ? LirOpcode::AtomicXor32     : LirOpcode::AtomicXor; break;
+        case Opcode::atomic_xchg:    lop = is32 ? LirOpcode::AtomicXchg32    : LirOpcode::AtomicXchg; break;
+        case Opcode::atomic_cmpxchg: lop = is32 ? LirOpcode::AtomicCmpxchg32 : LirOpcode::AtomicCmpxchg; break;
+        default: break;
+    }
+    const bool needs_rmw_scratch =
+        (op == Opcode::atomic_add || op == Opcode::atomic_sub || op == Opcode::atomic_and ||
+         op == Opcode::atomic_or || op == Opcode::atomic_xor || op == Opcode::atomic_xchg);
+    if (needs_rmw_scratch) {
+        // Reserve X9 across the LL/SC loop so neither ptr nor val occupies X9.
+        auto clr = std::make_unique<LirInst>(LirOpcode::Mov32);
+        clr->add_def(LirOperand::preg_aarch64_gpr(GPR::X9, 4), FixedConstraint::aarch64_gpr(GPR::X9));
+        clr->add_use(LirOperand::imm(0, 4));
+        clr->mir_origin = &inst;
+        lir_bb.append_inst(std::move(clr));
+    }
+    auto li = std::make_unique<LirInst>(lop);
+    if (op != Opcode::atomic_store) {
+        li->add_def(LirOperand::vreg(get_vreg(inst.result()), sz));
+    }
+    if (needs_rmw_scratch) {
+        li->add_def(LirOperand::preg_aarch64_gpr(GPR::X9, sz), FixedConstraint::aarch64_gpr(GPR::X9));
+        li->add_use(LirOperand::preg_aarch64_gpr(GPR::X9, sz), FixedConstraint::aarch64_gpr(GPR::X9));
+    }
+    li->add_use(LirOperand::vreg(get_vreg(inst.operand(0)), 8));
+    if (op != Opcode::atomic_load) {
+        li->add_use(LirOperand::vreg(get_vreg(inst.operand(1)), sz));
+    }
+    if (op == Opcode::atomic_cmpxchg) {
+        li->add_use(LirOperand::vreg(get_vreg(inst.operand(2)), sz));
+    }
+    li->mir_origin = &inst;
+    lir_bb.append_inst(std::move(li));
+}
+
 } // namespace brass::aarch64
 

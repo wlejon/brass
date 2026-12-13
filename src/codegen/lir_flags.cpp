@@ -57,6 +57,15 @@ FlagEffect x64_flag_effect(LirOpcode op) noexcept {
         case LirOpcode::Safepoint:
         case LirOpcode::WriteBarrier:
         case LirOpcode::GuardExit:
+        case LirOpcode::AtomicLoad: case LirOpcode::AtomicLoad32:
+        case LirOpcode::AtomicStore: case LirOpcode::AtomicStore32:
+        case LirOpcode::AtomicAdd: case LirOpcode::AtomicAdd32:
+        case LirOpcode::AtomicSub: case LirOpcode::AtomicSub32:
+        case LirOpcode::AtomicAnd: case LirOpcode::AtomicAnd32:
+        case LirOpcode::AtomicOr: case LirOpcode::AtomicOr32:
+        case LirOpcode::AtomicXor: case LirOpcode::AtomicXor32:
+        case LirOpcode::AtomicXchg: case LirOpcode::AtomicXchg32:
+        case LirOpcode::AtomicCmpxchg: case LirOpcode::AtomicCmpxchg32:
             return FlagEffect::Clobbers;
 
         case LirOpcode::Nop: case LirOpcode::KeepAlive:
@@ -190,6 +199,15 @@ FlagEffect aarch64_flag_effect(LirOpcode op) noexcept {
         case LirOpcode::Safepoint:
         case LirOpcode::WriteBarrier:
         case LirOpcode::GuardExit:
+        case LirOpcode::AtomicLoad: case LirOpcode::AtomicLoad32:
+        case LirOpcode::AtomicStore: case LirOpcode::AtomicStore32:
+        case LirOpcode::AtomicAdd: case LirOpcode::AtomicAdd32:
+        case LirOpcode::AtomicSub: case LirOpcode::AtomicSub32:
+        case LirOpcode::AtomicAnd: case LirOpcode::AtomicAnd32:
+        case LirOpcode::AtomicOr: case LirOpcode::AtomicOr32:
+        case LirOpcode::AtomicXor: case LirOpcode::AtomicXor32:
+        case LirOpcode::AtomicXchg: case LirOpcode::AtomicXchg32:
+        case LirOpcode::AtomicCmpxchg: case LirOpcode::AtomicCmpxchg32:
         // fcvtzs saturates and makes NaN 0; the cmn/fcmp after it make
         // NaN and out of range INT64_MIN, as cvttsd2si does.
         case LirOpcode::Cvttsd2si:

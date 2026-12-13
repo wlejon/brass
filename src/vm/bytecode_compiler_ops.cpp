@@ -92,6 +92,9 @@ void FunctionCompilerContext::lower_instruction(const Instruction& inst) {
 
         case Opcode::alloca_: case Opcode::load: case Opcode::store: case Opcode::load_indexed:
         case Opcode::store_indexed: case Opcode::write_barrier:
+        case Opcode::atomic_load: case Opcode::atomic_store: case Opcode::atomic_add:
+        case Opcode::atomic_sub: case Opcode::atomic_and: case Opcode::atomic_or:
+        case Opcode::atomic_xor: case Opcode::atomic_xchg: case Opcode::atomic_cmpxchg:
             lower_memory(inst);
             break;
 
@@ -451,6 +454,45 @@ void FunctionCompilerContext::lower_memory(const Instruction& inst) {
         case Opcode::write_barrier:
             emit(BytecodeOp::write_barrier, 0, get_reg(inst.operand(0)), get_reg(inst.operand(1)));
             break;
+        case Opcode::atomic_load:
+        case Opcode::atomic_store:
+        case Opcode::atomic_add:
+        case Opcode::atomic_sub:
+        case Opcode::atomic_and:
+        case Opcode::atomic_or:
+        case Opcode::atomic_xor:
+        case Opcode::atomic_xchg:
+        case Opcode::atomic_cmpxchg: {
+            const Opcode aop = inst.opcode();
+            uint32_t sub = 0;
+            switch (aop) {
+                case Opcode::atomic_load:    sub = 0; break;
+                case Opcode::atomic_store:   sub = 1; break;
+                case Opcode::atomic_add:     sub = 2; break;
+                case Opcode::atomic_sub:     sub = 3; break;
+                case Opcode::atomic_and:     sub = 4; break;
+                case Opcode::atomic_or:      sub = 5; break;
+                case Opcode::atomic_xor:     sub = 6; break;
+                case Opcode::atomic_xchg:    sub = 7; break;
+                case Opcode::atomic_cmpxchg: sub = 8; break;
+                default: break;
+            }
+            const Type mt = aop == Opcode::atomic_store ? inst.memory_type() : inst.type();
+            const uint32_t d = sub | (mt == Type::i64() ? 16u : 0u);
+            const BcReg ptr = get_reg(inst.operand(0));
+            if (aop == Opcode::atomic_load) {
+                emit(BytecodeOp::atomic_op, get_reg(inst.result()), ptr, 0, d);
+            } else if (aop == Opcode::atomic_store) {
+                emit(BytecodeOp::atomic_op, 0, ptr, get_reg(inst.operand(1)), d);
+            } else if (aop == Opcode::atomic_cmpxchg) {
+                const BcReg dst = get_reg(inst.result());
+                emit(BytecodeOp::mov, dst, get_reg(inst.operand(1)));
+                emit(BytecodeOp::atomic_op, dst, ptr, get_reg(inst.operand(2)), d);
+            } else {
+                emit(BytecodeOp::atomic_op, get_reg(inst.result()), ptr, get_reg(inst.operand(1)), d);
+            }
+            break;
+        }
         default:
             fail("not a memory operation");
     }
