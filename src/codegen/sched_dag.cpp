@@ -721,7 +721,7 @@ void SchedDAG::build_barrier_dependencies() {
     auto is_full_barrier = [&](uint32_t i) {
         const LirInst& inst = *nodes_[i].inst;
         return inst.opcode == LirOpcode::Safepoint || inst.opcode == LirOpcode::GuardExit ||
-               inst.opcode == LirOpcode::ParallelCopy || inst.is_invoke;
+               inst.opcode == LirOpcode::ParallelCopy || inst.is_invoke || is_atomic_lir(inst.opcode);
     };
     std::vector<uint32_t> full;
     for (uint32_t i = 0; i < n; ++i) {

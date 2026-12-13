@@ -54,7 +54,7 @@ bool is_mem_read(Opcode op) {
 }
 
 bool is_mem_write(Opcode op) {
-    return op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore;
+    return op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore || is_atomic(op);
 }
 
 bool is_pure_op(Opcode op) {

@@ -209,8 +209,8 @@ void PreFunctionIndex::build(
             positions.insert(inst, Position{ordinal, index});
 
             const Opcode op = inst->opcode();
-            if (op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore || is_call(op) ||
-                is_coro_op(op)) {
+            if (op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore || is_atomic(op) ||
+                is_call(op) || is_coro_op(op)) {
                 memory_writers.back().push_back(Writer{inst, index});
             }
             if (op == Opcode::store || op == Opcode::vstore) {

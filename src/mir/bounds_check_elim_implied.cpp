@@ -165,7 +165,8 @@ public:
                 const Opcode op = inst->opcode();
                 if (is_call(op)) {
                     calls_in_block_[bb].push_back(inst);
-                } else if (op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore || is_coro_op(op)) {
+                } else if (op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore ||
+                           is_atomic(op) || is_coro_op(op)) {
                     non_call_writers_.push_back(inst);
                 }
             }
