@@ -599,7 +599,8 @@ std::unique_ptr<LirFunction> X64ISel::lower(const Function& mir_fn) {
     lir_fn_->return_type = mir_fn.return_type();
     lir_fn_->calling_conv = cc_;
     lir_fn_->x64_avx = avx_;
-    if (mir_fn.parent() && mir_fn.parent()->pinned_tls_register()) {
+    const bool is_par_kernel = mir_fn.name().find("_par_k_") != std::string_view::npos;
+    if (!is_par_kernel && mir_fn.parent() && mir_fn.parent()->pinned_tls_register()) {
         lir_fn_->reserved_gprs |= reg_mask(kPinnedTlsGpr);
         for (const Module::PinnedConstant& c : mir_fn.parent()->pinned_constants()) {
             lir_fn_->pinned_constants.emplace_back(c.value, c.tls_offset);

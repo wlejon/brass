@@ -7,10 +7,25 @@
 #include <cmath>
 #include <fstream>
 #include <string>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace brass::runtime {
 
 namespace {
+
+inline void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+constexpr int kSpinIterations = 2000;
 
 thread_local uint32_t t_current_worker_id = 0;
 thread_local bool t_is_worker_thread = false;
@@ -85,6 +100,7 @@ void ParallelRuntime::set_num_workers(uint32_t n) {
     stop_workers();
 
     num_workers_ = n;
+    workers_started_ = false;
     worker_data_.clear();
     worker_data_.reserve(num_workers_);
     for (uint32_t i = 0; i < num_workers_; ++i) {
@@ -92,8 +108,6 @@ void ParallelRuntime::set_num_workers(uint32_t n) {
         w->id = i;
         worker_data_.push_back(std::move(w));
     }
-
-    start_workers(num_workers_);
 }
 
 uint32_t ParallelRuntime::get_num_workers() const {
@@ -115,19 +129,20 @@ void ParallelRuntime::start_workers(uint32_t count) {
 }
 
 void ParallelRuntime::stop_workers() {
-    {
-        // Under the mutex, or a worker between its predicate check and its
-        // wait misses the notify and the join below never returns.
-        std::lock_guard<std::mutex> lock(cv_mtx_);
-        stop_flag_.store(true, std::memory_order_release);
-    }
-    task_cv_.notify_all();
-    for (auto& t : workers_) {
-        if (t.joinable()) {
-            t.join();
+    if (!workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(cv_mtx_);
+            stop_flag_.store(true, std::memory_order_seq_cst);
         }
+        task_cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        workers_.clear();
     }
-    workers_.clear();
+    workers_started_ = false;
 }
 
 void ParallelRuntime::worker_loop(uint32_t worker_id, uint32_t start_generation) {
@@ -136,22 +151,34 @@ void ParallelRuntime::worker_loop(uint32_t worker_id, uint32_t start_generation)
     uint32_t last_gen = start_generation;
 
     while (true) {
-        {
-            std::unique_lock<std::mutex> lock(cv_mtx_);
-            task_cv_.wait(lock, [this, &last_gen]() {
-                return stop_flag_.load(std::memory_order_relaxed) ||
-                       task_generation_.load(std::memory_order_acquire) != last_gen;
-            });
-
-            if (stop_flag_.load(std::memory_order_relaxed)) break;
-            last_gen = task_generation_.load(std::memory_order_acquire);
+        for (int spin = 0; spin < kSpinIterations; ++spin) {
+            if (stop_flag_.load(std::memory_order_acquire) ||
+                task_generation_.load(std::memory_order_acquire) != last_gen) {
+                break;
+            }
+            cpu_relax();
         }
+        if (!stop_flag_.load(std::memory_order_acquire) &&
+            task_generation_.load(std::memory_order_acquire) == last_gen) {
+            std::unique_lock<std::mutex> lock(cv_mtx_);
+            waiters_.fetch_add(1, std::memory_order_seq_cst);
+            task_cv_.wait(lock, [this, &last_gen]() {
+                return stop_flag_.load(std::memory_order_seq_cst) ||
+                       task_generation_.load(std::memory_order_seq_cst) != last_gen;
+            });
+            waiters_.fetch_sub(1, std::memory_order_relaxed);
+        }
+
+        if (stop_flag_.load(std::memory_order_acquire)) break;
+        last_gen = task_generation_.load(std::memory_order_acquire);
 
         execute_work(worker_id);
 
-        if (active_tasks_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            std::lock_guard<std::mutex> lock(cv_mtx_);
-            done_cv_.notify_one();
+        if (active_tasks_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+            if (master_waiting_.load(std::memory_order_seq_cst)) {
+                { std::lock_guard<std::mutex> lock(cv_mtx_); }
+                done_cv_.notify_one();
+            }
         }
     }
 }
@@ -160,42 +187,18 @@ void ParallelRuntime::execute_work(uint32_t worker_id) {
     // A worker thread enters the (generated) kernel from C++ here.
     GeneratedCodeEntryScope entry;
     t_current_worker_id = worker_id;
-    ParallelChunk chunk;
+    const uint64_t total = chunk_trip_count_;
+    const uint64_t grain = chunk_grain_;
+    const uint64_t nchunks = num_chunks_;
+    ParallelKernelFn kfn = current_kernel_;
+    void* ctx = current_context_;
 
     while (true) {
-        // 1. Try local queue
-        if (worker_data_[worker_id]->queue.pop_front(chunk)) {
-            current_kernel_(chunk.start, chunk.end, current_context_);
-            continue;
-        }
-
-        // 2. Local queue empty, attempt work stealing from peers
-        bool stolen = false;
-        for (uint32_t offset = 1; offset < num_workers_; ++offset) {
-            uint32_t victim = (worker_id + offset) % num_workers_;
-            if (worker_data_[victim]->queue.steal_back(chunk)) {
-                stolen = true;
-                current_kernel_(chunk.start, chunk.end, current_context_);
-                break;
-            }
-        }
-
-        if (stolen) continue;
-
-        // 3. Check if all queues are truly empty
-        bool any_work_left = false;
-        for (uint32_t i = 0; i < num_workers_; ++i) {
-            if (!worker_data_[i]->queue.empty()) {
-                any_work_left = true;
-                break;
-            }
-        }
-
-        if (!any_work_left) {
-            break;
-        }
-
-        std::this_thread::yield();
+        const uint64_t c = next_chunk_.fetch_add(1, std::memory_order_relaxed);
+        if (c >= nchunks) break;
+        const uint64_t start = c * grain;
+        const uint64_t end = (std::min)(start + grain, total);
+        kfn(start, end, ctx);
     }
 }
 
@@ -299,53 +302,55 @@ void ParallelRuntime::parallel_for(
         return;
     }
 
+    if (!workers_started_) {
+        start_workers(num_workers_);
+        workers_started_ = true;
+    }
+
     if (grain_size == 0) {
         grain_size = std::max<uint64_t>(1, trip_count / (num_workers_ * 4));
     }
     grain_size = std::min<uint64_t>(grain_size, trip_count);
 
-    uint64_t num_chunks = (trip_count + grain_size - 1) / grain_size;
-
-    for (uint32_t i = 0; i < num_workers_; ++i) {
-        worker_data_[i]->queue.clear();
-        if (is_reduction(reduction)) {
+    if (is_reduction(reduction)) {
+        for (uint32_t i = 0; i < num_workers_; ++i) {
             worker_data_[i]->red_i64 = get_initial_reduction_i64(reduction);
             worker_data_[i]->red_f64 = get_initial_reduction_f64(reduction);
         }
     }
 
-    for (uint64_t c = 0; c < num_chunks; ++c) {
-        uint64_t start = c * grain_size;
-        uint64_t end = std::min(start + grain_size, trip_count);
-        uint32_t target_worker = static_cast<uint32_t>(c % num_workers_);
-        worker_data_[target_worker]->queue.push_back({start, end});
-    }
-
+    chunk_trip_count_ = trip_count;
+    chunk_grain_ = grain_size;
+    num_chunks_ = (trip_count + grain_size - 1) / grain_size;
+    next_chunk_.store(0, std::memory_order_relaxed);
     current_kernel_ = kernel;
     current_context_ = context;
     current_reduction_ = reduction;
-    {
-        // Under the mutex the workers wait with: a worker that has checked
-        // the generation but not yet blocked would otherwise miss the
-        // notify, sleep through this dispatch without counting itself out,
-        // and leave the wait below hanging.
-        std::lock_guard<std::mutex> lock(cv_mtx_);
-        active_tasks_.store(num_workers_, std::memory_order_release);
-        task_generation_.fetch_add(1, std::memory_order_acq_rel);
-    }
 
-    // Wake up background workers
-    task_cv_.notify_all();
+    active_tasks_.store(num_workers_, std::memory_order_release);
+    task_generation_.fetch_add(1, std::memory_order_seq_cst);
+    if (waiters_.load(std::memory_order_seq_cst) > 0) {
+        { std::lock_guard<std::mutex> lock(cv_mtx_); }
+        task_cv_.notify_all();
+    }
 
     // Master executes worker 0 partition
     execute_work(0);
 
     // Master decrements task counter and waits for background workers
-    if (active_tasks_.fetch_sub(1, std::memory_order_acq_rel) > 1) {
-        std::unique_lock<std::mutex> lock(cv_mtx_);
-        done_cv_.wait(lock, [this]() {
-            return active_tasks_.load(std::memory_order_acquire) == 0;
-        });
+    if (active_tasks_.fetch_sub(1, std::memory_order_seq_cst) > 1) {
+        for (int spin = 0; spin < kSpinIterations; ++spin) {
+            if (active_tasks_.load(std::memory_order_acquire) == 0) break;
+            cpu_relax();
+        }
+        if (active_tasks_.load(std::memory_order_acquire) > 0) {
+            std::unique_lock<std::mutex> lock(cv_mtx_);
+            master_waiting_.store(true, std::memory_order_seq_cst);
+            done_cv_.wait(lock, [this]() {
+                return active_tasks_.load(std::memory_order_seq_cst) == 0;
+            });
+            master_waiting_.store(false, std::memory_order_relaxed);
+        }
     }
 
     // Combine reduction aggregation

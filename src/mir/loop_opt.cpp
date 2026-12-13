@@ -36,13 +36,13 @@ Pipeline loop_pipeline(const LoopOptOptions& o) {
     if (o.enable_loop_distribution) p.add(passes::loop_distribution(o));
     if (o.enable_loop_fusion) p.add(passes::loop_fusion(o));
     if (o.enable_array_contraction) p.add(passes::array_contraction(o));
-    if (o.enable_parallel_loops) p.add(passes::parallel_loops(o));
     // The late BCE run: after f64 demotion and loop restructuring have
     // exposed checks the early (pre-loop) run could not decide. Named as a
     // repeat so pipelines that also run the early one list both.
     if (o.enable_bce) {
         p.add(passes::bce("bce 2", o.dump_range_stats, range_stats_of(o), o.enable_dce, FunctionFilter::LoopEligible));
     }
+    if (o.enable_parallel_loops) p.add(passes::parallel_loops(o));
     if (o.enable_slp) p.add(passes::slp_vectorize(o));
     if (o.enable_vectorize) p.add(passes::loop_vectorize(o));
     if (o.enable_fma) p.add(passes::fma(o));

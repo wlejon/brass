@@ -13,6 +13,7 @@
 #include <brass/mir/builder.hpp>
 #include <brass/mir/module.hpp>
 #include <brass/mir/opcodes.hpp>
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -193,9 +194,33 @@ Value* build_trip_count(Builder& b, const ParallelLoopInfo& pli, Value* limit) {
     return b.build_select(runs, trips, b.build_iconst_i64(0));
 }
 
+uint64_t estimate_iter_work(const ParallelLoopInfo& pli) {
+    size_t max_sub_depth = 0;
+    if (pli.loop) {
+        const size_t base_depth = pli.loop->depth();
+        for (const auto& sub : pli.loop->sub_loops()) {
+            if (sub && sub->depth() > base_depth) {
+                max_sub_depth = std::max(max_sub_depth, sub->depth() - base_depth);
+            }
+        }
+    }
+    uint64_t work = std::max<uint64_t>(pli.instruction_count, 1u);
+    for (size_t d = 0; d < std::min<size_t>(max_sub_depth, 3u); ++d) work *= 64u;
+    return work;
+}
+
+bool header_param_used_outside(const Function& fn, const LoopInfo& loop) {
+    for (Value* p : loop.header()->params()) {
+        if (affine::used_outside(fn, loop, p)) return true;
+    }
+    return false;
+}
+
 bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const ParallelLoopOptions& options) {
+    const uint64_t est_work = estimate_iter_work(pli);
+    const uint64_t min_par_trips = (options.parallel_threshold + est_work - 1) / est_work;
     if (pli.has_const_trip_count) {
-        const uint64_t work_units = pli.const_trip_count * pli.instruction_count;
+        const uint64_t work_units = pli.const_trip_count * est_work;
         if (work_units < options.parallel_threshold) {
             if (options.stats) options.stats->loops_rejected_cost++;
             return false;
@@ -208,35 +233,50 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
     if (mod->get_function(kernel_name)) return false;
     if (!outline_kernel(fn, pli, kernel_name)) return false;
 
+    const bool use_trip_guard =
+        !pli.has_const_trip_count && min_par_trips > 1 && !header_param_used_outside(fn, *pli.loop);
+    const bool keep_seq_fallback = pli.needs_wrap_guard || use_trip_guard;
+
     Instruction* ph_term = pli.preheader->terminator();
     const BranchTarget ph_bt = ph_term->branch_target();
     Builder b(*mod);
     b.set_function(&fn);
-    b.position_before(ph_term);
 
+    // Stack-allocate context (and reduction slot) in entry_block so repeated
+    // dispatches inside an outer loop reuse fixed stack space with zero heap allocs.
+    BasicBlock* entry = fn.entry_block();
+    b.position_before(entry->terminator());
+    const size_t slots = pli.captured.empty() ? 1 : pli.captured.size();
+    Value* ctx = b.build_alloca(static_cast<uint32_t>(slots * 8), 8);
+    Value* red = pli.has_reduction ? b.build_alloca(8, 8) : nullptr;
+
+    b.position_before(ph_term);
     Value* limit = affine::defined_outside(*pli.loop, pli.limit_val) ? pli.limit_val : rematerialize(b, pli.limit_val);
-    if (pli.needs_wrap_guard) {
-        // Limits where the step would wrap keep the sequential loop, which is
-        // marked so it is not parallelized again.
+    Value* trips = build_trip_count(b, pli, limit);
+    if (keep_seq_fallback) {
+        // Keep the original sequential loop for wrapping limits or small dynamic
+        // trip counts; mark it so it is not parallelized again.
         BasicBlock* dispatch = ir::new_block(fn, std::string(pli.header->name()) + "_par_dispatch");
-        Value* max = build_int_const(b, pli.iv_type, pli.wrap_free_limit_max);
-        Value* ok = pli.cmp_opcode == Opcode::slt ? b.build_sle(limit, max) : b.build_ule(limit, max);
+        Value* ok = nullptr;
+        if (pli.needs_wrap_guard) {
+            Value* max = build_int_const(b, pli.iv_type, pli.wrap_free_limit_max);
+            ok = pli.cmp_opcode == Opcode::slt ? b.build_sle(limit, max) : b.build_ule(limit, max);
+        }
+        if (use_trip_guard) {
+            Value* enough = b.build_uge(trips, b.build_iconst_i64(static_cast<int64_t>(min_par_trips)));
+            ok = ok ? b.build_and(ok, enough) : enough;
+        }
         b.build_br_if(ok, dispatch, {}, pli.header, ph_bt.args);
         pli.preheader->remove_instruction(ph_term);
         pli.header->set_name(mod->string_pool().intern(std::string(pli.header->name()) + "_par_seq"));
         b.position_at_end(dispatch);
     }
-    Value* trips = build_trip_count(b, pli, limit);
 
-    const size_t slots = pli.captured.empty() ? 1 : pli.captured.size();
-    Value* ctx = b.build_call("brass_parallel_alloc_context", Type::ptr(), {b.build_iconst_i64(static_cast<int64_t>(slots * 8))});
     for (size_t j = 0; j < pli.captured.size(); ++j) {
         Value* v = pli.captured[j];
         b.build_store(v->type(), ctx, static_cast<int32_t>(j * 8), v);
     }
-    Value* red = nullptr;
     if (pli.has_reduction) {
-        red = b.build_call("brass_parallel_alloc_context", Type::ptr(), {b.build_iconst_i64(8)});
         Value* id = build_identity(b, pli, true);
         b.build_store(id->type(), red, 0, id);
     }
@@ -244,7 +284,6 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
     Value* kind = b.build_iconst_i32(static_cast<int32_t>(pli.reduction_kind));
     b.build_call("brass_parallel_for", Type::void_type(),
                  {trips, b.build_iconst_i64(0), kernel, ctx, kind, red ? red : b.build_iconst_i64(0)});
-    b.build_call("brass_parallel_free_context", Type::void_type(), {ctx});
 
     // Values of the header parameters once the loop is done.
     ir::ValueMap final_values;
@@ -254,7 +293,6 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
     if (pli.has_reduction) {
         const bool fp = is_fp_kind(pli.reduction_kind);
         Value* part = b.build_load(fp ? Type::f64() : Type::i64(), red, 0);
-        b.build_call("brass_parallel_free_context", Type::void_type(), {red});
         if (pli.reduction_type == Type::i32()) part = b.build_trunc_i32(part);
         Value* init = pli.reduction_init_val;
         final_values[pli.reduction_param] = is_sum_kind(pli.reduction_kind) ? b.build_add(init, part) : b.build_mul(init, part);
@@ -269,7 +307,7 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
         auto it = final_values.find(a);
         to_exit.args.push_back(it != final_values.end() ? it->second : a);
     }
-    if (pli.needs_wrap_guard) {
+    if (keep_seq_fallback) {
         b.build_br(to_exit.block, to_exit.args);
         fn.rebuild_cfg_predecessors();
         if (options.stats) options.stats->parallel_loops_transformed++;
@@ -306,7 +344,14 @@ bool auto_parallelize_function(
     if (fn.name().find("_par_k_") != std::string_view::npos) return false;
     fn.rebuild_cfg_predecessors();
     LoopAnalysis loop_analysis(fn, dom);
-    for (LoopInfo* loop : loop_analysis.post_order_loops()) {
+    // Outermost loops first: parallelizing an outer loop amortizes dispatch
+    // overhead across the entire nest and leaves inner loops free for SIMD
+    // vectorization and unrolling inside the outlined kernel.
+    std::vector<LoopInfo*> ordered = loop_analysis.post_order_loops();
+    std::stable_sort(ordered.begin(), ordered.end(), [](const LoopInfo* a, const LoopInfo* b) {
+        return (a ? a->depth() : 0u) < (b ? b->depth() : 0u);
+    });
+    for (LoopInfo* loop : ordered) {
         if (!loop) continue;
         if (options.stats) options.stats->loops_analyzed++;
 

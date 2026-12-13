@@ -39,12 +39,13 @@ std::unique_ptr<LirFunction> AArch64ISel::lower(const Function& mir_fn) {
     lir_fn_->name = std::string(mir_fn.name());
     lir_fn_->return_type = mir_fn.return_type();
     lir_fn_->calling_conv = cc_;
-    if (mir_fn.parent()) {
+    const bool is_par_kernel = mir_fn.name().find("_par_k_") != std::string_view::npos;
+    if (!is_par_kernel && mir_fn.parent()) {
         for (const Module::PinnedConstant& c : mir_fn.parent()->pinned_constants()) {
             lir_fn_->pinned_constants.emplace_back(c.value, c.tls_offset);
         }
     }
-    if (mir_fn.parent() && mir_fn.parent()->pinned_tls_register()) {
+    if (!is_par_kernel && mir_fn.parent() && mir_fn.parent()->pinned_tls_register()) {
         lir_fn_->reserved_gprs |= reg_mask(kPinnedTlsGpr);
     }
     lir_fn_->clear_dead_roots_at_calls = !mir_fn.parent() || !mir_fn.parent()->precise_stack_roots();

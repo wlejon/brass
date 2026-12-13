@@ -291,7 +291,8 @@ codegen::BaselineCompiledFunction compile_baseline_aarch64(
     check_supported(fn, target);
 
     // 1. Frame: slots, the parallel-copy area and the outgoing arguments.
-    const bool preserves_tls = fn.parent() && fn.parent()->pinned_tls_register();
+    const bool is_par_kernel = fn.name().find("_par_k_") != std::string_view::npos;
+    const bool preserves_tls = !is_par_kernel && fn.parent() && fn.parent()->pinned_tls_register();
     // The pinned-TLS register is pushed right below the frame record, at
     // fp - 16, so the slots start after it.
     const BaselineFrameLayout layout = layout_baseline_frame(fn, preserves_tls ? 16 : 0, kA64BaselineStage);

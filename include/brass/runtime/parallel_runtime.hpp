@@ -116,9 +116,8 @@ private:
     mutable std::mutex mtx_;
 };
 
-struct ParallelWorker {
+struct alignas(64) ParallelWorker {
     uint32_t id = 0;
-    WorkStealingQueue queue;
     int64_t red_i64 = 0;
     double red_f64 = 0.0;
 };
@@ -158,6 +157,7 @@ private:
     void execute_work(uint32_t worker_id);
 
     uint32_t num_workers_ = 0;
+    bool workers_started_ = false;
     std::vector<std::thread> workers_;
     std::vector<std::unique_ptr<ParallelWorker>> worker_data_;
 
@@ -169,8 +169,14 @@ private:
     ParallelKernelFn current_kernel_ = nullptr;
     void* current_context_ = nullptr;
     ReductionKind current_reduction_ = ReductionKind::None;
-    std::atomic<uint32_t> active_tasks_{0};
-    std::atomic<uint32_t> task_generation_{0};
+    uint64_t chunk_trip_count_ = 0;
+    uint64_t chunk_grain_ = 1;
+    uint64_t num_chunks_ = 0;
+    alignas(64) std::atomic<uint64_t> next_chunk_{0};
+    alignas(64) std::atomic<uint32_t> active_tasks_{0};
+    alignas(64) std::atomic<uint32_t> task_generation_{0};
+    std::atomic<uint32_t> waiters_{0};
+    std::atomic<bool> master_waiting_{false};
 
     mutable std::mutex dispatch_mutex_;
 };

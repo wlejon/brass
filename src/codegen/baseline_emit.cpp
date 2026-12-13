@@ -317,7 +317,8 @@ BaselineCompiledFunction BaselineJitCompiler::compile(const Function& fn, Target
 
     // 1. Stack frame slots [rbp - offset], shared between values whose live
     //    ranges do not overlap (baseline_frame.cpp).
-    bool preserves_r13 = (fn.parent() && fn.parent()->pinned_tls_register());
+    const bool is_par_kernel = fn.name().find("_par_k_") != std::string_view::npos;
+    bool preserves_r13 = (!is_par_kernel && fn.parent() && fn.parent()->pinned_tls_register());
     BaselineFrameLayout layout = layout_baseline_frame(fn, preserves_r13 ? 8 : 0, kX64BaselineStage);
     const auto& slot_map = layout.slot_map;
     const auto& alloca_offsets = layout.alloca_offsets;
