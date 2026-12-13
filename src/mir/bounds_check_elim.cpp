@@ -5,6 +5,7 @@
 #include <brass/mir/dominators.hpp>
 #include <brass/mir/loop_analysis.hpp>
 #include <brass/mir/loop_unswitch.hpp>
+#include <brass/mir/scalar_opt.hpp>
 #include <brass/mir/uses.hpp>
 #include "bounds_check_elim_internal.hpp"
 #include "loop_unswitch_internal.hpp"
@@ -387,10 +388,12 @@ bool run_bounds_check_elimination(Function& fn, Module& mod, const RangeAnalysis
             }
             if (!unswitched && !cfg_changed) break;
         }
-        if (version_loops_on_range_checks(fn)) {
+        for (int rcv_round = 0; rcv_round < 2; ++rcv_round) {
+            if (!version_loops_on_range_checks(fn)) break;
             any_changed = true;
             fn.rebuild_cfg_predecessors();
             cfg_simplify_function(fn);
+            hoist_loop_invariants(fn);
         }
         if (any_changed) {
             fn.rebuild_cfg_predecessors();

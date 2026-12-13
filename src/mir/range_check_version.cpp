@@ -158,6 +158,12 @@ bool match_exact_i64(Value* v, const Matcher& m, const LoopInfo& loop,
         out = a;
         return out.plus(b, d->opcode() == Opcode::add ? 1 : -1);
     }
+    if (d->opcode() == Opcode::mul && d->operand_count() == 2) {
+        int64_t k = 0;
+        for (int i = 0; i < 2; ++i)
+            if (const_i64(d->operand(i), k) && std::llabs(k) <= counted_affine::kMaxCoef)
+                return match_exact_i64(d->operand(1 - i), m, loop, out, i32_reqs, depth + 1) && out.scale(k);
+    }
     return false;
 }
 
@@ -244,12 +250,13 @@ Value* affine_at(Builder& b, const Affine& a, Value* x) {
         sum = b.build_add(sum, coef == 1 ? tv : b.build_mul(tv, b.build_iconst_i64(coef)));
     }
     if (a.iv_coef != 0) sum = b.build_add(sum, b.build_mul(x, b.build_iconst_i64(a.iv_coef)));
-    if (a.iv_scale) sum = b.build_add(sum, b.build_mul(x, at_preheader_i64(b, a.iv_scale)));
+    if (a.iv_scale && a.iv_scale_coef != 0) {
+        Value* term = b.build_mul(x, at_preheader_i64(b, a.iv_scale));
+        sum = b.build_add(sum, a.iv_scale_coef == 1 ? term : b.build_mul(term, b.build_iconst_i64(a.iv_scale_coef)));
+    }
     return sum;
 }
 
-// a(iv) in the loop, without the zero terms affine_at builds for the
-// preheader.
 Value* exact_at(Builder& b, const Affine& a, Value* iv) {
     Value* sum = nullptr;
     auto plus = [&](Value* v) { sum = sum ? b.build_add(sum, v) : v; };
@@ -259,7 +266,10 @@ Value* exact_at(Builder& b, const Affine& a, Value* iv) {
         plus(coef == 1 ? tv : b.build_mul(tv, b.build_iconst_i64(coef)));
     }
     if (a.iv_coef != 0) plus(a.iv_coef == 1 ? iv : b.build_mul(iv, b.build_iconst_i64(a.iv_coef)));
-    if (a.iv_scale) plus(b.build_mul(iv, at_preheader_i64(b, a.iv_scale)));
+    if (a.iv_scale && a.iv_scale_coef != 0) {
+        Value* term = b.build_mul(iv, at_preheader_i64(b, a.iv_scale));
+        plus(a.iv_scale_coef == 1 ? term : b.build_mul(term, b.build_iconst_i64(a.iv_scale_coef)));
+    }
     if (a.c != 0 || !sum) plus(b.build_iconst_i64(a.c));
     return sum;
 }
@@ -318,6 +328,7 @@ bool version_loop(Function& fn, LoopInfo& loop) {
                     if (!m.match32(var_op, fa) || !fa.is_iv()) return false;
                     c.idx = Affine{};
                     c.idx.iv_scale = inv_op;
+                    c.idx.iv_scale_coef = 1;
                 } else {
                     if (k == 0 || !m.match32(var_op, fa) || !fa.scale(k)) return false;
                     c.idx = fa;
@@ -482,7 +493,7 @@ bool version_loop(Function& fn, LoopInfo& loop) {
             const Value* cond = stack.back();
             stack.pop_back();
             if (!seen_nodes.insert(cond).second) continue;
-            if (++steps > 128) return false;
+            if (++steps > 512) return false;
             if (multi && cond && loop.is_loop_invariant(cond) && cond->type() == Type::i32()) {
                 Check inv;
                 inv.term = term;
@@ -567,13 +578,13 @@ bool version_loop(Function& fn, LoopInfo& loop) {
             });
         }
         // Expand candidates up to a small cap per loop.
-        while (!wl.empty() && cand.size() <= 32) {
+        while (!wl.empty() && cand.size() <= 256) {
             BasicBlock* cur = wl.back();
             wl.pop_back();
             const Instruction* et = cur->terminator();
             if (!et || et->opcode() == Opcode::ret || et->opcode() == Opcode::invoke) continue;
             for_each_edge(*et, [&](const BranchTarget& bt) {
-                if (bt.block && !loop.contains(bt.block) && cand.size() <= 32 && cand.insert(bt.block).second) {
+                if (bt.block && !loop.contains(bt.block) && cand.size() <= 256 && cand.insert(bt.block).second) {
                     wl.push_back(bt.block);
                 }
             });
@@ -713,7 +724,10 @@ bool version_loop(Function& fn, LoopInfo& loop) {
                 bound(at_preheader(b, t.first), kTermBound);
             }
         }
-        if (a.iv_scale && bounded.insert(a.iv_scale).second) bound(at_preheader_i64(b, a.iv_scale), kIvBound);
+        if (a.iv_scale && a.iv_scale_coef != 0) {
+            if (std::llabs(a.iv_scale_coef) > 1) require(within(b, at_preheader_i64(b, a.iv_scale), kIvBound / 64));
+            else if (bounded.insert(a.iv_scale).second) bound(at_preheader_i64(b, a.iv_scale), kIvBound);
+        }
     };
     auto require_fits_i32 = [&](const Affine& a) {
         bound_terms(a);
@@ -785,18 +799,15 @@ bool version_loop(Function& fn, LoopInfo& loop) {
 
     // The copy, its checks taken as passed.
     std::vector<BasicBlock*> ordered;
-    for (BasicBlock* bb : fn.blocks()) {
-        if (bb && in_region(bb)) ordered.push_back(bb);
-    }
+    for (BasicBlock* bb : fn.blocks()) if (bb && in_region(bb)) ordered.push_back(bb);
     ir::BlockMap blocks;
     ir::ValueMap values;
     for (BasicBlock* bb : ordered) {
         BasicBlock* copy = ir::new_block(fn, std::string(bb->name()) + kCopySuffix);
         copy->set_cold(bb->is_cold());
         blocks[bb] = copy;
-        for (size_t i = 0; i < bb->param_count(); ++i) {
+        for (size_t i = 0; i < bb->param_count(); ++i)
             values[bb->param(i)] = ir::new_block_param(fn, copy, bb->param(i)->type());
-        }
     }
     std::vector<std::pair<const Instruction*, Instruction*>> pairs;
     std::unordered_map<const Instruction*, bool> checked;  // its passing edge is the true one
@@ -944,11 +955,8 @@ bool version_loop(Function& fn, LoopInfo& loop) {
     // instructions are dead).
     for (auto& [slot, held] : rewritten) *slot = held;
     for (const auto& [exit, count] : exit_params) {
-        for (BasicBlock* bb : ordered) {
-            for_each_edge(*bb->terminator(), [&](BranchTarget& bt) {
-                if (bt.block == exit) bt.args.resize(count);
-            });
-        }
+        for (BasicBlock* bb : ordered)
+            for_each_edge(*bb->terminator(), [&](BranchTarget& bt) { if (bt.block == exit) bt.args.resize(count); });
         exit->params().resize(count);
     }
     b.position_before(choose);
@@ -972,10 +980,7 @@ bool version_loops_on_range_checks(Function& fn) {
         bool any = false;
         for (LoopInfo* loop : loops.post_order_loops()) {
             if (!loop || !tried.insert(loop->header()).second) continue;
-            if (version_loop(fn, *loop)) {
-                any = changed = true;
-                break;
-            }
+            if (version_loop(fn, *loop)) { any = changed = true; break; }
         }
         if (!any) break;
     }

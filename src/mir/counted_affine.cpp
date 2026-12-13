@@ -42,9 +42,17 @@ bool Affine::add_term(Value* v, int64_t coef) {
 }
 
 bool Affine::plus(const Affine& o, int64_t sign) {
-    if (o.iv_scale) {
-        if (iv_scale || sign != 1) return false;
-        iv_scale = o.iv_scale;
+    if (o.iv_scale && o.iv_scale_coef != 0) {
+        if (!iv_scale) {
+            iv_scale = o.iv_scale;
+            iv_scale_coef = sign * o.iv_scale_coef;
+        } else if (iv_scale == o.iv_scale) {
+            iv_scale_coef += sign * o.iv_scale_coef;
+            if (iv_scale_coef == 0) iv_scale = nullptr;
+        } else {
+            return false;
+        }
+        if (std::llabs(iv_scale_coef) > kMaxCoef) return false;
     }
     iv_coef += sign * o.iv_coef;
     for (const auto& t : o.terms) {
@@ -55,7 +63,11 @@ bool Affine::plus(const Affine& o, int64_t sign) {
 }
 
 bool Affine::scale(int64_t k) {
-    if (iv_scale && k != 1) return false;
+    if (iv_scale) {
+        iv_scale_coef *= k;
+        if (iv_scale_coef == 0) iv_scale = nullptr;
+        else if (std::llabs(iv_scale_coef) > kMaxCoef) return false;
+    }
     iv_coef *= k;
     for (auto& t : terms) {
         t.second *= k;
@@ -66,7 +78,9 @@ bool Affine::scale(int64_t k) {
 }
 
 bool same_function(const Affine& a, const Affine& b) {
-    if (a.iv_coef != b.iv_coef || a.iv_scale != b.iv_scale || a.c != b.c) return false;
+    if (a.iv_coef != b.iv_coef || a.iv_scale != b.iv_scale || a.iv_scale_coef != b.iv_scale_coef || a.c != b.c) {
+        return false;
+    }
     // Terms whose coefficients cancelled stay in the list with a zero.
     auto nonzero = [](const Affine& x) {
         size_t n = 0;
@@ -129,6 +143,7 @@ bool Matcher::match(Value* v, Affine& out, int depth) const {
                 if (!match(d->operand(1 - i), a, depth + 1)) return false;
                 if (a.is_iv()) {
                     out.iv_scale = s;
+                    out.iv_scale_coef = 1;
                     return true;
                 }
                 return false;
@@ -183,6 +198,7 @@ bool Matcher::match32(Value* v, Affine& out, int depth) const {
                 if (!match32(d->operand(1 - i), a, depth + 1)) return false;
                 if (a.is_iv()) {
                     out.iv_scale = s;
+                    out.iv_scale_coef = 1;
                     return true;
                 }
                 return false;

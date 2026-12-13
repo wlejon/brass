@@ -263,6 +263,7 @@ BasicBlock* LoopAnalysis::ensure_preheader(Function& fn, LoopInfo& loop) {
     BasicBlock* preheader = fn.parent() ? fn.parent()->arena().make<BasicBlock>(fn.next_block_id(), fn.parent()->string_pool().intern(ph_name))
                                        : new BasicBlock(fn.next_block_id(), ph_name);
     preheader->set_parent(&fn);
+    preheader->set_cold(header->is_cold());
 
     // Insert preheader immediately before header in fn.blocks()
     auto& blocks = fn.blocks();

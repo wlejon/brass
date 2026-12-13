@@ -26,7 +26,8 @@ bool const_i64(const Value* v, int64_t& out);
 // invariant i32 standing for its sign extension.
 struct Affine {
     int64_t iv_coef = 0;
-    Value* iv_scale = nullptr;  // an invariant multiplying iv, coefficient 1
+    Value* iv_scale = nullptr;  // an invariant multiplying iv
+    int64_t iv_scale_coef = 0;  // constant multiplier on iv_scale * iv
     std::vector<std::pair<Value*, int64_t>> terms;
     int64_t c = 0;
 
