@@ -308,7 +308,7 @@ void ParallelRuntime::parallel_for(
     }
 
     if (grain_size == 0) {
-        grain_size = std::max<uint64_t>(1, trip_count / (num_workers_ * 4));
+        grain_size = std::max<uint64_t>(1, trip_count / (num_workers_ * 8));
     }
     grain_size = std::min<uint64_t>(grain_size, trip_count);
 

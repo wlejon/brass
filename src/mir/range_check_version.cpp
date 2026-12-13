@@ -1,4 +1,5 @@
 #include "range_check_version.hpp"
+#include "range_check_overflow.hpp"
 #include "ir_clone.hpp"
 #include "counted_affine.hpp"
 #include <brass/mir/builder.hpp>
@@ -984,6 +985,7 @@ bool version_loops_on_range_checks(Function& fn) {
         }
         if (!any) break;
     }
+    changed |= detail::version_bounded_sum_overflow_loops(fn);
     return changed;
 }
 

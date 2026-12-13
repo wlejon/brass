@@ -627,3 +627,108 @@ done:
         CHECK_EQ(buf[static_cast<size_t>(i)], i + 123456789012345LL);
     }
 }
+
+// Nested 2D integer sum reduction with a bounded inner-loop addend:
+// `range_check_version` eliminates `sadd_overflow.i32` on the overflow-free
+// fast copy, and `auto_parallelize_function` parallelizes the outer loop as
+// a nested SumI64 reduction while preserving exact answers across sizes.
+TEST_CASE("Soundness - nested 2D integer sum reduction parallelizes with overflow guard") {
+    const char* mir = R"(
+func @nested_sum(%size: i32, %max_it: i32) -> i64 {
+entry:
+  %zero = iconst.i32 0
+  %one = iconst.i32 1
+  br y_hdr(%zero, %zero)
+
+y_hdr(%acc: i32, %y: i32):
+  %yc = slt.i32 %y, %size
+  br_if %yc, y_body, done
+
+y_body:
+  br x_hdr(%acc, %zero)
+
+x_hdr(%xacc: i32, %x: i32):
+  %xc = slt.i32 %x, %size
+  br_if %xc, x_body, y_latch
+
+x_body:
+  br it_hdr(%zero)
+
+it_hdr(%it: i32):
+  %ic = slt.i32 %it, %max_it
+  br_if %ic, it_body, after_it
+
+it_body:
+  %sum_xy = add.i32 %x, %y
+  %cut = add.i32 %sum_xy, %one
+  %hit = sge.i32 %it, %cut
+  br_if %hit, after_it, it_latch
+
+it_latch:
+  %it2 = add.i32 %it, %one
+  br it_hdr(%it2)
+
+after_it:
+  %ovf = sadd_overflow.i32 %xacc, %it
+  %ovf1 = and.i32 %ovf, %one
+  br_if %ovf1, deopt_bb, x_latch
+
+deopt_bb cold:
+  unreachable
+
+x_latch:
+  %xacc2 = add.i32 %xacc, %it
+  %x2 = add.i32 %x, %one
+  br x_hdr(%xacc2, %x2)
+
+y_latch:
+  %y2 = add.i32 %y, %one
+  br y_hdr(%xacc, %y2)
+
+done:
+  %res = sext.i64 %acc
+  ret %res
+}
+)";
+    auto mod = parse(mir);
+    LoopOptOptions lo;
+    lo.enable_bce = true;
+    lo.enable_parallel_loops = true;
+    lo.parallel_threshold = 1;
+    Pipeline pipe = loop_pipeline(lo);
+    PipelineRunOptions ro;
+    ro.threads = 1;
+    run_pipeline(*mod, pipe, {}, ro);
+    CHECK(verifies(*mod));
+
+    bool saw_par_k = false;
+    for (Function* f : mod->functions()) {
+        if (f && f->name().find("_par_k_") != std::string_view::npos) saw_par_k = true;
+    }
+    CHECK(saw_par_k);
+
+    codegen::JitExecutionEngine jit(Target::host());
+    REQUIRE(jit.compile_and_load(*mod));
+    using SumFn = int64_t (*)(int32_t, int32_t);
+    auto compiled = jit.get_function_ptr<SumFn>("nested_sum");
+    REQUIRE(compiled != nullptr);
+
+    auto ref_sum = [](int32_t size, int32_t max_it) -> int64_t {
+        int32_t acc = 0;
+        for (int32_t y = 0; y < size; ++y) {
+            for (int32_t x = 0; x < size; ++x) {
+                int32_t it = 0;
+                while (it < max_it && it < x + y + 1) ++it;
+                acc += it;
+            }
+        }
+        return static_cast<int64_t>(acc);
+    };
+
+    CHECK_EQ(compiled(64, 50), ref_sum(64, 50));
+    CHECK_EQ(compiled(17, 25), ref_sum(17, 25));
+    CHECK_EQ(compiled(1, 10), ref_sum(1, 10));
+    CHECK_EQ(compiled(0, 10), int64_t{0});
+    CHECK_EQ(compiled(10, 0), int64_t{0});
+    CHECK_EQ(compiled(-5, 10), int64_t{0});
+}

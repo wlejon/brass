@@ -61,6 +61,62 @@ bool in_sub_loop(const LoopInfo& loop, const BasicBlock* bb) {
     return false;
 }
 
+// Recursively match a loop-carried sum/product reduction carried through
+// nested single-entry/single-latch sub-loops (e.g. 2D `total += delta` inside
+// `for y { for x { total += delta } }`).
+bool match_nested_reduction(const Function& fn, const LoopInfo& outer, const LoopInfo& cur,
+                            Value* param, Value* next, Instruction*& out_op, int depth = 0) {
+    if (depth > 3 || !param || !next) return false;
+    // Base case: direct `add`/`mul` update inside `cur` (not in header or sub-loop).
+    Instruction* def = next->is_instruction() ? next->defining_instruction() : nullptr;
+    if (def && def->parent() && cur.contains(def->parent()) &&
+        def->parent() != cur.header() && !in_sub_loop(cur, def->parent()) &&
+        (def->opcode() == Opcode::add || def->opcode() == Opcode::mul) &&
+        (def->operand(0) == param) != (def->operand(1) == param) &&
+        uses_in_loop(cur, param) == 1 && uses_in_loop(cur, next) == 1 &&
+        !affine::used_outside(fn, cur, next)) {
+        out_op = def;
+        return true;
+    }
+    // Recursive case: `param` enters a single direct sub-loop `sub` as header
+    // param `next`, and `next` is returned to `cur`'s latch.
+    if (!next->is_block_param() || !next->defining_block()) return false;
+    BasicBlock* sub_hdr = next->defining_block();
+    const LoopInfo* sub = nullptr;
+    for (const auto& s : cur.sub_loops()) {
+        if (s && s->header() == sub_hdr) { sub = s.get(); break; }
+    }
+    if (!sub || sub->latches().size() != 1) return false;
+    BasicBlock* sub_latch = sub->latches()[0];
+    Instruction* sub_lt = sub_latch ? sub_latch->terminator() : nullptr;
+    if (!sub_lt || sub_lt->opcode() != Opcode::br || sub_lt->branch_target().block != sub_hdr ||
+        sub_lt->branch_target().args.size() != sub_hdr->param_count()) {
+        return false;
+    }
+    BasicBlock* sub_ph = nullptr;
+    for (BasicBlock* pred : sub_hdr->predecessors()) {
+        if (!pred || sub->contains(pred)) continue;
+        if (sub_ph && sub_ph != pred) return false;
+        sub_ph = pred;
+    }
+    Instruction* sub_pht = sub_ph ? sub_ph->terminator() : nullptr;
+    if (!sub_pht || sub_pht->opcode() != Opcode::br || sub_pht->branch_target().block != sub_hdr ||
+        sub_pht->branch_target().args.size() != sub_hdr->param_count()) {
+        return false;
+    }
+    const size_t sub_idx = next->param_index();
+    if (sub_pht->branch_target().args[sub_idx] != param) return false;
+    // `param` may only flow into `sub`'s preheader; `next` may only be read
+    // inside `sub` (verified recursively) and on `cur`'s latch edge.
+    if (uses_in_loop(cur, param) != 1) return false;
+    const size_t uses_in_sub = uses_in_loop(*sub, next);
+    const size_t uses_in_cur = uses_in_loop(cur, next);
+    if (uses_in_cur != uses_in_sub + 1) return false;
+    if (affine::used_outside(fn, outer, next)) return false;
+    Value* sub_next = sub_lt->branch_target().args[sub_idx];
+    return match_nested_reduction(fn, outer, *sub, next, sub_next, out_op, depth + 1);
+}
+
 // The largest limit (signed for slt, unsigned for ult, as a bit pattern of
 // the iv's width) for which the step cannot wrap: the largest iv value that
 // passes the test is limit - 1, so limit - 1 + step must still fit.
@@ -286,15 +342,12 @@ bool analyze_parallel_loop(
             pli.invariant_param_indices.push_back(i);
             continue;
         }
-        Instruction* def = next && next->is_instruction() ? next->defining_instruction() : nullptr;
         const Type t = param->type();
         const bool int_red = t == Type::i32() || t == Type::i64();
         const bool fp_red = t == Type::f64();
-        if (pli.has_reduction || !def || !def->parent() || !loop.contains(def->parent()) ||
-            def->parent() == header || in_sub_loop(loop, def->parent()) ||
-            (def->opcode() != Opcode::add && def->opcode() != Opcode::mul) || (!int_red && !fp_red) ||
-            (def->operand(0) == param) == (def->operand(1) == param) ||
-            uses_in_loop(loop, param) != 1 || uses_in_loop(loop, next) != 1) {
+        Instruction* def = nullptr;
+        if (pli.has_reduction || (!int_red && !fp_red) ||
+            !match_nested_reduction(fn, loop, loop, param, next, def)) {
             return reject("unsupported loop-carried value");
         }
         if (fp_red && !allow_fp) return reject("FP reduction requires opt-in FP reassociation");
@@ -306,6 +359,7 @@ bool analyze_parallel_loop(
         pli.reduction_param = param;
         pli.reduction_init_val = ph_term->branch_target().args[i];
         pli.reduction_op_inst = def;
+        pli.reduction_next_val = next;
         pli.reduction_type = t;
     }
 

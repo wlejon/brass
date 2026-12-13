@@ -156,8 +156,12 @@ Function* outline_kernel(Function& fn, const ParallelLoopInfo& pli, const std::s
     // The latch goes on to the next index.
     b.position_at_end(bm[pli.latch]);
     Value* next_idx = b.build_add(idx, b.build_iconst_i64(1));
-    if (acc) b.build_br(k_hdr, {next_idx, vm.at(pli.reduction_op_inst->result())});
-    else b.build_br(k_hdr, {next_idx});
+    if (acc) {
+        Value* red_next = pli.reduction_next_val ? pli.reduction_next_val : pli.reduction_op_inst->result();
+        b.build_br(k_hdr, {next_idx, vm.at(red_next)});
+    } else {
+        b.build_br(k_hdr, {next_idx});
+    }
 
     // Exit: hand the partial result to the runtime.
     b.position_at_end(k_exit);

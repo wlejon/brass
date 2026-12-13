@@ -148,6 +148,7 @@ struct ParallelLoopInfo {
     Value* reduction_param = nullptr;
     Value* reduction_init_val = nullptr;
     Instruction* reduction_op_inst = nullptr;
+    Value* reduction_next_val = nullptr;
     Type reduction_type = Type::i64();
 
     std::vector<ParallelMemAccess> accesses;
