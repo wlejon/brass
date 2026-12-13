@@ -86,8 +86,10 @@ Value* build_combine(Builder& b, ReductionKind kind, Value* lhs, Value* rhs) {
         case ReductionKind::BitXorI64: return b.build_xor(lhs, rhs);
         case ReductionKind::MinI64: return b.build_select(b.build_slt(lhs, rhs), lhs, rhs);
         case ReductionKind::MaxI64: return b.build_select(b.build_sgt(lhs, rhs), lhs, rhs);
-        case ReductionKind::MinF64: return b.build_fmin_f64(lhs, rhs);
-        case ReductionKind::MaxF64: return b.build_fmax_f64(lhs, rhs);
+        // `lhs` is the initial accumulator, `rhs` is the worker aggregate:
+        // keep `lhs` on NaN and +/-0.0 ties to match sequential `if (v < acc) acc = v`.
+        case ReductionKind::MinF64: return b.build_select(b.build_slt(rhs, lhs), rhs, lhs);
+        case ReductionKind::MaxF64: return b.build_select(b.build_sgt(rhs, lhs), rhs, lhs);
         default: return lhs;
     }
 }
@@ -321,10 +323,69 @@ Value* preheader_i64(Builder& b, Value* v, bool is_unsigned) {
 }
 
 void require_cond(Builder& b, Value*& ok, Value* cond) {
+    int64_t k = 0;
+    if (affine::is_int_constant(cond, k) && k != 0) return;
     ok = ok ? b.build_and(ok, cond) : cond;
 }
 
+Value* fold_add_i64(Builder& b, Value* x, Value* y) {
+    int64_t kx = 0, ky = 0;
+    const bool cx = affine::is_int_constant(x, kx);
+    const bool cy = affine::is_int_constant(y, ky);
+    if (cx && cy) {
+        return b.build_iconst_i64(static_cast<int64_t>(static_cast<uint64_t>(kx) + static_cast<uint64_t>(ky)));
+    }
+    if (cx && kx == 0) return y;
+    if (cy && ky == 0) return x;
+    return b.build_add(x, y);
+}
+
+Value* fold_mul_i64(Builder& b, Value* x, Value* y) {
+    int64_t kx = 0, ky = 0;
+    const bool cx = affine::is_int_constant(x, kx);
+    const bool cy = affine::is_int_constant(y, ky);
+    if (cx && cy) {
+        return b.build_iconst_i64(static_cast<int64_t>(static_cast<uint64_t>(kx) * static_cast<uint64_t>(ky)));
+    }
+    if ((cx && kx == 0) || (cy && ky == 0)) return b.build_iconst_i64(0);
+    if (cx && kx == 1) return y;
+    if (cy && ky == 1) return x;
+    return b.build_mul(x, y);
+}
+
+void require_cmp_i64(Builder& b, Value*& ok, Opcode op, Value* x, Value* y) {
+    int64_t kx = 0, ky = 0;
+    if (affine::is_int_constant(x, kx) && affine::is_int_constant(y, ky)) {
+        bool holds = false;
+        switch (op) {
+            case Opcode::sle: holds = kx <= ky; break;
+            case Opcode::sge: holds = kx >= ky; break;
+            case Opcode::slt: holds = kx < ky; break;
+            case Opcode::sgt: holds = kx > ky; break;
+            case Opcode::ule: holds = static_cast<uint64_t>(kx) <= static_cast<uint64_t>(ky); break;
+            default: break;
+        }
+        if (!holds) require_cond(b, ok, b.build_iconst_i32(0));
+        return;
+    }
+    Value* c = nullptr;
+    switch (op) {
+        case Opcode::sle: c = b.build_sle(x, y); break;
+        case Opcode::sge: c = b.build_sge(x, y); break;
+        case Opcode::slt: c = b.build_slt(x, y); break;
+        case Opcode::sgt: c = b.build_sgt(x, y); break;
+        case Opcode::ule: c = b.build_ule(x, y); break;
+        default: return;
+    }
+    require_cond(b, ok, c);
+}
+
 void require_abs_bound(Builder& b, Value*& ok, Value* v, int64_t bound) {
+    int64_t k = 0;
+    if (affine::is_int_constant(v, k)) {
+        if (k < -bound || k > bound) require_cond(b, ok, b.build_iconst_i32(0));
+        return;
+    }
     Value* shifted = b.build_add(v, b.build_iconst_i64(bound));
     require_cond(b, ok, b.build_ule(shifted, b.build_iconst_i64(2 * bound)));
 }
@@ -332,6 +393,11 @@ void require_abs_bound(Builder& b, Value*& ok, Value* v, int64_t bound) {
 void require_i32_range(Builder& b, Value*& ok, Value* v, bool zext) {
     const int64_t lo = zext ? 0 : static_cast<int64_t>(INT32_MIN);
     const int64_t hi = static_cast<int64_t>(INT32_MAX);
+    int64_t k = 0;
+    if (affine::is_int_constant(v, k)) {
+        if (k < lo || k > hi) require_cond(b, ok, b.build_iconst_i32(0));
+        return;
+    }
     require_cond(b, ok, b.build_sge(v, b.build_iconst_i64(lo)));
     require_cond(b, ok, b.build_sle(v, b.build_iconst_i64(hi)));
 }
@@ -359,8 +425,8 @@ void emit_row_disjoint_guard(Builder& b, const ParallelLoopInfo& pli,
     }
 
     Value* stride = g.row_stride ? preheader_i64(b, g.row_stride, false) : b.build_iconst_i64(g.const_stride);
-    require_cond(b, ok, b.build_sgt(stride, b.build_iconst_i64(0)));
-    require_cond(b, ok, b.build_sle(stride, b.build_iconst_i64(kDimBound)));
+    require_cmp_i64(b, ok, Opcode::sgt, stride, b.build_iconst_i64(0));
+    require_cmp_i64(b, ok, Opcode::sle, stride, b.build_iconst_i64(kDimBound));
 
     Value* c_lo = nullptr;
     Value* c_hi = nullptr;
@@ -368,29 +434,29 @@ void emit_row_disjoint_guard(Builder& b, const ParallelLoopInfo& pli,
         Value* ci = preheader_i64(b, g.col_init, g.col_unsigned);
         Value* cl = preheader_i64(b, g.col_limit, g.col_unsigned);
         Value* clast = g.col_inclusive ? cl : b.build_sub(cl, b.build_iconst_i64(1));
-        require_cond(b, ok, b.build_sle(ci, clast));
+        require_cmp_i64(b, ok, Opcode::sle, ci, clast);
         require_abs_bound(b, ok, ci, kDimBound);
         require_abs_bound(b, ok, clast, kDimBound);
-        c_lo = g.min_col_off ? b.build_add(ci, b.build_iconst_i64(g.min_col_off)) : ci;
-        c_hi = g.max_col_off ? b.build_add(clast, b.build_iconst_i64(g.max_col_off)) : clast;
+        c_lo = g.min_col_off ? fold_add_i64(b, ci, b.build_iconst_i64(g.min_col_off)) : ci;
+        c_hi = g.max_col_off ? fold_add_i64(b, clast, b.build_iconst_i64(g.max_col_off)) : clast;
     } else {
         c_lo = b.build_iconst_i64(g.min_col_off);
         c_hi = b.build_iconst_i64(g.max_col_off);
     }
 
-    Value* step_stride = pli.step == 1 ? stride : b.build_mul(stride, b.build_iconst_i64(pli.step));
-    require_cond(b, ok, b.build_sge(c_lo, b.build_iconst_i64(0)));
-    require_cond(b, ok, b.build_slt(c_hi, step_stride));
+    Value* step_stride = pli.step == 1 ? stride : fold_mul_i64(b, stride, b.build_iconst_i64(pli.step));
+    require_cmp_i64(b, ok, Opcode::sge, c_lo, b.build_iconst_i64(0));
+    require_cmp_i64(b, ok, Opcode::slt, c_hi, step_stride);
 
     if (g.needs_i32_nowrap) {
         require_abs_bound(b, ok, o_init, kDimBound);
         require_abs_bound(b, ok, o_last, kDimBound);
-        Value* r0 = b.build_mul(o_init, stride);
-        Value* r1 = b.build_mul(o_last, stride);
+        Value* r0 = fold_mul_i64(b, o_init, stride);
+        Value* r1 = fold_mul_i64(b, o_last, stride);
         require_i32_range(b, ok, r0, g.i32_zext);
         require_i32_range(b, ok, r1, g.i32_zext);
-        require_i32_range(b, ok, b.build_add(r0, c_lo), g.i32_zext);
-        require_i32_range(b, ok, b.build_add(r1, c_hi), g.i32_zext);
+        require_i32_range(b, ok, fold_add_i64(b, r0, c_lo), g.i32_zext);
+        require_i32_range(b, ok, fold_add_i64(b, r1, c_hi), g.i32_zext);
     }
 }
 
@@ -406,9 +472,9 @@ std::pair<Value*, Value*> emit_buffer_range(Builder& b, const ParallelLoopInfo::
     Value* r_init = preheader_i64(b, br.row_init, br.row_unsigned);
     Value* r_lim = preheader_i64(b, br.row_limit, br.row_unsigned);
     Value* r_last = br.row_inclusive ? r_lim : b.build_sub(r_lim, b.build_iconst_i64(1));
-    require_cond(b, ok, b.build_sle(r_init, r_last));
-    Value* r_lo = br.min_row_off ? b.build_add(r_init, b.build_iconst_i64(br.min_row_off)) : r_init;
-    Value* r_hi = br.max_row_off ? b.build_add(r_last, b.build_iconst_i64(br.max_row_off)) : r_last;
+    require_cmp_i64(b, ok, Opcode::sle, r_init, r_last);
+    Value* r_lo = br.min_row_off ? fold_add_i64(b, r_init, b.build_iconst_i64(br.min_row_off)) : r_init;
+    Value* r_hi = br.max_row_off ? fold_add_i64(b, r_last, b.build_iconst_i64(br.max_row_off)) : r_last;
 
     const bool has_stride = (br.row_stride != nullptr || br.const_stride != 1);
     const int64_t rbound = has_stride ? kDimBound : (int64_t{1} << 30);
@@ -419,10 +485,10 @@ std::pair<Value*, Value*> emit_buffer_range(Builder& b, const ParallelLoopInfo::
     Value* row_hi_mul = r_hi;
     if (has_stride) {
         Value* stride = br.row_stride ? preheader_i64(b, br.row_stride, false) : b.build_iconst_i64(br.const_stride);
-        require_cond(b, ok, b.build_sge(stride, b.build_iconst_i64(0)));
-        require_cond(b, ok, b.build_sle(stride, b.build_iconst_i64(kDimBound)));
-        row_lo_mul = b.build_mul(r_lo, stride);
-        row_hi_mul = b.build_mul(r_hi, stride);
+        require_cmp_i64(b, ok, Opcode::sge, stride, b.build_iconst_i64(0));
+        require_cmp_i64(b, ok, Opcode::sle, stride, b.build_iconst_i64(kDimBound));
+        row_lo_mul = fold_mul_i64(b, r_lo, stride);
+        row_hi_mul = fold_mul_i64(b, r_hi, stride);
     }
 
     Value* c_lo = nullptr;
@@ -431,18 +497,18 @@ std::pair<Value*, Value*> emit_buffer_range(Builder& b, const ParallelLoopInfo::
         Value* ci = preheader_i64(b, br.col_init, br.col_unsigned);
         Value* cl = preheader_i64(b, br.col_limit, br.col_unsigned);
         Value* clast = br.col_inclusive ? cl : b.build_sub(cl, b.build_iconst_i64(1));
-        require_cond(b, ok, b.build_sle(ci, clast));
+        require_cmp_i64(b, ok, Opcode::sle, ci, clast);
         require_abs_bound(b, ok, ci, kDimBound);
         require_abs_bound(b, ok, clast, kDimBound);
-        c_lo = br.min_col_off ? b.build_add(ci, b.build_iconst_i64(br.min_col_off)) : ci;
-        c_hi = br.max_col_off ? b.build_add(clast, b.build_iconst_i64(br.max_col_off)) : clast;
+        c_lo = br.min_col_off ? fold_add_i64(b, ci, b.build_iconst_i64(br.min_col_off)) : ci;
+        c_hi = br.max_col_off ? fold_add_i64(b, clast, b.build_iconst_i64(br.max_col_off)) : clast;
     } else {
         c_lo = b.build_iconst_i64(br.min_col_off);
         c_hi = b.build_iconst_i64(br.max_col_off);
     }
 
-    Value* lo_elem = b.build_add(row_lo_mul, c_lo);
-    Value* hi_elem = b.build_add(row_hi_mul, c_hi);
+    Value* lo_elem = fold_add_i64(b, row_lo_mul, c_lo);
+    Value* hi_elem = fold_add_i64(b, row_hi_mul, c_hi);
     if (br.needs_i32_nowrap) {
         require_i32_range(b, ok, row_lo_mul, br.i32_zext);
         require_i32_range(b, ok, row_hi_mul, br.i32_zext);
@@ -450,12 +516,12 @@ std::pair<Value*, Value*> emit_buffer_range(Builder& b, const ParallelLoopInfo::
         require_i32_range(b, ok, hi_elem, br.i32_zext);
     }
 
-    Value* lo_scaled = br.scale == 1 ? lo_elem : b.build_mul(lo_elem, b.build_iconst_i64(br.scale));
-    Value* hi_scaled = br.scale == 1 ? hi_elem : b.build_mul(hi_elem, b.build_iconst_i64(br.scale));
-    Value* lo_bytes = br.min_byte_off ? b.build_add(lo_scaled, b.build_iconst_i64(br.min_byte_off)) : lo_scaled;
-    Value* hi_bytes = b.build_add(hi_scaled, b.build_iconst_i64(br.max_byte_off + br.max_elem_size));
-    Value* start = b.build_add(br.base, lo_bytes);
-    Value* end = b.build_add(br.base, hi_bytes);
+    Value* lo_scaled = br.scale == 1 ? lo_elem : fold_mul_i64(b, lo_elem, b.build_iconst_i64(br.scale));
+    Value* hi_scaled = br.scale == 1 ? hi_elem : fold_mul_i64(b, hi_elem, b.build_iconst_i64(br.scale));
+    Value* lo_bytes = br.min_byte_off ? fold_add_i64(b, lo_scaled, b.build_iconst_i64(br.min_byte_off)) : lo_scaled;
+    Value* hi_bytes = fold_add_i64(b, hi_scaled, b.build_iconst_i64(br.max_byte_off + br.max_elem_size));
+    Value* start = fold_add_i64(b, br.base, lo_bytes);
+    Value* end = fold_add_i64(b, br.base, hi_bytes);
     require_cond(b, ok, b.build_ule(start, end));
     return {start, end};
 }
@@ -528,6 +594,7 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
             Value* disjoint = b.build_or(b.build_ule(ea, sb), b.build_ule(eb, sa));
             require_cond(b, ok, disjoint);
         }
+        if (!ok) ok = b.build_iconst_i32(1);
         b.build_br_if(ok, dispatch, {}, pli.header, ph_bt.args);
         pli.preheader->remove_instruction(ph_term);
         pli.header->set_name(mod->string_pool().intern(std::string(pli.header->name()) + "_par_seq"));

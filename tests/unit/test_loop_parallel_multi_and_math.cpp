@@ -8,6 +8,7 @@
 #include <brass/mir/loop_parallel.hpp>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -363,4 +364,190 @@ not_taken:
     CHECK_EQ(fn(0), int64_t{52});
     CHECK_EQ(fn(42), int64_t{52});
     CHECK_EQ(fn(-1), int64_t{-1});
+}
+
+TEST_CASE("Soundness - strict IEEE-754 float min and max parallel reductions") {
+    const char* mir = R"(
+func @min_f64(%a: ptr, %n: i64, %init: f64) -> f64 {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  br hdr(%zero, %init)
+
+hdr(%i: i64, %mn: f64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, exit(%mn)
+
+body:
+  %v = load_indexed.f64 %a, %i, 8
+  %lt = slt.f64 %v, %mn
+  %mn2 = select.f64 %lt, %v, %mn
+  %i2 = add.i64 %i, %one
+  br hdr(%i2, %mn2)
+
+exit(%res: f64):
+  ret %res
+}
+
+func @max_f64(%a: ptr, %n: i64, %init: f64) -> f64 {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  br hdr(%zero, %init)
+
+hdr(%i: i64, %mx: f64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, exit(%mx)
+
+body:
+  %v = load_indexed.f64 %a, %i, 8
+  %gt = sgt.f64 %v, %mx
+  %mx2 = select.f64 %gt, %v, %mx
+  %i2 = add.i64 %i, %one
+  br hdr(%i2, %mx2)
+
+exit(%res: f64):
+  ret %res
+}
+
+func @minmax_pair(%a: ptr, %n: i64, %init_min: f64, %init_max: f64) -> f64 {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  br hdr(%zero, %init_min, %init_max)
+
+hdr(%i: i64, %mn: f64, %mx: f64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, exit(%mn, %mx)
+
+body:
+  %v = load_indexed.f64 %a, %i, 8
+  %lt = slt.f64 %v, %mn
+  %mn2 = select.f64 %lt, %v, %mn
+  %gt = sgt.f64 %v, %mx
+  %mx2 = select.f64 %gt, %v, %mx
+  %i2 = add.i64 %i, %one
+  br hdr(%i2, %mn2, %mx2)
+
+exit(%rmn: f64, %rmx: f64):
+  %span = sub.f64 %rmx, %rmn
+  ret %span
+}
+
+func @fp_sum_refused(%a: ptr, %n: i64) -> f64 {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  %z = fconst.f64 0.0
+  br hdr(%zero, %z)
+
+hdr(%i: i64, %s: f64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, exit(%s)
+
+body:
+  %v = load_indexed.f64 %a, %i, 8
+  %s2 = add.f64 %s, %v
+  %i2 = add.i64 %i, %one
+  br hdr(%i2, %s2)
+
+exit(%res: f64):
+  ret %res
+}
+
+func @fp_nan_prop_refused(%a: ptr, %n: i64, %init: f64) -> f64 {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  br hdr(%zero, %init)
+
+hdr(%i: i64, %mn: f64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, exit(%mn)
+
+body:
+  %v = load_indexed.f64 %a, %i, 8
+  %ge = sge.f64 %v, %mn
+  %mn2 = select.f64 %ge, %mn, %v
+  %i2 = add.i64 %i, %one
+  br hdr(%i2, %mn2)
+
+exit(%res: f64):
+  ret %res
+}
+)";
+    auto mod = parse(mir);
+    // Strict IEEE-754 float min/max parallelize WITHOUT allow_fp_reassociation.
+    CHECK_EQ(parallelize_all(*find_fn(*mod, "min_f64")), size_t{1});
+    CHECK_EQ(parallelize_all(*find_fn(*mod, "max_f64")), size_t{1});
+    CHECK_EQ(parallelize_all(*find_fn(*mod, "minmax_pair")), size_t{1});
+    CHECK(calls_symbol(*find_fn(*mod, "minmax_pair"), "brass_parallel_for_multi"));
+    // FP sum and NaN-propagating select(v >= mn, mn, v) MUST stay refused.
+    CHECK_EQ(parallelize_all(*find_fn(*mod, "fp_sum_refused")), size_t{0});
+    CHECK_EQ(parallelize_all(*find_fn(*mod, "fp_nan_prop_refused")), size_t{0});
+    CHECK(verifies(*mod));
+
+    auto bits = [](double d) -> uint64_t {
+        uint64_t u = 0;
+        std::memcpy(&u, &d, sizeof(u));
+        return u;
+    };
+
+    codegen::JitExecutionEngine jit(Target::host());
+    REQUIRE(jit.compile_and_load(*mod));
+    using F1 = double (*)(double*, int64_t, double);
+    using F2 = double (*)(double*, int64_t, double, double);
+    auto fmin = jit.get_function_ptr<F1>("min_f64");
+    auto fmax = jit.get_function_ptr<F1>("max_f64");
+    auto fpair = jit.get_function_ptr<F2>("minmax_pair");
+    REQUIRE(fmin && fmax && fpair);
+
+    const double inf = std::numeric_limits<double>::infinity();
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+
+    std::vector<double> data(512);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = std::sin(static_cast<double>(i) * 0.1) * 50.0;
+    data[77] = qnan;
+    data[333] = qnan;
+    double ref_min = inf, ref_max = -inf;
+    for (double v : data) {
+        if (v < ref_min) ref_min = v;
+        if (v > ref_max) ref_max = v;
+    }
+    CHECK_EQ(bits(fmin(data.data(), 512, inf)), bits(ref_min));
+    CHECK_EQ(bits(fmax(data.data(), 512, -inf)), bits(ref_max));
+    CHECK_EQ(bits(fpair(data.data(), 512, inf, -inf)), bits(ref_max - ref_min));
+
+    // NaN init stays NaN; empty loop preserves init verbatim.
+    CHECK(std::isnan(fmin(data.data(), 512, qnan)));
+    CHECK(std::isnan(fmax(data.data(), 512, qnan)));
+    CHECK_EQ(bits(fmin(data.data(), 0, -0.0)), bits(-0.0));
+    CHECK_EQ(bits(fmax(data.data(), 0, 12.25)), bits(12.25));
+
+    // Sign-of-zero ordering: earliest zero must win across static contiguous slices.
+    std::vector<double> pos_first(512, 1.0);
+    pos_first[60] = +0.0;
+    pos_first[440] = -0.0;
+    std::vector<double> neg_first(512, 1.0);
+    neg_first[60] = -0.0;
+    neg_first[440] = +0.0;
+    CHECK_EQ(bits(fmin(pos_first.data(), 512, inf)), bits(+0.0));
+    CHECK_EQ(bits(fmin(neg_first.data(), 512, inf)), bits(-0.0));
+
+    std::vector<double> max_pos_first(512, -1.0);
+    max_pos_first[60] = +0.0;
+    max_pos_first[440] = -0.0;
+    std::vector<double> max_neg_first(512, -1.0);
+    max_neg_first[60] = -0.0;
+    max_neg_first[440] = +0.0;
+    CHECK_EQ(bits(fmax(max_pos_first.data(), 512, -inf)), bits(+0.0));
+    CHECK_EQ(bits(fmax(max_neg_first.data(), 512, -inf)), bits(-0.0));
+
+    // Interpreter + JIT equivalence check on minmax_pair (including n=0, n=1).
+    check_transform_preserves(
+        mir, "minmax_pair",
+        [](Module& m) { parallelize_all(*find_fn(m, "minmax_pair")); },
+        {{ptr_arg(data.data()), i64(512), RuntimeValue::from_f64(inf), RuntimeValue::from_f64(-inf)},
+         {ptr_arg(data.data()), i64(1), RuntimeValue::from_f64(inf), RuntimeValue::from_f64(-inf)},
+         {ptr_arg(data.data()), i64(0), RuntimeValue::from_f64(5.0), RuntimeValue::from_f64(12.0)}});
 }

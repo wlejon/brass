@@ -122,25 +122,36 @@ bool match_direct_reduction_step(const Function& fn, const LoopInfo& cur, Value*
                     return true;
                 }
             }
-            // 2b. Signed integer min/max: `select(cmp(x, param), x, param)` (4 variants).
-            if (!is_fp && (tval == param) != (fval == param)) {
+            // 2b. Signed integer or strict IEEE-754 float min/max:
+            // `select(cmp(x, param), x, param)`.
+            // For floats, only accept the NaN- and tie-preserving-acc forms
+            // (`select(cand < param, cand, param)` / `select(param > cand, cand, param)`
+            // for min, and the symmetric `>` forms for max) so NaN in either
+            // `cand` or `param` keeps `param` and matches sequential `<` / `>`.
+            if ((tval == param) != (fval == param)) {
                 Value* cand = (tval == param) ? fval : tval;
                 const bool take_cand_on_true = (tval == cand);
                 Instruction* cmp = cond && cond->is_instruction() ? cond->defining_instruction() : nullptr;
-                if (in_cur_body(cmp) && cmp->operand_count() == 2 &&
-                    (cmp->opcode() == Opcode::slt || cmp->opcode() == Opcode::sle ||
-                     cmp->opcode() == Opcode::sgt || cmp->opcode() == Opcode::sge) &&
+                const bool cmp_ok = cmp && cmp->operand_count() == 2 &&
+                    (is_fp ? (take_cand_on_true && (cmp->opcode() == Opcode::slt || cmp->opcode() == Opcode::sgt))
+                           : (cmp->opcode() == Opcode::slt || cmp->opcode() == Opcode::sle ||
+                              cmp->opcode() == Opcode::sgt || cmp->opcode() == Opcode::sge));
+                if (in_cur_body(cmp) && cmp_ok &&
                     uses_in_loop(cur, param) == 2 && uses_in_loop(cur, cond) == 1 &&
                     !affine::used_outside(fn, cur, cond)) {
                     Value* c0 = cmp->operand(0);
                     Value* c1 = cmp->operand(1);
                     if ((c0 == cand && c1 == param) || (c0 == param && c1 == cand)) {
-                        // True means cand < param (or <=) when cand_lt_param is true.
+                        // True means cand < param (or <=) when cand_lt is true.
                         bool cmp_lt = (cmp->opcode() == Opcode::slt || cmp->opcode() == Opcode::sle);
                         bool cand_lt = (c0 == cand) ? cmp_lt : !cmp_lt;
                         // Taking `cand` when `cand < param` (or keeping `param` when `cand > param`) is Min.
                         const bool is_min = (take_cand_on_true == cand_lt);
-                        out_kind = is_min ? runtime::ReductionKind::MinI64 : runtime::ReductionKind::MaxI64;
+                        if (is_fp) {
+                            out_kind = is_min ? runtime::ReductionKind::MinF64 : runtime::ReductionKind::MaxF64;
+                        } else {
+                            out_kind = is_min ? runtime::ReductionKind::MinI64 : runtime::ReductionKind::MaxI64;
+                        }
                         out_op = def;
                         return true;
                     }
@@ -515,7 +526,15 @@ bool analyze_parallel_loop(
             !match_nested_reduction(fn, loop, loop, param, next, fp_red, rkind, def)) {
             return reject("unsupported loop-carried value");
         }
-        if (fp_red && !allow_fp) return reject("FP reduction requires opt-in FP reassociation");
+        // Strict IEEE-754 select-based float min/max (`if (v < acc) acc = v`)
+        // is bit-exact under static contiguous partitioning and ordered combine;
+        // FP sum/product (and fmin_f64/fmax_f64) still require opt-in FP reassociation.
+        const bool strict_fp_minmax =
+            fp_red && def && def->opcode() == Opcode::select &&
+            (rkind == runtime::ReductionKind::MinF64 || rkind == runtime::ReductionKind::MaxF64);
+        if (fp_red && !allow_fp && !strict_fp_minmax) {
+            return reject("FP reduction requires opt-in FP reassociation");
+        }
         ParallelLoopInfo::ReductionInfo ri;
         ri.kind = rkind;
         ri.param_index = i;

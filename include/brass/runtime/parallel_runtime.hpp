@@ -46,6 +46,10 @@ inline bool is_fp_reduction(ReductionKind k) noexcept {
            k == ReductionKind::MinF64 || k == ReductionKind::MaxF64;
 }
 
+inline bool is_order_sensitive_reduction(ReductionKind k) noexcept {
+    return k == ReductionKind::MinF64 || k == ReductionKind::MaxF64;
+}
+
 inline int64_t combine_reduction_i64(ReductionKind kind, int64_t acc, int64_t val) noexcept {
     switch (kind) {
         // MIR integer arithmetic wraps; combine in unsigned to match it.
@@ -66,8 +70,9 @@ inline double combine_reduction_f64(ReductionKind kind, double acc, double val) 
     switch (kind) {
         case ReductionKind::SumF64: return acc + val;
         case ReductionKind::ProdF64: return acc * val;
-        case ReductionKind::MinF64: return (std::min)(acc, val);
-        case ReductionKind::MaxF64: return (std::max)(acc, val);
+        // Strict IEEE-754 `<` / `>` order: keeps `acc` on NaN and +/-0.0 ties.
+        case ReductionKind::MinF64: return (val < acc) ? val : acc;
+        case ReductionKind::MaxF64: return (val > acc) ? val : acc;
         default: return acc;
     }
 }
@@ -196,6 +201,8 @@ private:
     uint64_t chunk_trip_count_ = 0;
     uint64_t chunk_grain_ = 1;
     uint64_t num_chunks_ = 0;
+    bool static_contiguous_ = false;
+    uint32_t dispatch_workers_ = 1;
     alignas(64) std::atomic<uint64_t> next_chunk_{0};
     alignas(64) std::atomic<uint32_t> active_tasks_{0};
     alignas(64) std::atomic<uint32_t> task_generation_{0};

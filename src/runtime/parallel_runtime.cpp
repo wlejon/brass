@@ -196,6 +196,16 @@ void ParallelRuntime::execute_work(uint32_t worker_id) {
     ParallelKernelFn kfn = current_kernel_;
     void* ctx = current_context_;
 
+    if (static_contiguous_) {
+        const uint32_t nw = dispatch_workers_;
+        const uint64_t base = total / nw;
+        const uint64_t rem = total % nw;
+        const uint64_t start = static_cast<uint64_t>(worker_id) * base + (std::min<uint64_t>)(worker_id, rem);
+        const uint64_t end = start + base + (worker_id < rem ? 1u : 0u);
+        if (start < end) kfn(start, end, ctx);
+        return;
+    }
+
     while (true) {
         const uint64_t c = next_chunk_.fetch_add(1, std::memory_order_relaxed);
         if (c >= nchunks) break;
@@ -341,6 +351,8 @@ void ParallelRuntime::parallel_for(
     chunk_trip_count_ = trip_count;
     chunk_grain_ = grain_size;
     num_chunks_ = (trip_count + grain_size - 1) / grain_size;
+    static_contiguous_ = is_order_sensitive_reduction(reduction);
+    dispatch_workers_ = num_workers_;
     next_chunk_.store(0, std::memory_order_relaxed);
     current_kernel_ = kernel;
     current_context_ = context;
@@ -394,6 +406,7 @@ void ParallelRuntime::parallel_for(
     current_kernel_ = nullptr;
     current_context_ = nullptr;
     current_reduction_ = ReductionKind::None;
+    static_contiguous_ = false;
 }
 
 void ParallelRuntime::parallel_for_multi(
@@ -489,9 +502,18 @@ void ParallelRuntime::parallel_for_multi(
         for (uint32_t s = 0; s < num_reductions; ++s) init_slot(*worker_data_[i], s, current_multi_kinds_[s]);
     }
 
+    bool need_contiguous = false;
+    for (uint32_t s = 0; s < num_reductions; ++s) {
+        if (is_order_sensitive_reduction(current_multi_kinds_[s])) {
+            need_contiguous = true;
+            break;
+        }
+    }
     chunk_trip_count_ = trip_count;
     chunk_grain_ = grain_size;
     num_chunks_ = (trip_count + grain_size - 1) / grain_size;
+    static_contiguous_ = need_contiguous;
+    dispatch_workers_ = num_workers_;
     next_chunk_.store(0, std::memory_order_relaxed);
     current_kernel_ = kernel;
     current_context_ = context;
@@ -538,6 +560,7 @@ void ParallelRuntime::parallel_for_multi(
     current_kernel_ = nullptr;
     current_context_ = nullptr;
     current_multi_count_ = 0;
+    static_contiguous_ = false;
 }
 
 void* ParallelRuntime::alloc_context(size_t bytes) {
