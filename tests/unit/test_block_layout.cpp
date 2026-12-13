@@ -205,3 +205,73 @@ TEST_CASE("Block Layout - an if-body that calls does not fall through") {
     CHECK_EQ(index_of(fn, cont), 1);
     CHECK_EQ(index_of(fn, body), 2);
 }
+
+TEST_CASE("Block Layout - nested inner loops and cold-poll latches rotate to bottom-tested") {
+    auto link = [](LirBlock* from, LirBlock* to) {
+        from->successors.push_back(to);
+        to->predecessors.push_back(from);
+    };
+    LirFunction fn;
+    fn.name = "nested_loop_rotate";
+    LirBlock* entry = fn.create_block("entry");
+    LirBlock* outer_hdr = fn.create_block("outer_hdr");
+    LirBlock* inner_pre = fn.create_block("inner_pre");
+    LirBlock* inner_hdr = fn.create_block("inner_hdr");
+    LirBlock* inner_body = fn.create_block("inner_body");
+    LirBlock* inner_poll = fn.create_block("inner_poll_cold");
+    LirBlock* outer_latch = fn.create_block("outer_latch");
+    LirBlock* done = fn.create_block("done");
+
+    outer_hdr->loop_depth = 1;
+    inner_pre->loop_depth = 1;
+    inner_hdr->loop_depth = 2;
+    inner_body->loop_depth = 2;
+    inner_poll->loop_depth = 2;
+    inner_poll->cold = true;
+    outer_latch->loop_depth = 1;
+
+    jmp_to(entry, outer_hdr);
+    link(entry, outer_hdr);
+
+    branch(outer_hdr, inner_pre, done);
+    link(outer_hdr, inner_pre);
+    link(outer_hdr, done);
+
+    copy(inner_pre);
+    jmp_to(inner_pre, inner_hdr);
+    link(inner_pre, inner_hdr);
+
+    branch(inner_hdr, inner_body, outer_latch);
+    link(inner_hdr, inner_body);
+    link(inner_hdr, outer_latch);
+
+    // inner_body ends with a cold interrupt-poll branch + jmp back to inner_hdr
+    copy(inner_body);
+    auto poll_jcc = std::make_unique<LirInst>(LirOpcode::Jcc);
+    poll_jcc->condition = x64::Condition::B;
+    poll_jcc->add_use(LirOperand::label(inner_poll->id));
+    inner_body->append_inst(std::move(poll_jcc));
+    jmp_to(inner_body, inner_hdr);
+    link(inner_body, inner_poll);
+    link(inner_body, inner_hdr);
+
+    call(inner_poll, "bronze_interrupt_poll");
+    jmp_to(inner_poll, inner_hdr);
+    link(inner_poll, inner_hdr);
+
+    copy(outer_latch);
+    jmp_to(outer_latch, outer_hdr);
+    link(outer_latch, outer_hdr);
+
+    done->append_inst(std::make_unique<LirInst>(LirOpcode::Ret));
+
+    optimize_block_layout(fn);
+
+    // Both outer_hdr and inner_hdr must rotate behind their respective latches.
+    CHECK(outer_hdr->rotated_loop_test);
+    CHECK(inner_hdr->rotated_loop_test);
+    CHECK(inner_body->rotated_loop_top);
+    CHECK_EQ(index_of(fn, inner_hdr), index_of(fn, inner_body) + 1);
+    CHECK_EQ(index_of(fn, outer_hdr), index_of(fn, outer_latch) + 1);
+    CHECK(index_of(fn, inner_poll) > index_of(fn, done));
+}

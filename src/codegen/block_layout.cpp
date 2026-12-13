@@ -150,7 +150,10 @@ constexpr size_t kMaxLoopBlocks = 512;
 void rotate_loop_tests(std::vector<LirBlock*>& layout, const std::unordered_set<uint32_t>& cold_blocks) {
     for (size_t i = 1; i + 2 < layout.size(); ++i) {
         LirBlock* h = layout[i];
-        if (!h || h->loop_depth == 0 || cold_blocks.count(h->id) || h->instructions.size() < 2) continue;
+        if (!h || h->loop_depth == 0 || h->rotated_loop_test || cold_blocks.count(h->id) ||
+            h->instructions.size() < 2) {
+            continue;
+        }
         LirInst& jcc = *h->instructions[h->instructions.size() - 2];
         LirInst& jmp = *h->instructions.back();
         if (jcc.opcode != LirOpcode::Jcc || jmp.opcode != LirOpcode::Jmp || jcc.uses.empty() ||
@@ -189,13 +192,20 @@ void rotate_loop_tests(std::vector<LirBlock*>& layout, const std::unordered_set<
             }
             return true;
         };
+        auto is_latch_to_h = [&](const LirBlock& b) {
+            const BlockBranchTargets bt = get_branch_targets(b);
+            if (bt.fallthrough_target != h->id || bt.targets.empty()) return false;
+            if (bt.single_unconditional_jump && bt.targets.size() == 1) return true;
+            for (uint32_t t : bt.targets) {
+                if (t != h->id && !cold_blocks.count(t)) return false;
+            }
+            return true;
+        };
         size_t latch = 0;
         for (size_t j = i + 1; j < layout.size() && j <= i + kMaxRotatedRun; ++j) {
             LirBlock* b = layout[j];
             if (!b || cold_blocks.count(b->id) || b->loop_depth == 0 || b->id == exit) break;
-            const BlockBranchTargets bt = get_branch_targets(*b);
-            if (bt.single_unconditional_jump && bt.targets.size() == 1 && bt.targets[0] == h->id &&
-                dominated(b)) {
+            if (is_latch_to_h(*b) && dominated(b)) {
                 latch = j;
             }
         }
@@ -206,10 +216,14 @@ void rotate_loop_tests(std::vector<LirBlock*>& layout, const std::unordered_set<
             jmp.uses[0] = LirOperand::label(exit);
         }
         layout[i + 1]->rotated_loop_top = true;
+        h->rotated_loop_top = false;
         h->rotated_loop_test = true;
         layout.erase(layout.begin() + static_cast<std::ptrdiff_t>(i));
         layout.insert(layout.begin() + static_cast<std::ptrdiff_t>(latch), h);
-        i = latch;
+        // Re-inspect the newly shifted layout[i] (the loop body) so nested inner
+        // loops inside an outer loop are rotated too; `rotated_loop_test` bounds
+        // total rotations to at most layout.size().
+        --i;
     }
 }
 
