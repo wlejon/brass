@@ -90,6 +90,52 @@ struct ParallelLoopInfo {
     // excluded); the kernel receives them through its context block.
     std::vector<Value*> captured;
 
+    // Runtime guards required when proving 2D row-disjointness or buffer
+    // non-aliasing across function-parameter pointers. When any guard fails
+    // at runtime, execution falls back to the original sequential loop.
+    struct BufferRange {
+        Value* base = nullptr;
+        Value* row_init = nullptr;
+        Value* row_limit = nullptr;
+        Value* row_stride = nullptr;   // null => uses const_stride (1 for 1D)
+        int64_t const_stride = 1;
+        Value* col_init = nullptr;
+        Value* col_limit = nullptr;
+        int64_t min_row_off = 0;
+        int64_t max_row_off = 0;
+        int64_t min_col_off = 0;
+        int64_t max_col_off = 0;
+        int64_t min_byte_off = 0;
+        int64_t max_byte_off = 0;
+        int64_t scale = 1;
+        int64_t max_elem_size = 1;
+        bool row_inclusive = false;
+        bool col_inclusive = false;
+        bool row_unsigned = false;
+        bool col_unsigned = false;
+        bool is_invariant = false;
+        bool needs_i32_nowrap = false;
+        bool i32_zext = false;
+    };
+    struct RowDisjointGuard {
+        Value* row_stride = nullptr;   // positive element stride between outer rows (null => const_stride)
+        int64_t const_stride = 0;
+        Value* col_init = nullptr;     // inner IV start (null if no inner IV)
+        Value* col_limit = nullptr;    // inner IV end (exclusive unless col_inclusive)
+        bool col_inclusive = false;
+        bool col_unsigned = false;
+        int64_t min_col_off = 0;
+        int64_t max_col_off = 0;
+        bool needs_i32_nowrap = false;
+        bool i32_zext = false;
+    };
+    struct AliasRangeGuard {
+        BufferRange a;
+        BufferRange b;
+    };
+    std::vector<RowDisjointGuard> row_guards;
+    std::vector<AliasRangeGuard> alias_guards;
+
     // Cost model estimates
     bool has_const_trip_count = false;
     uint64_t const_trip_count = 0;

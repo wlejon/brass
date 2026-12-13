@@ -250,11 +250,16 @@ bool is_pure_nontrapping(const Instruction& inst) noexcept {
         case Opcode::vdiv:
             // Lane-wise integer division could divide by zero.
             return inst.type().is_vector() && inst.type().element_type().is_float();
-        case Opcode::sdiv: case Opcode::udiv: case Opcode::smod: case Opcode::umod: {
-            // Division by zero is a program error: only a known non-zero
-            // divisor makes the instruction safe to repeat or reorder.
+        case Opcode::sdiv:
+            if (!inst.type().is_vector() && inst.type().is_float()) return true;
+            [[fallthrough]];
+        case Opcode::udiv: case Opcode::smod: case Opcode::umod: {
+            // Integer division by zero (or INT_MIN / -1) traps: only a known
+            // safe non-zero constant divisor makes the instruction pure.
             int64_t d = 0;
-            return !inst.type().is_vector() && is_int_constant(inst.operand(1), d) && d != 0;
+            if (inst.type().is_vector() || !is_int_constant(inst.operand(1), d) || d == 0) return false;
+            if ((inst.opcode() == Opcode::sdiv || inst.opcode() == Opcode::smod) && d == -1) return false;
+            return true;
         }
         default:
             return false;

@@ -61,6 +61,9 @@ struct EmittedFunction {
     std::vector<InlinedScope> local_inlined_scopes;
     // Split cold tail placed at the end of .text after hot/normal functions.
     std::unique_ptr<EmittedFunction> cold_part;
+    // Companion functions outlined while optimizing this function (e.g.
+    // `_par_k_` parallel loop kernels), emitted right after it.
+    std::vector<EmittedFunction> companions;
     // BRASS_BLOCK_MAP's lines for the function, when that diagnostic is on.
     std::string block_map;
     std::string dump_text;

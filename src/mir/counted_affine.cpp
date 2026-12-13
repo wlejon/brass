@@ -176,6 +176,16 @@ bool Matcher::match32(Value* v, Affine& out, int depth) const {
                     return out.scale(k);
                 }
             }
+            for (int i = 0; i < 2; ++i) {
+                Value* s = d->operand(i);
+                if (!loop_.is_loop_invariant(s) || s->type() != Type::i32()) continue;
+                if (!match32(d->operand(1 - i), a, depth + 1)) return false;
+                if (a.is_iv()) {
+                    out.iv_scale = s;
+                    return true;
+                }
+                return false;
+            }
             return false;
         case Opcode::shl:
             if (!const_i32(d->operand(1), k) || k < 0 || k > 6 || !match32(d->operand(0), out, depth + 1)) {

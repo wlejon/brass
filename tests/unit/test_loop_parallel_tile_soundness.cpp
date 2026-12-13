@@ -7,8 +7,11 @@
 
 #include "soundness_helpers.hpp"
 #include <brass/mir/dominators.hpp>
+#include <brass/mir/loop_opt.hpp>
 #include <brass/mir/loop_parallel.hpp>
 #include <brass/mir/loop_tile.hpp>
+#include <brass/object/object_writer.hpp>
+#include <brass/codegen/jit_exec.hpp>
 #include <numeric>
 
 using namespace soundness;
@@ -442,4 +445,185 @@ bb8:
                                {ptr_arg(buf.data()), i64(17)},
                                {ptr_arg(buf.data()), i64(1)},
                                {ptr_arg(buf.data()), i64(0)}});
+}
+
+// 2D row-disjoint stencil with runtime row-disjointness & non-aliasing guards:
+// runs parallel on disjoint buffers and falls back cleanly to sequential when
+// dst aliases or overlaps src (Gauss-Seidel order).
+TEST_CASE("Soundness - 2D row-disjoint parallel loop guards aliasing and overlap") {
+    const char* mir = R"(
+func @stencil(%src: ptr, %dst: ptr, %w: i32, %h: i32) -> i64 {
+entry:
+  %one = iconst.i32 1
+  %hm1 = sub.i32 %h, %one
+  %wm1 = sub.i32 %w, %one
+  br y_hdr(%one)
+
+y_hdr(%y: i32):
+  %yc = slt.i32 %y, %hm1
+  br_if %yc, y_body, done
+
+y_body:
+  %row = mul.i32 %y, %w
+  br x_hdr(%one)
+
+x_hdr(%x: i32):
+  %xc = slt.i32 %x, %wm1
+  br_if %xc, x_body, y_latch
+
+x_body:
+  %idx = add.i32 %row, %x
+  %up = sub.i32 %idx, %w
+  %dn = add.i32 %idx, %w
+  %idx64 = zext.i64 %idx
+  %up64 = zext.i64 %up
+  %dn64 = zext.i64 %dn
+  %v0 = load_indexed.i64 %src, %idx64, 8
+  %v1 = load_indexed.i64 %src, %up64, 8
+  %v2 = load_indexed.i64 %src, %dn64, 8
+  %s1 = add.i64 %v0, %v1
+  %s2 = add.i64 %s1, %v2
+  store_indexed.i64 %dst, %idx64, 8, %s2
+  %xn = add.i32 %x, %one
+  br x_hdr(%xn)
+
+y_latch:
+  %yn = add.i32 %y, %one
+  br y_hdr(%yn)
+
+done:
+  %k0 = iconst.i64 0
+  %z0 = iconst.i64 0
+  %n64 = sext.i64 %w
+  %h64 = sext.i64 %h
+  %tot = mul.i64 %n64, %h64
+  br sum_hdr(%k0, %z0)
+
+sum_hdr(%k: i64, %acc: i64):
+  %sc = slt.i64 %k, %tot
+  br_if %sc, sum_body, fin
+
+sum_body:
+  %dv = load_indexed.i64 %dst, %k, 8
+  %k1 = iconst.i64 1
+  %kp = add.i64 %k, %k1
+  %wt = mul.i64 %dv, %kp
+  %acc2 = add.i64 %acc, %wt
+  br sum_hdr(%kp, %acc2)
+
+fin:
+  ret %acc
+}
+)";
+    auto mod = parse(mir);
+    Function* fn = find_fn(*mod, "stencil");
+    CHECK(parallelize_all(*fn) >= size_t{1});
+    CHECK(verifies(*mod));
+
+    bool found_kernel = false;
+    for (Function* f : mod->functions()) {
+        if (f && f->name().find("_par_k_") != std::string_view::npos) found_kernel = true;
+    }
+    CHECK(found_kernel);
+
+    constexpr int32_t W = 24, H = 24;
+    auto run_case = [&](bool same_buf, size_t overlap_shift) {
+        std::vector<int64_t> backing(static_cast<size_t>(W * H * 2 + 8), 0);
+        for (size_t i = 0; i < static_cast<size_t>(W * H); ++i) backing[i] = static_cast<int64_t>((i * 17 + 3) % 29);
+        std::vector<int64_t> ref_backing = backing;
+
+        int64_t* src_p = backing.data();
+        int64_t* dst_p = same_buf ? backing.data()
+                                  : (overlap_shift ? backing.data() + overlap_shift : backing.data() + W * H);
+        int64_t* ref_src = ref_backing.data();
+        int64_t* ref_dst = same_buf ? ref_backing.data()
+                                    : (overlap_shift ? ref_backing.data() + overlap_shift : ref_backing.data() + W * H);
+
+        // Reference sequential execution
+        for (int32_t y = 1; y < H - 1; ++y) {
+            for (int32_t x = 1; x < W - 1; ++x) {
+                const int32_t idx = y * W + x;
+                ref_dst[idx] = ref_src[idx] + ref_src[idx - W] + ref_src[idx + W];
+            }
+        }
+        int64_t expected = 0;
+        for (int64_t k = 0; k < static_cast<int64_t>(W * H); ++k) expected += ref_dst[k] * (k + 1);
+
+        auto m2 = parse(mir);
+        parallelize_module(*m2, "stencil");
+        codegen::JitExecutionEngine jit(Target::host());
+        REQUIRE(jit.compile_and_load(*m2));
+        using Fn = int64_t (*)(int64_t*, int64_t*, int32_t, int32_t);
+        auto compiled = jit.get_function_ptr<Fn>("stencil");
+        REQUIRE(compiled != nullptr);
+        CHECK_EQ(compiled(src_p, dst_p, W, H), expected);
+    };
+
+    run_case(/*same_buf=*/false, /*overlap_shift=*/0); // disjoint -> parallel
+    run_case(/*same_buf=*/true, /*overlap_shift=*/0);  // dst == src -> seq fallback
+    run_case(/*same_buf=*/false, /*overlap_shift=*/1); // shifted overlap -> seq fallback
+}
+
+// Parallel kernel outlined inside a module using pinned_tls_register +
+// pinned_constants must execute cleanly on worker threads (which do not hold
+// a host TLS block in R13/X28) and ModuleCompiler must emit its companion.
+TEST_CASE("Soundness - parallel kernel is TLS-safe and emitted by ModuleCompiler mir_pipe") {
+    const char* mir = R"(
+func @fill(%a: ptr, %n: i64) -> i64 {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  %k = iconst.i64 123456789012345
+  br hdr(%zero)
+
+hdr(%i: i64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, done
+
+body:
+  %v = add.i64 %i, %k
+  store_indexed.i64 %a, %i, 8, %v
+  %i2 = add.i64 %i, %one
+  br hdr(%i2)
+
+done:
+  ret %n
+}
+)";
+    auto mod = parse(mir);
+    mod->set_pinned_tls_register(true);
+    mod->add_pinned_constant(123456789012345LL, 16);
+
+    // 1. ModuleCompiler with mir_pipe emits both @fill and its @_par_k_ companion.
+    LoopOptOptions lo;
+    lo.enable_parallel_loops = true;
+    lo.parallel_threshold = 1;
+    Pipeline pipe = loop_pipeline(lo);
+    object::ModuleCompiler mc(Target::host());
+    mc.set_mir_pipeline(&pipe, "test_par");
+    object::ObjectFile obj = mc.compile(*mod);
+    bool saw_fill = false, saw_par_k = false;
+    for (const auto& sym : obj.symbols) {
+        if (sym.name == "fill") saw_fill = true;
+        if (sym.name.find("fill_par_k_") != std::string::npos) saw_par_k = true;
+    }
+    CHECK(saw_fill);
+    CHECK(saw_par_k);
+
+    // 2. JIT execution on worker threads with zero TLS setup produces exact results.
+    auto mod2 = parse(mir);
+    mod2->set_pinned_tls_register(true);
+    mod2->add_pinned_constant(123456789012345LL, 16);
+    CHECK_EQ(parallelize_all(*find_fn(*mod2, "fill")), size_t{1});
+    CHECK(verifies(*mod2));
+    codegen::JitExecutionEngine jit(Target::host());
+    REQUIRE(jit.compile_and_load(*mod2));
+    using FillFn = int64_t (*)(int64_t*, int64_t);
+    auto fn = jit.get_function_ptr<FillFn>("fill");
+    REQUIRE(fn != nullptr);
+    std::vector<int64_t> buf(256, 0);
+    CHECK_EQ(fn(buf.data(), 256), int64_t{256});
+    for (int64_t i = 0; i < 256; ++i) {
+        CHECK_EQ(buf[static_cast<size_t>(i)], i + 123456789012345LL);
+    }
 }

@@ -155,8 +155,19 @@ PipelineResult run_pipeline(Module& mod, const Pipeline& pipeline, const PassPip
                             const PipelineRunOptions& run) {
     PipelineResult result;
     if (pipeline.marks_loop_optimized()) mod.set_has_loop_optimizations(true);
-    const std::vector<Function*> fns = mod.functions();
+    std::vector<Function*> fns = mod.functions();
     std::vector<uint8_t> preds_valid(fns.size(), 0);
+    auto sync_new_functions = [&]() {
+        const std::vector<Function*>& cur = mod.functions();
+        if (cur.size() <= fns.size()) return;
+        std::unordered_set<const Function*> known(fns.begin(), fns.end());
+        for (Function* f : cur) {
+            if (f && known.insert(f).second) {
+                fns.push_back(f);
+                preds_valid.push_back(0);
+            }
+        }
+    };
     const std::vector<PassStep>& steps = pipeline.steps();
     const bool stepwise = static_cast<bool>(hooks.before_pass) || static_cast<bool>(hooks.after_pass);
     // Runs the hooks around one step; false: a hook stopped the pipeline.
@@ -171,11 +182,13 @@ PipelineResult run_pipeline(Module& mod, const Pipeline& pipeline, const PassPip
                 if (step.scope == PassScope::Module) {
                     const bool mod_changed = step.run_module(mod, run.threads);
                     result.changed |= mod_changed;
+                    sync_new_functions();
                     if (mod_changed) preds_valid.assign(fns.size(), 0);
                 } else {
                     for (size_t fn_idx : live_function_indices(mod, fns)) {
                         result.changed |= run_on_function(step, *fns[fn_idx], preds_valid[fn_idx]);
                     }
+                    sync_new_functions();
                 }
             }
             if (!after(step)) {

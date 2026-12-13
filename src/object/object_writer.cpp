@@ -200,7 +200,7 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
                     }
                 }
                 emitted[i] = detail::compile_function(mod, fn, cfg);
-                if (emitted[i].emitted) {
+                if (emitted[i].emitted && emitted[i].companions.empty()) {
                     const std::vector<uint8_t> blob =
                         cache::encode_emitted_function(emitted[i], mod.debug_context(), fn.name(), wrap_callee);
                     function_cache_->put(key, {cache::BlobRef("fn", blob)});
@@ -239,7 +239,15 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
         detail::write_block_map(fn.block_map);
         islands.before_function(placement);
         if (fn.cold_part) cold_splits.push_back(std::move(fn.cold_part));
+        std::vector<detail::EmittedFunction> companions = std::move(fn.companions);
         detail::place_function(placement, std::move(fn));
+        for (detail::EmittedFunction& comp : companions) {
+            if (!comp.emitted) continue;
+            detail::write_block_map(comp.block_map);
+            islands.before_function(placement);
+            if (comp.cold_part) cold_splits.push_back(std::move(comp.cold_part));
+            detail::place_function(placement, std::move(comp));
+        }
     }
     for (auto& cold_fn : cold_splits) {
         islands.before_function(placement);

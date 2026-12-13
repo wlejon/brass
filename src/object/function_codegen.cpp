@@ -408,10 +408,15 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
     if (cfg.mir_pipe) {
         opt_mod = private_module(mod);
         Function* opt_fn = clone_function(fn, *opt_mod);
-        run_pipeline(*opt_fn, *cfg.mir_pipe);
-        opt_fn->rebuild_cfg_predecessors();
-        opt_fn->sort_blocks_rpo();
-        opt_fn->rebuild_cfg_predecessors();
+        PipelineRunOptions run_opts;
+        run_opts.threads = 1;
+        run_pipeline(*opt_mod, *cfg.mir_pipe, {}, run_opts);
+        for (Function* mf : opt_mod->functions()) {
+            if (!mf) continue;
+            mf->rebuild_cfg_predecessors();
+            mf->sort_blocks_rpo();
+            mf->rebuild_cfg_predecessors();
+        }
         DiagnosticReporter diag;
         if (!verify_certificates(*opt_fn, &diag)) {
             throw std::runtime_error("MIR optimization failed certificate verification for '" +
@@ -425,10 +430,15 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         // The optimizer's guarantees hold only for well-formed input; IR the
         // verifier rejects is lowered as given, unoptimized.
         const bool input_valid = verify_function(*opt_fn);
-        const bool optimized = input_valid && run_pipeline(*opt_fn, *loops).changed;
-        opt_fn->rebuild_cfg_predecessors();
-        opt_fn->sort_blocks_rpo();
-        opt_fn->rebuild_cfg_predecessors();
+        PipelineRunOptions run_opts;
+        run_opts.threads = 1;
+        const bool optimized = input_valid && run_pipeline(*opt_mod, *loops, {}, run_opts).changed;
+        for (Function* mf : opt_mod->functions()) {
+            if (!mf) continue;
+            mf->rebuild_cfg_predecessors();
+            mf->sort_blocks_rpo();
+            mf->rebuild_cfg_predecessors();
+        }
         // Lowering broken IR would emit wrong code silently; an optimizer
         // bug has to surface here instead. A function the optimizer left
         // unchanged is the valid input, reordered.
@@ -608,6 +618,21 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
     out.info.codegen_stats.reloads_reused = peephole_stats.reloads_reused;
     out.info.codegen_stats.load_after_store_eliminated = peephole_stats.load_after_store_eliminated;
     out.info.cc = cfg.cc;
+    if (opt_mod && opt_mod->functions().size() > 1) {
+        FunctionCodegenConfig comp_cfg = cfg;
+        comp_cfg.mir_pipe = nullptr;
+        comp_cfg.mir_pipeline_tag = {};
+        comp_cfg.loop_pipes[0] = comp_cfg.loop_pipes[1] = nullptr;
+        for (Function* extra : opt_mod->functions()) {
+            if (!extra || extra == opt_fn_mut) continue;
+            EmittedFunction comp = compile_function(*opt_mod, *extra, comp_cfg);
+            if (!comp.dump_text.empty()) out.dump_text += comp.dump_text;
+            if (comp.emitted) {
+                comp.symbol_binding = SymbolBinding::Local;
+                out.companions.push_back(std::move(comp));
+            }
+        }
+    }
     return out;
 }
 
@@ -759,6 +784,11 @@ BranchIslands::BranchIslands(const Target& target, const std::vector<EmittedFunc
         if (!fn.emitted) continue;
         const uint64_t align = std::max<uint32_t>(fn.alignment, 1);
         text = (text + align - 1) / align * align + fn.code.size();
+        for (const EmittedFunction& comp : fn.companions) {
+            if (!comp.emitted) continue;
+            const uint64_t calign = std::max<uint32_t>(comp.alignment, 1);
+            text = (text + calign - 1) / calign * calign + comp.code.size();
+        }
     }
     if (text + kAfterTextSlack < reach) return;
     std::unordered_set<std::string> names;

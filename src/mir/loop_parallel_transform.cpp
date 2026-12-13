@@ -216,12 +216,168 @@ bool header_param_used_outside(const Function& fn, const LoopInfo& loop) {
     return false;
 }
 
+Value* preheader_i64(Builder& b, Value* v, bool is_unsigned) {
+    if (!v) return b.build_iconst_i64(0);
+    int64_t k = 0;
+    if (affine::is_int_constant(v, k)) {
+        if (is_unsigned && v->type() == Type::i32()) {
+            return b.build_iconst_i64(static_cast<int64_t>(static_cast<uint32_t>(k)));
+        }
+        return b.build_iconst_i64(k);
+    }
+    if (v->type() == Type::i32()) return is_unsigned ? b.build_zext_i64(v) : b.build_sext_i64(v);
+    return v;
+}
+
+void require_cond(Builder& b, Value*& ok, Value* cond) {
+    ok = ok ? b.build_and(ok, cond) : cond;
+}
+
+void require_abs_bound(Builder& b, Value*& ok, Value* v, int64_t bound) {
+    Value* shifted = b.build_add(v, b.build_iconst_i64(bound));
+    require_cond(b, ok, b.build_ule(shifted, b.build_iconst_i64(2 * bound)));
+}
+
+void require_i32_range(Builder& b, Value*& ok, Value* v, bool zext) {
+    const int64_t lo = zext ? 0 : static_cast<int64_t>(INT32_MIN);
+    const int64_t hi = static_cast<int64_t>(INT32_MAX);
+    require_cond(b, ok, b.build_sge(v, b.build_iconst_i64(lo)));
+    require_cond(b, ok, b.build_sle(v, b.build_iconst_i64(hi)));
+}
+
+void emit_row_disjoint_guard(Builder& b, const ParallelLoopInfo& pli,
+                             const ParallelLoopInfo::RowDisjointGuard& g, Value*& ok) {
+    constexpr int64_t kDimBound = int64_t{1} << 27;
+    const bool outer_uns = (pli.cmp_opcode == Opcode::ult);
+    Value* o_init = preheader_i64(b, pli.init_iv, outer_uns);
+    Value* o_lim = preheader_i64(b, pli.limit_val, outer_uns);
+    Value* o_last = b.build_sub(o_lim, b.build_iconst_i64(1));
+    require_cond(b, ok, b.build_sle(o_init, o_last));
+
+    if (!g.row_stride && g.const_stride == 1 && !g.col_init) {
+        if (g.needs_i32_nowrap) {
+            require_abs_bound(b, ok, o_init, int64_t{1} << 30);
+            require_abs_bound(b, ok, o_last, int64_t{1} << 30);
+            Value* lo = g.min_col_off ? b.build_add(o_init, b.build_iconst_i64(g.min_col_off)) : o_init;
+            Value* hi = g.max_col_off ? b.build_add(o_last, b.build_iconst_i64(g.max_col_off)) : o_last;
+            require_i32_range(b, ok, lo, g.i32_zext);
+            require_i32_range(b, ok, hi, g.i32_zext);
+        }
+        return;
+    }
+
+    Value* stride = g.row_stride ? preheader_i64(b, g.row_stride, false) : b.build_iconst_i64(g.const_stride);
+    require_cond(b, ok, b.build_sgt(stride, b.build_iconst_i64(0)));
+    require_cond(b, ok, b.build_sle(stride, b.build_iconst_i64(kDimBound)));
+
+    Value* c_lo = nullptr;
+    Value* c_hi = nullptr;
+    if (g.col_init) {
+        Value* ci = preheader_i64(b, g.col_init, g.col_unsigned);
+        Value* cl = preheader_i64(b, g.col_limit, g.col_unsigned);
+        Value* clast = g.col_inclusive ? cl : b.build_sub(cl, b.build_iconst_i64(1));
+        require_cond(b, ok, b.build_sle(ci, clast));
+        require_abs_bound(b, ok, ci, kDimBound);
+        require_abs_bound(b, ok, clast, kDimBound);
+        c_lo = g.min_col_off ? b.build_add(ci, b.build_iconst_i64(g.min_col_off)) : ci;
+        c_hi = g.max_col_off ? b.build_add(clast, b.build_iconst_i64(g.max_col_off)) : clast;
+    } else {
+        c_lo = b.build_iconst_i64(g.min_col_off);
+        c_hi = b.build_iconst_i64(g.max_col_off);
+    }
+
+    Value* step_stride = pli.step == 1 ? stride : b.build_mul(stride, b.build_iconst_i64(pli.step));
+    require_cond(b, ok, b.build_sge(c_lo, b.build_iconst_i64(0)));
+    require_cond(b, ok, b.build_slt(c_hi, step_stride));
+
+    if (g.needs_i32_nowrap) {
+        require_abs_bound(b, ok, o_init, kDimBound);
+        require_abs_bound(b, ok, o_last, kDimBound);
+        Value* r0 = b.build_mul(o_init, stride);
+        Value* r1 = b.build_mul(o_last, stride);
+        require_i32_range(b, ok, r0, g.i32_zext);
+        require_i32_range(b, ok, r1, g.i32_zext);
+        require_i32_range(b, ok, b.build_add(r0, c_lo), g.i32_zext);
+        require_i32_range(b, ok, b.build_add(r1, c_hi), g.i32_zext);
+    }
+}
+
+std::pair<Value*, Value*> emit_buffer_range(Builder& b, const ParallelLoopInfo::BufferRange& br, Value*& ok) {
+    constexpr int64_t kDimBound = int64_t{1} << 27;
+    if (br.is_invariant) {
+        Value* s = b.build_add(br.base, b.build_iconst_i64(br.min_byte_off));
+        Value* e = b.build_add(br.base, b.build_iconst_i64(br.max_byte_off + br.max_elem_size));
+        require_cond(b, ok, b.build_ule(s, e));
+        return {s, e};
+    }
+
+    Value* r_init = preheader_i64(b, br.row_init, br.row_unsigned);
+    Value* r_lim = preheader_i64(b, br.row_limit, br.row_unsigned);
+    Value* r_last = br.row_inclusive ? r_lim : b.build_sub(r_lim, b.build_iconst_i64(1));
+    require_cond(b, ok, b.build_sle(r_init, r_last));
+    Value* r_lo = br.min_row_off ? b.build_add(r_init, b.build_iconst_i64(br.min_row_off)) : r_init;
+    Value* r_hi = br.max_row_off ? b.build_add(r_last, b.build_iconst_i64(br.max_row_off)) : r_last;
+
+    const bool has_stride = (br.row_stride != nullptr || br.const_stride != 1);
+    const int64_t rbound = has_stride ? kDimBound : (int64_t{1} << 30);
+    require_abs_bound(b, ok, r_lo, rbound);
+    require_abs_bound(b, ok, r_hi, rbound);
+
+    Value* row_lo_mul = r_lo;
+    Value* row_hi_mul = r_hi;
+    if (has_stride) {
+        Value* stride = br.row_stride ? preheader_i64(b, br.row_stride, false) : b.build_iconst_i64(br.const_stride);
+        require_cond(b, ok, b.build_sge(stride, b.build_iconst_i64(0)));
+        require_cond(b, ok, b.build_sle(stride, b.build_iconst_i64(kDimBound)));
+        row_lo_mul = b.build_mul(r_lo, stride);
+        row_hi_mul = b.build_mul(r_hi, stride);
+    }
+
+    Value* c_lo = nullptr;
+    Value* c_hi = nullptr;
+    if (br.col_init) {
+        Value* ci = preheader_i64(b, br.col_init, br.col_unsigned);
+        Value* cl = preheader_i64(b, br.col_limit, br.col_unsigned);
+        Value* clast = br.col_inclusive ? cl : b.build_sub(cl, b.build_iconst_i64(1));
+        require_cond(b, ok, b.build_sle(ci, clast));
+        require_abs_bound(b, ok, ci, kDimBound);
+        require_abs_bound(b, ok, clast, kDimBound);
+        c_lo = br.min_col_off ? b.build_add(ci, b.build_iconst_i64(br.min_col_off)) : ci;
+        c_hi = br.max_col_off ? b.build_add(clast, b.build_iconst_i64(br.max_col_off)) : clast;
+    } else {
+        c_lo = b.build_iconst_i64(br.min_col_off);
+        c_hi = b.build_iconst_i64(br.max_col_off);
+    }
+
+    Value* lo_elem = b.build_add(row_lo_mul, c_lo);
+    Value* hi_elem = b.build_add(row_hi_mul, c_hi);
+    if (br.needs_i32_nowrap) {
+        require_i32_range(b, ok, row_lo_mul, br.i32_zext);
+        require_i32_range(b, ok, row_hi_mul, br.i32_zext);
+        require_i32_range(b, ok, lo_elem, br.i32_zext);
+        require_i32_range(b, ok, hi_elem, br.i32_zext);
+    }
+
+    Value* lo_scaled = br.scale == 1 ? lo_elem : b.build_mul(lo_elem, b.build_iconst_i64(br.scale));
+    Value* hi_scaled = br.scale == 1 ? hi_elem : b.build_mul(hi_elem, b.build_iconst_i64(br.scale));
+    Value* lo_bytes = br.min_byte_off ? b.build_add(lo_scaled, b.build_iconst_i64(br.min_byte_off)) : lo_scaled;
+    Value* hi_bytes = b.build_add(hi_scaled, b.build_iconst_i64(br.max_byte_off + br.max_elem_size));
+    Value* start = b.build_add(br.base, lo_bytes);
+    Value* end = b.build_add(br.base, hi_bytes);
+    require_cond(b, ok, b.build_ule(start, end));
+    return {start, end};
+}
+
 bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const ParallelLoopOptions& options) {
     const uint64_t est_work = estimate_iter_work(pli);
-    const uint64_t min_par_trips = (options.parallel_threshold + est_work - 1) / est_work;
+    uint64_t min_par_trips = (options.parallel_threshold + est_work - 1) / est_work;
+    if (options.parallel_threshold >= 1000) {
+        // Avoid waking worker threads for tiny outer trip counts (e.g. 4x4 matrices).
+        min_par_trips = std::max<uint64_t>(min_par_trips, 16u);
+    }
     if (pli.has_const_trip_count) {
         const uint64_t work_units = pli.const_trip_count * est_work;
-        if (work_units < options.parallel_threshold) {
+        if (work_units < options.parallel_threshold || pli.const_trip_count < min_par_trips) {
             if (options.stats) options.stats->loops_rejected_cost++;
             return false;
         }
@@ -235,7 +391,8 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
 
     const bool use_trip_guard =
         !pli.has_const_trip_count && min_par_trips > 1 && !header_param_used_outside(fn, *pli.loop);
-    const bool keep_seq_fallback = pli.needs_wrap_guard || use_trip_guard;
+    const bool has_mem_guards = !pli.row_guards.empty() || !pli.alias_guards.empty();
+    const bool keep_seq_fallback = pli.needs_wrap_guard || use_trip_guard || has_mem_guards;
 
     Instruction* ph_term = pli.preheader->terminator();
     const BranchTarget ph_bt = ph_term->branch_target();
@@ -254,8 +411,9 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
     Value* limit = affine::defined_outside(*pli.loop, pli.limit_val) ? pli.limit_val : rematerialize(b, pli.limit_val);
     Value* trips = build_trip_count(b, pli, limit);
     if (keep_seq_fallback) {
-        // Keep the original sequential loop for wrapping limits or small dynamic
-        // trip counts; mark it so it is not parallelized again.
+        // Keep the original sequential loop for wrapping limits, small dynamic
+        // trip counts, or failing row-disjoint/alias guards; mark it so it is
+        // not parallelized again.
         BasicBlock* dispatch = ir::new_block(fn, std::string(pli.header->name()) + "_par_dispatch");
         Value* ok = nullptr;
         if (pli.needs_wrap_guard) {
@@ -264,7 +422,16 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
         }
         if (use_trip_guard) {
             Value* enough = b.build_uge(trips, b.build_iconst_i64(static_cast<int64_t>(min_par_trips)));
-            ok = ok ? b.build_and(ok, enough) : enough;
+            require_cond(b, ok, enough);
+        }
+        for (const auto& rg : pli.row_guards) {
+            emit_row_disjoint_guard(b, pli, rg, ok);
+        }
+        for (const auto& ag : pli.alias_guards) {
+            auto [sa, ea] = emit_buffer_range(b, ag.a, ok);
+            auto [sb, eb] = emit_buffer_range(b, ag.b, ok);
+            Value* disjoint = b.build_or(b.build_ule(ea, sb), b.build_ule(eb, sa));
+            require_cond(b, ok, disjoint);
         }
         b.build_br_if(ok, dispatch, {}, pli.header, ph_bt.args);
         pli.preheader->remove_instruction(ph_term);

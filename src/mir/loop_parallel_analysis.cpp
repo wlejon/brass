@@ -14,6 +14,7 @@
 //   - no two iterations can touch the same bytes where one of them writes.
 
 #include "loop_affine.hpp"
+#include "loop_parallel_memory.hpp"
 #include <brass/mir/loop_parallel.hpp>
 #include <brass/mir/alias_analysis.hpp>
 #include <brass/mir/module.hpp>
@@ -281,7 +282,7 @@ bool analyze_parallel_loop(
         if (i == iv_idx) continue;
         Value* param = header->param(i);
         Value* next = latch_term->branch_target().args[i];
-        if (next == param) {
+        if (detail::is_unchanged_outer_param(loop, param, next)) {
             pli.invariant_param_indices.push_back(i);
             continue;
         }
@@ -333,13 +334,20 @@ bool analyze_parallel_loop(
         }
     }
     AliasAnalysis aa(fn);
-    for (size_t a = 0; a < forms.size(); ++a) {
+    bool static_conflict = false;
+    for (size_t a = 0; a < forms.size() && !static_conflict; ++a) {
         for (size_t b = a; b < forms.size(); ++b) {
             if (!forms[a].is_store && !forms[b].is_store) continue;
             if (may_conflict(forms[a], forms[b], iv, step, aa)) {
-                if (options.stats) options.stats->loops_rejected_carried_dependence++;
-                return reject("loop-carried memory dependence detected");
+                static_conflict = true;
+                break;
             }
+        }
+    }
+    if (static_conflict) {
+        if (!detail::analyze_structured_parallel_memory(fn, loop, aa, pli)) {
+            if (options.stats) options.stats->loops_rejected_carried_dependence++;
+            return reject("loop-carried memory dependence detected");
         }
     }
 

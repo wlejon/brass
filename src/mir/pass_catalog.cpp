@@ -407,8 +407,13 @@ PassStep parallel_loops(const LoopOptOptions& options) {
         }
         ParallelLoopOptions o = base;
         o.allow_fp_reassociation = fp_reassociation_allowed(fn, forced);
-        DominatorTree dom(fn);
-        return auto_parallelize_function(fn, dom, o);
+        bool any = false;
+        for (int round = 0; round < 16; ++round) {
+            DominatorTree dom(fn);
+            if (!auto_parallelize_function(fn, dom, o)) break;
+            any = true;
+        }
+        return any;
     }, dce_only(options)));
 }
 

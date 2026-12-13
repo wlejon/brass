@@ -25,7 +25,7 @@ inline void cpu_relax() noexcept {
 #endif
 }
 
-constexpr int kSpinIterations = 2000;
+constexpr int kSpinIterations = 16000;
 
 thread_local uint32_t t_current_worker_id = 0;
 thread_local bool t_is_worker_thread = false;
@@ -71,7 +71,7 @@ uint32_t default_parallel_workers() noexcept {
         }
     }
 #endif
-    return std::clamp(hw, 2u, 16u);
+    return std::clamp(hw, 2u, 8u);
 }
 
 } // namespace

@@ -71,12 +71,14 @@ constexpr size_t kMaxLoopInstructions = 2000;
 constexpr const char* kCopySuffix = "_rcv";
 
 struct Check {
-    enum class Kind { Below, FitsInt32, SgeZero, SltInv };
+    enum class Kind { Below, FitsInt32, WithinBound, SgeZero, SltInv, SleInv, InvariantBool };
     Instruction* term;  // br_if
     Affine idx;
-    Value* len;         // Below/SltInv: bound (i64, or i32 for Below at 32 bits)
+    Value* len;         // Below/SltInv/SleInv/InvariantBool: bound or invariant bool
     Value* narrow_index = nullptr;  // Below at 32 bits: the i32 index compared
     std::vector<Affine> i32_reqs;   // intermediate i32 subexpressions that must stay in int32
+    std::vector<Affine> nonneg_reqs; // subexpressions that must stay >= 0 (e.g. -0 mul guard)
+    int64_t bound_val = 0;          // WithinBound: B in |idx| <= B
     Kind kind = Kind::Below;
     bool pass_on_true = true;
 };
@@ -158,7 +160,8 @@ bool match_exact_i64(Value* v, const Matcher& m, const LoopInfo& loop,
     return false;
 }
 
-const Instruction* unwrap_overflow_cond(const Value* cond) {
+const Instruction* unwrap_overflow_cond(const Value* cond, bool& has_neg_zero_guard) {
+    has_neg_zero_guard = false;
     if (!cond || !cond->is_instruction()) return nullptr;
     const Instruction* d = cond->defining_instruction();
     if (!d) return nullptr;
@@ -172,6 +175,42 @@ const Instruction* unwrap_overflow_cond(const Value* cond) {
         else if (const_i32_val(d->operand(0), k) && k == 0) d = d->operand(1)->is_instruction() ? d->operand(1)->defining_instruction() : nullptr;
     }
     if (!d || d->operand_count() != 2) return nullptr;
+    // Match JS `-0` mul guard combined with `smul_overflow`:
+    //   or(smul_overflow(a, b), and(eq(mul(a, b), 0), slt(or(a, b), 0)))
+    if (d->opcode() == Opcode::or_) {
+        for (int i = 0; i < 2; ++i) {
+            const Value* ov = d->operand(i);
+            const Value* nz = d->operand(1 - i);
+            const Instruction* od = ov && ov->is_instruction() ? ov->defining_instruction() : nullptr;
+            const Instruction* nd = nz && nz->is_instruction() ? nz->defining_instruction() : nullptr;
+            if (!od || od->opcode() != Opcode::smul_overflow || od->operand_count() != 2 || !nd ||
+                nd->opcode() != Opcode::and_ || nd->operand_count() != 2) {
+                continue;
+            }
+            const Value* a = od->operand(0);
+            const Value* b = od->operand(1);
+            bool saw_or_neg = false;
+            for (int j = 0; j < 2; ++j) {
+                const Value* opj = nd->operand(j);
+                const Instruction* jd = opj && opj->is_instruction() ? opj->defining_instruction() : nullptr;
+                int32_t z = 0;
+                if (!jd || jd->opcode() != Opcode::slt || jd->operand_count() != 2 || !const_i32_val(jd->operand(1), z) ||
+                    z != 0 || !jd->operand(0) || !jd->operand(0)->is_instruction()) {
+                    continue;
+                }
+                const Instruction* ord = jd->operand(0)->defining_instruction();
+                if (ord && ord->opcode() == Opcode::or_ && ord->operand_count() == 2 &&
+                    ((ord->operand(0) == a && ord->operand(1) == b) ||
+                     (ord->operand(0) == b && ord->operand(1) == a))) {
+                    saw_or_neg = true;
+                }
+            }
+            if (saw_or_neg && a && a->type() == Type::i32() && b && b->type() == Type::i32()) {
+                has_neg_zero_guard = true;
+                return od;
+            }
+        }
+    }
     if (d->opcode() == Opcode::sadd_overflow || d->opcode() == Opcode::ssub_overflow ||
         d->opcode() == Opcode::smul_overflow) {
         if (d->operand(0) && d->operand(0)->type() == Type::i32() &&
@@ -204,7 +243,7 @@ Value* affine_at(Builder& b, const Affine& a, Value* x) {
         sum = b.build_add(sum, coef == 1 ? tv : b.build_mul(tv, b.build_iconst_i64(coef)));
     }
     if (a.iv_coef != 0) sum = b.build_add(sum, b.build_mul(x, b.build_iconst_i64(a.iv_coef)));
-    if (a.iv_scale) sum = b.build_add(sum, b.build_mul(x, at_preheader(b, a.iv_scale)));
+    if (a.iv_scale) sum = b.build_add(sum, b.build_mul(x, at_preheader_i64(b, a.iv_scale)));
     return sum;
 }
 
@@ -219,15 +258,22 @@ Value* exact_at(Builder& b, const Affine& a, Value* iv) {
         plus(coef == 1 ? tv : b.build_mul(tv, b.build_iconst_i64(coef)));
     }
     if (a.iv_coef != 0) plus(a.iv_coef == 1 ? iv : b.build_mul(iv, b.build_iconst_i64(a.iv_coef)));
-    if (a.iv_scale) plus(b.build_mul(iv, at_preheader(b, a.iv_scale)));
+    if (a.iv_scale) plus(b.build_mul(iv, at_preheader_i64(b, a.iv_scale)));
     if (a.c != 0 || !sum) plus(b.build_iconst_i64(a.c));
     return sum;
 }
 
 bool version_loop(Function& fn, LoopInfo& loop) {
     BasicBlock* header = loop.header();
-    if (!header || header->is_cold() || header->name().find(kCopySuffix) != std::string_view::npos) return false;
-    if (!loop.sub_loops().empty()) return false;
+    if (!header || header->is_cold()) return false;
+    // Allow an already-versioned outer loop to version once more after an inner
+    // loop's RCV exposes new hoistable checks, but cap nesting at 2 copies.
+    const std::string_view hname = header->name();
+    const size_t first_rcv = hname.find(kCopySuffix);
+    if (first_rcv != std::string_view::npos &&
+        (loop.sub_loops().empty() || hname.find(kCopySuffix, first_rcv + 4) != std::string_view::npos)) {
+        return false;
+    }
     BasicBlock* preheader = loop.preheader();
     if (!preheader) preheader = LoopAnalysis::ensure_preheader(fn, loop);
     if (!preheader) return false;
@@ -243,22 +289,44 @@ bool version_loop(Function& fn, LoopInfo& loop) {
         }
     }
 
+    auto in_sub_loop = [&](const BasicBlock* bb) {
+        for (const auto& sub : loop.sub_loops()) {
+            if (sub && sub->contains(bb)) return true;
+        }
+        return false;
+    };
+
     const Matcher m(loop, cl.iv);
     std::vector<Check> checks;
-    auto match_single = [&](const Value* cond, Instruction* term, Check& c) -> bool {
+    auto match_single = [&](const Value* cond, Instruction* term, Check& c, bool allow_inv = false) -> bool {
         c = Check{};
         c.term = term;
-        if (const Instruction* ovf = unwrap_overflow_cond(cond)) {
+        bool has_neg_zero = false;
+        if (const Instruction* ovf = unwrap_overflow_cond(cond, has_neg_zero)) {
             if (ovf->opcode() == Opcode::smul_overflow) {
                 int32_t k = 0;
                 Value* var_op = nullptr;
+                Value* inv_op = nullptr;
                 if (const_i32_val(ovf->operand(1), k)) var_op = ovf->operand(0);
                 else if (const_i32_val(ovf->operand(0), k)) var_op = ovf->operand(1);
+                else if (loop.is_loop_invariant(ovf->operand(1))) { var_op = ovf->operand(0); inv_op = ovf->operand(1); }
+                else if (loop.is_loop_invariant(ovf->operand(0))) { var_op = ovf->operand(1); inv_op = ovf->operand(0); }
                 else return false;
-                if (k == 0) return false;
                 Affine fa;
-                if (!m.match32(var_op, fa) || !fa.scale(k)) return false;
-                c.idx = fa;
+                if (inv_op) {
+                    if (!m.match32(var_op, fa) || !fa.is_iv()) return false;
+                    c.idx = Affine{};
+                    c.idx.iv_scale = inv_op;
+                } else {
+                    if (k == 0 || !m.match32(var_op, fa) || !fa.scale(k)) return false;
+                    c.idx = fa;
+                }
+                if (has_neg_zero) {
+                    Affine fb;
+                    if (!m.match32(ovf->operand(0), fa) || !m.match32(ovf->operand(1), fb)) return false;
+                    c.nonneg_reqs.push_back(fa);
+                    c.nonneg_reqs.push_back(fb);
+                }
                 collect_i32_subexprs(var_op, m, loop, c.i32_reqs);
                 c.kind = Check::Kind::FitsInt32;
                 c.pass_on_true = false;
@@ -278,25 +346,110 @@ bool version_loop(Function& fn, LoopInfo& loop) {
         if (!cmp || cmp->operand_count() != 2) return false;
         if (cmp->opcode() == Opcode::ult) {
             Value* len = cmp->operand(1);
+            if (len && !loop.is_loop_invariant(len) && len->is_instruction() && len->defining_instruction() &&
+                len->defining_instruction()->opcode() == Opcode::zext_i64 &&
+                len->defining_instruction()->operand_count() == 1 &&
+                loop.is_loop_invariant(len->defining_instruction()->operand(0))) {
+                len = len->defining_instruction()->operand(0);
+            }
             if (!len || !loop.is_loop_invariant(len)) return false;
-            const bool narrow = len->type() == Type::i32();
-            if (!narrow && len->type() != Type::i64()) return false;
-            if (!(narrow ? m.match32(cmp->operand(0), c.idx) : m.match(cmp->operand(0), c.idx))) return false;
+            const bool narrow = cmp->operand(0)->type() == Type::i32();
+            if (!narrow && cmp->operand(0)->type() != Type::i64()) return false;
+            if (narrow) {
+                if (!m.match32(cmp->operand(0), c.idx)) return false;
+                collect_i32_subexprs(cmp->operand(0), m, loop, c.i32_reqs);
+                c.narrow_index = cmp->operand(0);
+            } else {
+                if (!match_exact_i64(cmp->operand(0), m, loop, c.idx, c.i32_reqs)) return false;
+            }
             c.len = len;
-            if (narrow) c.narrow_index = cmp->operand(0);
-        } else if (cmp->opcode() == Opcode::sge || cmp->opcode() == Opcode::slt) {
+        } else if (cmp->opcode() == Opcode::ule && cmp->operand(0) && cmp->operand(0)->type() == Type::i64() &&
+                   cmp->operand(1) && cmp->operand(1)->type() == Type::i64()) {
+            // FitsInt32 `ule(add(idx, 2^31), 2^32 - 1)` or WithinBound `ule(add(idx, B), 2*B)`
+            // emitted by inner range_check_version.
+            int64_t bound_c = 0;
+            if (!const_i64(cmp->operand(1), bound_c) || bound_c <= 0) return false;
+            const Instruction* add_d = cmp->operand(0)->is_instruction() ? cmp->operand(0)->defining_instruction() : nullptr;
+            if (!add_d || add_d->opcode() != Opcode::add || add_d->operand_count() != 2) return false;
+            int64_t shift_c = 0;
+            Value* raw = nullptr;
+            if (const_i64(add_d->operand(1), shift_c)) raw = add_d->operand(0);
+            else if (const_i64(add_d->operand(0), shift_c)) raw = add_d->operand(1);
+            else return false;
+            const bool is_fits32 = (shift_c == (int64_t{1} << 31) && bound_c == (int64_t{1} << 32) - 1);
+            const bool is_within = ((shift_c == kIvBound || shift_c == kTermBound) && bound_c == 2 * shift_c);
+            if (!is_fits32 && !is_within) return false;
+            if (!match_exact_i64(raw, m, loop, c.idx, c.i32_reqs)) return false;
+            c.kind = is_fits32 ? Check::Kind::FitsInt32 : Check::Kind::WithinBound;
+            c.bound_val = shift_c;
+            c.pass_on_true = true;
+        } else if (cmp->opcode() == Opcode::sge || cmp->opcode() == Opcode::slt || cmp->opcode() == Opcode::sle) {
+            Value* lhs = cmp->operand(0);
             Value* rhs = cmp->operand(1);
-            if (!rhs || rhs->type() != Type::i64() || !loop.is_loop_invariant(rhs)) return false;
+            if (!lhs || !rhs || lhs->type() != rhs->type()) return false;
+            const bool is32 = lhs->type() == Type::i32();
+            if (!is32 && lhs->type() != Type::i64()) return false;
+            if (cmp->opcode() == Opcode::sle && is32 && loop.is_loop_invariant(lhs) && rhs->is_instruction()) {
+                // sle.i32 inv, sub.i32(len, idx)  =>  idx + inv <= len (with len - idx fitting i32)
+                const Instruction* sd = rhs->defining_instruction();
+                if (sd && sd->opcode() == Opcode::sub && sd->operand_count() == 2 &&
+                    loop.is_loop_invariant(sd->operand(0))) {
+                    Affine idx_a;
+                    if (m.match32(sd->operand(1), idx_a) && !idx_a.is_invariant()) {
+                        Affine inv_a;
+                        if (m.match32(lhs, inv_a) && idx_a.plus(inv_a, 1)) {
+                            c.idx = idx_a;
+                            c.len = sd->operand(0);
+                            c.kind = Check::Kind::SleInv;
+                            c.pass_on_true = true;
+                            collect_i32_subexprs(sd->operand(1), m, loop, c.i32_reqs);
+                            return true;
+                        }
+                    }
+                }
+            }
+            if (!loop.is_loop_invariant(rhs)) {
+                if (cmp->opcode() != Opcode::sle && cmp->opcode() != Opcode::slt) return false;
+                Affine fa, fb;
+                if (is32) {
+                    if (!m.match32(lhs, fa) || !m.match32(rhs, fb)) return false;
+                    collect_i32_subexprs(lhs, m, loop, c.i32_reqs);
+                    collect_i32_subexprs(rhs, m, loop, c.i32_reqs);
+                } else {
+                    if (!match_exact_i64(lhs, m, loop, fa, c.i32_reqs) ||
+                        !match_exact_i64(rhs, m, loop, fb, c.i32_reqs)) {
+                        return false;
+                    }
+                }
+                c.idx = fa;
+                if (!c.idx.plus(fb, -1)) return false;
+                c.kind = (cmp->opcode() == Opcode::sle) ? Check::Kind::SleInv : Check::Kind::SltInv;
+                c.len = nullptr; // compare against 0
+                c.pass_on_true = true;
+                return allow_inv || !c.idx.is_invariant();
+            }
             int64_t rk = 0;
-            const bool rhs_is_zero = const_i64(rhs, rk) && rk == 0;
-            if (!match_exact_i64(cmp->operand(0), m, loop, c.idx, c.i32_reqs)) return false;
-            if (rhs_is_zero) {
+            int32_t rk32 = 0;
+            const bool rhs_is_zero = is32 ? (const_i32_val(rhs, rk32) && rk32 == 0) : (const_i64(rhs, rk) && rk == 0);
+            if (is32) {
+                if (!m.match32(lhs, c.idx)) return false;
+                collect_i32_subexprs(lhs, m, loop, c.i32_reqs);
+            } else {
+                if (!match_exact_i64(lhs, m, loop, c.idx, c.i32_reqs)) return false;
+            }
+            if (rhs_is_zero && (cmp->opcode() == Opcode::sge || cmp->opcode() == Opcode::slt)) {
                 c.kind = Check::Kind::SgeZero;
                 c.pass_on_true = (cmp->opcode() == Opcode::sge);
-            } else {
+            } else if (cmp->opcode() == Opcode::sle) {
+                c.kind = Check::Kind::SleInv;
+                c.len = rhs;
+                c.pass_on_true = true;
+            } else if (cmp->opcode() == Opcode::slt) {
                 c.kind = Check::Kind::SltInv;
                 c.len = rhs;
-                c.pass_on_true = (cmp->opcode() == Opcode::slt);
+                c.pass_on_true = true;
+            } else {
+                return false;
             }
         } else if (cmp->opcode() == Opcode::eq || cmp->opcode() == Opcode::ne) {
             // eq(sext(a32), a64): passing on the edge where they agree.
@@ -316,34 +469,70 @@ bool version_loop(Function& fn, LoopInfo& loop) {
         } else {
             return false;
         }
-        return !c.idx.is_invariant();
+        return allow_inv || !c.idx.is_invariant();
     };
-    auto match_conjunction = [&](auto& self, const Value* cond, Instruction* term,
-                                 std::vector<Check>& out, int depth) -> bool {
-        if (depth > 4) return false;
-        Check single;
-        if (match_single(cond, term, single)) {
-            if (!single.pass_on_true && depth > 0) return false;
-            out.push_back(std::move(single));
-            return true;
-        }
-        const Instruction* d = cond && cond->is_instruction() ? cond->defining_instruction() : nullptr;
-        if (!d || d->opcode() != Opcode::and_ || d->operand_count() != 2) return false;
-        std::vector<Check> lhs, rhs;
-        if (!self(self, d->operand(0), term, lhs, depth + 1) ||
-            !self(self, d->operand(1), term, rhs, depth + 1)) {
+    auto match_conjunction = [&](const Value* root_cond, Instruction* term,
+                                 std::vector<Check>& out) -> bool {
+        std::vector<const Value*> stack{root_cond};
+        std::unordered_set<const Value*> seen_nodes;
+        bool multi = false;
+        size_t steps = 0;
+        while (!stack.empty()) {
+            const Value* cond = stack.back();
+            stack.pop_back();
+            if (!seen_nodes.insert(cond).second) continue;
+            if (++steps > 128) return false;
+            if (multi && cond && loop.is_loop_invariant(cond) && cond->type() == Type::i32()) {
+                Check inv;
+                inv.term = term;
+                inv.kind = Check::Kind::InvariantBool;
+                inv.len = const_cast<Value*>(cond);
+                inv.pass_on_true = true;
+                out.push_back(std::move(inv));
+                continue;
+            }
+            Check single;
+            if (match_single(cond, term, single, /*allow_inv=*/multi)) {
+                if (!single.pass_on_true && multi) return false;
+                out.push_back(std::move(single));
+                continue;
+            }
+            const Instruction* d = cond && cond->is_instruction() ? cond->defining_instruction() : nullptr;
+            if (d && d->opcode() == Opcode::and_ && d->operand_count() == 2) {
+                multi = true;
+                stack.push_back(d->operand(1));
+                stack.push_back(d->operand(0));
+                continue;
+            }
+            // Standalone loop-invariant branch gating a cold slow path (e.g. an inner
+            // loop's RCV predicate hoisted out of the outer loop).
+            if (!multi && cond && loop.is_loop_invariant(cond) && cond->type() == Type::i32()) {
+                BasicBlock* fblk = term->false_target().block;
+                bool false_is_cold = fblk && fblk->is_cold();
+                if (!false_is_cold && fblk && fblk->terminator() && fblk->terminator()->opcode() == Opcode::br) {
+                    BasicBlock* next = fblk->terminator()->branch_target().block;
+                    false_is_cold = next && next->is_cold();
+                }
+                if (false_is_cold) {
+                    Check inv;
+                    inv.term = term;
+                    inv.kind = Check::Kind::InvariantBool;
+                    inv.len = const_cast<Value*>(cond);
+                    inv.pass_on_true = true;
+                    out.push_back(std::move(inv));
+                    continue;
+                }
+            }
             return false;
         }
-        for (Check& c : lhs) out.push_back(std::move(c));
-        for (Check& c : rhs) out.push_back(std::move(c));
-        return true;
+        return !out.empty();
     };
     for (BasicBlock* bb : loop.blocks()) {
-        if (bb == header) continue;
+        if (bb == header || in_sub_loop(bb)) continue;
         Instruction* term = bb->terminator();
         if (!term || term->opcode() != Opcode::br_if) continue;
         std::vector<Check> matched;
-        if (match_conjunction(match_conjunction, term->operand(0), term, matched, 0)) {
+        if (match_conjunction(term->operand(0), term, matched)) {
             for (Check& c : matched) checks.push_back(std::move(c));
         }
     }
@@ -363,6 +552,81 @@ bool version_loop(Function& fn, LoopInfo& loop) {
     const DominatorTree dom(fn);
     std::vector<BasicBlock*> exits;
     std::unordered_set<const BasicBlock*> tails;
+    // Collect closed dead-end exit regions (blocks outside `loop` that can only
+    // reach `unreachable` — e.g. guard deopt stubs and their critical-edge
+    // trampolines — and are entered solely from `loop` or each other).
+    {
+        std::unordered_set<BasicBlock*> cand;
+        std::vector<BasicBlock*> wl;
+        for (BasicBlock* bb : loop.blocks()) {
+            Instruction* term = bb->terminator();
+            if (!term) continue;
+            for_each_edge(*term, [&](BranchTarget& bt) {
+                if (bt.block && !loop.contains(bt.block) && cand.insert(bt.block).second) wl.push_back(bt.block);
+            });
+        }
+        // Expand candidates up to a small cap per loop.
+        while (!wl.empty() && cand.size() <= 32) {
+            BasicBlock* cur = wl.back();
+            wl.pop_back();
+            const Instruction* et = cur->terminator();
+            if (!et || et->opcode() == Opcode::ret || et->opcode() == Opcode::invoke) continue;
+            for_each_edge(*et, [&](const BranchTarget& bt) {
+                if (bt.block && !loop.contains(bt.block) && cand.size() <= 32 && cand.insert(bt.block).second) {
+                    wl.push_back(bt.block);
+                }
+            });
+        }
+        // Keep only blocks whose every successor stays in `cand` (with no
+        // ret/invoke/loop re-entry) and whose every predecessor is in `loop`
+        // or `cand`. Iterate to a fixed point.
+        bool changed_cand = true;
+        while (changed_cand) {
+            changed_cand = false;
+            for (auto it = cand.begin(); it != cand.end();) {
+                BasicBlock* b = *it;
+                const Instruction* et = b->terminator();
+                bool ok_b = (et != nullptr && et->opcode() != Opcode::ret && et->opcode() != Opcode::invoke);
+                if (ok_b) {
+                    for_each_edge(*et, [&](const BranchTarget& bt) {
+                        if (!bt.block || loop.contains(bt.block) || !cand.count(bt.block)) ok_b = false;
+                    });
+                }
+                if (ok_b) {
+                    for (const BasicBlock* p : b->predecessors()) {
+                        if (!loop.contains(p) && !cand.count(const_cast<BasicBlock*>(p))) ok_b = false;
+                    }
+                }
+                if (!ok_b) {
+                    it = cand.erase(it);
+                    changed_cand = true;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        // Reject any cycles inside `cand` (every block must reach `unreachable`).
+        std::unordered_set<BasicBlock*> reaches_unreach;
+        for (BasicBlock* b : cand) {
+            if (b->terminator() && b->terminator()->opcode() == Opcode::unreachable) reaches_unreach.insert(b);
+        }
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            for (BasicBlock* b : cand) {
+                if (reaches_unreach.count(b)) continue;
+                bool all_reach = true;
+                for_each_edge(*b->terminator(), [&](const BranchTarget& bt) {
+                    if (!bt.block || !reaches_unreach.count(bt.block)) all_reach = false;
+                });
+                if (all_reach) {
+                    reaches_unreach.insert(b);
+                    grew = true;
+                }
+            }
+        }
+        for (BasicBlock* b : reaches_unreach) tails.insert(b);
+    }
     for (BasicBlock* bb : loop.blocks()) {
         Instruction* term = bb->terminator();
         if (!term) continue;
@@ -371,14 +635,7 @@ bool version_loop(Function& fn, LoopInfo& loop) {
                 std::find(exits.begin(), exits.end(), bt.block) != exits.end()) {
                 return;
             }
-            const Instruction* et = bt.block->terminator();
-            bool ends = bt.block->is_cold() && et && et->opcode() != Opcode::invoke && bt.block->param_count() == 0;
-            if (ends) for_each_edge(*et, [&](const BranchTarget&) { ends = false; });
-            for (const BasicBlock* p : bt.block->predecessors()) {
-                if (!loop.contains(p)) ends = false;
-            }
-            if (ends) tails.insert(bt.block);
-            else exits.push_back(bt.block);
+            exits.push_back(bt.block);
         });
     }
     auto in_region = [&](const BasicBlock* bb) { return loop.contains(bb) || tails.count(bb) != 0; };
@@ -461,7 +718,7 @@ bool version_loop(Function& fn, LoopInfo& loop) {
                 bound(at_preheader(b, t.first), kTermBound);
             }
         }
-        if (a.iv_scale && bounded.insert(a.iv_scale).second) bound(at_preheader(b, a.iv_scale), kIvBound);
+        if (a.iv_scale && bounded.insert(a.iv_scale).second) bound(at_preheader_i64(b, a.iv_scale), kIvBound);
     };
     auto require_fits_i32 = [&](const Affine& a) {
         bound_terms(a);
@@ -471,10 +728,26 @@ bool version_loop(Function& fn, LoopInfo& loop) {
         }
     };
     for (const Check& c : checks) {
+        if (c.kind == Check::Kind::InvariantBool) {
+            require(c.len);
+            continue;
+        }
         bound_terms(c.idx);
         for (const Affine& req : c.i32_reqs) require_fits_i32(req);
+        for (const Affine& nn : c.nonneg_reqs) {
+            bound_terms(nn);
+            for (Value* x : {init, hi}) {
+                require(b.build_sge(affine_at(b, nn, x), b.build_iconst_i64(0)));
+            }
+        }
         if (c.kind == Check::Kind::FitsInt32) {
             require_fits_i32(c.idx);
+            continue;
+        }
+        if (c.kind == Check::Kind::WithinBound) {
+            for (Value* x : {init, hi}) {
+                require(within(b, affine_at(b, c.idx, x), c.bound_val));
+            }
             continue;
         }
         if (c.kind == Check::Kind::SgeZero) {
@@ -483,10 +756,11 @@ bool version_loop(Function& fn, LoopInfo& loop) {
             }
             continue;
         }
-        if (c.kind == Check::Kind::SltInv) {
-            Value* len = at_preheader(b, c.len);
+        if (c.kind == Check::Kind::SltInv || c.kind == Check::Kind::SleInv) {
+            Value* len = c.len ? at_preheader_i64(b, c.len) : b.build_iconst_i64(0);
             for (Value* x : {init, hi}) {
-                require(b.build_slt(affine_at(b, c.idx, x), len));
+                Value* e = affine_at(b, c.idx, x);
+                require(c.kind == Check::Kind::SleInv ? b.build_sle(e, len) : b.build_slt(e, len));
             }
             continue;
         }
@@ -598,10 +872,24 @@ bool version_loop(Function& fn, LoopInfo& loop) {
         // The cloned loop is the fast check-free path; the original loop
         // runs only when the preheader range check fails, so mark it cold.
         for (BasicBlock* bb : ordered) bb->set_cold();
-        // The copies of exits only a folded check led to.
+        // Prune copied blocks made unreachable by folding checks (dead deopt
+        // tails and dead inner slow-path loops).
+        std::unordered_set<const BasicBlock*> reach;
+        std::vector<BasicBlock*> wl{blocks[header]};
+        reach.insert(blocks[header]);
+        while (!wl.empty()) {
+            BasicBlock* cur = wl.back();
+            wl.pop_back();
+            if (!cur || !cur->terminator()) continue;
+            for_each_edge(*cur->terminator(), [&](const BranchTarget& bt) {
+                if (bt.block && copies.count(bt.block) && reach.insert(bt.block).second) {
+                    wl.push_back(bt.block);
+                }
+            });
+        }
         bool removed = false;
         for (BasicBlock* bb : ordered) {
-            if (tails.count(bb) && blocks[bb]->predecessors().empty()) {
+            if (!reach.count(blocks[bb])) {
                 fn.remove_block(blocks[bb]);
                 removed = true;
             }
