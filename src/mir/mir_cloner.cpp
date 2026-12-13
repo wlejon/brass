@@ -112,16 +112,30 @@ Function* clone_function(const Function& src, Module& dst_mod, std::string_view 
             Instruction* dst_inst = copies[next_copy++];
 
             for (const Value* op : src_inst->operands()) dst_inst->add_operand(map_value(op));
-            for (const Value* sv : src_inst->state_map()) dst_inst->add_state_value(map_value(sv));
+            if (src_inst->has_extra()) {
+                for (const Value* sv : src_inst->state_map()) dst_inst->add_state_value(map_value(sv));
 
-            dst_inst->set_branch_target(map_target(src_inst->branch_target()));
-            dst_inst->set_true_target(map_target(src_inst->true_target()));
-            dst_inst->set_false_target(map_target(src_inst->false_target()));
-            dst_inst->set_default_target(map_target(src_inst->default_target()));
-            dst_inst->set_normal_target(map_target(src_inst->normal_target()));
-            dst_inst->set_unwind_target(map_target(src_inst->unwind_target()));
-            for (const auto& sc : src_inst->switch_cases()) {
-                dst_inst->add_switch_case(sc.value, map_target(sc.target));
+                if (src_inst->branch_target().block || !src_inst->branch_target().args.empty()) {
+                    dst_inst->set_branch_target(map_target(src_inst->branch_target()));
+                }
+                if (src_inst->true_target().block || !src_inst->true_target().args.empty()) {
+                    dst_inst->set_true_target(map_target(src_inst->true_target()));
+                }
+                if (src_inst->false_target().block || !src_inst->false_target().args.empty()) {
+                    dst_inst->set_false_target(map_target(src_inst->false_target()));
+                }
+                if (src_inst->default_target().block || !src_inst->default_target().args.empty()) {
+                    dst_inst->set_default_target(map_target(src_inst->default_target()));
+                }
+                if (src_inst->normal_target().block || !src_inst->normal_target().args.empty()) {
+                    dst_inst->set_normal_target(map_target(src_inst->normal_target()));
+                }
+                if (src_inst->unwind_target().block || !src_inst->unwind_target().args.empty()) {
+                    dst_inst->set_unwind_target(map_target(src_inst->unwind_target()));
+                }
+                for (const auto& sc : src_inst->switch_cases()) {
+                    dst_inst->add_switch_case(sc.value, map_target(sc.target));
+                }
             }
         }
     }

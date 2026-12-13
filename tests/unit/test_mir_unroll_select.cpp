@@ -681,3 +681,58 @@ entry:
         }
     }
 }
+
+TEST_CASE("SelectOpt - matching load diamond if-converts address without speculative load") {
+    const char* text = R"(
+module @load_diamond
+
+func @pick(%cond: i32, %a: i64, %b: i64) -> i64 {
+entry:
+  %c40 = iconst.i64 40
+  %c48 = iconst.i64 48
+  br_if %cond, left, right
+
+left:
+  %pa = add.i64 %a, %c40
+  %va = load.i64 %pa
+  br join(%va)
+
+right:
+  %pb = add.i64 %b, %c48
+  %vb = load.i64 %pb
+  br join(%vb)
+
+join(%res: i64):
+  ret %res
+}
+)";
+    DiagnosticReporter diag;
+    auto mod = parse_module(text, &diag);
+    REQUIRE(mod != nullptr);
+    Function* fn = mod->get_function("pick");
+    REQUIRE(fn != nullptr);
+
+    fn->rebuild_cfg_predecessors();
+    CHECK(simplify_cfg_diamonds(*fn));
+    DiagnosticReporter vdiag;
+    REQUIRE(verify_module(*mod, &vdiag));
+
+    int loads = 0;
+    int selects = 0;
+    for (const BasicBlock* bb : fn->blocks()) {
+        for (const Instruction* inst : *bb) {
+            if (inst->opcode() == Opcode::load) ++loads;
+            if (inst->opcode() == Opcode::select) ++selects;
+        }
+    }
+    CHECK_EQ(loads, 1);
+    CHECK_EQ(selects, 1);
+
+    // Passing 0 (null) on the untaken arm proves the transformed code never
+    // speculatively dereferences the untaken address.
+    alignas(8) int64_t buf[8] = {0, 0, 0, 0, 0, 111, 222, 0};
+    const int64_t base = reinterpret_cast<int64_t>(buf);
+    Interpreter interp;
+    CHECK_EQ(interp.run(*fn, {RuntimeValue::from_i32(1), RuntimeValue::from_i64(base), RuntimeValue::from_i64(0)}).as_i64(), 111);
+    CHECK_EQ(interp.run(*fn, {RuntimeValue::from_i32(0), RuntimeValue::from_i64(0), RuntimeValue::from_i64(base)}).as_i64(), 222);
+}
