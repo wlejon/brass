@@ -80,10 +80,13 @@ void KernelJit::register_external_symbol(std::string_view name, void* address) {
 void KernelJit::setup_default_symbols(codegen::JitExecutionEngine& engine) const {
     // Parallel Runtime Symbols
     engine.register_external_symbol("brass_parallel_for", reinterpret_cast<void*>(&brass::runtime::parallel_for_entry));
+    engine.register_external_symbol("brass_parallel_for_multi", reinterpret_cast<void*>(&brass::runtime::parallel_for_multi_entry));
     engine.register_external_symbol("brass_set_parallel_workers", reinterpret_cast<void*>(&brass_set_parallel_workers));
     engine.register_external_symbol("brass_get_parallel_workers", reinterpret_cast<void*>(&brass_get_parallel_workers));
     engine.register_external_symbol("brass_parallel_reduce_i64", reinterpret_cast<void*>(&brass::runtime::parallel_reduce_i64));
     engine.register_external_symbol("brass_parallel_reduce_f64", reinterpret_cast<void*>(&brass::runtime::parallel_reduce_f64));
+    engine.register_external_symbol("brass_parallel_reduce_slot_i64", reinterpret_cast<void*>(&brass::runtime::parallel_reduce_slot_i64));
+    engine.register_external_symbol("brass_parallel_reduce_slot_f64", reinterpret_cast<void*>(&brass::runtime::parallel_reduce_slot_f64));
     engine.register_external_symbol("brass_parallel_alloc_context", reinterpret_cast<void*>(&brass::runtime::parallel_alloc_context));
     engine.register_external_symbol("brass_parallel_free_context", reinterpret_cast<void*>(&brass::runtime::parallel_free_context));
 

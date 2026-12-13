@@ -1,0 +1,366 @@
+// Soundness tests for multi-reduction auto-parallelization, pure scalar math
+// calls in parallel DOALL loops (including impure/TLS/pointer rejection), and
+// x64 ISel constant-zero vs 32-bit/INT64_MIN immediate comparison folding.
+
+#include "soundness_helpers.hpp"
+#include <brass/codegen/jit_exec.hpp>
+#include <brass/mir/dominators.hpp>
+#include <brass/mir/loop_parallel.hpp>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+using namespace soundness;
+
+namespace {
+
+size_t parallelize_all(Function& fn) {
+    size_t n = 0;
+    for (int round = 0; round < 8; ++round) {
+        fn.rebuild_cfg_predecessors();
+        DominatorTree dom(fn);
+        ParallelLoopOptions o;
+        o.parallel_threshold = 1;
+        if (!auto_parallelize_function(fn, dom, o)) break;
+        ++n;
+    }
+    return n;
+}
+
+bool calls_symbol(const Function& fn, std::string_view sym) {
+    for (const BasicBlock* bb : fn.blocks()) {
+        for (const Instruction* inst : *bb) {
+            if (inst->opcode() == Opcode::call && inst->symbol() == sym) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+RuntimeValue ptr_arg(void* p) {
+    return RuntimeValue::from_ptr(reinterpret_cast<uintptr_t>(p));
+}
+
+double test_pure_poly(double x) {
+    return std::sin(x) * std::cos(x * 0.5) + std::exp(-x * 0.1);
+}
+
+double test_impure_fn(double x) {
+    return x + 1.0;
+}
+
+int64_t test_tls_like(int64_t x) {
+    return x + 7;
+}
+
+int64_t test_ptr_pure(const int64_t* p) {
+    return p ? *p : 0;
+}
+
+} // namespace
+
+TEST_CASE("Soundness - parallel multi-reduction (sum, min, max, xor) and combined DOALL") {
+    const char* mir = R"(
+func @stats4(%a: ptr, %n: i32, %init_sum: i32, %init_min: i32, %init_max: i32, %init_xor: i32) -> i64 {
+entry:
+  %zero = iconst.i32 0
+  %one = iconst.i32 1
+  br hdr(%zero, %init_sum, %init_min, %init_max, %init_xor)
+
+hdr(%i: i32, %s: i32, %mn: i32, %mx: i32, %xr: i32):
+  %c = slt.i32 %i, %n
+  br_if %c, body, exit(%s, %mn, %mx, %xr)
+
+body:
+  %i64 = zext.i64 %i
+  %v = load_indexed.i32 %a, %i64, 4
+  %s2 = add.i32 %s, %v
+  %lt = slt.i32 %v, %mn
+  %mn2 = select.i32 %lt, %v, %mn
+  %gt = sgt.i32 %v, %mx
+  %mx2 = select.i32 %gt, %v, %mx
+  %xr2 = xor.i32 %xr, %v
+  %i2 = add.i32 %i, %one
+  br hdr(%i2, %s2, %mn2, %mx2, %xr2)
+
+exit(%rs: i32, %rmn: i32, %rmx: i32, %rxr: i32):
+  %t0 = xor.i32 %rs, %rmn
+  %t1 = xor.i32 %t0, %rmx
+  %t2 = xor.i32 %t1, %rxr
+  %out = sext.i64 %t2
+  ret %out
+}
+
+func @doall_and_stats(%a: ptr, %out: ptr, %n: i32) -> i64 {
+entry:
+  %zero = iconst.i32 0
+  %one = iconst.i32 1
+  %three = iconst.i32 3
+  %imin = iconst.i32 2147483647
+  %imax = iconst.i32 -2147483648
+  br hdr(%zero, %zero, %imin, %imax, %zero)
+
+hdr(%i: i32, %s: i32, %mn: i32, %mx: i32, %pos: i32):
+  %c = slt.i32 %i, %n
+  br_if %c, body, exit(%s, %mn, %mx, %pos)
+
+body:
+  %i64 = zext.i64 %i
+  %v = load_indexed.i32 %a, %i64, 4
+  %w = mul.i32 %v, %three
+  store_indexed.i32 %out, %i64, 4, %w
+  %s2 = add.i32 %s, %v
+  %lt = slt.i32 %v, %mn
+  %mn2 = select.i32 %lt, %v, %mn
+  %gt = sgt.i32 %v, %mx
+  %mx2 = select.i32 %gt, %v, %mx
+  %ispos = sgt.i32 %v, %zero
+  %pos_inc = add.i32 %pos, %one
+  %pos2 = select.i32 %ispos, %pos_inc, %pos
+  %i2 = add.i32 %i, %one
+  br hdr(%i2, %s2, %mn2, %mx2, %pos2)
+
+exit(%rs: i32, %rmn: i32, %rmx: i32, %rpos: i32):
+  %t0 = xor.i32 %rs, %rmn
+  %t1 = xor.i32 %t0, %rmx
+  %t2 = xor.i32 %t1, %rpos
+  %res = sext.i64 %t2
+  ret %res
+}
+)";
+    auto mod = parse(mir);
+    Function* f_stats = find_fn(*mod, "stats4");
+    Function* f_combo = find_fn(*mod, "doall_and_stats");
+    CHECK_EQ(parallelize_all(*f_stats), size_t{1});
+    CHECK_EQ(parallelize_all(*f_combo), size_t{1});
+    CHECK(calls_symbol(*f_stats, "brass_parallel_for_multi"));
+    CHECK(calls_symbol(*f_combo, "brass_parallel_for_multi"));
+    CHECK(verifies(*mod));
+
+    std::vector<int32_t> a(512);
+    for (size_t i = 0; i < a.size(); ++i) {
+        a[i] = static_cast<int32_t>((i * 197 + 31) % 503) - 250;
+    }
+
+    // Interpreter + JIT equivalence against untransformed IR on stats4 (including n=0, n=1).
+    check_transform_preserves(
+        mir, "stats4",
+        [](Module& m) { parallelize_all(*find_fn(m, "stats4")); },
+        {{ptr_arg(a.data()), i32(512), i32(17), i32(999), i32(-999), i32(0x1357)},
+         {ptr_arg(a.data()), i32(1), i32(17), i32(999), i32(-999), i32(0x1357)},
+         {ptr_arg(a.data()), i32(0), i32(17), i32(999), i32(-999), i32(0x1357)}});
+
+    // JIT execution of combined DOALL + 4-way reduction, both disjoint and aliased (out == a).
+    codegen::JitExecutionEngine jit(Target::host());
+    REQUIRE(jit.compile_and_load(*mod));
+    using ComboFn = int64_t (*)(int32_t*, int32_t*, int32_t);
+    auto fn_combo = jit.get_function_ptr<ComboFn>("doall_and_stats");
+    REQUIRE(fn_combo != nullptr);
+
+    std::vector<int32_t> out(a.size(), 0);
+    int32_t exp_sum = 0, exp_min = INT32_MAX, exp_max = INT32_MIN, exp_pos = 0;
+    for (int32_t v : a) {
+        exp_sum += v;
+        if (v < exp_min) exp_min = v;
+        if (v > exp_max) exp_max = v;
+        if (v > 0) ++exp_pos;
+    }
+    const int64_t exp_res = static_cast<int64_t>(exp_sum ^ exp_min ^ exp_max ^ exp_pos);
+
+    CHECK_EQ(fn_combo(a.data(), out.data(), static_cast<int32_t>(a.size())), exp_res);
+    for (size_t i = 0; i < a.size(); ++i) CHECK_EQ(out[i], a[i] * 3);
+
+    // Empty loop keeps reduction inits without touching out.
+    CHECK_EQ(fn_combo(a.data(), out.data(), 0), static_cast<int64_t>(0 ^ INT32_MAX ^ INT32_MIN ^ 0));
+
+    // Aliased call (out == a): runtime alias guard falls back to sequential cleanly.
+    std::vector<int32_t> aliased = a;
+    CHECK_EQ(fn_combo(aliased.data(), aliased.data(), static_cast<int32_t>(aliased.size())), exp_res);
+    for (size_t i = 0; i < a.size(); ++i) CHECK_EQ(aliased[i], a[i] * 3);
+}
+
+TEST_CASE("Soundness - pure scalar math calls parallelize while impure/TLS/pointer calls are refused") {
+    const char* mir = R"(
+func @trig_map(%a: ptr, %out: ptr, %n: i64) -> void {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  br hdr(%zero)
+
+hdr(%i: i64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, exit
+
+body:
+  %x = load_indexed.f64 %a, %i, 8
+  %y = call.f64 @test_pure_poly(%x)
+  store_indexed.f64 %out, %i, 8, %y
+  %i2 = add.i64 %i, %one
+  br hdr(%i2)
+
+exit:
+  ret
+}
+
+func @impure_map(%a: ptr, %out: ptr, %n: i64) -> void {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  br hdr(%zero)
+
+hdr(%i: i64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, exit
+
+body:
+  %x = load_indexed.f64 %a, %i, 8
+  %y = call.f64 @test_impure_fn(%x)
+  store_indexed.f64 %out, %i, 8, %y
+  %i2 = add.i64 %i, %one
+  br hdr(%i2)
+
+exit:
+  ret
+}
+
+func @tls_refused(%out: ptr, %n: i64) -> void {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  br hdr(%zero)
+
+hdr(%i: i64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, exit
+
+body:
+  %y = call.i64 @test_tls_like(%i)
+  store_indexed.i64 %out, %i, 8, %y
+  %i2 = add.i64 %i, %one
+  br hdr(%i2)
+
+exit:
+  ret
+}
+
+func @ptr_pure_refused(%a: ptr, %out: ptr, %n: i64) -> void {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  br hdr(%zero)
+
+hdr(%i: i64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, exit
+
+body:
+  %y = call.i64 @test_ptr_pure(%a)
+  store_indexed.i64 %out, %i, 8, %y
+  %i2 = add.i64 %i, %one
+  br hdr(%i2)
+
+exit:
+  ret
+}
+)";
+    auto mod = parse(mir);
+    mod->add_symbol_role("test_pure_poly", SymbolRole::Pure);
+    mod->add_symbol_role("test_tls_like", SymbolRole::Pure);
+    mod->add_symbol_role("test_ptr_pure", SymbolRole::Pure);
+    // test_impure_fn intentionally has NO SymbolRole::Pure.
+
+    CHECK_EQ(parallelize_all(*find_fn(*mod, "trig_map")), size_t{1});
+    CHECK_EQ(parallelize_all(*find_fn(*mod, "impure_map")), size_t{0});
+    CHECK_EQ(parallelize_all(*find_fn(*mod, "tls_refused")), size_t{0});
+    CHECK_EQ(parallelize_all(*find_fn(*mod, "ptr_pure_refused")), size_t{0});
+    CHECK(verifies(*mod));
+
+    codegen::JitExecutionEngine jit(Target::host());
+    jit.register_external_symbol("test_pure_poly", reinterpret_cast<void*>(&test_pure_poly));
+    jit.register_external_symbol("test_impure_fn", reinterpret_cast<void*>(&test_impure_fn));
+    jit.register_external_symbol("test_tls_like", reinterpret_cast<void*>(&test_tls_like));
+    jit.register_external_symbol("test_ptr_pure", reinterpret_cast<void*>(&test_ptr_pure));
+    REQUIRE(jit.compile_and_load(*mod));
+
+    using MapFn = void (*)(double*, double*, int64_t);
+    auto fn_map = jit.get_function_ptr<MapFn>("trig_map");
+    REQUIRE(fn_map != nullptr);
+
+    std::vector<double> a(512), out(512, 0.0);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<double>(i) * 0.01;
+    fn_map(a.data(), out.data(), static_cast<int64_t>(a.size()));
+    for (size_t i = 0; i < a.size(); ++i) {
+        CHECK_EQ(out[i], test_pure_poly(a[i]));
+    }
+
+    // Aliased in-place call (out == a) must fall back to sequential and match bit-for-bit.
+    std::vector<double> aliased = a;
+    fn_map(aliased.data(), aliased.data(), static_cast<int64_t>(aliased.size()));
+    for (size_t i = 0; i < a.size(); ++i) {
+        CHECK_EQ(aliased[i], test_pure_poly(a[i]));
+    }
+}
+
+TEST_CASE("Soundness - x64 ISel compare of constant zero against 32-bit and INT64_MIN immediates") {
+    // Regression for operand-fold priority mismatch between analyze_function
+    // and lower_comparison / append_fused_compare / lower_select when lhs is 0
+    // and rhs is a fits-i32 constant (e.g. sle.i64 0, 2147483647) or INT64_MIN.
+    const char* mir = R"(
+func @cmp_zero_vs_imm(%x: i64) -> i64 {
+entry:
+  %z0 = iconst.i64 0
+  %max32 = iconst.i64 2147483647
+  %five = iconst.i64 5
+  %min64 = iconst.i64 -9223372036854775808
+  %v1 = sle.i64 %z0, %max32
+  %v2 = sge.i64 %z0, %max32
+  %v3 = eq.i64 %z0, %five
+  %v4 = ne.i64 %z0, %five
+  %c_sel1 = sle.i64 %z0, %max32
+  %ten = iconst.i64 10
+  %twenty = iconst.i64 20
+  %s1 = select.i64 %c_sel1, %ten, %twenty
+  %c_sel2 = eq.i64 %z0, %min64
+  %s2 = select.i64 %c_sel2, %ten, %twenty
+  %c_sel3 = eq.i64 %min64, %z0
+  %s3 = select.i64 %c_sel3, %ten, %twenty
+  %c_br1 = sge.i64 %x, %z0
+  %c_br2 = sle.i64 %z0, %max32
+  %c_br3 = ne.i64 %z0, %min64
+  %a1 = and.i32 %c_br1, %c_br2
+  %a2 = and.i32 %a1, %c_br3
+  br_if %a2, taken, not_taken
+
+taken:
+  %e1 = zext.i64 %v1
+  %e2 = zext.i64 %v2
+  %e3 = zext.i64 %v3
+  %e4 = zext.i64 %v4
+  %sum0 = add.i64 %e1, %e2
+  %sum1 = add.i64 %sum0, %e3
+  %sum2 = add.i64 %sum1, %e4
+  %sum3 = add.i64 %sum2, %s1
+  %sum4 = add.i64 %sum3, %s2
+  %sum5 = add.i64 %sum4, %s3
+  ret %sum5
+
+not_taken:
+  %neg = iconst.i64 -1
+  ret %neg
+}
+)";
+    auto mod = parse(mir);
+    REQUIRE(verifies(*mod));
+
+    codegen::JitExecutionEngine jit(Target::host());
+    REQUIRE(jit.compile_and_load(*mod));
+    auto fn = jit.get_function_ptr<int64_t (*)(int64_t)>("cmp_zero_vs_imm");
+    REQUIRE(fn != nullptr);
+
+    // v1=1, v2=0, v3=0, v4=1, s1=10, s2=20, s3=20 -> 52 when x >= 0; -1 when x < 0.
+    CHECK_EQ(fn(0), int64_t{52});
+    CHECK_EQ(fn(42), int64_t{52});
+    CHECK_EQ(fn(-1), int64_t{-1});
+}

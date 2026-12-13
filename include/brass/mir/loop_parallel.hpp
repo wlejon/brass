@@ -141,7 +141,16 @@ struct ParallelLoopInfo {
     uint64_t const_trip_count = 0;
     uint32_t instruction_count = 0;
 
-    // Reduction info
+    // Reduction info (single-reduction legacy fields mirror reductions[0] when present)
+    struct ReductionInfo {
+        runtime::ReductionKind kind = runtime::ReductionKind::None;
+        size_t param_index = 0;
+        Value* param = nullptr;
+        Value* init_val = nullptr;
+        Instruction* op_inst = nullptr;
+        Value* next_val = nullptr;
+        Type type = Type::i64();
+    };
     bool has_reduction = false;
     runtime::ReductionKind reduction_kind = runtime::ReductionKind::None;
     size_t reduction_param_index = 0;
@@ -150,6 +159,7 @@ struct ParallelLoopInfo {
     Instruction* reduction_op_inst = nullptr;
     Value* reduction_next_val = nullptr;
     Type reduction_type = Type::i64();
+    std::vector<ReductionInfo> reductions;
 
     std::vector<ParallelMemAccess> accesses;
     std::vector<ParallelDependence> dependences;

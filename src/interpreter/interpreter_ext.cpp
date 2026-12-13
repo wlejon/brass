@@ -147,6 +147,77 @@ void Interpreter::register_builtin_host_functions() {
         }
         return RuntimeValue::from_void();
     });
+
+    static thread_local uint64_t* s_interp_multi_targets = nullptr;
+    static thread_local const uint32_t* s_interp_multi_kinds = nullptr;
+    static thread_local uint32_t s_interp_multi_count = 0;
+
+    register_external_function("brass_parallel_reduce_slot_i64", [](Interpreter&, const std::vector<RuntimeValue>& args) -> RuntimeValue {
+        if (args.size() >= 2) {
+            const uint32_t slot = static_cast<uint32_t>(args[0].as_u64());
+            const int64_t val = args[1].as_i64();
+            if (s_interp_multi_targets && s_interp_multi_kinds && slot < s_interp_multi_count) {
+                const auto kind = static_cast<runtime::ReductionKind>(s_interp_multi_kinds[slot]);
+                const int64_t cur = static_cast<int64_t>(s_interp_multi_targets[slot]);
+                s_interp_multi_targets[slot] = static_cast<uint64_t>(runtime::combine_reduction_i64(kind, cur, val));
+            } else {
+                runtime::parallel_reduce_slot_i64(slot, val);
+            }
+        }
+        return RuntimeValue::from_void();
+    });
+
+    register_external_function("brass_parallel_reduce_slot_f64", [](Interpreter&, const std::vector<RuntimeValue>& args) -> RuntimeValue {
+        if (args.size() >= 2) {
+            const uint32_t slot = static_cast<uint32_t>(args[0].as_u64());
+            const double val = args[1].as_f64();
+            if (s_interp_multi_targets && s_interp_multi_kinds && slot < s_interp_multi_count) {
+                const auto kind = static_cast<runtime::ReductionKind>(s_interp_multi_kinds[slot]);
+                double cur = 0.0;
+                std::memcpy(&cur, &s_interp_multi_targets[slot], sizeof(double));
+                double next = runtime::combine_reduction_f64(kind, cur, val);
+                std::memcpy(&s_interp_multi_targets[slot], &next, sizeof(double));
+            } else {
+                runtime::parallel_reduce_slot_f64(slot, val);
+            }
+        }
+        return RuntimeValue::from_void();
+    });
+
+    register_external_function("brass_parallel_for_multi", [](Interpreter& interp, const std::vector<RuntimeValue>& args) -> RuntimeValue {
+        if (args.size() < 7) return RuntimeValue::from_void();
+        const uint64_t trip_count = args[0].as_u64();
+        const uint64_t grain_size = args[1].as_u64();
+        const uintptr_t kernel_ptr = args[2].as_ptr();
+        const uintptr_t ctx_ptr = args[3].as_ptr();
+        const uint32_t num_reds = static_cast<uint32_t>(args[4].as_u64());
+        const uint32_t* kinds = reinterpret_cast<const uint32_t*>(args[5].as_ptr());
+        uint64_t* targets = reinterpret_cast<uint64_t*>(args[6].as_ptr());
+
+        const Function* target_fn = interp.find_function_by_pointer(kernel_ptr);
+        if (target_fn) {
+            uint64_t* prev_targets = s_interp_multi_targets;
+            const uint32_t* prev_kinds = s_interp_multi_kinds;
+            uint32_t prev_count = s_interp_multi_count;
+            s_interp_multi_targets = targets;
+            s_interp_multi_kinds = kinds;
+            s_interp_multi_count = num_reds;
+            std::vector<RuntimeValue> kargs = {
+                RuntimeValue::from_u64(0),
+                RuntimeValue::from_u64(trip_count),
+                RuntimeValue::from_ptr(ctx_ptr)
+            };
+            interp.run(*target_fn, kargs);
+            s_interp_multi_targets = prev_targets;
+            s_interp_multi_kinds = prev_kinds;
+            s_interp_multi_count = prev_count;
+        } else {
+            auto kernel_fn = reinterpret_cast<runtime::ParallelKernelFn>(kernel_ptr);
+            runtime::parallel_for_multi_entry(trip_count, grain_size, kernel_fn,
+                                              reinterpret_cast<void*>(ctx_ptr), num_reds, kinds, targets);
+        }
+        return RuntimeValue::from_void();
+    });
     register_external_function("brass_gc_alloc", [](Interpreter& interp, const std::vector<RuntimeValue>& args) -> RuntimeValue {
         if (args.empty()) {
             throw InterpreterException("brass_gc_alloc requires at least 1 argument (size)");

@@ -122,10 +122,14 @@ private:
     mutable std::mutex mtx_;
 };
 
+static constexpr uint32_t kMaxMultiReductions = 8;
+
 struct alignas(64) ParallelWorker {
     uint32_t id = 0;
     int64_t red_i64 = 0;
     double red_f64 = 0.0;
+    int64_t multi_i64[kMaxMultiReductions] = {};
+    double multi_f64[kMaxMultiReductions] = {};
 };
 
 class ParallelRuntime {
@@ -150,8 +154,20 @@ public:
         void* red_target = nullptr
     );
 
+    void parallel_for_multi(
+        uint64_t trip_count,
+        uint64_t grain_size,
+        ParallelKernelFn kernel,
+        void* context,
+        uint32_t num_reductions,
+        const uint32_t* kinds,
+        uint64_t* targets
+    );
+
     void record_reduction_i64(uint32_t worker_id, int64_t val);
     void record_reduction_f64(uint32_t worker_id, double val);
+    void record_reduction_slot_i64(uint32_t worker_id, uint32_t slot, int64_t val);
+    void record_reduction_slot_f64(uint32_t worker_id, uint32_t slot, double val);
 
     static void* alloc_context(size_t bytes);
     static void free_context(void* ptr);
@@ -175,6 +191,8 @@ private:
     ParallelKernelFn current_kernel_ = nullptr;
     void* current_context_ = nullptr;
     ReductionKind current_reduction_ = ReductionKind::None;
+    uint32_t current_multi_count_ = 0;
+    ReductionKind current_multi_kinds_[kMaxMultiReductions] = {};
     uint64_t chunk_trip_count_ = 0;
     uint64_t chunk_grain_ = 1;
     uint64_t num_chunks_ = 0;
@@ -191,8 +209,12 @@ private:
 // these addresses with its JITs and calls them from its interpreters.
 void parallel_for_entry(uint64_t trip_count, uint64_t grain_size, ParallelKernelFn kernel, void* context,
                         ReductionKind reduction, void* red_target);
+void parallel_for_multi_entry(uint64_t trip_count, uint64_t grain_size, ParallelKernelFn kernel, void* context,
+                              uint32_t num_reductions, const uint32_t* kinds, uint64_t* targets);
 void parallel_reduce_i64(int64_t val);
 void parallel_reduce_f64(double val);
+void parallel_reduce_slot_i64(uint32_t slot, int64_t val);
+void parallel_reduce_slot_f64(uint32_t slot, double val);
 void* parallel_alloc_context(uint64_t bytes);
 void parallel_free_context(void* ptr);
 
@@ -218,6 +240,17 @@ uint32_t brass_get_parallel_workers();
 
 void brass_parallel_reduce_i64(int64_t val);
 void brass_parallel_reduce_f64(double val);
+void brass_parallel_for_multi(
+    uint64_t trip_count,
+    uint64_t grain_size,
+    brass::runtime::ParallelKernelFn kernel,
+    void* context,
+    uint32_t num_reductions,
+    const uint32_t* kinds,
+    uint64_t* targets
+);
+void brass_parallel_reduce_slot_i64(uint32_t slot, int64_t val);
+void brass_parallel_reduce_slot_f64(uint32_t slot, double val);
 
 void* brass_parallel_alloc_context(uint64_t bytes);
 void brass_parallel_free_context(void* ptr);

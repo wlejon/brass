@@ -284,11 +284,53 @@ bool const_trip_count(const ParallelLoopInfo& pli, uint64_t& out) {
     return true;
 }
 
+bool is_scalar_numeric(Type t) noexcept {
+    return t == Type::i32() || t == Type::i64() || t == Type::f32() || t == Type::f64();
+}
+
+bool is_pure_libm_name(std::string_view name) noexcept {
+    static constexpr std::string_view kLibm[] = {
+        "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+        "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+        "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
+        "pow", "cbrt", "hypot", "fmod", "remainder",
+        "sqrt", "fabs", "floor", "ceil", "trunc", "round",
+        "sinf", "cosf", "tanf", "asinf", "acosf", "atanf", "atan2f",
+        "sinhf", "coshf", "tanhf", "asinhf", "acoshf", "atanhf",
+        "expf", "exp2f", "expm1f", "logf", "log2f", "log10f", "log1pf",
+        "powf", "cbrtf", "hypotf", "fmodf", "remainderf",
+        "sqrtf", "fabsf", "floorf", "ceilf", "truncf", "roundf",
+        "brass_sin_f64", "brass_cos_f64"
+    };
+    for (std::string_view s : kLibm) {
+        if (name == s) return true;
+    }
+    return false;
+}
+
+// Pure stateless scalar math calls (libm or SymbolRole::Pure with scalar numeric
+// signature and no TLS access) are safe to run concurrently on worker threads.
+bool is_parallel_safe_pure_call(const Module* mod, const Instruction& inst) noexcept {
+    if (inst.opcode() != Opcode::call) return false;
+    if (!is_scalar_numeric(inst.type())) return false;
+    for (size_t i = 0; i < inst.operand_count(); ++i) {
+        Value* op = inst.operand(i);
+        if (!op || !is_scalar_numeric(op->type())) return false;
+    }
+    const std::string_view callee = inst.symbol();
+    if (callee.empty() || callee.find("tls") != std::string_view::npos) return false;
+    if (is_pure_libm_name(callee)) return true;
+    return mod && mod->has_symbol_role(callee, SymbolRole::Pure);
+}
+
 // Every instruction the outlined kernel may contain.
-bool body_instruction_ok(const Instruction& inst) {
+bool body_instruction_ok(const Module* mod, const Instruction& inst) noexcept {
     if (affine::is_pure_nontrapping(inst)) return true;
     const Opcode op = inst.opcode();
-    return affine::is_plain_memory_access(op) || op == Opcode::br || op == Opcode::br_if || op == Opcode::switch_;
+    if (affine::is_plain_memory_access(op) || op == Opcode::br || op == Opcode::br_if || op == Opcode::switch_) {
+        return true;
+    }
+    return is_parallel_safe_pure_call(mod, inst);
 }
 
 // A write-involving pair of accesses that different iterations can make to
@@ -434,13 +476,15 @@ bool analyze_parallel_loop(
     pli.has_const_trip_count = const_trip_count(pli, pli.const_trip_count);
 
     // Instructions: header work must be repeatable and stay inside the loop;
-    // the body may only compute and access memory.
+    // the body may only compute, call pure scalar math, and access memory.
+    const Module* mod = fn.parent();
     pli.instruction_count = 0;
     for (BasicBlock* bb : loop.blocks()) {
         for (Instruction* inst : *bb) {
-            ++pli.instruction_count;
+            const bool is_pure_call = (bb != header) && is_parallel_safe_pure_call(mod, *inst);
+            pli.instruction_count += is_pure_call ? 40u : 1u;
             const bool ok = bb == header ? (inst == hdr_term || affine::is_pure_nontrapping(*inst))
-                                         : body_instruction_ok(*inst);
+                                         : body_instruction_ok(mod, *inst);
             if (!ok) {
                 if (options.stats) options.stats->loops_rejected_uncontrolled_effects++;
                 return reject("loop contains uncontrolled side effects or exceptions");
@@ -467,19 +511,30 @@ bool analyze_parallel_loop(
         const bool fp_red = t == Type::f64();
         Instruction* def = nullptr;
         runtime::ReductionKind rkind = runtime::ReductionKind::None;
-        if (pli.has_reduction || (!int_red && !fp_red) ||
+        if (pli.reductions.size() >= runtime::kMaxMultiReductions || (!int_red && !fp_red) ||
             !match_nested_reduction(fn, loop, loop, param, next, fp_red, rkind, def)) {
             return reject("unsupported loop-carried value");
         }
         if (fp_red && !allow_fp) return reject("FP reduction requires opt-in FP reassociation");
-        pli.has_reduction = true;
-        pli.reduction_kind = rkind;
-        pli.reduction_param_index = i;
-        pli.reduction_param = param;
-        pli.reduction_init_val = ph_term->branch_target().args[i];
-        pli.reduction_op_inst = def;
-        pli.reduction_next_val = next;
-        pli.reduction_type = t;
+        ParallelLoopInfo::ReductionInfo ri;
+        ri.kind = rkind;
+        ri.param_index = i;
+        ri.param = param;
+        ri.init_val = ph_term->branch_target().args[i];
+        ri.op_inst = def;
+        ri.next_val = next;
+        ri.type = t;
+        pli.reductions.push_back(ri);
+        if (!pli.has_reduction) {
+            pli.has_reduction = true;
+            pli.reduction_kind = ri.kind;
+            pli.reduction_param_index = ri.param_index;
+            pli.reduction_param = ri.param;
+            pli.reduction_init_val = ri.init_val;
+            pli.reduction_op_inst = ri.op_inst;
+            pli.reduction_next_val = ri.next_val;
+            pli.reduction_type = ri.type;
+        }
     }
 
     // Values the kernel must receive.

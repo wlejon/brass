@@ -312,7 +312,7 @@ void X64ISel::lower_comparison(
             test_inst->add_use(LirOperand::vreg(op0, sz));
             test_inst->add_use(LirOperand::vreg(op0, sz));
             lir_bb.append_inst(std::move(test_inst));
-        } else if (imm0.is_imm && imm0.val == 0) {
+        } else if (imm0.is_imm && imm0.val == 0 && !(imm1.is_imm && imm1.fits_i32)) {
             final_cond = swap_relational_condition(cond);
             auto test_inst = std::make_unique<LirInst>(sz == 4 ? LirOpcode::Test32 : LirOpcode::Test);
             test_inst->add_use(LirOperand::vreg(op1, sz));
@@ -381,7 +381,17 @@ Condition X64ISel::append_fused_compare(const Instruction& cmp, const Instructio
         ImmIntInfo rhs_imm = get_imm_int_info(rhs);
         ImmIntInfo lhs_imm = get_imm_int_info(lhs);
 
-        if ((cmp_op == Opcode::eq || cmp_op == Opcode::ne) && ((rhs_imm.is_imm && rhs_imm.val == 0) || (lhs_imm.is_imm && lhs_imm.val == 0))) {
+        if (const Value* x = int64_min_equality_operand(*cmp_inst)) {
+            // x == INT64_MIN exactly when x - 1 overflows: `cmp x, 1; jo`,
+            // no movabs (cvttsd2si's out-of-range answer is this value).
+            branch_cond = cmp_op == Opcode::eq ? Condition::O : Condition::NO;
+            auto cmp_lir = std::make_unique<LirInst>(LirOpcode::Cmp);
+            cmp_lir->add_use(LirOperand::vreg(get_vreg(x), 8));
+            cmp_lir->add_use(LirOperand::imm(1, 8));
+            lir_bb.append_inst(std::move(cmp_lir));
+        } else if ((cmp_op == Opcode::eq || cmp_op == Opcode::ne) &&
+                   ((rhs_imm.is_imm && rhs_imm.val == 0) ||
+                    (lhs_imm.is_imm && lhs_imm.val == 0 && !(rhs_imm.is_imm && rhs_imm.fits_i32)))) {
             const Value* non_zero = (rhs_imm.is_imm && rhs_imm.val == 0) ? lhs : rhs;
             if (non_zero->is_instruction() && skipped_insts_.count(non_zero->defining_instruction()) && non_zero->defining_instruction()->opcode() == Opcode::and_) {
                 const Instruction* and_inst = non_zero->defining_instruction();
@@ -417,20 +427,12 @@ Condition X64ISel::append_fused_compare(const Instruction& cmp, const Instructio
             test_lir->add_use(LirOperand::vreg(get_vreg(lhs), sz));
             lir_bb.append_inst(std::move(test_lir));
             branch_cond = gpr_c;
-        } else if (lhs_imm.is_imm && lhs_imm.val == 0) {
+        } else if (lhs_imm.is_imm && lhs_imm.val == 0 && !(rhs_imm.is_imm && rhs_imm.fits_i32)) {
             auto test_lir = std::make_unique<LirInst>(test_lir_op);
             test_lir->add_use(LirOperand::vreg(get_vreg(rhs), sz));
             test_lir->add_use(LirOperand::vreg(get_vreg(rhs), sz));
             lir_bb.append_inst(std::move(test_lir));
             branch_cond = swap_relational_condition(gpr_c);
-        } else if (const Value* x = int64_min_equality_operand(*cmp_inst)) {
-            // x == INT64_MIN exactly when x - 1 overflows: `cmp x, 1; jo`,
-            // no movabs (cvttsd2si's out-of-range answer is this value).
-            branch_cond = cmp_op == Opcode::eq ? Condition::O : Condition::NO;
-            auto cmp_lir = std::make_unique<LirInst>(LirOpcode::Cmp);
-            cmp_lir->add_use(LirOperand::vreg(get_vreg(x), 8));
-            cmp_lir->add_use(LirOperand::imm(1, 8));
-            lir_bb.append_inst(std::move(cmp_lir));
         } else if (rhs_imm.is_imm && rhs_imm.fits_i32) {
             branch_cond = gpr_c;
             auto cmp_lir = std::make_unique<LirInst>(cmp_lir_op);

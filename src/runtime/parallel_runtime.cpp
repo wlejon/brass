@@ -221,6 +221,22 @@ void ParallelRuntime::record_reduction_f64(uint32_t worker_id, double val) {
     }
 }
 
+void ParallelRuntime::record_reduction_slot_i64(uint32_t worker_id, uint32_t slot, int64_t val) {
+    if (worker_id < worker_data_.size() && slot < current_multi_count_ && slot < kMaxMultiReductions) {
+        worker_data_[worker_id]->multi_i64[slot] = combine_reduction_i64(
+            current_multi_kinds_[slot], worker_data_[worker_id]->multi_i64[slot], val
+        );
+    }
+}
+
+void ParallelRuntime::record_reduction_slot_f64(uint32_t worker_id, uint32_t slot, double val) {
+    if (worker_id < worker_data_.size() && slot < current_multi_count_ && slot < kMaxMultiReductions) {
+        worker_data_[worker_id]->multi_f64[slot] = combine_reduction_f64(
+            current_multi_kinds_[slot], worker_data_[worker_id]->multi_f64[slot], val
+        );
+    }
+}
+
 void ParallelRuntime::parallel_for(
     uint64_t trip_count,
     uint64_t grain_size,
@@ -380,6 +396,150 @@ void ParallelRuntime::parallel_for(
     current_reduction_ = ReductionKind::None;
 }
 
+void ParallelRuntime::parallel_for_multi(
+    uint64_t trip_count,
+    uint64_t grain_size,
+    ParallelKernelFn kernel,
+    void* context,
+    uint32_t num_reductions,
+    const uint32_t* kinds,
+    uint64_t* targets
+) {
+    if (trip_count == 0 || !kernel) return;
+    if (num_reductions > kMaxMultiReductions) num_reductions = kMaxMultiReductions;
+    GeneratedCodeEntryScope entry;
+
+    auto init_slot = [&](ParallelWorker& w, uint32_t s, ReductionKind k) {
+        w.multi_i64[s] = get_initial_reduction_i64(k);
+        w.multi_f64[s] = get_initial_reduction_f64(k);
+    };
+    auto write_target = [&](uint32_t s, ReductionKind k, int64_t vi, double vf) {
+        if (!targets) return;
+        if (is_fp_reduction(k)) std::memcpy(&targets[s], &vf, sizeof(double));
+        else targets[s] = static_cast<uint64_t>(vi);
+    };
+
+    // Nested or worker-thread fallback
+    if (t_nesting_depth > 0 || t_is_worker_thread) {
+        uint32_t saved_wid = t_current_worker_id;
+        uint32_t cur_w = (saved_wid < worker_data_.size()) ? saved_wid : 0;
+        uint32_t saved_cnt = current_multi_count_;
+        ReductionKind saved_kinds[kMaxMultiReductions];
+        int64_t saved_i64[kMaxMultiReductions] = {};
+        double saved_f64[kMaxMultiReductions] = {};
+        for (uint32_t s = 0; s < kMaxMultiReductions; ++s) {
+            saved_kinds[s] = current_multi_kinds_[s];
+            if (!worker_data_.empty()) {
+                saved_i64[s] = worker_data_[cur_w]->multi_i64[s];
+                saved_f64[s] = worker_data_[cur_w]->multi_f64[s];
+            }
+        }
+        current_multi_count_ = num_reductions;
+        for (uint32_t s = 0; s < num_reductions; ++s) {
+            ReductionKind k = kinds ? static_cast<ReductionKind>(kinds[s]) : ReductionKind::None;
+            current_multi_kinds_[s] = k;
+            if (!worker_data_.empty()) init_slot(*worker_data_[cur_w], s, k);
+        }
+        kernel(0, trip_count, context);
+        for (uint32_t s = 0; s < num_reductions; ++s) {
+            ReductionKind k = current_multi_kinds_[s];
+            int64_t vi = worker_data_.empty() ? get_initial_reduction_i64(k) : worker_data_[cur_w]->multi_i64[s];
+            double vf = worker_data_.empty() ? get_initial_reduction_f64(k) : worker_data_[cur_w]->multi_f64[s];
+            write_target(s, k, vi, vf);
+        }
+        for (uint32_t s = 0; s < kMaxMultiReductions; ++s) {
+            current_multi_kinds_[s] = saved_kinds[s];
+            if (!worker_data_.empty()) {
+                worker_data_[cur_w]->multi_i64[s] = saved_i64[s];
+                worker_data_[cur_w]->multi_f64[s] = saved_f64[s];
+            }
+        }
+        current_multi_count_ = saved_cnt;
+        return;
+    }
+
+    std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+    t_nesting_depth++;
+    struct NestingGuard { ~NestingGuard() { t_nesting_depth--; } } nest_guard;
+
+    current_multi_count_ = num_reductions;
+    for (uint32_t s = 0; s < num_reductions; ++s) {
+        current_multi_kinds_[s] = kinds ? static_cast<ReductionKind>(kinds[s]) : ReductionKind::None;
+    }
+
+    if (num_workers_ <= 1 || trip_count <= grain_size) {
+        for (uint32_t s = 0; s < num_reductions; ++s) init_slot(*worker_data_[0], s, current_multi_kinds_[s]);
+        t_current_worker_id = 0;
+        kernel(0, trip_count, context);
+        for (uint32_t s = 0; s < num_reductions; ++s) {
+            write_target(s, current_multi_kinds_[s], worker_data_[0]->multi_i64[s], worker_data_[0]->multi_f64[s]);
+        }
+        current_multi_count_ = 0;
+        return;
+    }
+
+    if (!workers_started_) {
+        start_workers(num_workers_);
+        workers_started_ = true;
+    }
+    if (grain_size == 0) grain_size = std::max<uint64_t>(1, trip_count / (num_workers_ * 8));
+    grain_size = std::min<uint64_t>(grain_size, trip_count);
+
+    for (uint32_t i = 0; i < num_workers_; ++i) {
+        for (uint32_t s = 0; s < num_reductions; ++s) init_slot(*worker_data_[i], s, current_multi_kinds_[s]);
+    }
+
+    chunk_trip_count_ = trip_count;
+    chunk_grain_ = grain_size;
+    num_chunks_ = (trip_count + grain_size - 1) / grain_size;
+    next_chunk_.store(0, std::memory_order_relaxed);
+    current_kernel_ = kernel;
+    current_context_ = context;
+
+    active_tasks_.store(num_workers_, std::memory_order_release);
+    task_generation_.fetch_add(1, std::memory_order_seq_cst);
+    if (waiters_.load(std::memory_order_seq_cst) > 0) {
+        { std::lock_guard<std::mutex> lock(cv_mtx_); }
+        task_cv_.notify_all();
+    }
+
+    execute_work(0);
+
+    if (active_tasks_.fetch_sub(1, std::memory_order_seq_cst) > 1) {
+        for (int spin = 0; spin < kSpinIterations; ++spin) {
+            if (active_tasks_.load(std::memory_order_acquire) == 0) break;
+            cpu_relax();
+        }
+        if (active_tasks_.load(std::memory_order_acquire) > 0) {
+            std::unique_lock<std::mutex> lock(cv_mtx_);
+            master_waiting_.store(true, std::memory_order_seq_cst);
+            done_cv_.wait(lock, [this]() { return active_tasks_.load(std::memory_order_seq_cst) == 0; });
+            master_waiting_.store(false, std::memory_order_relaxed);
+        }
+    }
+
+    for (uint32_t s = 0; s < num_reductions; ++s) {
+        ReductionKind k = current_multi_kinds_[s];
+        if (is_fp_reduction(k)) {
+            double total = get_initial_reduction_f64(k);
+            for (uint32_t i = 0; i < num_workers_; ++i) {
+                total = combine_reduction_f64(k, total, worker_data_[i]->multi_f64[s]);
+            }
+            write_target(s, k, 0, total);
+        } else {
+            int64_t total = get_initial_reduction_i64(k);
+            for (uint32_t i = 0; i < num_workers_; ++i) {
+                total = combine_reduction_i64(k, total, worker_data_[i]->multi_i64[s]);
+            }
+            write_target(s, k, total, 0.0);
+        }
+    }
+
+    current_kernel_ = nullptr;
+    current_context_ = nullptr;
+    current_multi_count_ = 0;
+}
+
 void* ParallelRuntime::alloc_context(size_t bytes) {
     return std::calloc(1, bytes > 0 ? bytes : 8);
 }
@@ -393,12 +553,26 @@ void parallel_for_entry(uint64_t trip_count, uint64_t grain_size, ParallelKernel
     ParallelRuntime::instance().parallel_for(trip_count, grain_size, kernel, context, reduction, red_target);
 }
 
+void parallel_for_multi_entry(uint64_t trip_count, uint64_t grain_size, ParallelKernelFn kernel, void* context,
+                              uint32_t num_reductions, const uint32_t* kinds, uint64_t* targets) {
+    ParallelRuntime::instance().parallel_for_multi(
+        trip_count, grain_size, kernel, context, num_reductions, kinds, targets);
+}
+
 void parallel_reduce_i64(int64_t val) {
     ParallelRuntime::instance().record_reduction_i64(t_current_worker_id, val);
 }
 
 void parallel_reduce_f64(double val) {
     ParallelRuntime::instance().record_reduction_f64(t_current_worker_id, val);
+}
+
+void parallel_reduce_slot_i64(uint32_t slot, int64_t val) {
+    ParallelRuntime::instance().record_reduction_slot_i64(t_current_worker_id, slot, val);
+}
+
+void parallel_reduce_slot_f64(uint32_t slot, double val) {
+    ParallelRuntime::instance().record_reduction_slot_f64(t_current_worker_id, slot, val);
 }
 
 void* parallel_alloc_context(uint64_t bytes) {

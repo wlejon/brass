@@ -31,17 +31,17 @@ bool is_fp_kind(ReductionKind k) {
 
 // The value that leaves a partial result unchanged. -0.0 for a
 // floating-point sum, so that init + identity == init even for init == -0.0.
-Value* build_identity(Builder& b, const ParallelLoopInfo& pli, bool wide_int) {
-    switch (pli.reduction_kind) {
+Value* build_identity_for(Builder& b, ReductionKind kind, Type red_type, bool wide_int) {
+    switch (kind) {
         case ReductionKind::SumF64: return b.build_fconst_f64(-0.0);
         case ReductionKind::ProdF64: return b.build_fconst_f64(1.0);
         case ReductionKind::MinF64: return b.build_fconst_f64(std::numeric_limits<double>::infinity());
         case ReductionKind::MaxF64: return b.build_fconst_f64(-std::numeric_limits<double>::infinity());
         default: break;
     }
-    const bool i32 = !wide_int && pli.reduction_type == Type::i32();
+    const bool i32 = !wide_int && red_type == Type::i32();
     int64_t id = 0;
-    switch (pli.reduction_kind) {
+    switch (kind) {
         case ReductionKind::SumI64:
         case ReductionKind::BitOrI64:
         case ReductionKind::BitXorI64: id = 0; break;
@@ -59,6 +59,20 @@ Value* build_identity(Builder& b, const ParallelLoopInfo& pli, bool wide_int) {
     }
     if (i32) return b.build_iconst_i32(static_cast<int32_t>(id));
     return b.build_iconst_i64(id);
+}
+
+std::vector<ParallelLoopInfo::ReductionInfo> effective_reductions(const ParallelLoopInfo& pli) {
+    if (!pli.reductions.empty()) return pli.reductions;
+    if (!pli.has_reduction) return {};
+    ParallelLoopInfo::ReductionInfo ri;
+    ri.kind = pli.reduction_kind;
+    ri.param_index = pli.reduction_param_index;
+    ri.param = pli.reduction_param;
+    ri.init_val = pli.reduction_init_val;
+    ri.op_inst = pli.reduction_op_inst;
+    ri.next_val = pli.reduction_next_val ? pli.reduction_next_val : (pli.reduction_op_inst ? pli.reduction_op_inst->result() : nullptr);
+    ri.type = pli.reduction_type;
+    return {ri};
 }
 
 Value* build_combine(Builder& b, ReductionKind kind, Value* lhs, Value* rhs) {
@@ -130,24 +144,26 @@ Function* outline_kernel(Function& fn, const ParallelLoopInfo& pli, const std::s
     std::vector<Value*> inv_values;
     const BranchTarget& ph_bt = pli.preheader->terminator()->branch_target();
     for (size_t i : pli.invariant_param_indices) inv_values.push_back(outside_value(b, vm, ph_bt.args[i]));
+    const auto reds = effective_reductions(pli);
     std::vector<Value*> entry_args = {p_start};
-    if (pli.has_reduction) entry_args.push_back(build_identity(b, pli, false));
+    for (const auto& ri : reds) entry_args.push_back(build_identity_for(b, ri.kind, ri.type, false));
     b.build_br(k_hdr, entry_args);
 
     // Header: idx < end.
     Value* idx = ir::new_block_param(*kfn, k_hdr, Type::i64());
-    Value* acc = pli.has_reduction ? ir::new_block_param(*kfn, k_hdr, pli.reduction_type) : nullptr;
+    std::vector<Value*> accs;
+    accs.reserve(reds.size());
+    for (const auto& ri : reds) accs.push_back(ir::new_block_param(*kfn, k_hdr, ri.type));
     b.position_at_end(k_hdr);
     Value* more = b.build_ult(idx, p_end);
-    if (acc) b.build_br_if(more, k_iter, {}, k_exit, {acc});
-    else b.build_br_if(more, k_iter, {}, k_exit, {});
+    b.build_br_if(more, k_iter, {}, k_exit, accs);
 
     // Iteration: iv = init + idx * step, then the header's own work.
     b.position_at_end(k_iter);
     Value* n = pli.iv_type == Type::i32() ? b.build_trunc_i32(idx) : idx;
     if (pli.step != 1) n = b.build_mul(n, build_int_const(b, pli.iv_type, pli.step));
     vm[pli.iv_param] = b.build_add(init_iv, n);
-    if (acc) vm[pli.reduction_param] = acc;
+    for (size_t r = 0; r < reds.size(); ++r) vm[reds[r].param] = accs[r];
     for (size_t k = 0; k < pli.invariant_param_indices.size(); ++k) {
         vm[pli.header->param(pli.invariant_param_indices[k])] = inv_values[k];
     }
@@ -198,22 +214,37 @@ Function* outline_kernel(Function& fn, const ParallelLoopInfo& pli, const std::s
     // The latch goes on to the next index.
     b.position_at_end(bm[pli.latch]);
     Value* next_idx = b.build_add(idx, b.build_iconst_i64(1));
-    if (acc) {
-        Value* red_next = pli.reduction_next_val ? pli.reduction_next_val : pli.reduction_op_inst->result();
-        b.build_br(k_hdr, {next_idx, vm.at(red_next)});
-    } else {
-        b.build_br(k_hdr, {next_idx});
+    std::vector<Value*> latch_args = {next_idx};
+    for (const auto& ri : reds) {
+        Value* red_next = ri.next_val ? ri.next_val : ri.op_inst->result();
+        latch_args.push_back(vm.at(red_next));
     }
+    b.build_br(k_hdr, latch_args);
 
-    // Exit: hand the partial result to the runtime.
+    // Exit: hand partial result(s) to the runtime.
     b.position_at_end(k_exit);
-    if (pli.has_reduction) {
-        Value* part = ir::new_block_param(*kfn, k_exit, pli.reduction_type);
-        if (is_fp_kind(pli.reduction_kind)) {
+    if (reds.size() == 1) {
+        const auto& ri = reds[0];
+        Value* part = ir::new_block_param(*kfn, k_exit, ri.type);
+        if (is_fp_kind(ri.kind)) {
             b.build_call("brass_parallel_reduce_f64", Type::void_type(), {part});
         } else {
-            Value* wide = pli.reduction_type == Type::i32() ? b.build_sext_i64(part) : part;
+            Value* wide = ri.type == Type::i32() ? b.build_sext_i64(part) : part;
             b.build_call("brass_parallel_reduce_i64", Type::void_type(), {wide});
+        }
+    } else if (reds.size() > 1) {
+        std::vector<Value*> parts;
+        parts.reserve(reds.size());
+        for (const auto& ri : reds) parts.push_back(ir::new_block_param(*kfn, k_exit, ri.type));
+        for (size_t r = 0; r < reds.size(); ++r) {
+            const auto& ri = reds[r];
+            Value* slot = b.build_iconst_i32(static_cast<int32_t>(r));
+            if (is_fp_kind(ri.kind)) {
+                b.build_call("brass_parallel_reduce_slot_f64", Type::void_type(), {slot, parts[r]});
+            } else {
+                Value* wide = ri.type == Type::i32() ? b.build_sext_i64(parts[r]) : parts[r];
+                b.build_call("brass_parallel_reduce_slot_i64", Type::void_type(), {slot, wide});
+            }
         }
     }
     b.build_ret_void();
@@ -460,13 +491,15 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
     Builder b(*mod);
     b.set_function(&fn);
 
-    // Stack-allocate context (and reduction slot) in entry_block so repeated
+    // Stack-allocate context (and reduction slots) in entry_block so repeated
     // dispatches inside an outer loop reuse fixed stack space with zero heap allocs.
+    const auto reds = effective_reductions(pli);
     BasicBlock* entry = fn.entry_block();
     b.position_before(entry->terminator());
     const size_t slots = pli.captured.empty() ? 1 : pli.captured.size();
     Value* ctx = b.build_alloca(static_cast<uint32_t>(slots * 8), 8);
-    Value* red = pli.has_reduction ? b.build_alloca(8, 8) : nullptr;
+    Value* red = !reds.empty() ? b.build_alloca(static_cast<uint32_t>(reds.size() * 8), 8) : nullptr;
+    Value* kinds_buf = reds.size() > 1 ? b.build_alloca(static_cast<uint32_t>(reds.size() * 4), 4) : nullptr;
 
     b.position_before(ph_term);
     Value* limit = affine::defined_outside(*pli.loop, pli.limit_val) ? pli.limit_val : rematerialize(b, pli.limit_val);
@@ -505,28 +538,43 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
         Value* v = pli.captured[j];
         b.build_store(v->type(), ctx, static_cast<int32_t>(j * 8), v);
     }
-    if (pli.has_reduction) {
-        Value* id = build_identity(b, pli, true);
-        b.build_store(id->type(), red, 0, id);
-    }
     Value* kernel = b.build_func_addr(kernel_name);
-    Value* kind = b.build_iconst_i32(static_cast<int32_t>(pli.reduction_kind));
-    b.build_call("brass_parallel_for", Type::void_type(),
-                 {trips, b.build_iconst_i64(0), kernel, ctx, kind, red ? red : b.build_iconst_i64(0)});
+    if (reds.size() <= 1) {
+        if (reds.size() == 1) {
+            Value* id = build_identity_for(b, reds[0].kind, reds[0].type, true);
+            b.build_store(id->type(), red, 0, id);
+        }
+        Value* kind = b.build_iconst_i32(static_cast<int32_t>(reds.empty() ? ReductionKind::None : reds[0].kind));
+        b.build_call("brass_parallel_for", Type::void_type(),
+                     {trips, b.build_iconst_i64(0), kernel, ctx, kind, red ? red : b.build_iconst_i64(0)});
+    } else {
+        for (size_t r = 0; r < reds.size(); ++r) {
+            Value* id = build_identity_for(b, reds[r].kind, reds[r].type, true);
+            b.build_store(id->type(), red, static_cast<int32_t>(r * 8), id);
+            b.build_store(Type::i32(), kinds_buf, static_cast<int32_t>(r * 4),
+                          b.build_iconst_i32(static_cast<int32_t>(reds[r].kind)));
+        }
+        Value* nreds = b.build_iconst_i32(static_cast<int32_t>(reds.size()));
+        b.build_call("brass_parallel_for_multi", Type::void_type(),
+                     {trips, b.build_iconst_i64(0), kernel, ctx, nreds, kinds_buf, red});
+    }
 
     // Values of the header parameters once the loop is done.
     ir::ValueMap final_values;
     Value* tn = pli.iv_type == Type::i32() ? b.build_trunc_i32(trips) : trips;
     if (pli.step != 1) tn = b.build_mul(tn, build_int_const(b, pli.iv_type, pli.step));
     final_values[pli.iv_param] = b.build_add(pli.init_iv, tn);
-    if (pli.has_reduction) {
-        const bool fp = is_fp_kind(pli.reduction_kind);
-        Value* part = b.build_load(fp ? Type::f64() : Type::i64(), red, 0);
-        if (pli.reduction_type == Type::i32()) part = b.build_trunc_i32(part);
-        Value* init = pli.reduction_init_val;
-        Value* combined = build_combine(b, pli.reduction_kind, init, part);
+    if (!reds.empty()) {
         Value* ran = b.build_ne(trips, b.build_iconst_i64(0));
-        final_values[pli.reduction_param] = b.build_select(ran, combined, init);
+        for (size_t r = 0; r < reds.size(); ++r) {
+            const auto& ri = reds[r];
+            const bool fp = is_fp_kind(ri.kind);
+            Value* part = b.build_load(fp ? Type::f64() : Type::i64(), red, static_cast<int32_t>(r * 8));
+            if (ri.type == Type::i32()) part = b.build_trunc_i32(part);
+            Value* init = ri.init_val;
+            Value* combined = build_combine(b, ri.kind, init, part);
+            final_values[ri.param] = b.build_select(ran, combined, init);
+        }
     }
     for (size_t i : pli.invariant_param_indices) final_values[pli.header->param(i)] = ph_bt.args[i];
 
