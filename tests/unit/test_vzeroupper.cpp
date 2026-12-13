@@ -124,3 +124,76 @@ TEST_CASE("vzeroupper - not before returning a 256-bit value, and not in 128-bit
         CHECK_EQ(count_vzeroupper(compile_x64(fn)), 0u);
     }
 }
+
+TEST_CASE("vzeroupper - clears upper state leaving nested 256-bit loop into scalar SSE loop") {
+    // Outer loop: { inner 256-bit loop (f64x4 store); empty bridge; scalar f64 loop }
+    // Even with an outer loop (depth > 0) and a BranchThreading-bypassed exit
+    // bridge block, vzeroupper must be placed before the scalar SSE loop and
+    // NOT inside the 256-bit loop header/body.
+    Module mod;
+    Function* fn = mod.create_function(
+        "nested_vec_then_sse", Type::f64(), {Type::ptr(), Type::ptr(), Type::i32(), Type::i32()});
+    Builder b(mod);
+    b.set_function(fn);
+
+    BasicBlock* entry = b.append_block("entry");
+    Value* dst = b.add_block_param(entry, Type::ptr());
+    Value* src = b.add_block_param(entry, Type::ptr());
+    Value* n = b.add_block_param(entry, Type::i32());
+    Value* steps = b.add_block_param(entry, Type::i32());
+
+    BasicBlock* outer_hdr = b.append_block("outer_hdr");
+    Value* step = b.add_block_param(outer_hdr, Type::i32());
+    Value* acc = b.add_block_param(outer_hdr, Type::f64());
+
+    BasicBlock* vec_hdr = b.append_block("vec_hdr");
+    Value* vi = b.add_block_param(vec_hdr, Type::i32());
+
+    BasicBlock* vec_body = b.append_block("vec_body");
+    BasicBlock* vec_bridge = b.append_block("vec_bridge");
+
+    BasicBlock* sse_hdr = b.append_block("sse_hdr");
+    Value* si = b.add_block_param(sse_hdr, Type::i32());
+    Value* s_acc = b.add_block_param(sse_hdr, Type::f64());
+
+    BasicBlock* sse_body = b.append_block("sse_body");
+    BasicBlock* outer_latch = b.append_block("outer_latch");
+    BasicBlock* exit = b.append_block("exit");
+
+    b.position_at_end(entry);
+    b.build_br(outer_hdr, {b.build_iconst_i32(0), b.build_fconst_f64(0.0)});
+
+    b.position_at_end(outer_hdr);
+    b.build_br_if(b.build_slt(step, steps), vec_hdr, {b.build_iconst_i32(0)}, exit, {});
+
+    b.position_at_end(vec_hdr);
+    b.build_br_if(b.build_slt(vi, n), vec_body, {}, vec_bridge, {});
+
+    b.position_at_end(vec_body);
+    Value* vval = b.build_load(Type::f64x4(), dst);
+    b.build_store(Type::f64x4(), dst, b.build_vadd(vval, vval));
+    b.build_br(vec_hdr, {b.build_add(vi, b.build_iconst_i32(4))});
+
+    // Empty bridge block that BranchThreading redirects straight to sse_hdr.
+    b.position_at_end(vec_bridge);
+    b.build_br(sse_hdr, {b.build_iconst_i32(0), acc});
+
+    b.position_at_end(sse_hdr);
+    b.build_br_if(b.build_slt(si, n), sse_body, {}, outer_latch, {});
+
+    b.position_at_end(sse_body);
+    Value* sval = b.build_load_indexed(Type::f64(), src, b.build_sext_i64(si), 8);
+    b.build_br(sse_hdr, {b.build_add(si, b.build_iconst_i32(1)), b.build_fadd(s_acc, sval)});
+
+    b.position_at_end(outer_latch);
+    b.build_br(outer_hdr, {b.build_add(step, b.build_iconst_i32(1)), s_acc});
+
+    b.position_at_end(exit);
+    b.build_ret(acc);
+
+    const auto code = compile_x64(fn);
+    // At least one vzeroupper between the 256-bit loop and the scalar SSE loop,
+    // plus one before return; never in vec_hdr (stays_256).
+    CHECK(count_vzeroupper(code) >= 2u);
+    CHECK(count_vzeroupper(code) <= 3u);
+}

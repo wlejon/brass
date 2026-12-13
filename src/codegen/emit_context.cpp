@@ -298,9 +298,12 @@ CompilationResult EmitContext::compile_once() {
     // 4. Emit blocks
     const BranchThreading threading(fn_);
     threading_ = &threading;
+    const std::vector<uint8_t> vzeroupper_blocks =
+        dirties_upper_ ? compute_vzeroupper_blocks(fn_, threading) : std::vector<uint8_t>{};
     // A target is the fall-through when only blocks that emit nothing lie
     // between: skipped ones, empty ones, and a jump to the block after.
     auto emits_nothing = [&](size_t i) {
+        if (i < vzeroupper_blocks.size() && vzeroupper_blocks[i]) return false;
         const auto& ins = fn_.blocks[i]->instructions;
         if (threading.skipped(i) || ins.empty()) return true;
         const ClosingBranches c = closing_branches(fn_, i);
@@ -360,6 +363,9 @@ CompilationResult EmitContext::compile_once() {
             } else {
                 enc_.mov(GPR::RSP, GPR::RBP);
             }
+        }
+        if (b_idx < vzeroupper_blocks.size() && vzeroupper_blocks[b_idx]) {
+            enc_.vzeroupper();
         }
 
         const size_t end_idx = (split_b_idx_ < fn_.blocks.size() && b_idx < split_b_idx_)

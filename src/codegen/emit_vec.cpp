@@ -1,4 +1,7 @@
 #include <brass/codegen/emit_context.hpp>
+#include <brass/codegen/branch_threading.hpp>
+#include <unordered_map>
+#include <vector>
 #include <stdexcept>
 
 namespace brass::codegen {
@@ -413,6 +416,221 @@ void EmitContext::emit_vec_instruction(const LirInst& inst) {
         default:
             throw_unsupported("x64 emit (vector)", to_string(inst.opcode));
     }
+}
+
+namespace {
+
+bool is_vex256_op(LirOpcode op) {
+    switch (op) {
+        case LirOpcode::Vmovaps: case LirOpcode::Vmovups:
+        case LirOpcode::Vaddps: case LirOpcode::Vsubps: case LirOpcode::Vmulps:
+        case LirOpcode::Vdivps: case LirOpcode::Vminps: case LirOpcode::Vmaxps:
+        case LirOpcode::Vaddpd: case LirOpcode::Vsubpd: case LirOpcode::Vmulpd:
+        case LirOpcode::Vdivpd: case LirOpcode::Vminpd: case LirOpcode::Vmaxpd:
+        case LirOpcode::Vsqrtps: case LirOpcode::Vsqrtpd:
+        case LirOpcode::Vextractf128: case LirOpcode::Vinsertf128:
+        case LirOpcode::Vpaddd: case LirOpcode::Vpsubd: case LirOpcode::Vpmulld:
+        case LirOpcode::Vpaddq: case LirOpcode::Vpsubq:
+        case LirOpcode::Vandps: case LirOpcode::Vorps: case LirOpcode::Vxorps:
+        case LirOpcode::Vandpd: case LirOpcode::Vorpd: case LirOpcode::Vxorpd:
+        case LirOpcode::Vpand: case LirOpcode::Vpor: case LirOpcode::Vpxor:
+        case LirOpcode::Vbroadcastss: case LirOpcode::Vbroadcastsd:
+        case LirOpcode::Vpbroadcastd: case LirOpcode::Vpbroadcastq:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool inst_uses_256(const LirInst& inst) {
+    if (is_vex256_op(inst.opcode)) return true;
+    for (const auto& op : inst.defs) if (op.size == 32) return true;
+    for (const auto& op : inst.uses) if (op.size == 32) return true;
+    return false;
+}
+
+bool inst_uses_xmm_128(const LirInst& inst) {
+    if (inst_uses_256(inst)) return false;
+    for (const auto& op : inst.defs) {
+        if (op.is_preg() && op.preg_val.is_xmm()) return true;
+    }
+    for (const auto& op : inst.uses) {
+        if (op.is_preg() && op.preg_val.is_xmm()) return true;
+    }
+    return false;
+}
+
+bool inst_is_call(const LirInst& inst) {
+    return inst.opcode == LirOpcode::Call || inst.opcode == LirOpcode::CallIndirect;
+}
+
+} // namespace
+
+// Place vzeroupper at blocks where control leaves a 256-bit AVX2 region into
+// scalar/SSE code with no live YMM upper halves. Works at any loop depth
+// (e.g., an inner vectorized loop inside an outer loop followed by a scalar
+// loop) while skipping headers/latches that stay inside the 256-bit loop.
+std::vector<uint8_t> EmitContext::compute_vzeroupper_blocks(const LirFunction& fn, const BranchThreading& threading) {
+    const size_t n = fn.blocks.size();
+    std::vector<uint8_t> emit(n, 0);
+    if (n <= 1) return emit;
+
+    std::unordered_map<uint32_t, size_t> id_to_idx;
+    id_to_idx.reserve(n);
+    std::vector<uint8_t> uses_256(n, 0);
+    std::vector<uint8_t> dirties_exit(n, 0);
+    std::vector<uint8_t> clears_entry(n, 0);
+    std::vector<uint8_t> sse_before_clean(n, 0);
+    std::vector<uint16_t> gen_256(n, 0);
+    std::vector<uint16_t> kill_256(n, 0);
+
+    for (size_t i = 0; i < n; ++i) {
+        const auto& blk = fn.blocks[i];
+        if (!blk) continue;
+        id_to_idx[blk->id] = i;
+
+        bool saw_256_or_call_or_ret = false;
+        bool dirty = false;
+        bool cleared = false;
+        for (const auto& inst_ptr : blk->instructions) {
+            const LirInst& inst = *inst_ptr;
+            if (inst_uses_256(inst)) {
+                uses_256[i] = 1;
+                dirty = true;
+                cleared = false;
+                saw_256_or_call_or_ret = true;
+            } else if (inst_is_call(inst)) {
+                // Call emission invokes clear_upper_state() before the call,
+                // and the ABI returns with clean upper YMM unless returning v256
+                // (handled by inst_uses_256 above).
+                dirty = false;
+                cleared = true;
+                saw_256_or_call_or_ret = true;
+            } else if (inst.opcode == LirOpcode::Ret) {
+                saw_256_or_call_or_ret = true;
+            } else if (!saw_256_or_call_or_ret && inst_uses_xmm_128(inst)) {
+                sse_before_clean[i] = 1;
+            }
+        }
+        dirties_exit[i] = dirty ? 1u : 0u;
+        clears_entry[i] = cleared ? 1u : 0u;
+
+        uint16_t live = 0;
+        uint16_t killed = 0;
+        for (size_t k = blk->instructions.size(); k-- > 0;) {
+            const LirInst& inst = *blk->instructions[k];
+            if (inst.opcode == LirOpcode::Ret && fn.return_type.is_v256()) live |= 1u;
+            for (const auto& d : inst.defs) {
+                if (d.size == 32 && d.is_preg() && d.preg_val.is_xmm() && d.preg_val.code < 16) {
+                    const uint16_t bit = static_cast<uint16_t>(1u << d.preg_val.code);
+                    live = static_cast<uint16_t>(live & ~bit);
+                    killed = static_cast<uint16_t>(killed | bit);
+                }
+            }
+            for (const auto& u : inst.uses) {
+                if (u.size == 32 && u.is_preg() && u.preg_val.is_xmm() && u.preg_val.code < 16) {
+                    live = static_cast<uint16_t>(live | (1u << u.preg_val.code));
+                }
+            }
+        }
+        gen_256[i] = live;
+        kill_256[i] = killed;
+    }
+
+    std::vector<uint16_t> live_in(n, 0);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = n; i-- > 0;) {
+            const auto& blk = fn.blocks[i];
+            if (!blk) continue;
+            uint16_t live_out = 0;
+            for (const LirBlock* succ : blk->successors) {
+                if (!succ) continue;
+                if (auto it = id_to_idx.find(succ->id); it != id_to_idx.end()) {
+                    live_out = static_cast<uint16_t>(live_out | live_in[it->second]);
+                }
+            }
+            const uint16_t new_in = static_cast<uint16_t>(gen_256[i] | (live_out & ~kill_256[i]));
+            if (new_in != live_in[i]) {
+                live_in[i] = new_in;
+                changed = true;
+            }
+        }
+    }
+
+    // Blocks that stay inside a 256-bit loop without crossing scalar SSE or a call
+    // (e.g. a vectorized loop header) must not emit vzeroupper on every iteration.
+    std::vector<uint8_t> stays_256(n, 0);
+    for (size_t i = 0; i < n; ++i) stays_256[i] = uses_256[i];
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = n; i-- > 0;) {
+            if (stays_256[i] || sse_before_clean[i] || clears_entry[i]) continue;
+            const auto& blk = fn.blocks[i];
+            if (!blk) continue;
+            for (const LirBlock* succ : blk->successors) {
+                if (!succ || succ->loop_depth != blk->loop_depth) continue;
+                if (auto it = id_to_idx.find(succ->id); it != id_to_idx.end() && stays_256[it->second]) {
+                    stays_256[i] = 1;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Only emit vzeroupper when scalar/128-bit XMM code is reachable before the
+    // next 256-bit op, call, or return.
+    std::vector<uint8_t> needs_clean(n, 0);
+    for (size_t i = 0; i < n; ++i) needs_clean[i] = sse_before_clean[i];
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = n; i-- > 0;) {
+            if (needs_clean[i] || uses_256[i] || clears_entry[i]) continue;
+            const auto& blk = fn.blocks[i];
+            if (!blk) continue;
+            for (const LirBlock* succ : blk->successors) {
+                if (!succ) continue;
+                if (auto it = id_to_idx.find(succ->id); it != id_to_idx.end() && needs_clean[it->second]) {
+                    needs_clean[i] = 1;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::vector<uint8_t> dirty_in(n, 0);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& blk = fn.blocks[i];
+            if (!blk) continue;
+            const bool bypassed = threading.skipped(i) || threading.target(blk->id) != blk->id;
+            const uint8_t do_emit =
+                (!bypassed && !uses_256[i] && !stays_256[i] && needs_clean[i] &&
+                 live_in[i] == 0 && dirty_in[i])
+                    ? 1u
+                    : 0u;
+            if (do_emit != emit[i]) {
+                emit[i] = do_emit;
+                changed = true;
+            }
+            const uint8_t dirty_out = (dirties_exit[i] || (dirty_in[i] && !do_emit && !clears_entry[i])) ? 1u : 0u;
+            if (!dirty_out) continue;
+            for (const LirBlock* succ : blk->successors) {
+                if (!succ) continue;
+                const uint32_t tid = threading.target(succ->id);
+                if (auto it = id_to_idx.find(tid); it != id_to_idx.end()) {
+                    if (!dirty_in[it->second]) {
+                        dirty_in[it->second] = 1;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    return emit;
 }
 
 } // namespace brass::codegen
