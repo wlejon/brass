@@ -58,9 +58,11 @@ void BackgroundCompiler::start(size_t num_threads) {
 
 void BackgroundCompiler::stop() {
     if (process_exiting()) return;
+    stopping_.store(true, std::memory_order_release);
     cancel_pending();
     pool_->wait_owner(this);
     if (own_pool_) own_pool_->shutdown();
+    stopping_.store(false, std::memory_order_release);
 }
 
 size_t BackgroundCompiler::cancel_pending() {
@@ -307,29 +309,34 @@ void BackgroundCompiler::run_task(CompileTask& task) {
     // on its lower tier rather than terminating the process.
     CodeInstallResult res;
     try {
+        const auto cancelled = [&] { return stopping_.load(std::memory_order_acquire); };
         bool installed_via_provider = false;
-        if (task.provider_snapshot.has_value()) {
+        if (!cancelled() && task.provider_snapshot.has_value()) {
             FunctionDispatchTable& table = installer_.dispatch_table();
             auto provider = table.pipeline().tier2_module_provider();
             if (provider.build_on_worker) {
                 auto built = provider.build_on_worker(task.function_name, std::move(task.provider_snapshot));
-                if (built.module) {
+                if (!cancelled() && built.module) {
                     if (task.copy_source) {
                         detail::bind_declared_handles(table, *built.module, *task.copy_source);
                     }
                     res = installer_.install_tier2(*task.handle, std::move(built.module), task.function_name,
                                                    task.bindings, built.extra_symbols, std::move(built.resource_owner),
-                                                   built.self_contained_resumes);
+                                                   built.self_contained_resumes, &stopping_);
                     installed_via_provider = true;
                 }
             }
         }
-        if (!installed_via_provider) {
+        if (cancelled()) {
+            res = {false, nullptr, "cancelled", 0};
+        } else if (!installed_via_provider) {
             if (task.copy_source && !take_deferred_copy(task)) {
                 res = {false, nullptr, "Tier-2 copy of the function could not be taken", 0};
+            } else if (cancelled()) {
+                res = {false, nullptr, "cancelled", 0};
             } else {
                 res = installer_.install_tier2(*task.handle, std::move(task.module_copy), task.function_name,
-                                               task.bindings);
+                                               task.bindings, {}, nullptr, false, &stopping_);
             }
         }
     } catch (const std::exception& e) {

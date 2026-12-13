@@ -448,8 +448,13 @@ CodeInstallResult CodeInstaller::install_tier2(
     const Tier2Bindings& bindings,
     const std::vector<std::pair<std::string, void*>>& extra_symbols,
     std::shared_ptr<void> resource_owner,
-    bool self_contained_resumes
+    bool self_contained_resumes,
+    const std::atomic<bool>* cancel_flag
 ) {
+    const auto cancelled = [&] { return cancel_flag && cancel_flag->load(std::memory_order_acquire); };
+    if (cancelled()) {
+        return {false, nullptr, "cancelled", 0};
+    }
     if (!module) {
         return {false, nullptr, "Module is null", 0};
     }
@@ -493,6 +498,7 @@ CodeInstallResult CodeInstaller::install_tier2(
                                                  /*allow_spec_devirt=*/!self_contained_resumes)) {
         return reject("Tier-2 optimization pipeline failed or invalidated module: " + errors);
     }
+    if (cancelled()) return {false, nullptr, "cancelled", 0};
 
     // Every guard of the optimized code must have somewhere to deoptimize
     // to in the function the lower tiers run (unless the module carries its
@@ -551,6 +557,7 @@ CodeInstallResult CodeInstaller::install_tier2(
         detail::link_coroutine_bodies(*module, *table_, *jit);
     }
 
+    if (cancelled()) return {false, nullptr, "cancelled", 0};
     // Compile and link in executable memory
     if (!jit->compile_and_load(*module)) {
         return reject("JIT compilation or relocation failed");

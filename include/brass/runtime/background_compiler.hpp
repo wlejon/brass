@@ -178,6 +178,7 @@ private:
 
     mutable std::mutex mutex_;
     std::condition_variable cv_fn_done_;
+    std::atomic<bool> stopping_{false};
 
     std::unordered_set<std::string> active_names_;
     // Queued and not yet started: cancel_pending forgets these, and a task

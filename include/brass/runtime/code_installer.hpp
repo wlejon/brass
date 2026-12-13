@@ -420,7 +420,8 @@ public:
         const Tier2Bindings& bindings,
         const std::vector<std::pair<std::string, void*>>& extra_symbols = {},
         std::shared_ptr<void> resource_owner = nullptr,
-        bool self_contained_resumes = false
+        bool self_contained_resumes = false,
+        const std::atomic<bool>* cancel_flag = nullptr
     );
 
     // Records what `handle` and the handles of `module`'s other functions
