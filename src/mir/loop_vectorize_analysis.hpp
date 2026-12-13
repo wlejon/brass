@@ -5,8 +5,17 @@
 #include <brass/mir/loop_analysis.hpp>
 #include <brass/mir/dominators.hpp>
 #include <vector>
+#include <unordered_set>
 
 namespace brass {
+
+struct AffineIndexTerm {
+    Value* val = nullptr;
+    bool negate = false;
+    bool operator==(const AffineIndexTerm& o) const noexcept {
+        return val == o.val && negate == o.negate;
+    }
+};
 
 struct VectorizableMemOp {
     Instruction* inst = nullptr;
@@ -16,6 +25,12 @@ struct VectorizableMemOp {
     uint8_t scale = 0;
     int32_t offset = 0;
     Type elem_type;
+    std::vector<AffineIndexTerm> index_terms;
+    // Intermediate prefix offsets (in order from iv outward) for i32 wrap checks.
+    std::vector<std::pair<std::vector<AffineIndexTerm>, int64_t>> i32_prefixes;
+    int64_t const_elem_offset = 0;
+    bool index_is_i32 = false;
+    bool index_is_zext = false;
 };
 
 struct VectorizableLoopInfo {
@@ -44,6 +59,7 @@ struct VectorizableLoopInfo {
     Value* reduction_init_val = nullptr;
 
     std::vector<VectorizableMemOp> mem_ops;
+    std::unordered_set<const Instruction*> index_only_insts;
     struct RuntimeAliasCheck {
         VectorizableMemOp op1;
         VectorizableMemOp op2;

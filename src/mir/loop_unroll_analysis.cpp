@@ -196,13 +196,22 @@ bool analyze_loop(
         return false;
     }
 
+    size_t body_store_count = 0;
+    auto is_unrollable_store = [](Opcode op) {
+        return op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore;
+    };
     for (BasicBlock* bb : loop.blocks()) {
         for (Instruction* inst : *bb) {
-            if (inst->is_call() || (inst->has_side_effects() && inst != latch_term && inst != hdr_term)) {
-                return false;
+            if (inst->is_call()) return false;
+            if (inst->has_side_effects() && inst != latch_term && inst != hdr_term) {
+                if (bb == header || !is_unrollable_store(inst->opcode())) {
+                    return false;
+                }
+                ++body_store_count;
             }
         }
     }
+    if (body_store_count > 1) return false;
     for (Instruction* inst : *header) {
         if (inst == hdr_term) continue;
         if (inst->produces_value()) {
@@ -309,6 +318,15 @@ bool analyze_loop(
 
     if (!found_primary_iv || !cla.limit_val) return false;
 
+    if (body_store_count > 0) {
+        int64_t step_c = 0;
+        const ParamAnalysis& piv = cla.params[cla.primary_iv_index];
+        const int64_t max_safe = (piv.type == Type::i32() ? int64_t{INT32_MAX} : INT64_MAX) / 8;
+        if (!get_const_int(piv.step_val, step_c) || step_c <= 0 || step_c > max_safe) {
+            return false;
+        }
+    }
+
     int64_t const_limit = 0;
     const bool has_const_limit = get_const_int(cla.limit_val, const_limit);
 
@@ -369,6 +387,11 @@ bool analyze_loop(
         }
     }
     if (body_inst_count > 32) {
+        return false;
+    }
+    // Larger store-bearing bodies bloat I-cache and register pressure when
+    // replicated 4x; keep store-loop unrolling to tight inner kernels.
+    if (body_store_count > 0 && body_inst_count > 16) {
         return false;
     }
 

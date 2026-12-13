@@ -214,6 +214,9 @@ bool transform_is_closed(const LoopInfo& loop,const VectorizableLoopInfo& vli, c
         if ((op == Opcode::sext_i64 || op == Opcode::zext_i64) && inst->operand(0) == iv) {
             continue;
         }
+        if (vli.index_only_insts.count(inst)) {
+            continue;
+        }
         if (op == Opcode::iconst_i32 || op == Opcode::iconst_i64 || op == Opcode::fconst_f64) {
             mapped.emplace(inst->result(), inst->type());
             continue;
@@ -432,7 +435,129 @@ bool analyze_vectorizable_loop(
 
     // Inspect instructions in loop body
     std::vector<VectorizableMemOp> mem_ops;
+    std::unordered_set<const Instruction*> index_only_insts;
     Type determined_elem_type = Type::void_type();
+
+    // Match an index of the form `iv`, `sext/zext(iv)`, or `sext/zext(iv + sum(±inv) + c)`
+    // where each step inside the loop is an `add`/`sub` combining a single chain from
+    // `primary_iv_param` with a loop-invariant operand.
+    auto match_affine_index = [&](Value* idx, VectorizableMemOp& mop,
+                                  std::vector<const Instruction*>& chain_insts) -> bool {
+        if (!idx) return false;
+        Value* cur = idx;
+        if (cur->is_instruction()) {
+            Instruction* d = cur->defining_instruction();
+            if (d && (d->opcode() == Opcode::sext_i64 || d->opcode() == Opcode::zext_i64)) {
+                mop.index_is_zext = (d->opcode() == Opcode::zext_i64);
+                mop.index_is_i32 = (d->operand(0) && d->operand(0)->type() == Type::i32());
+                if (loop.contains(d->parent())) chain_insts.push_back(d);
+                cur = d->operand(0);
+            }
+        }
+        if (!cur) return false;
+        if (cur == primary_iv_param) {
+            if (cur->type() == Type::i32()) mop.index_is_i32 = true;
+            return true;
+        }
+        if (cur->type() == Type::i32()) mop.index_is_i32 = true;
+        if (cur->type() != primary_iv_param->type()) return false;
+
+        // Walk inward from `cur` toward `primary_iv_param`, collecting outer-to-inner steps.
+        struct Step {
+            Value* inv = nullptr;
+            bool negate = false;
+            bool is_const = false;
+            int64_t cval = 0;
+        };
+        std::vector<Step> steps;
+        for (int depth = 0; depth < 6; ++depth) {
+            if (cur == primary_iv_param) break;
+            if (!cur || !cur->is_instruction()) return false;
+            Instruction* d = cur->defining_instruction();
+            if (!d || !loop.contains(d->parent())) return false;
+            if (d->opcode() != Opcode::add && d->opcode() != Opcode::sub) return false;
+            if (d->type() != primary_iv_param->type()) return false;
+            Value* lhs = d->operand(0);
+            Value* rhs = d->operand(1);
+            if (!lhs || !rhs) return false;
+
+            Step st;
+            Value* next_cur = nullptr;
+            if (loop.is_loop_invariant(rhs)) {
+                st.inv = rhs;
+                st.negate = (d->opcode() == Opcode::sub);
+                next_cur = lhs;
+            } else if (d->opcode() == Opcode::add && loop.is_loop_invariant(lhs)) {
+                st.inv = lhs;
+                st.negate = false;
+                next_cur = rhs;
+            } else {
+                return false;
+            }
+            int64_t cv = 0;
+            if (get_const_int(st.inv, cv)) {
+                st.is_const = true;
+                st.cval = st.negate ? -cv : cv;
+            }
+            chain_insts.push_back(d);
+            steps.push_back(st);
+            cur = next_cur;
+        }
+        if (cur != primary_iv_param) return false;
+
+        // Build terms and inner-to-outer i32 prefixes.
+        std::reverse(steps.begin(), steps.end());
+        for (const Step& st : steps) {
+            if (st.is_const) {
+                mop.const_elem_offset += st.cval;
+            } else {
+                mop.index_terms.push_back({st.inv, st.negate});
+            }
+            if (mop.index_is_i32) {
+                mop.i32_prefixes.emplace_back(mop.index_terms, mop.const_elem_offset);
+            }
+        }
+        return true;
+    };
+
+    // First pass: identify mem ops and their index-addressing instruction trees.
+    for (Instruction* inst = body_bb->head(); inst != nullptr; inst = inst->next()) {
+        if (inst->is_terminator()) continue;
+        Opcode op = inst->opcode();
+        if (op != Opcode::load_indexed && op != Opcode::store_indexed) continue;
+        bool is_store = (op == Opcode::store_indexed);
+        Value* base = inst->operand(0);
+        Value* index = inst->operand(1);
+        if (!loop.is_loop_invariant(base)) return false;
+        VectorizableMemOp mop;
+        mop.inst = inst;
+        mop.is_store = is_store;
+        mop.base = base;
+        mop.index = index;
+        std::vector<const Instruction*> chain_insts;
+        if (!match_affine_index(index, mop, chain_insts)) return false;
+        if (is_store && inst->operand(2) == primary_iv_param) return false;
+
+        Type mem_t = inst->memory_type();
+        uint8_t scale = inst->scale();
+        if (scale != mem_t.size_in_bytes()) return false;
+
+        if (determined_elem_type.is_void()) {
+            determined_elem_type = mem_t;
+        } else if (determined_elem_type != mem_t) {
+            return false; // Mixed types in loop
+        }
+
+        mop.scale = scale;
+        mop.offset = inst->offset();
+        mop.elem_type = mem_t;
+        for (const Instruction* ci : chain_insts) index_only_insts.insert(ci);
+        mem_ops.push_back(std::move(mop));
+    }
+
+    if (mem_ops.empty()) {
+        return false; // Loop vectorization requires vector loads/stores
+    }
 
     for (Instruction* inst = body_bb->head(); inst != nullptr; inst = inst->next()) {
         if (inst->is_terminator()) continue;
@@ -444,42 +569,10 @@ bool analyze_vectorizable_loop(
         }
 
         if (op == Opcode::load_indexed || op == Opcode::store_indexed) {
-            bool is_store = (op == Opcode::store_indexed);
-            Value* base = inst->operand(0);
-            Value* index = inst->operand(1);
-            if (!loop.is_loop_invariant(base)) return false;
-            bool is_iv_index = (index == primary_iv_param);
-            if (!is_iv_index && index && index->is_instruction()) {
-                Instruction* idx_def = index->defining_instruction();
-                if (idx_def && (idx_def->opcode() == Opcode::sext_i64 || idx_def->opcode() == Opcode::zext_i64) &&
-                    idx_def->operand(0) == primary_iv_param) {
-                    is_iv_index = true;
-                }
-            }
-            if (!is_iv_index) return false;
-            // `a[i] = i` needs the lane vector [i, i+1, ...], which the
-            // transform cannot build: it would store broadcast(i).
-            if (is_store && inst->operand(2) == primary_iv_param) return false;
+            continue;
+        }
 
-            Type mem_t = inst->memory_type();
-            uint8_t scale = inst->scale();
-            if (scale != mem_t.size_in_bytes()) return false;
-
-            if (determined_elem_type.is_void()) {
-                determined_elem_type = mem_t;
-            } else if (determined_elem_type != mem_t) {
-                return false; // Mixed types in loop
-            }
-
-            VectorizableMemOp mop;
-            mop.inst = inst;
-            mop.is_store = is_store;
-            mop.base = base;
-            mop.index = index;
-            mop.scale = scale;
-            mop.offset = inst->offset();
-            mop.elem_type = mem_t;
-            mem_ops.push_back(mop);
+        if (index_only_insts.count(inst)) {
             continue;
         }
 
@@ -507,10 +600,6 @@ bool analyze_vectorizable_loop(
         }
 
         return false; // Unsupported opcode in loop body
-    }
-
-    if (mem_ops.empty()) {
-        return false; // Loop vectorization requires vector loads/stores
     }
 
     if (vli.has_reduction) {
@@ -573,6 +662,7 @@ bool analyze_vectorizable_loop(
     // would be left scalar or lowered to nothing.
     for (Instruction* inst = body_bb->head(); inst != nullptr; inst = inst->next()) {
         if (inst->is_terminator() || inst == primary_iv_step_inst || !inst->produces_value()) continue;
+        if (index_only_insts.count(inst)) continue;
         if (!is_supported_loop_arithmetic(inst->opcode())) continue;
         if (inst->type().size_in_bytes() != vli.elem_type.size_in_bytes()) continue;
         Type out_vec = vec_type_for_lane(inst->type(), vli.vector_width);
@@ -592,8 +682,18 @@ bool analyze_vectorizable_loop(
             }
 
             if (m1.base == m2.base) {
-                if (m1.offset != m2.offset) {
-                    // Different offsets on same base: cross-iteration dependence
+                const bool same_terms = (m1.index_terms == m2.index_terms);
+                if (!same_terms) {
+                    if (!options.enable_runtime_alias_checks) {
+                        return false;
+                    }
+                    alias_checks.push_back({m1, m2});
+                    continue;
+                }
+                const int64_t byte_off1 = m1.const_elem_offset * static_cast<int64_t>(m1.scale) + m1.offset;
+                const int64_t byte_off2 = m2.const_elem_offset * static_cast<int64_t>(m2.scale) + m2.offset;
+                if (byte_off1 != byte_off2) {
+                    // Different constant offsets on same base and affine offset: cross-iteration dependence
                     return false;
                 }
                 // Same base and same offset: store-store or store-load
@@ -620,7 +720,10 @@ bool analyze_vectorizable_loop(
                 }
             } else {
                 // Different bases: check static alias analysis
-                AliasResult res = aa.alias(m1.base, m1.offset, m1.elem_type, m2.base, m2.offset, m2.elem_type);
+                const bool has_affine = !m1.index_terms.empty() || !m2.index_terms.empty() ||
+                                        m1.const_elem_offset != 0 || m2.const_elem_offset != 0;
+                AliasResult res = has_affine ? AliasResult::MayAlias
+                                             : aa.alias(m1.base, m1.offset, m1.elem_type, m2.base, m2.offset, m2.elem_type);
                 if (res != AliasResult::NoAlias) {
                     if (!options.enable_runtime_alias_checks) {
                         return false;
@@ -633,6 +736,7 @@ bool analyze_vectorizable_loop(
 
     vli.alias_checks = std::move(alias_checks);
     vli.mem_ops = std::move(mem_ops);
+    vli.index_only_insts = std::move(index_only_insts);
     if (!transform_is_closed(loop, vli, cmp_inst, primary_iv_step_inst, latch_bt->args[primary_iv_idx])) {
         return false;
     }

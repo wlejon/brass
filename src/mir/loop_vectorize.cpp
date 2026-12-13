@@ -148,10 +148,80 @@ bool vectorize_loop(
         tc_guard = b.build_and(no_ovf, in_limit);
     }
 
-    // Runtime alias checks for memory operations that may alias
+    // Runtime alias checks and affine i32 non-wrap checks
+    const bool is_unsigned_cmp = (vli.cmp_opcode == Opcode::ult || vli.cmp_opcode == Opcode::ule);
+    const bool is_le_cmp = (vli.cmp_opcode == Opcode::sle || vli.cmp_opcode == Opcode::ule);
     auto widen_i64 = [&](Value* v) -> Value* {
-        return (v->type() == Type::i32()) ? b.build_sext_i64(v) : v;
+        if (v->type() != Type::i32()) return v;
+        return is_unsigned_cmp ? b.build_zext_i64(v) : b.build_sext_i64(v);
     };
+    auto build_affine_elem_offset = [&](Builder& tb, const std::vector<AffineIndexTerm>& terms, int64_t const_off) -> Value* {
+        Value* acc = nullptr;
+        for (const AffineIndexTerm& term : terms) {
+            Value* tv = (term.val->type() == Type::i32()) ? tb.build_sext_i64(term.val) : term.val;
+            if (!acc) {
+                acc = term.negate ? tb.build_sub(tb.build_iconst_i64(0), tv) : tv;
+            } else {
+                acc = term.negate ? tb.build_sub(acc, tv) : tb.build_add(acc, tv);
+            }
+        }
+        if (const_off != 0) {
+            Value* cv = tb.build_iconst_i64(const_off);
+            acc = acc ? tb.build_add(acc, cv) : cv;
+        }
+        return acc;
+    };
+    auto build_shifted_base = [&](Builder& tb, const VectorizableMemOp& mop) -> Value* {
+        if (mop.index_terms.empty() && mop.const_elem_offset == 0) return mop.base;
+        Value* elem_off = build_affine_elem_offset(tb, mop.index_terms, mop.const_elem_offset);
+        if (!elem_off) return mop.base;
+        uint8_t sh = (mop.elem_type.size_in_bytes() == 4) ? 2 : 3;
+        Value* byte_off = tb.build_shl(elem_off, tb.build_iconst_i64(sh));
+        return tb.build_add(mop.base, byte_off);
+    };
+
+    // Guard against 32-bit index wraparound on any affine i32 index expression.
+    bool any_i32_affine = false;
+    for (const auto& mop : vli.mem_ops) {
+        if (mop.index_is_i32 && !mop.i32_prefixes.empty()) {
+            any_i32_affine = true;
+            break;
+        }
+    }
+    if (any_i32_affine) {
+        Value* lo_iv = widen_i64(vli.init_iv);
+        Value* lim_i64 = widen_i64(vli.limit_val);
+        Value* hi_iv = is_le_cmp ? lim_i64 : b.build_sub(lim_i64, b.build_iconst_i64(1));
+        struct CheckedPrefix {
+            std::vector<AffineIndexTerm> terms;
+            int64_t const_off;
+            bool is_zext;
+        };
+        std::vector<CheckedPrefix> checked;
+        for (const auto& mop : vli.mem_ops) {
+            if (!mop.index_is_i32) continue;
+            for (const auto& [p_terms, p_const] : mop.i32_prefixes) {
+                bool dup = false;
+                for (const auto& cp : checked) {
+                    if (cp.is_zext == mop.index_is_zext && cp.const_off == p_const && cp.terms == p_terms) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                checked.push_back({p_terms, p_const, mop.index_is_zext});
+                Value* pref = build_affine_elem_offset(b, p_terms, p_const);
+                Value* start_idx = pref ? b.build_add(pref, lo_iv) : lo_iv;
+                Value* end_idx = pref ? b.build_add(pref, hi_iv) : hi_iv;
+                int64_t min_b = mop.index_is_zext ? 0 : INT32_MIN;
+                int64_t max_b = INT32_MAX;
+                Value* ok_lo = b.build_sge(start_idx, b.build_iconst_i64(min_b));
+                Value* ok_hi = b.build_sle(end_idx, b.build_iconst_i64(max_b));
+                tc_guard = b.build_and(tc_guard, b.build_and(ok_lo, ok_hi));
+            }
+        }
+    }
+
     for (const auto& check : vli.alias_checks) {
         uint8_t shift1 = (check.op1.elem_type.size_in_bytes() == 4) ? 2 : 3;
         uint8_t shift2 = (check.op2.elem_type.size_in_bytes() == 4) ? 2 : 3;
@@ -159,16 +229,20 @@ bool vectorize_loop(
         Value* s2 = b.build_iconst_i64(shift2);
         Value* init64 = widen_i64(vli.init_iv);
         Value* lim64 = widen_i64(vli.limit_val);
+        Value* end64 = is_le_cmp ? b.build_add(lim64, b.build_iconst_i64(1)) : lim64;
+
+        Value* base1 = build_shifted_base(b, check.op1);
+        Value* base2 = build_shifted_base(b, check.op2);
 
         Value* off_init1 = b.build_add(b.build_shl(init64, s1), b.build_iconst_i64(check.op1.offset));
-        Value* off_limit1 = b.build_add(b.build_shl(lim64, s1), b.build_iconst_i64(check.op1.offset));
-        Value* ptr_start1 = b.build_add(check.op1.base, off_init1);
-        Value* ptr_end1 = b.build_add(check.op1.base, off_limit1);
+        Value* off_limit1 = b.build_add(b.build_shl(end64, s1), b.build_iconst_i64(check.op1.offset));
+        Value* ptr_start1 = b.build_add(base1, off_init1);
+        Value* ptr_end1 = b.build_add(base1, off_limit1);
 
         Value* off_init2 = b.build_add(b.build_shl(init64, s2), b.build_iconst_i64(check.op2.offset));
-        Value* off_limit2 = b.build_add(b.build_shl(lim64, s2), b.build_iconst_i64(check.op2.offset));
-        Value* ptr_start2 = b.build_add(check.op2.base, off_init2);
-        Value* ptr_end2 = b.build_add(check.op2.base, off_limit2);
+        Value* off_limit2 = b.build_add(b.build_shl(end64, s2), b.build_iconst_i64(check.op2.offset));
+        Value* ptr_start2 = b.build_add(base2, off_init2);
+        Value* ptr_end2 = b.build_add(base2, off_limit2);
 
         Value* cond1 = b.build_ule(ptr_end1, ptr_start2);
         Value* cond2 = b.build_ule(ptr_end2, ptr_start1);
@@ -209,9 +283,19 @@ bool vectorize_loop(
     // =========================================================================
     // 4. Vector Header Condition & Branch
     // =========================================================================
+    // Compute vec_limit in vec_preheader so it is loop-invariant for downstream
+    // passes (LICM, IVSR, loop unroll).
+    Value* vec_limit = nullptr;
+    if (vec_pre_term) {
+        b.position_before(vec_pre_term);
+        Value* w_minus_1 = build_const_step(b, vli.iv_type, static_cast<int64_t>(W - 1));
+        vec_limit = b.build_sub(vli.limit_val, w_minus_1);
+    }
     b.position_at_end(vec_hdr);
-    Value* w_minus_1 = build_const_step(b, vli.iv_type, static_cast<int64_t>(W - 1));
-    Value* vec_limit = b.build_sub(vli.limit_val, w_minus_1);
+    if (!vec_limit) {
+        Value* w_minus_1 = build_const_step(b, vli.iv_type, static_cast<int64_t>(W - 1));
+        vec_limit = b.build_sub(vli.limit_val, w_minus_1);
+    }
 
     Value* vec_cond = nullptr;
     switch (vli.cmp_opcode) {
@@ -268,10 +352,42 @@ bool vectorize_loop(
         }
     }
 
+    std::unordered_map<const Instruction*, const VectorizableMemOp*> mem_op_map;
+    for (const auto& mop : vli.mem_ops) mem_op_map[mop.inst] = &mop;
+
+    struct HoistedBase {
+        Value* orig_base;
+        std::vector<AffineIndexTerm> terms;
+        int64_t const_off;
+        uint8_t shift;
+        Value* eff_base;
+    };
+    std::vector<HoistedBase> hoisted_bases;
+    auto get_effective_base = [&](const Instruction* mem_inst, Value* fallback_base, uint8_t shift_amount) -> Value* {
+        auto it_m = mem_op_map.find(mem_inst);
+        if (it_m == mem_op_map.end()) return fallback_base;
+        const VectorizableMemOp& mop = *it_m->second;
+        if (mop.index_terms.empty() && mop.const_elem_offset == 0) return mop.base;
+        for (const auto& hb : hoisted_bases) {
+            if (hb.orig_base == mop.base && hb.const_off == mop.const_elem_offset &&
+                hb.shift == shift_amount && hb.terms == mop.index_terms) {
+                return hb.eff_base;
+            }
+        }
+        Builder& tb = vec_pre_term ? pre_b : b;
+        if (vec_pre_term) tb.position_before(vec_pre_term);
+        Value* eff = build_shifted_base(tb, mop);
+        hoisted_bases.push_back({mop.base, mop.index_terms, mop.const_elem_offset, shift_amount, eff});
+        return eff;
+    };
+
     for (Instruction* inst = body->head(); inst != nullptr; inst = inst->next()) {
         if (inst->is_terminator()) break;
 
         if (inst == step_inst || (next_iv && inst->result() == next_iv)) {
+            continue;
+        }
+        if (vli.index_only_insts.count(inst)) {
             continue;
         }
         // Constants are rematerialized in vec_preheader (the scalar body does
@@ -346,9 +462,9 @@ bool vectorize_loop(
         }
 
         if (inst->opcode() == Opcode::load_indexed) {
-            Value* base = inst->operand(0);
-            int32_t offset = inst->offset();
             uint8_t shift_amount = (vli.elem_type.size_in_bytes() == 4) ? 2 : 3;
+            Value* base = get_effective_base(inst, inst->operand(0), shift_amount);
+            int32_t offset = inst->offset();
             Value* iv64 = widen_i64(vec_iv_param);
             Value* byte_off = b.build_shl(iv64, b.build_iconst_i64(shift_amount));
             Value* addr = b.build_add(base, byte_off);
@@ -358,7 +474,8 @@ bool vectorize_loop(
         }
 
         if (inst->opcode() == Opcode::store_indexed) {
-            Value* base = inst->operand(0);
+            uint8_t shift_amount = (vli.elem_type.size_in_bytes() == 4) ? 2 : 3;
+            Value* base = get_effective_base(inst, inst->operand(0), shift_amount);
             int32_t offset = inst->offset();
             Value* val_to_store = inst->operand(2);
             Value* vec_val = vec_map[val_to_store];
@@ -370,7 +487,6 @@ bool vectorize_loop(
             } else if (vec_val->type() == vli.elem_type) {
                 vec_val = get_or_build_broadcast(vli.vec_type, vec_val);
             }
-            uint8_t shift_amount = (vli.elem_type.size_in_bytes() == 4) ? 2 : 3;
             Value* iv64 = widen_i64(vec_iv_param);
             Value* byte_off = b.build_shl(iv64, b.build_iconst_i64(shift_amount));
             Value* addr = b.build_add(base, byte_off);

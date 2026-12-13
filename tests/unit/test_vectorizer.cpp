@@ -597,6 +597,76 @@ TEST_CASE("Loop Vectorizer - storing the running accumulator is not vectorized")
     for (int k = 0; k < 10; ++k) CHECK_EQ(out[k], k * (k + 1) / 2);
 }
 
+TEST_CASE("Loop Vectorizer - affine row offset and neighbor indices") {
+    // c[row_c + j] = c[row_c + j] + scale * b[row_b + j] with i32 zext indices.
+    Module mod("vec_affine_row");
+    Function* fn = mod.create_function("saxpy_row", Type::void_type(),
+        {Type::ptr(), Type::ptr(), Type::i32(), Type::i32(), Type::i32(), Type::f64()});
+    Builder b(mod);
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    Value* pc = b.add_block_param(entry, Type::ptr());
+    Value* pb = b.add_block_param(entry, Type::ptr());
+    Value* row_c = b.add_block_param(entry, Type::i32());
+    Value* row_b = b.add_block_param(entry, Type::i32());
+    Value* n = b.add_block_param(entry, Type::i32());
+    Value* scale = b.add_block_param(entry, Type::f64());
+
+    BasicBlock* hdr = b.create_block("hdr");
+    BasicBlock* body = b.create_block("body");
+    BasicBlock* exit_bb = b.create_block("exit");
+    Value* zero = b.build_iconst_i32(0);
+    Value* one = b.build_iconst_i32(1);
+    b.build_br(hdr, {zero});
+
+    fn->append_block(hdr);
+    b.position_at_end(hdr);
+    Value* j = b.add_block_param(hdr, Type::i32());
+    b.build_br_if(b.build_slt(j, n), body, {}, exit_bb, {});
+
+    fn->append_block(body);
+    b.position_at_end(body);
+    Value* idx_c = b.build_zext_i64(b.build_add(row_c, j));
+    Value* idx_b = b.build_zext_i64(b.build_add(row_b, j));
+    Value* cv = b.build_load_indexed(Type::f64(), pc, idx_c, 8, 0);
+    Value* bv = b.build_load_indexed(Type::f64(), pb, idx_b, 8, 0);
+    Value* res = b.build_add(cv, b.build_mul(scale, bv));
+    b.build_store_indexed(Type::f64(), pc, idx_c, 8, 0, res);
+    b.build_br(hdr, {b.build_add(j, one)});
+
+    fn->append_block(exit_bb);
+    b.position_at_end(exit_bb);
+    b.build_ret(nullptr);
+
+    fn->rebuild_cfg_predecessors();
+    DominatorTree dom(*fn);
+    LoopVectorizeOptions vec_opts;
+    vec_opts.enable_avx2 = true;
+    vec_opts.vector_width = 256;
+    CHECK(loop_vectorize_pass(*fn, dom, vec_opts));
+    REQUIRE(verify_module(mod));
+
+    double c[20], b_arr[20];
+    for (int k = 0; k < 20; ++k) { c[k] = 1.0 * k; b_arr[k] = 0.5 * k; }
+    Interpreter interp;
+    // Non-overlapping rows (row_c=2, row_b=5, n=11 -> vector path + remainder)
+    interp.run(*fn, {RuntimeValue::from_ptr(reinterpret_cast<uintptr_t>(c)),
+                     RuntimeValue::from_ptr(reinterpret_cast<uintptr_t>(b_arr)),
+                     RuntimeValue::from_i32(2), RuntimeValue::from_i32(5),
+                     RuntimeValue::from_i32(11), RuntimeValue::from_f64(3.0)});
+    for (int k = 0; k < 11; ++k) {
+        CHECK_EQ(c[2 + k], (2 + k) * 1.0 + 3.0 * (5 + k) * 0.5);
+    }
+    // Same buffer overlapping rows (row_c=2, row_b=1 -> runtime alias check falls back to scalar)
+    double overlap[16];
+    for (int k = 0; k < 16; ++k) overlap[k] = 1.0;
+    interp.run(*fn, {RuntimeValue::from_ptr(reinterpret_cast<uintptr_t>(overlap)),
+                     RuntimeValue::from_ptr(reinterpret_cast<uintptr_t>(overlap)),
+                     RuntimeValue::from_i32(2), RuntimeValue::from_i32(1),
+                     RuntimeValue::from_i32(10), RuntimeValue::from_f64(1.0)});
+    for (int k = 0; k < 10; ++k) CHECK_EQ(overlap[2 + k], 2.0 + k);
+}
+
 TEST_CASE("SLP - stored loads of another block stay scalar loads") {
     // entry loads four floats; `then` stores them; `merge`, which `then`
     // does not dominate, reads two of them. A vector load in `then` standing
