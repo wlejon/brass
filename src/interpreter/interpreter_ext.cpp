@@ -1,4 +1,7 @@
 #include <atomic>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <brass/interpreter/interpreter.hpp>
 #include <brass/interpreter/twin_exit.hpp>
 #include <brass/gc/runtime_gc.hpp>
@@ -569,7 +572,7 @@ void execute_atomic_instruction(const Instruction& inst, InterpreterFrame& frame
     const Opcode aop = inst.opcode();
     if (aop == Opcode::cpu_pause) {
 #if defined(__x86_64__) || defined(_M_X64)
-        asm volatile("pause" ::: "memory");
+        _mm_pause();   // (MSVC has no inline asm on x64)
 #elif defined(__aarch64__)
         asm volatile("isb" ::: "memory");
 #endif
