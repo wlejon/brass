@@ -53,7 +53,8 @@ void EmitContext::emit_parallel_copy(const LirInst& inst) {
                         if (dst.size == 4 && src.size == 4) enc_.mov32(dst_gpr, src_gpr);
                         else enc_.mov(dst_gpr, src_gpr);
                     } else {
-                        enc_.movq(dst_gpr, src.preg_val.as_xmm());
+                        if (fn_.x64_avx) enc_.vmovq(dst_gpr, src.preg_val.as_xmm());
+                        else enc_.movq(dst_gpr, src.preg_val.as_xmm());
                     }
                 } else if (src.is_imm_int()) {
                     if (dst.size == 4) enc_.mov32(dst_gpr, static_cast<uint32_t>(src.imm_int));
@@ -70,22 +71,32 @@ void EmitContext::emit_parallel_copy(const LirInst& inst) {
                 }
             } else {
                 XMM dst_xmm = dst.preg_val.as_xmm();
+                const bool avx = fn_.x64_avx;
                 if (src.is_preg() && src.preg_val.is_gpr()) {
-                    enc_.movq(dst_xmm, src.preg_val.as_gpr());
+                    if (avx) enc_.vmovq(dst_xmm, src.preg_val.as_gpr());
+                    else enc_.movq(dst_xmm, src.preg_val.as_gpr());
                 } else if (dst.size == 32 || src.size == 32) {
                     if (src.is_preg()) enc_.vmovaps(dst_xmm, src.preg_val.as_xmm());
                     else enc_.vmovups(dst_xmm, to_mem_address(src));
                 } else if (dst.size == 16 || src.size == 16) {
-                    if (src.is_preg()) enc_.movaps(dst_xmm, src.preg_val.as_xmm());
-                    else enc_.movups(dst_xmm, to_mem_address(src));
+                    if (src.is_preg()) {
+                        if (avx) enc_.vmovaps128(dst_xmm, src.preg_val.as_xmm());
+                        else enc_.movaps(dst_xmm, src.preg_val.as_xmm());
+                    } else {
+                        if (avx) enc_.vmovups128(dst_xmm, to_mem_address(src));
+                        else enc_.movups(dst_xmm, to_mem_address(src));
+                    }
                 } else if (src.is_preg()) {
-                    // A scalar register copy: movaps, not the merging movss /
+                    // A scalar register copy: (v)movaps, not the merging movss /
                     // movsd, which would wait on dst's previous value.
-                    enc_.movaps(dst_xmm, src.preg_val.as_xmm());
+                    if (avx) enc_.vmovaps128(dst_xmm, src.preg_val.as_xmm());
+                    else enc_.movaps(dst_xmm, src.preg_val.as_xmm());
                 } else if (dst.size == 4 && src.size == 4) {
-                    enc_.movss(dst_xmm, to_mem_address(src));
+                    if (avx) enc_.vmovss(dst_xmm, to_mem_address(src));
+                    else enc_.movss(dst_xmm, to_mem_address(src));
                 } else {
-                    enc_.movsd(dst_xmm, to_mem_address(src));
+                    if (avx) enc_.vmovsd(dst_xmm, to_mem_address(src));
+                    else enc_.movsd(dst_xmm, to_mem_address(src));
                 }
             }
         } else {
@@ -102,11 +113,14 @@ void EmitContext::emit_parallel_copy(const LirInst& inst) {
                     if (dst.size == 32 || src.size == 32) {
                         enc_.vmovups(dst_mem, src.preg_val.as_xmm());
                     } else if (dst.size == 16 || src.size == 16) {
-                        enc_.movups(dst_mem, src.preg_val.as_xmm());
+                        if (fn_.x64_avx) enc_.vmovups128(dst_mem, src.preg_val.as_xmm());
+                        else enc_.movups(dst_mem, src.preg_val.as_xmm());
                     } else if (dst.size == 4 && src.size == 4) {
-                        enc_.movss(dst_mem, src.preg_val.as_xmm());
+                        if (fn_.x64_avx) enc_.vmovss(dst_mem, src.preg_val.as_xmm());
+                        else enc_.movss(dst_mem, src.preg_val.as_xmm());
                     } else {
-                        enc_.movsd(dst_mem, src.preg_val.as_xmm());
+                        if (fn_.x64_avx) enc_.vmovsd(dst_mem, src.preg_val.as_xmm());
+                        else enc_.movsd(dst_mem, src.preg_val.as_xmm());
                     }
                 }
             } else if (src.is_imm_int()) {
@@ -135,8 +149,13 @@ void EmitContext::emit_parallel_copy(const LirInst& inst) {
                     enc_.vmovups(XMM::XMM15, src_mem);
                     enc_.vmovups(dst_mem, XMM::XMM15);
                 } else if (dst.size == 16 || src.size == 16) {
-                    enc_.movups(XMM::XMM15, src_mem);
-                    enc_.movups(dst_mem, XMM::XMM15);
+                    if (fn_.x64_avx) {
+                        enc_.vmovups128(XMM::XMM15, src_mem);
+                        enc_.vmovups128(dst_mem, XMM::XMM15);
+                    } else {
+                        enc_.movups(XMM::XMM15, src_mem);
+                        enc_.movups(dst_mem, XMM::XMM15);
+                    }
                 } else if (dst.size == 4 && src.size == 4) {
                     enc_.mov32(GPR::R11, src_mem);   // zero-extends
                     if (whole_slot) enc_.mov(dst_mem, GPR::R11);

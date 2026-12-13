@@ -122,8 +122,169 @@ DEFINE_VEX_SCALAR(vandps128, 0x54, 0)
 DEFINE_VEX_SCALAR(vandpd128, 0x54, 1)
 DEFINE_VEX_SCALAR(vxorps128, 0x57, 0)
 DEFINE_VEX_SCALAR(vxorpd128, 0x57, 1)
+DEFINE_VEX_SCALAR(vsqrtsd, 0x51, 3)
+DEFINE_VEX_SCALAR(vsqrtss, 0x51, 2)
+DEFINE_VEX_SCALAR(vcvtsd2ss, 0x5A, 3)
+DEFINE_VEX_SCALAR(vcvtss2sd, 0x5A, 2)
 
 #undef DEFINE_VEX_SCALAR
+
+void X64Encoder::vmovaps128(XMM dst, XMM src) {
+    emit_vex(false, 1, 0, false, is_extended(dst), false, is_extended(src), 0);
+    buffer_.emit8(0x28);
+    emit_modrm(3, reg_code(dst), reg_code(src));
+}
+
+void X64Encoder::vmovups128(XMM dst, const MemAddress& src) {
+    emit_vex(false, 1, 0, false, is_extended(dst), is_extended(src.index), is_extended(src.base), 0);
+    buffer_.emit8(0x10);
+    emit_mem_operand(reg_code(dst), src);
+}
+
+void X64Encoder::vmovups128(const MemAddress& dst, XMM src) {
+    emit_vex(false, 1, 0, false, is_extended(src), is_extended(dst.index), is_extended(dst.base), 0);
+    buffer_.emit8(0x11);
+    emit_mem_operand(reg_code(src), dst);
+}
+
+void X64Encoder::vmovsd(XMM dst, XMM src1, XMM src2) {
+    emit_vex(false, 1, 3, false, is_extended(dst), false, is_extended(src2), reg_id(src1));
+    buffer_.emit8(0x10);
+    emit_modrm(3, reg_code(dst), reg_code(src2));
+}
+
+void X64Encoder::vmovsd(XMM dst, const MemAddress& src) {
+    emit_vex(false, 1, 3, false, is_extended(dst), is_extended(src.index), is_extended(src.base), 0);
+    buffer_.emit8(0x10);
+    emit_mem_operand(reg_code(dst), src);
+}
+
+void X64Encoder::vmovsd(const MemAddress& dst, XMM src) {
+    emit_vex(false, 1, 3, false, is_extended(src), is_extended(dst.index), is_extended(dst.base), 0);
+    buffer_.emit8(0x11);
+    emit_mem_operand(reg_code(src), dst);
+}
+
+void X64Encoder::vmovss(XMM dst, XMM src1, XMM src2) {
+    emit_vex(false, 1, 2, false, is_extended(dst), false, is_extended(src2), reg_id(src1));
+    buffer_.emit8(0x10);
+    emit_modrm(3, reg_code(dst), reg_code(src2));
+}
+
+void X64Encoder::vmovss(XMM dst, const MemAddress& src) {
+    emit_vex(false, 1, 2, false, is_extended(dst), is_extended(src.index), is_extended(src.base), 0);
+    buffer_.emit8(0x10);
+    emit_mem_operand(reg_code(dst), src);
+}
+
+void X64Encoder::vmovss(const MemAddress& dst, XMM src) {
+    emit_vex(false, 1, 2, false, is_extended(src), is_extended(dst.index), is_extended(dst.base), 0);
+    buffer_.emit8(0x11);
+    emit_mem_operand(reg_code(src), dst);
+}
+
+void X64Encoder::vmovq(XMM dst, GPR src) {
+    emit_vex(true, 1, 1, false, is_extended(dst), false, is_extended(src), 0);
+    buffer_.emit8(0x6E);
+    emit_modrm(3, reg_code(dst), reg_code(src));
+}
+
+void X64Encoder::vmovq(GPR dst, XMM src) {
+    emit_vex(true, 1, 1, false, is_extended(src), false, is_extended(dst), 0);
+    buffer_.emit8(0x7E);
+    emit_modrm(3, reg_code(src), reg_code(dst));
+}
+
+void X64Encoder::vucomisd(XMM lhs, XMM rhs) {
+    emit_vex(false, 1, 1, false, is_extended(lhs), false, is_extended(rhs), 0);
+    buffer_.emit8(0x2E);
+    emit_modrm(3, reg_code(lhs), reg_code(rhs));
+}
+
+void X64Encoder::vucomisd(XMM lhs, const MemAddress& rhs) {
+    emit_vex(false, 1, 1, false, is_extended(lhs), is_extended(rhs.index), is_extended(rhs.base), 0);
+    buffer_.emit8(0x2E);
+    emit_mem_operand(reg_code(lhs), rhs);
+}
+
+void X64Encoder::vucomiss(XMM lhs, XMM rhs) {
+    emit_vex(false, 1, 0, false, is_extended(lhs), false, is_extended(rhs), 0);
+    buffer_.emit8(0x2E);
+    emit_modrm(3, reg_code(lhs), reg_code(rhs));
+}
+
+void X64Encoder::vucomiss(XMM lhs, const MemAddress& rhs) {
+    emit_vex(false, 1, 0, false, is_extended(lhs), is_extended(rhs.index), is_extended(rhs.base), 0);
+    buffer_.emit8(0x2E);
+    emit_mem_operand(reg_code(lhs), rhs);
+}
+
+#define DEFINE_VEX_CVT_I2F(name, pp_val, w_val)                                              \
+    void X64Encoder::name(XMM dst, XMM src1, GPR src2) {                                     \
+        emit_vex(w_val, 1, pp_val, false, is_extended(dst), false,                           \
+                 is_extended(src2), reg_id(src1));                                           \
+        buffer_.emit8(0x2A);                                                                 \
+        emit_modrm(3, reg_code(dst), reg_code(src2));                                        \
+    }                                                                                        \
+    void X64Encoder::name(XMM dst, XMM src1, const MemAddress& src2) {                       \
+        emit_vex(w_val, 1, pp_val, false, is_extended(dst),                                  \
+                 is_extended(src2.index), is_extended(src2.base), reg_id(src1));             \
+        buffer_.emit8(0x2A);                                                                 \
+        emit_mem_operand(reg_code(dst), src2);                                               \
+    }
+
+DEFINE_VEX_CVT_I2F(vcvtsi2sd, 3, true)
+DEFINE_VEX_CVT_I2F(vcvtsi2sd32, 3, false)
+DEFINE_VEX_CVT_I2F(vcvtsi2ss, 2, true)
+DEFINE_VEX_CVT_I2F(vcvtsi2ss32, 2, false)
+#undef DEFINE_VEX_CVT_I2F
+
+#define DEFINE_VEX_CVT_F2I(name, pp_val, w_val)                                              \
+    void X64Encoder::name(GPR dst, XMM src) {                                                \
+        emit_vex(w_val, 1, pp_val, false, is_extended(dst), false, is_extended(src), 0);     \
+        buffer_.emit8(0x2C);                                                                 \
+        emit_modrm(3, reg_code(dst), reg_code(src));                                         \
+    }                                                                                        \
+    void X64Encoder::name(GPR dst, const MemAddress& src) {                                  \
+        emit_vex(w_val, 1, pp_val, false, is_extended(dst),                                  \
+                 is_extended(src.index), is_extended(src.base), 0);                          \
+        buffer_.emit8(0x2C);                                                                 \
+        emit_mem_operand(reg_code(dst), src);                                                \
+    }
+
+DEFINE_VEX_CVT_F2I(vcvttsd2si, 3, true)
+DEFINE_VEX_CVT_F2I(vcvttsd2si32, 3, false)
+DEFINE_VEX_CVT_F2I(vcvttss2si, 2, true)
+DEFINE_VEX_CVT_F2I(vcvttss2si32, 2, false)
+#undef DEFINE_VEX_CVT_F2I
+
+void X64Encoder::vroundsd(XMM dst, XMM src1, XMM src2, uint8_t mode) {
+    emit_vex(false, 3, 1, false, is_extended(dst), false, is_extended(src2), reg_id(src1));
+    buffer_.emit8(0x0B);
+    emit_modrm(3, reg_code(dst), reg_code(src2));
+    buffer_.emit8(mode);
+}
+
+void X64Encoder::vroundsd(XMM dst, XMM src1, const MemAddress& src2, uint8_t mode) {
+    emit_vex(false, 3, 1, false, is_extended(dst), is_extended(src2.index), is_extended(src2.base), reg_id(src1));
+    buffer_.emit8(0x0B);
+    emit_mem_operand(reg_code(dst), src2);
+    buffer_.emit8(mode);
+}
+
+void X64Encoder::vroundss(XMM dst, XMM src1, XMM src2, uint8_t mode) {
+    emit_vex(false, 3, 1, false, is_extended(dst), false, is_extended(src2), reg_id(src1));
+    buffer_.emit8(0x0A);
+    emit_modrm(3, reg_code(dst), reg_code(src2));
+    buffer_.emit8(mode);
+}
+
+void X64Encoder::vroundss(XMM dst, XMM src1, const MemAddress& src2, uint8_t mode) {
+    emit_vex(false, 3, 1, false, is_extended(dst), is_extended(src2.index), is_extended(src2.base), reg_id(src1));
+    buffer_.emit8(0x0A);
+    emit_mem_operand(reg_code(dst), src2);
+    buffer_.emit8(mode);
+}
 
 // =========================================================================
 // 256-BIT THREE-OPERAND VECTOR OPS

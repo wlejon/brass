@@ -94,7 +94,8 @@ void EmitContext::emit_exit_stub_call(const LirInst& inst, int32_t slots_disp) {
         const auto& loc = plan.locs[i];
         if (loc.reg < 0) continue;
         if (loc.is_float) {
-            enc_.movsd(kXmm[loc.reg], slot(i));
+            if (fn_.x64_avx) enc_.vmovsd(kXmm[loc.reg], slot(i));
+            else enc_.movsd(kXmm[loc.reg], slot(i));
         } else {
             enc_.mov(win64 ? kWinGpr[loc.reg] : kSysvGpr[loc.reg], slot(i));
         }
@@ -135,7 +136,8 @@ void EmitContext::store_guard_state(const LirInst& inst, int32_t slots_disp) {
                     enc_.mov(ptr(GPR::RSP, slot_offset), src_gpr);
                 }
             } else if (op.preg_val.is_xmm()) {
-                enc_.movsd(ptr(GPR::RSP, slot_offset), op.preg_val.as_xmm());
+                if (fn_.x64_avx) enc_.vmovsd(ptr(GPR::RSP, slot_offset), op.preg_val.as_xmm());
+                else enc_.movsd(ptr(GPR::RSP, slot_offset), op.preg_val.as_xmm());
             }
         } else if (op.is_spill_slot() || op.is_mem()) {
             enc_.mov(GPR::R11, to_mem_address(op));
@@ -171,14 +173,25 @@ void EmitContext::store_guard_state(const LirInst& inst, int32_t slots_disp) {
             case GuardStateConv::CanonF64Bits:
                 enc_.mov(GPR::RAX, slot);
                 enc_.mov(GPR::R11, inst.state_conv_imms[i]);
-                enc_.movsd(XMM::XMM0, slot);
-                enc_.ucomisd(XMM::XMM0, XMM::XMM0);
+                if (fn_.x64_avx) {
+                    enc_.vmovsd(XMM::XMM0, slot);
+                    enc_.vucomisd(XMM::XMM0, XMM::XMM0);
+                } else {
+                    enc_.movsd(XMM::XMM0, slot);
+                    enc_.ucomisd(XMM::XMM0, XMM::XMM0);
+                }
                 enc_.cmovcc(Condition::P, GPR::RAX, GPR::R11);
                 enc_.mov(slot, GPR::RAX);
                 break;
             case GuardStateConv::I32ToF64Bits:
-                enc_.cvtsi2sd32(XMM::XMM0, slot);
-                enc_.movsd(slot, XMM::XMM0);
+                if (fn_.x64_avx) {
+                    enc_.vxorpd128(XMM::XMM0, XMM::XMM0, XMM::XMM0);
+                    enc_.vcvtsi2sd32(XMM::XMM0, XMM::XMM0, slot);
+                    enc_.vmovsd(slot, XMM::XMM0);
+                } else {
+                    enc_.cvtsi2sd32(XMM::XMM0, slot);
+                    enc_.movsd(slot, XMM::XMM0);
+                }
                 break;
             case GuardStateConv::BoolTag:
                 enc_.mov(GPR::RAX, slot);
@@ -294,7 +307,8 @@ void EmitContext::emit_guard_exit(const LirInst& inst) {
     auto emit_return_rax_result = [&]() {
         enc_.mov(GPR::RAX, ptr(GPR::RAX, 0));
         if (fn_.return_type.kind() == TypeKind::F64) {
-            enc_.movq(XMM::XMM0, GPR::RAX);
+            if (fn_.x64_avx) enc_.vmovq(XMM::XMM0, GPR::RAX);
+        else enc_.movq(XMM::XMM0, GPR::RAX);
         } else if (fn_.return_type.kind() == TypeKind::F32) {
             enc_.movd(XMM::XMM0, GPR::RAX);
         }

@@ -579,12 +579,17 @@ void EmitContext::zero_tagged_locals() {
     uint32_t words = 0;
     for (const auto& [start, bytes] : frame_.tagged_locals) words += bytes / 8;
     const bool paired = words >= 4;
-    if (paired) enc_.xorps(XMM::XMM15, XMM::XMM15);
+    if (paired) {
+        if (fn_.x64_avx) enc_.vxorps128(XMM::XMM15, XMM::XMM15, XMM::XMM15);
+        else enc_.xorps(XMM::XMM15, XMM::XMM15);
+    }
     for (const auto& [start, bytes] : frame_.tagged_locals) {
         uint32_t off = 0;
         if (paired) {
             for (; off + 16 <= bytes; off += 16) {
-                enc_.movups(X64FrameLayout::local_frame_address(static_cast<int32_t>(start + off), frame_), XMM::XMM15);
+                const auto addr = X64FrameLayout::local_frame_address(static_cast<int32_t>(start + off), frame_);
+                if (fn_.x64_avx) enc_.vmovups128(addr, XMM::XMM15);
+                else enc_.movups(addr, XMM::XMM15);
             }
         }
         for (; off + 8 <= bytes; off += 8) {

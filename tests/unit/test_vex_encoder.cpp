@@ -292,3 +292,65 @@ TEST_CASE("x64 VEX - Scalar three-operand arithmetic") {
     enc.vdivss(XMM::XMM12, XMM::XMM6, XMM::XMM5);
     CHECK_VEX_BYTES(buf, 0xC5, 0x4A, 0x5E, 0xE5);
 }
+
+TEST_CASE("x64 VEX - Scalar 128-bit moves, sqrt, cmp, cvt, round") {
+    CodeBuffer buf;
+    X64Encoder enc(buf);
+
+    // vmovaps xmm0, xmm1 (128-bit) -> C5 F8 28 C1
+    enc.vmovaps128(XMM::XMM0, XMM::XMM1);
+    CHECK_VEX_BYTES(buf, 0xC5, 0xF8, 0x28, 0xC1);
+    CHECK(!enc.wrote_256());
+
+    buf.clear();
+    // vmovsd xmm0, [rax] -> C5 FB 10 00
+    enc.vmovsd(XMM::XMM0, MemAddress::base_disp(GPR::RAX, 0));
+    CHECK_VEX_BYTES(buf, 0xC5, 0xFB, 0x10, 0x00);
+
+    buf.clear();
+    // vmovsd [rax], xmm1 -> C5 FB 11 08
+    enc.vmovsd(MemAddress::base_disp(GPR::RAX, 0), XMM::XMM1);
+    CHECK_VEX_BYTES(buf, 0xC5, 0xFB, 0x11, 0x08);
+
+    buf.clear();
+    // vmovq xmm0, rax -> C4 E1 F9 6E C0
+    enc.vmovq(XMM::XMM0, GPR::RAX);
+    CHECK_VEX_BYTES(buf, 0xC4, 0xE1, 0xF9, 0x6E, 0xC0);
+
+    buf.clear();
+    // vmovq rax, xmm0 -> C4 E1 F9 7E C0
+    enc.vmovq(GPR::RAX, XMM::XMM0);
+    CHECK_VEX_BYTES(buf, 0xC4, 0xE1, 0xF9, 0x7E, 0xC0);
+
+    buf.clear();
+    // vsqrtsd xmm0, xmm1, xmm1 -> C5 F3 51 C1
+    enc.vsqrtsd(XMM::XMM0, XMM::XMM1, XMM::XMM1);
+    CHECK_VEX_BYTES(buf, 0xC5, 0xF3, 0x51, 0xC1);
+
+    buf.clear();
+    // vucomisd xmm0, xmm1 -> C5 F9 2E C1
+    enc.vucomisd(XMM::XMM0, XMM::XMM1);
+    CHECK_VEX_BYTES(buf, 0xC5, 0xF9, 0x2E, 0xC1);
+
+    buf.clear();
+    // vcvtsi2sd xmm0, xmm0, rax -> C4 E1 FB 2A C0
+    enc.vcvtsi2sd(XMM::XMM0, XMM::XMM0, GPR::RAX);
+    CHECK_VEX_BYTES(buf, 0xC4, 0xE1, 0xFB, 0x2A, 0xC0);
+
+    buf.clear();
+    // vcvtsi2sd xmm0, xmm0, eax -> C5 FB 2A C0
+    enc.vcvtsi2sd32(XMM::XMM0, XMM::XMM0, GPR::RAX);
+    CHECK_VEX_BYTES(buf, 0xC5, 0xFB, 0x2A, 0xC0);
+
+    buf.clear();
+    // vcvttsd2si rax, xmm0 -> C4 E1 FB 2C C0
+    enc.vcvttsd2si(GPR::RAX, XMM::XMM0);
+    CHECK_VEX_BYTES(buf, 0xC4, 0xE1, 0xFB, 0x2C, 0xC0);
+
+    buf.clear();
+    // vroundsd xmm0, xmm1, xmm1, 1 -> C4 E3 71 0B C1 01
+    enc.vroundsd(XMM::XMM0, XMM::XMM1, XMM::XMM1, 1);
+    CHECK_VEX_BYTES(buf, 0xC4, 0xE3, 0x71, 0x0B, 0xC1, 0x01);
+
+    CHECK(!enc.wrote_256());
+}
