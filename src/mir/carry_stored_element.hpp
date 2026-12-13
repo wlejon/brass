@@ -9,5 +9,6 @@ namespace brass {
 // then `cur[j - 1]`), through a parameter of the loop header instead of
 // through memory. Returns whether any load was rewritten.
 bool carry_stored_elements(Function& fn);
+bool promote_invariant_elements(Function& fn);
 
 } // namespace brass

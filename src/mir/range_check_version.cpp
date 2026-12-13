@@ -172,7 +172,8 @@ const Instruction* unwrap_overflow_cond(const Value* cond) {
         else if (const_i32_val(d->operand(0), k) && k == 0) d = d->operand(1)->is_instruction() ? d->operand(1)->defining_instruction() : nullptr;
     }
     if (!d || d->operand_count() != 2) return nullptr;
-    if (d->opcode() == Opcode::sadd_overflow || d->opcode() == Opcode::ssub_overflow) {
+    if (d->opcode() == Opcode::sadd_overflow || d->opcode() == Opcode::ssub_overflow ||
+        d->opcode() == Opcode::smul_overflow) {
         if (d->operand(0) && d->operand(0)->type() == Type::i32() &&
             d->operand(1) && d->operand(1)->type() == Type::i32()) {
             return d;
@@ -225,7 +226,7 @@ Value* exact_at(Builder& b, const Affine& a, Value* iv) {
 
 bool version_loop(Function& fn, LoopInfo& loop) {
     BasicBlock* header = loop.header();
-    if (!header || header->name().find(kCopySuffix) != std::string_view::npos) return false;
+    if (!header || header->is_cold() || header->name().find(kCopySuffix) != std::string_view::npos) return false;
     if (!loop.sub_loops().empty()) return false;
     BasicBlock* preheader = loop.preheader();
     if (!preheader) preheader = LoopAnalysis::ensure_preheader(fn, loop);
@@ -248,6 +249,21 @@ bool version_loop(Function& fn, LoopInfo& loop) {
         c = Check{};
         c.term = term;
         if (const Instruction* ovf = unwrap_overflow_cond(cond)) {
+            if (ovf->opcode() == Opcode::smul_overflow) {
+                int32_t k = 0;
+                Value* var_op = nullptr;
+                if (const_i32_val(ovf->operand(1), k)) var_op = ovf->operand(0);
+                else if (const_i32_val(ovf->operand(0), k)) var_op = ovf->operand(1);
+                else return false;
+                if (k == 0) return false;
+                Affine fa;
+                if (!m.match32(var_op, fa) || !fa.scale(k)) return false;
+                c.idx = fa;
+                collect_i32_subexprs(var_op, m, loop, c.i32_reqs);
+                c.kind = Check::Kind::FitsInt32;
+                c.pass_on_true = false;
+                return !c.idx.is_invariant();
+            }
             Affine fa, fb;
             if (!m.match32(ovf->operand(0), fa) || !m.match32(ovf->operand(1), fb)) return false;
             c.idx = fa;

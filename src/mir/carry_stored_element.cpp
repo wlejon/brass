@@ -377,6 +377,7 @@ bool carry_stored_elements(Function& fn) {
         }
         if (!any) break;
     }
+    if (promote_invariant_elements(fn)) changed = true;
     return changed;
 }
 
