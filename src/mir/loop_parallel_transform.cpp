@@ -104,7 +104,10 @@ Value* rematerialize(Builder& b, const Value* v) {
     switch (def->opcode()) {
         case Opcode::iconst_i32: return b.build_iconst_i32(def->imm_i32());
         case Opcode::iconst_i64: return b.build_iconst_i64(def->imm_i64());
-        default: return b.build_fconst_f64(def->imm_f64());
+        default:
+            return def->type() == Type::f32()
+                ? b.build_fconst_f32(static_cast<float>(def->imm_f64()))
+                : b.build_fconst_f64(def->imm_f64());
     }
 }
 

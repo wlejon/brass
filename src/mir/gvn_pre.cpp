@@ -76,7 +76,9 @@ Value* ensure_operand_available(Builder& b, Value* op, BasicBlock* bb, const Dom
             } else if (def->opcode() == Opcode::iconst_i64) {
                 return b.build_iconst_i64(def->imm_i64());
             } else if (def->opcode() == Opcode::fconst_f64) {
-                return b.build_fconst_f64(def->imm_f64());
+                return def->type() == Type::f32()
+                    ? b.build_fconst_f32(static_cast<float>(def->imm_f64()))
+                    : b.build_fconst_f64(def->imm_f64());
             }
         }
     }
@@ -185,14 +187,16 @@ bool gvn_pre_function(Function& fn, const GvnPreOptions& options) {
         // Populate value leaders for constant instructions so equivalent constants share a leader
         struct ConstKey {
             Opcode op;
+            Type type;
             uint64_t bits;
             bool operator==(const ConstKey& other) const noexcept {
-                return op == other.op && bits == other.bits;
+                return op == other.op && type == other.type && bits == other.bits;
             }
         };
         struct ConstKeyHash {
             size_t operator()(const ConstKey& k) const noexcept {
-                return (static_cast<size_t>(k.op) * 31) ^ static_cast<size_t>(k.bits);
+                size_t h = (static_cast<size_t>(k.op) * 31) ^ (static_cast<size_t>(k.type.kind()) * 131);
+                return h ^ static_cast<size_t>(k.bits);
             }
         };
         std::unordered_map<ConstKey, const Value*, ConstKeyHash> const_leaders;
@@ -210,7 +214,7 @@ bool gvn_pre_function(Function& fn, const GvnPreOptions& options) {
                     } else {
                         bits = static_cast<uint64_t>(inst->imm_i64());
                     }
-                    ConstKey key{op, bits};
+                    ConstKey key{op, inst->type(), bits};
                     auto it = const_leaders.find(key);
                     if (it == const_leaders.end()) {
                         const_leaders[key] = inst->result();
