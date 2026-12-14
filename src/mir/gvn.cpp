@@ -5,6 +5,8 @@
 #include <brass/mir/memory_ssa.hpp>
 #include "gvn_table.hpp"
 #include "gvn_gc_free.hpp"
+#include <brass/mir/dense_id_map.hpp>
+#include <optional>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -37,19 +39,19 @@ bool is_bool_i32(const Value* v, int depth = 0) {
     return false;
 }
 
-void apply_substitutions(Function& fn, const std::unordered_map<Value*, Value*>& subst_map) {
+void apply_substitutions(Function& fn, const DenseIdMap<Value, Value*>& subst_map) {
     if (subst_map.empty()) return;
 
     auto resolve = [&](Value* v) -> Value* {
         if (!v) return nullptr;
-        auto it = subst_map.find(v);
-        if (it == subst_map.end()) return v;
-        Value* root = it->second;
+        Value* const* found = subst_map.find(v);
+        if (!found) return v;
+        Value* root = *found;
         size_t depth = 0;
         while (root && depth++ < 100) {
-            auto it2 = subst_map.find(root);
-            if (it2 == subst_map.end()) break;
-            root = it2->second;
+            Value* const* next = subst_map.find(root);
+            if (!next) break;
+            root = *next;
         }
         return root;
     };
@@ -123,10 +125,10 @@ struct PendingStore {
 
 bool run_dse_pass(Function& fn, const AliasAnalysis& aa, GvnStats* stats) {
     bool changed = false;
-    std::unordered_set<Instruction*> dead_instructions;
+    std::vector<Instruction*> dead_instructions;
 
     // Track surviving pending stores at block entry for single-predecessor blocks
-    std::unordered_map<const BasicBlock*, std::vector<PendingStore>> block_entry_stores;
+    DenseIdMap<BasicBlock, std::vector<PendingStore>> block_entry_stores(fn.current_next_block_id());
 
     // Process blocks in reverse order
     const auto& blocks = fn.blocks();
@@ -140,9 +142,8 @@ bool run_dse_pass(Function& fn, const AliasAnalysis& aa, GvnStats* stats) {
         // inherit the surviving stores from the top of the successor
         const auto succs = bb->successors();
         if (succs.size() == 1 && succs[0] && succs[0]->predecessors().size() == 1) {
-            auto it = block_entry_stores.find(succs[0]);
-            if (it != block_entry_stores.end()) {
-                pending = it->second;
+            if (auto* found = block_entry_stores.find(succs[0])) {
+                pending = *found;
             }
         }
 
@@ -166,7 +167,7 @@ bool run_dse_pass(Function& fn, const AliasAnalysis& aa, GvnStats* stats) {
                 }
 
                 if (is_dead) {
-                    dead_instructions.insert(cur);
+                    dead_instructions.push_back(cur);
                     if (stats) stats->dead_stores_eliminated++;
                     changed = true;
                 } else {
@@ -236,66 +237,86 @@ bool gvn_function(Function& fn) {
 bool gvn_function(Function& fn, const GvnOptions& options) {
     if (fn.name().starts_with("__wrapper_")) return false;
     fn.rebuild_cfg_predecessors();
+    DominatorTree dom(fn);
+    const BasicBlock* entry = fn.entry_block();
+    if (!entry || !dom.is_reachable(entry)) return false;
+
+    std::unordered_set<const BasicBlock*> resumed_at;
+    for (const auto& [id, target] : fn.resume_points()) resumed_at.insert(target);
+
     bool any_changed = false;
 
-    // Run GVN up to 3 fixed-point iterations
+    // Run GVN up to 3 fixed-point iterations (CFG and DominatorTree are invariant).
     for (size_t iter = 0; iter < 3; ++iter) {
         bool iter_changed = false;
 
-        DominatorTree dom(fn);
-        AliasAnalysis aa(fn);
-        MemorySSA mssa(fn, dom, aa);
+        std::optional<AliasAnalysis> aa_opt;
+        std::optional<MemorySSA> mssa_opt;
+        if (options.enable_rle || options.enable_dse) {
+            aa_opt.emplace(fn);
+            if (options.enable_rle) mssa_opt.emplace(fn, dom, *aa_opt);
+        }
         GvnTable table;
 
-        const BasicBlock* entry = fn.entry_block();
-        if (!entry || !dom.is_reachable(entry)) break;
-
         std::vector<Instruction*> to_remove;
-        std::unordered_map<Value*, Value*> subst_map;
-        // The bitcasts of tagged values in scope, by operand: a later one
-        // with no GC point since stands for the same bits (gvn_gc_free.hpp).
-        GcFreePaths gc_free(fn, dom);
+        DenseIdMap<Value, Value*> subst_map(fn.current_next_value_id());
+        // Lazy GcFreePaths: only constructed if the function contains tagged bitcasts.
+        std::optional<GcFreePaths> gc_free;
+        auto get_gc_free = [&]() -> GcFreePaths& {
+            if (!gc_free) gc_free.emplace(fn, dom);
+            return *gc_free;
+        };
         std::vector<std::pair<const Value*, Instruction*>> tagged_reads;
         std::vector<size_t> tagged_scopes;
-        // What the branch into a block says of its condition, for the blocks
-        // that branch dominates: a block whose one predecessor ends in
-        // `br_if c` to two different blocks is entered with c known, so a use
-        // of c below it reads the constant, and SCCP folds the guard that can
-        // only fail or the test that was already asked.
-        std::vector<std::pair<const Value*, int32_t>> branch_facts;
+
+        // Active dominating branch/guard facts in O(1) via DenseIdMap + undo log.
+        struct FactUndo {
+            const Value* val;
+            bool had_prev;
+            int32_t prev;
+        };
+        DenseIdMap<Value, int32_t> active_facts(fn.current_next_value_id());
+        std::vector<FactUndo> fact_undos;
         std::vector<size_t> fact_scopes;
-        // A block a lower tier resumes at is entered from outside too, with
-        // whatever the guard's state holds: its branch says nothing there.
-        std::unordered_set<const BasicBlock*> resumed_at;
-        for (const auto& [id, target] : fn.resume_points()) resumed_at.insert(target);
+        size_t active_fact_count = 0;
+        auto push_fact = [&](const Value* v, int32_t imm) {
+            if (int32_t* cur = active_facts.find(v)) {
+                fact_undos.push_back({v, true, *cur});
+                *cur = imm;
+            } else {
+                fact_undos.push_back({v, false, 0});
+                active_facts.insert(v, imm);
+                ++active_fact_count;
+            }
+        };
 
         auto resolve = [&](Value* v) -> Value* {
             if (!v) return nullptr;
-            auto it = subst_map.find(v);
-            if (it == subst_map.end()) return v;
-            Value* root = it->second;
+            Value** found = subst_map.find(v);
+            if (!found) return v;
+            Value* root = *found;
             size_t depth = 0;
             while (root && depth++ < 100) {
-                auto it2 = subst_map.find(root);
-                if (it2 == subst_map.end()) break;
-                root = it2->second;
+                Value** next = subst_map.find(root);
+                if (!next) break;
+                root = *next;
             }
-            it->second = root;
+            *found = root;
             return root;
         };
 
         auto visit_block = [&](const BasicBlock* bb) -> void {
             table.enter_scope();
             tagged_scopes.push_back(tagged_reads.size());
-            fact_scopes.push_back(branch_facts.size());
+            fact_scopes.push_back(fact_undos.size());
             if (bb->predecessors().size() == 1 && bb->predecessors()[0] && !resumed_at.count(bb)) {
                 const Instruction* term = bb->predecessors()[0]->terminator();
                 if (term && term->opcode() == Opcode::br_if && term->operand(0) &&
                     term->operand(0)->type().is_i32() && term->operand(0)->is_instruction() &&
                     term->operand(0)->defining_instruction()->opcode() != Opcode::iconst_i32 &&
                     term->true_target().block != term->false_target().block) {
-                    if (term->true_target().block == bb) branch_facts.emplace_back(term->operand(0), 1);
-                    if (term->false_target().block == bb) branch_facts.emplace_back(term->operand(0), 0);
+                    if (term->true_target().block == bb) push_fact(term->operand(0), 1);
+                    if (term->false_target().block == bb) push_fact(term->operand(0), 0);
                 }
             }
 
@@ -311,13 +332,13 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                     if (r != op_val) {
                         cur->set_operand(i, r);
                     }
-                    for (auto it = branch_facts.rbegin(); it != branch_facts.rend(); ++it) {
-                        if (it->first != r) continue;
-                        Builder b(*fn.parent());
-                        b.position_before(cur);
-                        cur->set_operand(i, b.build_iconst_i32(it->second));
-                        iter_changed = true;
-                        break;
+                    if (active_fact_count > 0 && r) {
+                        if (const int32_t* imm = active_facts.find(r)) {
+                            Builder b(*fn.parent());
+                            b.position_before(cur);
+                            cur->set_operand(i, b.build_iconst_i32(*imm));
+                            iter_changed = true;
+                        }
                     }
                 }
                 if (cur->has_extra()) {
@@ -325,14 +346,15 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                         for (Value*& arg : args) {
                             Value* r = resolve(arg);
                             if (r != arg) arg = r;
-                            for (auto it = branch_facts.rbegin(); it != branch_facts.rend(); ++it) {
-                                if (it->first != r) continue;
-                                if (it->second != 0 && !is_bool_i32(r)) continue;
-                                Builder b(*fn.parent());
-                                b.position_before(cur);
-                                arg = b.build_iconst_i32(it->second);
-                                iter_changed = true;
-                                break;
+                            if (active_fact_count > 0 && r) {
+                                if (const int32_t* imm = active_facts.find(r)) {
+                                    if (*imm == 0 || is_bool_i32(r)) {
+                                        Builder b(*fn.parent());
+                                        b.position_before(cur);
+                                        arg = b.build_iconst_i32(*imm);
+                                        iter_changed = true;
+                                    }
+                                }
                             }
                         }
                     };
@@ -371,7 +393,7 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                     cur->operand_count() >= 1 && cur->operand(0) &&
                     cur->operand(0)->type().is_i32() && cur->operand(0)->is_instruction() &&
                     cur->operand(0)->defining_instruction()->opcode() != Opcode::iconst_i32) {
-                    branch_facts.emplace_back(cur->operand(0), 1);
+                    push_fact(cur->operand(0), 1);
                     cur = next;
                     continue;
                 }
@@ -384,7 +406,7 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                     // no GC point since it was made: those bits.
                     if (Instruction* made = src->is_instruction() ? src->defining_instruction() : nullptr;
                         made && made->opcode() == Opcode::bitcast_tagged_i64 && made->operand_count() == 1 &&
-                        gc_free.between(made, cur)) {
+                        get_gc_free().between(made, cur)) {
                         subst_map[cur->result()] = resolve(made->operand(0));
                         to_remove.push_back(cur);
                         if (options.stats) options.stats->expressions_eliminated++;
@@ -399,7 +421,7 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                             break;
                         }
                     }
-                    if (leader && gc_free.between(leader, cur)) {
+                    if (leader && get_gc_free().between(leader, cur)) {
                         subst_map[cur->result()] = resolve(leader->result());
                         to_remove.push_back(cur);
                         if (options.stats) options.stats->expressions_eliminated++;
@@ -431,6 +453,8 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
 
                 // 2. Redundant Load Elimination (RLE)
                 if (options.enable_rle && (op == Opcode::load || op == Opcode::vload)) {
+                    const AliasAnalysis& aa = *aa_opt;
+                    MemorySSA& mssa = *mssa_opt;
                     Value* res_val = cur->result();
                     const Value* base = cur->operand(0);
                     int32_t off = cur->offset();
@@ -494,8 +518,18 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
             table.exit_scope();
             tagged_reads.resize(tagged_scopes.back());
             tagged_scopes.pop_back();
-            branch_facts.resize(fact_scopes.back());
+            const size_t mark = fact_scopes.back();
             fact_scopes.pop_back();
+            while (fact_undos.size() > mark) {
+                const FactUndo u = fact_undos.back();
+                fact_undos.pop_back();
+                if (u.had_prev) {
+                    active_facts[u.val] = u.prev;
+                } else {
+                    active_facts.erase(u.val);
+                    --active_fact_count;
+                }
+            }
         });
 
         for (Instruction* inst : to_remove) {
@@ -503,8 +537,8 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                 // A guard-elimination certificate that named the duplicate
                 // names the value that stands for it from here on.
                 if (inst->result()) {
-                    if (const auto it = subst_map.find(inst->result()); it != subst_map.end()) {
-                        fn.retarget_guard_elim_witness(inst->result(), resolve(it->second));
+                    if (Value* const* rep = subst_map.find(inst->result())) {
+                        fn.retarget_guard_elim_witness(inst->result(), resolve(*rep));
                     }
                 }
                 inst->parent()->remove_instruction(inst);
@@ -517,12 +551,11 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
 
         // 3. Dead Store Elimination (DSE)
         if (options.enable_dse) {
-            iter_changed |= run_dse_pass(fn, aa, options.stats);
+            iter_changed |= run_dse_pass(fn, *aa_opt, options.stats);
         }
 
         if (iter_changed) {
             any_changed = true;
-            fn.rebuild_cfg_predecessors();
         } else {
             break;
         }

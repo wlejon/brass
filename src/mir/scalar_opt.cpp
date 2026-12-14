@@ -197,13 +197,13 @@ struct ExprKey {
 
 struct ExprKeyHash {
     size_t operator()(const ExprKey& k) const noexcept {
-        size_t h = static_cast<size_t>(k.op);
-        h = h * 31 + std::hash<const void*>()(k.op0);
-        h = h * 31 + std::hash<const void*>()(k.op1);
-        h = h * 31 + std::hash<const void*>()(k.op2);
-        h = h * 31 + static_cast<size_t>(k.imm_bits);
-        h = h * 31 + std::hash<std::string_view>()(k.symbol);
-        return h;
+        size_t h = static_cast<size_t>(k.op) * 0x9e3779b97f4a7c15ull;
+        h ^= (reinterpret_cast<uintptr_t>(k.op0) >> 4) * 0xbf58476d1ce4e5b9ull;
+        h ^= (reinterpret_cast<uintptr_t>(k.op1) >> 4) * 0x94d049bb133111ebull;
+        h ^= (reinterpret_cast<uintptr_t>(k.op2) >> 4) * 0x9e3779b97f4a7c15ull;
+        h ^= static_cast<size_t>(k.imm_bits) + (h << 6) + (h >> 2);
+        if (!k.symbol.empty()) h ^= std::hash<std::string_view>()(k.symbol) + 0x9e3779b97f4a7c15ull;
+        return h ^ (h >> 33);
     }
 };
 
@@ -741,48 +741,109 @@ bool dominator_cse(Function& fn) {
     fn.rebuild_cfg_predecessors();
     DominatorTree dom(fn);
     bool changed = false;
-    ScratchMap<ExprKey, Value*, ExprKeyHash> expr_map;
+    // Flat open-addressing map + flat undo log for dominator CSE.
+    struct CseSlot {
+        ExprKey key{};
+        Value* val = nullptr;
+        size_t hash = 0;
+        uint8_t state = 0;
+    };
+    std::vector<CseSlot> buckets(64);
+    size_t live = 0, tombs = 0;
+    auto rehash = [&](size_t cap) {
+        std::vector<CseSlot> old = std::move(buckets);
+        buckets.assign(cap, CseSlot{});
+        tombs = 0;
+        const size_t mask = cap - 1;
+        for (const CseSlot& s : old) {
+            if (s.state != 1) continue;
+            size_t i = s.hash & mask;
+            while (buckets[i].state != 0) i = (i + 1) & mask;
+            buckets[i] = s;
+        }
+    };
+    std::vector<std::pair<ExprKey, size_t>> undo;
     PendingReplacements pending;
 
     // An explicit stack: a deep dominator tree must not overflow the C++ one.
     struct Frame {
         BasicBlock* bb;
-        ScratchVector<ExprKey> added;
+        size_t undo_mark = 0;
         bool entered = false;
     };
     std::vector<Frame> stack;
-    stack.push_back({fn.entry_block(), {}, false});
+    stack.reserve(256);
+    stack.push_back({fn.entry_block(), 0, false});
     while (!stack.empty()) {
         if (stack.back().entered) {
-            for (const ExprKey& key : stack.back().added) expr_map.erase(key);
+            const size_t mark = stack.back().undo_mark;
+            const size_t mask = buckets.size() - 1;
+            while (undo.size() > mark) {
+                const auto& [k, h] = undo.back();
+                size_t i = h & mask;
+                for (;;) {
+                    CseSlot& s = buckets[i];
+                    if (s.state == 0) break;
+                    if (s.state == 1 && s.hash == h && s.key == k) {
+                        s.state = 2;
+                        --live;
+                        ++tombs;
+                        break;
+                    }
+                    i = (i + 1) & mask;
+                }
+                undo.pop_back();
+            }
             stack.pop_back();
             continue;
         }
         stack.back().entered = true;
+        stack.back().undo_mark = undo.size();
         BasicBlock* bb = stack.back().bb;
-        ScratchVector<ExprKey> added;
         Instruction* cur = bb->head();
         while (cur) {
             Instruction* next = cur->next();
             pending.remap(*cur);
             if (is_pure_instruction(cur) && cur->produces_value()) {
                 if (std::optional<ExprKey> key = expr_key(cur)) {
-                    auto it = expr_map.find(*key);
-                    if (it != expr_map.end()) {
-                        pending.replace_and_remove(bb, cur, it->second);
+                    if ((live + tombs + 1) * 10 >= buckets.size() * 7) {
+                        size_t next_cap = buckets.size();
+                        if ((live + 1) * 2 >= next_cap) next_cap *= 2;
+                        rehash(next_cap);
+                    }
+                    const size_t h = ExprKeyHash{}(*key);
+                    const size_t mask = buckets.size() - 1;
+                    size_t i = h & mask;
+                    size_t first_tomb = ~size_t(0);
+                    Value* hit = nullptr;
+                    for (;;) {
+                        CseSlot& s = buckets[i];
+                        if (s.state == 0) {
+                            size_t dst = (first_tomb != ~size_t(0)) ? first_tomb : i;
+                            if (buckets[dst].state == 2) --tombs;
+                            buckets[dst] = CseSlot{*key, cur->result(), h, 1};
+                            ++live;
+                            undo.emplace_back(*key, h);
+                            break;
+                        }
+                        if (s.state == 1 && s.hash == h && s.key == *key) {
+                            hit = s.val;
+                            break;
+                        }
+                        if (s.state == 2 && first_tomb == ~size_t(0)) first_tomb = i;
+                        i = (i + 1) & mask;
+                    }
+                    if (hit) {
+                        pending.replace_and_remove(bb, cur, hit);
                         changed = true;
-                    } else {
-                        expr_map.emplace(*key, cur->result());
-                        added.push_back(*key);
                     }
                 }
             }
             cur = next;
         }
-        stack.back().added = std::move(added);
         const auto children = dom.children(bb);
         for (auto it = children.rbegin(); it != children.rend(); ++it) {
-            if (*it) stack.push_back({const_cast<BasicBlock*>(*it), {}, false});
+            if (*it) stack.push_back({const_cast<BasicBlock*>(*it), 0, false});
         }
     }
     pending.apply(fn);

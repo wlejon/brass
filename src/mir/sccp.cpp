@@ -83,93 +83,200 @@ private:
     const SccpOptions& options_;
 
     std::vector<Edge> cfg_worklist_;
-    std::unordered_set<Edge, EdgeHash> executable_edges_;
-    std::unordered_set<BasicBlock*> executable_blocks_;
+    std::unordered_set<Edge, EdgeHash> extra_executable_edges_;
+    DenseIdMap<BasicBlock, uint8_t> exec_out_bits_; // bit 0: br / br_if.true, bit 1: br_if.false
+    DenseIdMap<BasicBlock, uint8_t> executable_blocks_;
 
     std::vector<Value*> ssa_worklist_;
-    std::unordered_set<Value*> in_ssa_worklist_;
-    std::unordered_map<const Value*, LatticeValue> lattice_;
+    DenseIdMap<Value, uint8_t> in_ssa_worklist_;
+    DenseIdMap<Value, LatticeValue> lattice_;
 
-    std::unordered_map<const Value*, std::vector<Instruction*>> users_;
-    std::unordered_map<const Value*, std::vector<PhiArgUse>> phi_arg_uses_;
+    // Flat CSR def-use tables (zero per-value heap allocations).
+    DenseIdMap<Value, uint32_t> user_off_;
+    DenseIdMap<Value, uint32_t> user_cnt_;
+    std::vector<Instruction*> user_data_;
+
+    DenseIdMap<Value, uint32_t> phi_off_;
+    DenseIdMap<Value, uint32_t> phi_cnt_;
+    std::vector<PhiArgUse> phi_data_;
+
     std::unordered_set<BasicBlock*> resume_targets_;
 
     LatticeValue get_lattice(const Value* v) const {
         if (!v) return LatticeValue::make_top();
-        auto it = lattice_.find(v);
-        if (it != lattice_.end()) {
-            return it->second;
+        if (const LatticeValue* found = lattice_.find(v)) {
+            return *found;
         }
         return LatticeValue::make_top();
     }
 
     void set_lattice(Value* v, const LatticeValue& new_val) {
         if (!v) return;
-        LatticeValue old_val = get_lattice(v);
-        if (old_val != new_val) {
-            lattice_[v] = new_val;
-            if (in_ssa_worklist_.insert(v).second) {
+        LatticeValue& slot = lattice_.get_or_insert(v, LatticeValue::make_top());
+        if (slot != new_val) {
+            slot = new_val;
+            uint8_t& queued = in_ssa_worklist_.get_or_insert(v, 0);
+            if (!queued) {
+                queued = 1;
                 ssa_worklist_.push_back(v);
             }
         }
     }
 
+    static uint8_t fast_edge_mask(BasicBlock* from, BasicBlock* to) noexcept {
+        if (!from) return 0;
+        const Instruction* term = from->terminator();
+        if (!term) return 0;
+        const Opcode op = term->opcode();
+        if (op == Opcode::br) {
+            return (term->branch_target().block == to) ? 1u : 0u;
+        }
+        if (op == Opcode::br_if) {
+            uint8_t mask = 0;
+            if (term->true_target().block == to) mask |= 1u;
+            if (term->false_target().block == to) mask |= 2u;
+            return mask;
+        }
+        return 0;
+    }
+
     bool is_edge_executable(BasicBlock* from, BasicBlock* to) const {
-        return executable_edges_.find(Edge{from, to}) != executable_edges_.end();
+        if (const uint8_t mask = fast_edge_mask(from, to)) {
+            return (exec_out_bits_.value_or(from, 0) & mask) != 0;
+        }
+        return extra_executable_edges_.find(Edge{from, to}) != extra_executable_edges_.end();
     }
 
     void mark_edge_executable(BasicBlock* from, BasicBlock* to) {
         if (!to) return;
+        if (const uint8_t mask = fast_edge_mask(from, to)) {
+            uint8_t& bits = exec_out_bits_.get_or_insert(from, 0);
+            if ((bits & mask) == 0) {
+                bits |= mask;
+                cfg_worklist_.push_back(Edge{from, to});
+            }
+            return;
+        }
         Edge edge{from, to};
-        if (executable_edges_.insert(edge).second) {
+        if (extra_executable_edges_.insert(edge).second) {
             cfg_worklist_.push_back(edge);
         }
     }
 
     void build_def_use_info() {
+        const size_t n_blocks = fn_.current_next_block_id();
+        const size_t n_vals = fn_.current_next_value_id();
+        exec_out_bits_.reserve(n_blocks);
+        executable_blocks_.reserve(n_blocks);
+        in_ssa_worklist_.reserve(n_vals);
+        lattice_.reserve(n_vals);
+        user_off_.reserve(n_vals);
+        user_cnt_.reserve(n_vals);
+        phi_off_.reserve(n_vals);
+        phi_cnt_.reserve(n_vals);
+
         for (const auto& rp : fn_.resume_points()) {
             if (rp.second) {
                 resume_targets_.insert(rp.second);
             }
         }
 
+        // Pass 1: count uses per Value for flat CSR sizing.
+        size_t total_users = 0;
+        size_t total_phis = 0;
         for (BasicBlock* bb : fn_.blocks()) {
             if (!bb) continue;
             for (Instruction* inst : *bb) {
                 if (!inst) continue;
                 for (size_t i = 0; i < inst->operand_count(); ++i) {
-                    Value* op = inst->operand(i);
-                    if (op) users_[op].push_back(inst);
+                    if (Value* op = inst->operand(i)) {
+                        ++user_cnt_[op];
+                        ++total_users;
+                    }
                 }
                 if (inst->has_extra()) {
                     for (Value* sv : inst->state_map()) {
-                        if (sv) users_[sv].push_back(inst);
-                    }
-                }
-
-                auto record_target_args = [&](const BranchTarget& bt) {
-                    if (!bt.block) return;
-                    for (size_t i = 0; i < bt.args.size(); ++i) {
-                        Value* arg = bt.args[i];
-                        if (arg) {
-                            phi_arg_uses_[arg].push_back(PhiArgUse{bb, bt.block, i});
+                        if (sv) {
+                            ++user_cnt_[sv];
+                            ++total_users;
                         }
                     }
-                };
-
-                if (inst->opcode() == Opcode::br) {
-                    record_target_args(inst->branch_target());
-                } else if (inst->opcode() == Opcode::br_if) {
-                    record_target_args(inst->true_target());
-                    record_target_args(inst->false_target());
-                } else if (inst->opcode() == Opcode::switch_) {
-                    record_target_args(inst->default_target());
-                    for (const auto& sc : inst->switch_cases()) {
-                        record_target_args(sc.target);
+                    auto count_target_args = [&](const BranchTarget& bt) {
+                        if (!bt.block) return;
+                        for (Value* arg : bt.args) {
+                            if (arg) {
+                                ++phi_cnt_[arg];
+                                ++total_phis;
+                            }
+                        }
+                    };
+                    const Opcode op = inst->opcode();
+                    if (op == Opcode::br) {
+                        count_target_args(inst->branch_target());
+                    } else if (op == Opcode::br_if) {
+                        count_target_args(inst->true_target());
+                        count_target_args(inst->false_target());
+                    } else if (op == Opcode::switch_) {
+                        count_target_args(inst->default_target());
+                        for (const auto& sc : inst->switch_cases()) count_target_args(sc.target);
+                    } else if (op == Opcode::invoke) {
+                        count_target_args(inst->normal_target());
+                        count_target_args(inst->unwind_target());
                     }
-                } else if (inst->opcode() == Opcode::invoke) {
-                    record_target_args(inst->normal_target());
-                    record_target_args(inst->unwind_target());
+                }
+            }
+        }
+
+        user_data_.resize(total_users);
+        phi_data_.resize(total_phis);
+        uint32_t u_pos = 0;
+        user_cnt_.for_each([&](const Value* v, uint32_t cnt) {
+            user_off_.insert(v, u_pos);
+            u_pos += cnt;
+        });
+        uint32_t p_pos = 0;
+        phi_cnt_.for_each([&](const Value* v, uint32_t cnt) {
+            phi_off_.insert(v, p_pos);
+            p_pos += cnt;
+        });
+
+        // Pass 2: fill CSR arrays using user_cnt_/phi_cnt_ as write cursors (then restore counts via offset diff, or separate cursor).
+        DenseIdMap<Value, uint32_t> u_cur = user_off_;
+        DenseIdMap<Value, uint32_t> p_cur = phi_off_;
+        for (BasicBlock* bb : fn_.blocks()) {
+            if (!bb) continue;
+            for (Instruction* inst : *bb) {
+                if (!inst) continue;
+                for (size_t i = 0; i < inst->operand_count(); ++i) {
+                    if (Value* op = inst->operand(i)) {
+                        user_data_[(*u_cur.find(op))++] = inst;
+                    }
+                }
+                if (inst->has_extra()) {
+                    for (Value* sv : inst->state_map()) {
+                        if (sv) user_data_[(*u_cur.find(sv))++] = inst;
+                    }
+                    auto record_target_args = [&](const BranchTarget& bt) {
+                        if (!bt.block) return;
+                        for (size_t i = 0; i < bt.args.size(); ++i) {
+                            if (Value* arg = bt.args[i]) {
+                                phi_data_[(*p_cur.find(arg))++] = PhiArgUse{bb, bt.block, i};
+                            }
+                        }
+                    };
+                    const Opcode op = inst->opcode();
+                    if (op == Opcode::br) {
+                        record_target_args(inst->branch_target());
+                    } else if (op == Opcode::br_if) {
+                        record_target_args(inst->true_target());
+                        record_target_args(inst->false_target());
+                    } else if (op == Opcode::switch_) {
+                        record_target_args(inst->default_target());
+                        for (const auto& sc : inst->switch_cases()) record_target_args(sc.target);
+                    } else if (op == Opcode::invoke) {
+                        record_target_args(inst->normal_target());
+                        record_target_args(inst->unwind_target());
+                    }
                 }
             }
         }
@@ -378,7 +485,9 @@ private:
                 cfg_worklist_.pop_back();
 
                 BasicBlock* dest = edge.to;
-                bool first_visit = executable_blocks_.insert(dest).second;
+                uint8_t& exec = executable_blocks_.get_or_insert(dest, 0);
+                const bool first_visit = (exec == 0);
+                exec = 1;
 
                 if (first_visit) {
                     evaluate_block_params(dest);
@@ -393,20 +502,24 @@ private:
             while (!ssa_worklist_.empty()) {
                 Value* val = ssa_worklist_.back();
                 ssa_worklist_.pop_back();
-                in_ssa_worklist_.erase(val);
+                if (uint8_t* q = in_ssa_worklist_.find(val)) *q = 0;
 
-                auto it = users_.find(val);
-                if (it != users_.end()) {
-                    for (Instruction* user_inst : it->second) {
-                        if (executable_blocks_.find(user_inst->parent()) != executable_blocks_.end()) {
+                if (const uint32_t* cnt = user_cnt_.find(val)) {
+                    const uint32_t off = *user_off_.find(val);
+                    const uint32_t end = off + *cnt;
+                    for (uint32_t i = off; i < end; ++i) {
+                        Instruction* user_inst = user_data_[i];
+                        if (executable_blocks_.value_or(user_inst->parent(), 0)) {
                             evaluate_instruction(user_inst);
                         }
                     }
                 }
 
-                auto it_arg = phi_arg_uses_.find(val);
-                if (it_arg != phi_arg_uses_.end()) {
-                    for (const auto& entry : it_arg->second) {
+                if (const uint32_t* cnt = phi_cnt_.find(val)) {
+                    const uint32_t off = *phi_off_.find(val);
+                    const uint32_t end = off + *cnt;
+                    for (uint32_t i = off; i < end; ++i) {
+                        const auto& entry = phi_data_[i];
                         if (is_edge_executable(entry.from_bb, entry.dest_bb)) {
                             evaluate_block_param(entry.dest_bb, entry.param_idx);
                         }
@@ -422,7 +535,7 @@ private:
         // 1. Guard Elimination
         if (options_.enable_guard_elim) {
             for (BasicBlock* bb : fn_.blocks()) {
-                if (!bb || executable_blocks_.find(bb) == executable_blocks_.end()) {
+                if (!bb || !executable_blocks_.value_or(bb, 0)) {
                     continue;
                 }
                 Instruction* cur = bb->head();
@@ -462,7 +575,7 @@ private:
         // 2. Branch Folding
         if (options_.enable_branch_folding) {
             for (BasicBlock* bb : fn_.blocks()) {
-                if (!bb || executable_blocks_.find(bb) == executable_blocks_.end()) {
+                if (!bb || !executable_blocks_.value_or(bb, 0)) {
                     continue;
                 }
                 Instruction* term = bb->terminator();
@@ -511,9 +624,9 @@ private:
         // top level was five seconds of this pass. A value folded here is
         // removed at once; nothing between here and the sweep reads the uses
         // of a removed instruction.
-        std::unordered_map<const Value*, Value*> replacements;
+        DenseIdMap<Value, Value*> replacements(fn_.current_next_value_id());
         for (BasicBlock* bb : fn_.blocks()) {
-            if (!bb || executable_blocks_.find(bb) == executable_blocks_.end()) {
+            if (!bb || !executable_blocks_.value_or(bb, 0)) {
                 continue;
             }
             Instruction* cur = bb->head();
@@ -540,7 +653,7 @@ private:
 
         // 4. Constant Block Parameter Replacement
         for (BasicBlock* bb : fn_.blocks()) {
-            if (!bb || executable_blocks_.find(bb) == executable_blocks_.end()) {
+            if (!bb || !executable_blocks_.value_or(bb, 0)) {
                 continue;
             }
             if (bb == fn_.entry_block() || resume_targets_.find(bb) != resume_targets_.end()) {
@@ -572,8 +685,9 @@ private:
                 for (Instruction* inst : *bb) {
                     if (!inst) continue;
                     for_each_use_slot(*inst, [&](Value*& slot) {
-                        if (const auto it = replacements.find(slot); it != replacements.end()) {
-                            slot = it->second;
+                        if (!slot) return;
+                        if (Value* const* rep = replacements.find(slot)) {
+                            slot = *rep;
                         }
                     });
                 }

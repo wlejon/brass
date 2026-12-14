@@ -59,6 +59,111 @@ struct AvailableLoadHash {
     }
 };
 
+template <typename K, typename V, typename Hash>
+class FlatScopedMap {
+public:
+    void enter_scope() { scope_marks_.push_back(undo_.size()); }
+
+    void exit_scope() {
+        if (scope_marks_.empty()) return;
+        const size_t mark = scope_marks_.back();
+        scope_marks_.pop_back();
+        while (undo_.size() > mark) {
+            const UndoEntry& u = undo_.back();
+            erase_with_hash(u.key, u.hash);
+            undo_.pop_back();
+        }
+    }
+
+    V lookup(const K& key) const noexcept {
+        if (buckets_.empty()) return nullptr;
+        const size_t h = Hash{}(key);
+        const size_t mask = buckets_.size() - 1;
+        size_t i = h & mask;
+        for (;;) {
+            const Slot& s = buckets_[i];
+            if (s.state == 0) return nullptr;
+            if (s.state == 1 && s.hash == h && s.key == key) return s.val;
+            i = (i + 1) & mask;
+        }
+    }
+
+    void insert(const K& key, V val) {
+        if (scope_marks_.empty()) enter_scope();
+        if (buckets_.empty()) rehash(64);
+        else if ((live_ + tombstones_ + 1) * 10 >= buckets_.size() * 7) {
+            size_t next_cap = buckets_.size();
+            if ((live_ + 1) * 2 >= next_cap) next_cap *= 2;
+            rehash(next_cap);
+        }
+        const size_t h = Hash{}(key);
+        const size_t mask = buckets_.size() - 1;
+        size_t i = h & mask;
+        size_t first_tomb = ~size_t(0);
+        for (;;) {
+            Slot& s = buckets_[i];
+            if (s.state == 0) {
+                size_t dst = (first_tomb != ~size_t(0)) ? first_tomb : i;
+                if (buckets_[dst].state == 2) --tombstones_;
+                buckets_[dst] = Slot{key, val, h, 1};
+                ++live_;
+                undo_.push_back({key, h});
+                return;
+            }
+            if (s.state == 1 && s.hash == h && s.key == key) return;
+            if (s.state == 2 && first_tomb == ~size_t(0)) first_tomb = i;
+            i = (i + 1) & mask;
+        }
+    }
+
+private:
+    struct Slot {
+        K key{};
+        V val = nullptr;
+        size_t hash = 0;
+        uint8_t state = 0; // 0 = empty, 1 = live, 2 = tombstone
+    };
+    struct UndoEntry {
+        K key;
+        size_t hash;
+    };
+
+    void erase_with_hash(const K& key, size_t h) noexcept {
+        const size_t mask = buckets_.size() - 1;
+        size_t i = h & mask;
+        for (;;) {
+            Slot& s = buckets_[i];
+            if (s.state == 0) return;
+            if (s.state == 1 && s.hash == h && s.key == key) {
+                s.state = 2;
+                --live_;
+                ++tombstones_;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    void rehash(size_t cap) {
+        std::vector<Slot> old = std::move(buckets_);
+        buckets_.assign(cap, Slot{});
+        tombstones_ = 0;
+        const size_t mask = cap - 1;
+        for (const Slot& s : old) {
+            if (s.state != 1) continue;
+            size_t i = s.hash & mask;
+            while (buckets_[i].state != 0) i = (i + 1) & mask;
+            buckets_[i] = s;
+        }
+    }
+
+    std::vector<Slot> buckets_;
+    size_t live_ = 0;
+    size_t tombstones_ = 0;
+    std::vector<UndoEntry> undo_;
+    std::vector<size_t> scope_marks_;
+};
+
 class GvnTable {
 public:
     void enter_scope();
@@ -71,14 +176,8 @@ public:
     void insert_load(const AvailableLoadKey& key, Value* val);
 
 private:
-    struct ScopeFrame {
-        std::vector<GvnExpression> exprs;
-        std::vector<AvailableLoadKey> loads;
-    };
-
-    std::vector<ScopeFrame> scopes_;
-    std::unordered_map<GvnExpression, Value*, GvnExprHash> expr_map_;
-    std::unordered_map<AvailableLoadKey, Value*, AvailableLoadHash> load_map_;
+    FlatScopedMap<GvnExpression, Value*, GvnExprHash> expr_map_;
+    FlatScopedMap<AvailableLoadKey, Value*, AvailableLoadHash> load_map_;
 };
 
 } // namespace brass

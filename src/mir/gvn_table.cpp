@@ -205,62 +205,41 @@ bool GvnExpression::operator==(const GvnExpression& other) const noexcept {
 }
 
 size_t GvnExprHash::operator()(const GvnExpression& k) const noexcept {
-    size_t h = static_cast<size_t>(k.opcode);
-    h = h * 31 + static_cast<size_t>(k.type.kind());
-    h = h * 31 + std::hash<const void*>()(k.op0);
-    h = h * 31 + std::hash<const void*>()(k.op1);
-    h = h * 31 + std::hash<const void*>()(k.op2);
-    h = h * 31 + static_cast<size_t>(k.imm_bits);
-    h = h * 31 + static_cast<size_t>(k.offset);
-    h = h * 31 + static_cast<size_t>(k.scale);
-    h = h * 31 + std::hash<std::string_view>()(k.symbol);
-    return h;
+    size_t h = static_cast<size_t>(k.opcode) * 0x9e3779b97f4a7c15ull;
+    h ^= static_cast<size_t>(k.type.kind()) + (h << 6) + (h >> 2);
+    h ^= reinterpret_cast<uintptr_t>(k.op0) * 0x9e3779b97f4a7c15ull;
+    h ^= (reinterpret_cast<uintptr_t>(k.op1) >> 4) * 0xbf58476d1ce4e5b9ull;
+    h ^= (reinterpret_cast<uintptr_t>(k.op2) >> 4) * 0x94d049bb133111ebull;
+    h ^= static_cast<size_t>(k.imm_bits) + (h << 6) + (h >> 2);
+    h ^= (static_cast<size_t>(k.offset) << 8) ^ static_cast<size_t>(k.scale);
+    if (!k.symbol.empty()) h ^= std::hash<std::string_view>()(k.symbol) + 0x9e3779b97f4a7c15ull;
+    return h ^ (h >> 33);
 }
 
 void GvnTable::enter_scope() {
-    scopes_.emplace_back();
+    expr_map_.enter_scope();
+    load_map_.enter_scope();
 }
 
 void GvnTable::exit_scope() {
-    if (scopes_.empty()) return;
-    const ScopeFrame& frame = scopes_.back();
-    for (const auto& expr : frame.exprs) {
-        expr_map_.erase(expr);
-    }
-    for (const auto& load : frame.loads) {
-        load_map_.erase(load);
-    }
-    scopes_.pop_back();
+    expr_map_.exit_scope();
+    load_map_.exit_scope();
 }
 
 Value* GvnTable::lookup_expression(const GvnExpression& expr) const {
-    auto it = expr_map_.find(expr);
-    return (it != expr_map_.end()) ? it->second : nullptr;
+    return expr_map_.lookup(expr);
 }
 
 void GvnTable::insert_expression(const GvnExpression& expr, Value* val) {
-    if (scopes_.empty()) {
-        enter_scope();
-    }
-    auto res = expr_map_.emplace(expr, val);
-    if (res.second) {
-        scopes_.back().exprs.push_back(expr);
-    }
+    expr_map_.insert(expr, val);
 }
 
 Value* GvnTable::lookup_load(const AvailableLoadKey& key) const {
-    auto it = load_map_.find(key);
-    return (it != load_map_.end()) ? it->second : nullptr;
+    return load_map_.lookup(key);
 }
 
 void GvnTable::insert_load(const AvailableLoadKey& key, Value* val) {
-    if (scopes_.empty()) {
-        enter_scope();
-    }
-    auto res = load_map_.emplace(key, val);
-    if (res.second) {
-        scopes_.back().loads.push_back(key);
-    }
+    load_map_.insert(key, val);
 }
 
 } // namespace brass

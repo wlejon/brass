@@ -9,10 +9,33 @@ namespace brass {
 
 bool eliminate_dead_code(Function& fn) {
     bool changed = false;
+    auto use_counts = compute_use_counts(fn);
+
+    std::unordered_set<const BasicBlock*> resume_blocks;
+    for (const auto& rp : fn.resume_points()) {
+        if (rp.second) resume_blocks.insert(rp.second);
+    }
+
+    // Lazily built map from target block -> incoming BranchTarget* edges so
+    // removing dead block params is O(in-edges), never O(dead_params * blocks).
+    bool edges_built = false;
+    DenseIdMap<BasicBlock, std::vector<BranchTarget*>> incoming_edges;
+    auto ensure_incoming_edges = [&] {
+        if (edges_built) return;
+        edges_built = true;
+        incoming_edges.reserve(fn.current_next_block_id());
+        for (BasicBlock* pred : fn.blocks()) {
+            Instruction* term = pred ? pred->terminator() : nullptr;
+            if (!term) continue;
+            for_each_edge(*term, [&](BranchTarget& bt) {
+                if (bt.block) incoming_edges[bt.block].push_back(&bt);
+            });
+        }
+    };
+
     bool progress = true;
     while (progress) {
         progress = false;
-        auto use_counts = compute_use_counts(fn);
         // Backwards, releasing a removed instruction's operands, so a dead
         // chain goes in one sweep rather than one link per round.
         const auto& blocks = fn.blocks();
@@ -39,35 +62,49 @@ bool eliminate_dead_code(Function& fn) {
             }
         }
 
-        if (progress) use_counts = compute_use_counts(fn);
-        std::unordered_set<const BasicBlock*> resume_blocks;
-        for (const auto& rp : fn.resume_points()) {
-            if (rp.second) resume_blocks.insert(rp.second);
-        }
         for (BasicBlock* bb : fn.blocks()) {
-            if (!bb || bb == fn.entry_block() || resume_blocks.count(bb)) continue;
-            size_t p_i = 0;
-            while (p_i < bb->param_count()) {
-                Value* p = bb->param(p_i);
+            if (!bb || bb == fn.entry_block() || bb->param_count() == 0 || resume_blocks.count(bb)) continue;
+            bool any_dead = false;
+            for (size_t i = 0; i < bb->param_count(); ++i) {
+                Value* p = bb->param(i);
                 if (p && use_counts.value_or(p, 0) == 0) {
-                    // The edge arguments that fed it go with it: each loses
-                    // a use (recounting the function per parameter was
-                    // quadratic in large functions).
-                    for (BasicBlock* pred : fn.blocks()) {
-                        Instruction* term = pred ? pred->terminator() : nullptr;
-                        if (!term) continue;
-                        for_each_edge(*term, [&](BranchTarget& bt) {
-                            if (bt.block != bb || p_i >= bt.args.size()) return;
-                            if (uint32_t* n = use_counts.find(bt.args[p_i]); n && *n > 0) --*n;
-                        });
-                    }
-                    remove_block_param(*bb, p_i);
-                    progress = true;
-                    changed = true;
-                } else {
-                    ++p_i;
+                    any_dead = true;
+                    break;
                 }
             }
+            if (!any_dead) continue;
+
+            ensure_incoming_edges();
+            std::vector<uint8_t> keep(bb->param_count(), 1);
+            std::vector<Value*> new_params;
+            new_params.reserve(bb->param_count());
+            for (size_t i = 0; i < bb->param_count(); ++i) {
+                Value* p = bb->param(i);
+                if (p && use_counts.value_or(p, 0) == 0) {
+                    keep[i] = 0;
+                } else {
+                    new_params.push_back(p);
+                }
+            }
+            bb->params() = std::move(new_params);
+            for (size_t k = 0; k < bb->param_count(); ++k) {
+                bb->params()[k]->set_block_param(bb, static_cast<uint32_t>(k));
+            }
+            if (auto* edges = incoming_edges.find(bb)) {
+                for (BranchTarget* bt : *edges) {
+                    size_t dst = 0;
+                    for (size_t i = 0; i < bt->args.size(); ++i) {
+                        if (i < keep.size() && !keep[i]) {
+                            if (uint32_t* n = use_counts.find(bt->args[i]); n && *n > 0) --*n;
+                        } else {
+                            bt->args[dst++] = bt->args[i];
+                        }
+                    }
+                    bt->args.resize(dst);
+                }
+            }
+            progress = true;
+            changed = true;
         }
     }
     return changed;

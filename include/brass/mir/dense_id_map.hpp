@@ -56,9 +56,30 @@ public:
 
     // The payload of `k`, inserting `init` first when it is absent.
     T& get_or_insert(const Key* k, const T& init) {
-        if (T* found = find(k)) return *found;
-        insert(k, init);
-        return *find(k);
+        const uint32_t id = k->id();
+        if (id < owner_.size()) {
+            const Key*& slot = owner_[id];
+            if (slot == k) return vals_[id];
+            if (slot == nullptr) {
+                slot = k;
+                vals_[id] = init;
+                ++size_;
+                return vals_[id];
+            }
+            auto [it, inserted] = spill_.emplace(k, init);
+            if (inserted) ++size_;
+            return it->second;
+        }
+        if (id >= kMaxDenseId) {
+            auto [it, inserted] = spill_.emplace(k, init);
+            if (inserted) ++size_;
+            return it->second;
+        }
+        reserve(grow_to(id));
+        owner_[id] = k;
+        vals_[id] = init;
+        ++size_;
+        return vals_[id];
     }
     T& operator[](const Key* k) { return get_or_insert(k, T{}); }
 

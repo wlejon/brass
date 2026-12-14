@@ -47,22 +47,31 @@ public:
             bool iter_changed = false;
 
             if (options_.enable_branch_simplify) {
-                iter_changed |= simplify_branches();
-            }
-
-            if (options_.enable_dead_block_removal) {
+                if (simplify_branches()) {
+                    iter_changed = true;
+                    if (options_.enable_dead_block_removal) {
+                        iter_changed |= remove_unreachable_blocks();
+                    }
+                } else if (iter == 0 && options_.enable_dead_block_removal) {
+                    iter_changed |= remove_unreachable_blocks();
+                }
+            } else if (iter == 0 && options_.enable_dead_block_removal) {
                 iter_changed |= remove_unreachable_blocks();
             }
 
+            bool have_use_counts = false;
             if (options_.enable_param_elimination) {
-                iter_changed |= eliminate_dead_block_params();
+                iter_changed |= eliminate_dead_block_params(&have_use_counts);
             }
 
+            bool tramp_changed = false;
             if (options_.enable_trampoline_elimination) {
-                iter_changed |= eliminate_trampolines();
+                tramp_changed = eliminate_trampolines(have_use_counts);
+                iter_changed |= tramp_changed;
             }
+            use_counts_.clear();
 
-            if (options_.enable_dead_block_removal) {
+            if (tramp_changed && options_.enable_dead_block_removal) {
                 iter_changed |= remove_unreachable_blocks();
             }
 
@@ -101,7 +110,7 @@ private:
     // fourteen-thousand-block top level. Until the sweep a use may still name
     // a replaced parameter, so every value the step READS goes through
     // `resolve`, which answers what the eager rewrite would have left there.
-    std::unordered_map<const Value*, Value*> forward_;
+    DenseIdMap<Value, Value*> forward_;
     // Uses per value, as they stand with `forward_` applied: moved to the
     // replacement when a parameter is forwarded, dropped with an edge
     // argument. What `count_uses` over the whole function answered, without
@@ -110,9 +119,9 @@ private:
 
     Value* resolve(Value* v) const {
         while (v) {
-            const auto it = forward_.find(v);
-            if (it == forward_.end()) break;
-            v = it->second;
+            Value* const* next = forward_.find(v);
+            if (!next) break;
+            v = *next;
         }
         return v;
     }
@@ -205,17 +214,18 @@ private:
 
     bool remove_unreachable_blocks() {
         bool changed = false;
-        std::unordered_set<BasicBlock*> reachable;
+        DenseIdMap<BasicBlock, uint8_t> reachable(fn_.current_next_block_id());
         std::vector<BasicBlock*> worklist;
+        worklist.reserve(fn_.block_count());
 
         BasicBlock* entry = fn_.entry_block();
         if (entry) {
-            reachable.insert(entry);
+            reachable.insert(entry, 1);
             worklist.push_back(entry);
         }
 
         for (BasicBlock* r_target : resume_targets_) {
-            if (r_target && reachable.insert(r_target).second) {
+            if (r_target && reachable.insert(r_target, 1)) {
                 worklist.push_back(r_target);
             }
         }
@@ -225,7 +235,7 @@ private:
             worklist.pop_back();
 
             for (BasicBlock* succ : curr->successors()) {
-                if (succ && reachable.insert(succ).second) {
+                if (succ && reachable.insert(succ, 1)) {
                     worklist.push_back(succ);
                 }
             }
@@ -233,7 +243,7 @@ private:
 
         std::vector<BasicBlock*> to_remove;
         for (BasicBlock* bb : fn_.blocks()) {
-            if (bb && reachable.find(bb) == reachable.end()) {
+            if (bb && !reachable.contains(bb)) {
                 to_remove.push_back(bb);
             }
         }
@@ -255,14 +265,23 @@ private:
         return changed;
     }
 
-    bool eliminate_dead_block_params() {
+    bool eliminate_dead_block_params(bool* have_use_counts = nullptr) {
+        bool any_candidate = false;
+        for (BasicBlock* bb : fn_.blocks()) {
+            if (bb && bb != fn_.entry_block() && bb->param_count() > 0 &&
+                resume_targets_.find(bb) == resume_targets_.end()) {
+                any_candidate = true;
+                break;
+            }
+        }
+        if (!any_candidate) return false;
         bool changed = false;
         use_counts_ = compute_use_counts(fn_);
+        if (have_use_counts) *have_use_counts = true;
         struct Sweep {
             CfgSimplifier& self;
             ~Sweep() {
                 self.apply_forwarding();
-                self.use_counts_.clear();
             }
         } sweep{*this};
 
@@ -392,15 +411,16 @@ private:
         // fed by a single dominating external value ext.
         if (fn_.blocks().size() > 1) {
             std::unique_ptr<DominatorTree> dom;
+            std::vector<Value*> order;
+            order.reserve(64);
             for (BasicBlock* bb : fn_.blocks()) {
-                if (!bb || bb == fn_.entry_block() || resume_targets_.count(bb) || bb->predecessors().empty()) {
+                if (!bb || bb == fn_.entry_block() || bb->param_count() == 0 ||
+                    resume_targets_.count(bb) || bb->predecessors().empty()) {
                     continue;
                 }
                 for (Value* param : bb->params()) {
-                    if (!param || forward_.count(param) || use_counts_.value_or(param, 0) == 0) continue;
-                    std::unordered_set<Value*> visited;
-                    std::vector<Value*> order;
-                    visited.insert(param);
+                    if (!param || forward_.contains(param) || use_counts_.value_or(param, 0) == 0) continue;
+                    order.clear();
                     order.push_back(param);
                     Value* ext = nullptr;
                     bool ok = true;
@@ -430,15 +450,14 @@ private:
                                     ok = false;
                                     return;
                                 }
-                                if (arg == cur_p || visited.count(arg)) return;
+                                if (arg == cur_p || std::find(order.begin(), order.end(), arg) != order.end()) return;
                                 BasicBlock* arg_bb = arg->is_block_param() ? arg->defining_block() : nullptr;
                                 if (arg_bb && arg_bb != fn_.entry_block() && !resume_targets_.count(arg_bb) &&
                                     !arg_bb->predecessors().empty()) {
-                                    if (visited.size() >= 64) {
+                                    if (order.size() >= 64) {
                                         ok = false;
                                         return;
                                     }
-                                    visited.insert(arg);
                                     order.push_back(arg);
                                 } else if (!ext) {
                                     ext = arg;
@@ -550,14 +569,14 @@ private:
         return changed;
     }
 
-    bool eliminate_trampolines() {
+    bool eliminate_trampolines(bool have_use_counts = false) {
         bool changed = false;
         // An identity trampoline T(p...): br Target(p...) can be bypassed only
         // when its branch is the parameters' one use. A parameter read
         // elsewhere (a loop-invariant step, say, merged in T and used inside
         // the loop T enters) is defined by T alone, and once T's predecessors
         // jump straight to Target that use is no longer dominated.
-        const UseCounts uses = compute_use_counts(fn_);
+        bool uses_computed = have_use_counts;
 
         for (BasicBlock* T : fn_.blocks()) {
             if (!T || T == fn_.entry_block() || resume_targets_.find(T) != resume_targets_.end()) {
@@ -579,8 +598,12 @@ private:
             // Identity forwarding or empty forwarding trampoline
             bool is_identity = (T->param_count() > 0 && term->branch_target().args == T->params());
             if (is_identity) {
+                if (!uses_computed) {
+                    use_counts_ = compute_use_counts(fn_);
+                    uses_computed = true;
+                }
                 for (Value* p : T->params()) {
-                    const uint32_t* n = uses.find(p);
+                    const uint32_t* n = use_counts_.find(p);
                     if (n && *n > 1) {
                         is_identity = false;
                         break;

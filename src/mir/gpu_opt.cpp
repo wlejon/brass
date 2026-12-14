@@ -228,16 +228,21 @@ bool is_pure_gpu_math_call(std::string_view sym) noexcept {
 
 bool remove_dead_pure_gpu_math_calls(Function& fn) {
     bool changed = false;
+    UseCounts uses = compute_use_counts(fn);
     bool progress = true;
     while (progress) {
         progress = false;
-        const UseCounts uses = compute_use_counts(fn);
-        for (BasicBlock* bb : fn.blocks()) {
+        const auto& blocks = fn.blocks();
+        for (auto bit = blocks.rbegin(); bit != blocks.rend(); ++bit) {
+            BasicBlock* bb = *bit;
             if (!bb) continue;
             for (Instruction* cur = bb->tail(); cur;) {
                 Instruction* prev = cur->prev();
                 if (cur->opcode() == Opcode::call && cur->result() && uses.value_or(cur->result(), 0) == 0 &&
                     is_pure_gpu_math_call(cur->symbol())) {
+                    for_each_use(*cur, [&](const Value* v) {
+                        if (uint32_t* n = uses.find(v); n && *n > 0) --*n;
+                    });
                     bb->remove_instruction(cur);
                     progress = changed = true;
                 }
