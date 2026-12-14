@@ -37,7 +37,7 @@ bool is_pure_gvn_op(const Instruction* inst) noexcept {
     if (is_derived_gcref(inst->result())) return false;
     Opcode op = inst->opcode();
     if (op == Opcode::call) {
-        return callee_has_role(*inst, SymbolRole::Pure);
+        return inst->operand_count() <= 3 && callee_has_role(*inst, SymbolRole::Pure);
     }
     switch (op) {
         case Opcode::iconst_i32:

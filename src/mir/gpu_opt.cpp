@@ -316,7 +316,10 @@ bool optimize_gpu_function(Function& fn, Module& mod, const GpuOptOptions& opts)
             fn.rebuild_cfg_predecessors();
         }
     }
-    if (opts.enable_cse) {
+    // gvn_function performs dominator-tree pure-expression CSE (plus vector
+    // commutativity, branch facts, and fixed-point iteration), so only run
+    // standalone dominator_cse when GVN is disabled.
+    if (opts.enable_cse && !opts.enable_gvn) {
         changed |= pt.run("cse", [&] { return dominator_cse(fn); });
     }
     if (opts.enable_gvn) {
