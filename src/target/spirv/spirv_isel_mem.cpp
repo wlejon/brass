@@ -73,90 +73,117 @@ void SpirvISel::store_global(Id addr, Id value, Id type, uint32_t align) {
     emit(Inst(spv::OpStore).id(p).id(value).lit(spv::MemoryAccessAlignedMask).lit(align));
 }
 
-void SpirvISel::lower_alloca(const brass::Instruction& inst) {
-    int64_t bytes = inst.imm_i32();
-    if (bytes <= 0) fail("alloca requires a positive byte size");
-
-    std::unordered_map<const Value*, std::pair<bool, int64_t>> derived;
-    derived[inst.result()] = {true, 0};
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (const BasicBlock* bb : mir_->blocks()) {
-            for (const brass::Instruction* u : *bb) {
-                if (u->opcode() != brass::Opcode::add || derived.count(u->result())) continue;
-                bool lhs_in = derived.count(u->operand(0)) != 0;
-                bool rhs_in = derived.count(u->operand(1)) != 0;
-                if (!lhs_in && !rhs_in) continue;
-                const Value* base_p = lhs_in ? u->operand(0) : u->operand(1);
-                const Value* off_v = lhs_in ? u->operand(1) : u->operand(0);
-                auto [base_const, base_off] = derived[base_p];
-                int64_t c = 0;
-                if (base_const && const_int(off_v, &c)) {
-                    derived[u->result()] = {true, base_off + c};
-                } else {
-                    derived[u->result()] = {false, 0};
-                }
-                changed = true;
-            }
-        }
-    }
-
-    bool has_4 = false;
-    bool has_8 = false;
-    bool any_float = false;
-    bool all_float = true;
-    auto record_type = [&](Type t) {
-        if (t.is_vector()) t = t.element_type();
-        if (t.size_in_bytes() == 8) {
-            has_8 = true;
-            if (t.kind() == TypeKind::F64) any_float = true;
-            else all_float = false;
-        } else if (t.size_in_bytes() == 4) {
-            has_4 = true;
-            if (t.kind() == TypeKind::F32) any_float = true;
-            else all_float = false;
-        }
+void SpirvISel::analyze_allocas() {
+    struct Derived {
+        const Value* root = nullptr;
+        bool is_const = true;
+        int64_t off = 0;
     };
-
-    bool can_const_init = (inst.parent() == mir_->entry_block());
-    bool seen_load_in_entry = false;
-    std::vector<const brass::Instruction*> entry_stores;
+    std::vector<const brass::Instruction*> allocas;
+    std::vector<const brass::Instruction*> ptr_adds;
+    std::vector<std::pair<const BasicBlock*, const brass::Instruction*>> mem_ops;
 
     for (const BasicBlock* bb : mir_->blocks()) {
         for (const brass::Instruction* u : *bb) {
             using brass::Opcode;
             const Opcode op = u->opcode();
-            if ((op == Opcode::load || op == Opcode::load_indexed || op == Opcode::vload) &&
-                derived.count(u->operand(0))) {
-                record_type(u->type());
-                if (bb == mir_->entry_block()) seen_load_in_entry = true;
-            } else if ((op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore) &&
-                       derived.count(u->operand(0))) {
-                const Value* val = op == Opcode::store_indexed ? u->operand(2) : u->operand(1);
-                if (val) record_type(val->type());
-                int64_t dummy_i = 0;
-                double dummy_f = 0.0;
-                if (bb != mir_->entry_block() || seen_load_in_entry || op != Opcode::store ||
-                    !derived[u->operand(0)].first || !val || val->type().is_vector() ||
-                    (!const_int(val, &dummy_i) && !const_float(val, &dummy_f))) {
-                    can_const_init = false;
-                } else {
-                    entry_stores.push_back(u);
+            if (op == Opcode::alloca_) {
+                allocas.push_back(u);
+            } else if (op == Opcode::add) {
+                if (u->type() == Type::ptr() || (u->operand_count() >= 2 &&
+                    ((u->operand(0) && u->operand(0)->type() == Type::ptr()) ||
+                     (u->operand(1) && u->operand(1)->type() == Type::ptr())))) {
+                    ptr_adds.push_back(u);
                 }
+            } else if (op == Opcode::load || op == Opcode::load_indexed || op == Opcode::vload ||
+                       op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore) {
+                mem_ops.emplace_back(bb, u);
             }
         }
     }
+    if (allocas.empty()) return;
 
-    if (has_4 && has_8) fail("alloca mixes 32-bit and 64-bit accesses on SPIR-V");
-    Type elem = has_8 ? ((any_float && all_float) ? Type::f64() : Type::i64())
-                      : ((any_float && all_float) ? Type::f32() : Type::i32());
+    DenseIdMap<Value, Derived> derived(mir_->current_next_value_id());
+    for (const brass::Instruction* a : allocas) {
+        AllocaAnalysis info;
+        info.can_const_init = (a->parent() == mir_->entry_block());
+        alloca_analysis_[a->result()] = std::move(info);
+        derived.insert(a->result(), Derived{a->result(), true, 0});
+    }
+
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const brass::Instruction* u : ptr_adds) {
+            if (derived.contains(u->result())) continue;
+            const Derived* lhs = derived.find(u->operand(0));
+            const Derived* rhs = derived.find(u->operand(1));
+            if (!lhs && !rhs) continue;
+            const Derived base = lhs ? *lhs : *rhs;
+            const Value* off_v = lhs ? u->operand(1) : u->operand(0);
+            int64_t c = 0;
+            if (base.is_const && const_int(off_v, &c)) {
+                derived.insert(u->result(), Derived{base.root, true, base.off + c});
+            } else {
+                derived.insert(u->result(), Derived{base.root, false, 0});
+            }
+            changed = true;
+        }
+    }
+
+    auto record_type = [](AllocaAnalysis& info, Type t) {
+        if (t.is_vector()) t = t.element_type();
+        if (t.size_in_bytes() == 8) {
+            info.has_8 = true;
+            if (t.kind() == TypeKind::F64) info.any_float = true;
+            else info.all_float = false;
+        } else if (t.size_in_bytes() == 4) {
+            info.has_4 = true;
+            if (t.kind() == TypeKind::F32) info.any_float = true;
+            else info.all_float = false;
+        }
+    };
+
+    for (const auto& [bb, u] : mem_ops) {
+        const Derived* d = derived.find(u->operand(0));
+        if (!d) continue;
+        AllocaAnalysis& info = alloca_analysis_.at(d->root);
+        using brass::Opcode;
+        const Opcode op = u->opcode();
+        if (op == Opcode::load || op == Opcode::load_indexed || op == Opcode::vload) {
+            record_type(info, u->type());
+            if (bb == mir_->entry_block()) info.seen_load_in_entry = true;
+        } else {
+            const Value* val = op == Opcode::store_indexed ? u->operand(2) : u->operand(1);
+            if (val) record_type(info, val->type());
+            int64_t dummy_i = 0;
+            double dummy_f = 0.0;
+            if (bb != mir_->entry_block() || info.seen_load_in_entry || op != Opcode::store ||
+                !d->is_const || !val || val->type().is_vector() ||
+                (!const_int(val, &dummy_i) && !const_float(val, &dummy_f))) {
+                info.can_const_init = false;
+            } else {
+                info.entry_stores.emplace_back(u, d->off);
+            }
+        }
+    }
+}
+
+void SpirvISel::lower_alloca(const brass::Instruction& inst) {
+    int64_t bytes = inst.imm_i32();
+    if (bytes <= 0) fail("alloca requires a positive byte size");
+
+    const AllocaAnalysis& info = alloca_analysis_.at(inst.result());
+    if (info.has_4 && info.has_8) fail("alloca mixes 32-bit and 64-bit accesses on SPIR-V");
+    Type elem = info.has_8 ? ((info.any_float && info.all_float) ? Type::f64() : Type::i64())
+                           : ((info.any_float && info.all_float) ? Type::f32() : Type::i32());
     auto esz = static_cast<uint32_t>(elem.size_in_bytes());
     auto count = static_cast<uint32_t>((bytes + esz - 1) / esz);
     if (count == 0) count = 1;
-    if (entry_stores.empty() || count > 4096) can_const_init = false;
+    bool can_const_init = info.can_const_init;
+    if (info.entry_stores.empty() || count > 4096) can_const_init = false;
     if (can_const_init) {
-        for (const brass::Instruction* s : entry_stores) {
-            int64_t off = derived[s->operand(0)].second + s->offset();
+        for (const auto& [s, base_off] : info.entry_stores) {
+            int64_t off = base_off + s->offset();
             if (off < 0 || (off % esz) != 0 || static_cast<uint64_t>(off / esz) >= count) {
                 can_const_init = false;
                 break;
@@ -169,8 +196,8 @@ void SpirvISel::lower_alloca(const brass::Instruction& inst) {
     Id init_id = 0;
     if (can_const_init) {
         std::vector<Id> elems(count, m_.c_null(elem_spv_t));
-        for (const brass::Instruction* s : entry_stores) {
-            int64_t off = derived[s->operand(0)].second + s->offset();
+        for (const auto& [s, base_off] : info.entry_stores) {
+            int64_t off = base_off + s->offset();
             auto idx = static_cast<size_t>(off / esz);
             const Value* val = s->operand(1);
             int64_t ci = 0;
@@ -352,7 +379,7 @@ void SpirvISel::lower_vstore(const brass::Instruction& inst) {
     if (t.kind() == TypeKind::I8x16) m_.add_capability(spv::CapabilityStorageBuffer8BitAccess);
     else if (t.kind() == TypeKind::I16x8) m_.add_capability(spv::CapabilityStorageBuffer16BitAccess);
     Id base = id_of(inst.operand(0), "pointer");
-    const std::vector<Id> parts = ids_of(value, "value");
+    const IdList parts = ids_of(value, "value");
     Id pt = part_type(t);
     const uint32_t part_bytes = static_cast<uint32_t>(t.size_in_bytes() / part_count(t));
     for (uint32_t k = 0; k < parts.size(); ++k) {

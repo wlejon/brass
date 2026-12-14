@@ -20,7 +20,8 @@ namespace {
 
 class Verifier {
 public:
-    explicit Verifier(const Module& m) : m_(m) {}
+    explicit Verifier(const Module& m)
+        : m_(m), defined_(m.bound(), 0), value_type_(m.bound(), 0), global_vars_(m.bound(), 0) {}
 
     std::vector<Diagnostic> run() {
         collect_definitions();
@@ -34,9 +35,9 @@ public:
 private:
     const Module& m_;
     std::vector<Diagnostic> diags_;
-    std::unordered_set<Id> defined_;
-    std::unordered_map<Id, Id> value_type_;       // result id -> result type id
-    std::unordered_set<Id> global_vars_;
+    std::vector<uint8_t> defined_;
+    std::vector<Id> value_type_;       // result id -> result type id
+    std::vector<uint8_t> global_vars_;
 
     void report(const std::string& fn, Id block, size_t index, std::string msg, const Inst* inst = nullptr) {
         diags_.push_back(Diagnostic{fn, block, index, std::move(msg), inst ? to_string(*inst) : std::string()});
@@ -48,7 +49,11 @@ private:
                                          std::to_string(m_.bound()), inst);
             return;
         }
-        if (!defined_.insert(id).second) report(fn, block, index, "id %" + std::to_string(id) + " is defined twice", inst);
+        if (defined_[id]) {
+            report(fn, block, index, "id %" + std::to_string(id) + " is defined twice", inst);
+            return;
+        }
+        defined_[id] = 1;
     }
 
     void collect_definitions() {
@@ -56,14 +61,14 @@ private:
         for (size_t i = 0; i < m_.globals.size(); ++i) {
             const Inst& g = m_.globals[i];
             if (g.op != spv::OpTypeForwardPointer) define(g.result, "", 0, i, &g);
-            if (g.type) value_type_[g.result] = g.type;
+            if (g.type && g.result < value_type_.size()) value_type_[g.result] = g.type;
             if (g.op == spv::OpVariable) {
                 bool must_list = m_.version() >= 0x00010400;
                 if (!must_list && !g.operands.empty()) {
                     auto sc = static_cast<spv::StorageClass>(g.operands[0].value);
                     must_list = (sc == spv::StorageClassInput || sc == spv::StorageClassOutput);
                 }
-                if (must_list) global_vars_.insert(g.result);
+                if (must_list && g.result < global_vars_.size()) global_vars_[g.result] = 1;
             }
         }
         for (const Function& f : m_.functions) {
@@ -71,14 +76,14 @@ private:
             for (size_t i = 0; i < f.params.size(); ++i) {
                 const Inst& p = f.params[i];
                 define(p.result, f.name, 0, i, &p);
-                if (p.result && p.type) value_type_[p.result] = p.type;
+                if (p.result && p.type && p.result < value_type_.size()) value_type_[p.result] = p.type;
             }
             for (const Block& b : f.blocks) {
                 define(b.label, f.name, b.label, 0, nullptr);
                 for (size_t i = 0; i < b.insts.size(); ++i) {
                     const Inst& inst = b.insts[i];
                     if (inst.result) define(inst.result, f.name, b.label, i, &inst);
-                    if (inst.result && inst.type) value_type_[inst.result] = inst.type;
+                    if (inst.result && inst.type && inst.result < value_type_.size()) value_type_[inst.result] = inst.type;
                 }
             }
         }
@@ -89,7 +94,7 @@ private:
             report(fn, block, index, "result type %" + std::to_string(inst.type) + " is not a type", &inst);
         }
         for (const Operand& o : inst.operands) {
-            if (o.is_id() && !defined_.count(o.value)) {
+            if (o.is_id() && (o.value >= defined_.size() || !defined_[o.value])) {
                 report(fn, block, index, "operand %" + std::to_string(o.value) + " is not defined", &inst);
             }
         }
@@ -145,8 +150,8 @@ private:
     }
 
     const TypeInfo* type_of(Id value) const {
-        auto it = value_type_.find(value);
-        return it == value_type_.end() ? nullptr : m_.type_info(it->second);
+        if (value >= value_type_.size() || value_type_[value] == 0) return nullptr;
+        return m_.type_info(value_type_[value]);
     }
 
     const TypeInfo* pointer_type_of(Id value) const {
@@ -224,10 +229,17 @@ private:
             report(f.name, 0, 0, "function has no blocks");
             return;
         }
-        std::unordered_set<Id> labels;
-        for (const Block& b : f.blocks) labels.insert(b.label);
-        std::unordered_map<Id, std::vector<Id>> preds;
-        std::unordered_map<Id, Id> merge_of; // merge or continue block -> declaring header
+        constexpr uint32_t kNoBlock = ~0u;
+        std::vector<uint32_t> label_to_idx(m_.bound(), kNoBlock);
+        for (size_t bi = 0; bi < f.blocks.size(); ++bi) {
+            if (f.blocks[bi].label < label_to_idx.size()) {
+                label_to_idx[f.blocks[bi].label] = static_cast<uint32_t>(bi);
+            }
+        }
+        std::vector<std::vector<Id>> preds(f.blocks.size());
+        std::vector<Id> merge_of(f.blocks.size(), 0); // block idx -> declaring header label
+        std::vector<Id> succ;
+        succ.reserve(4);
 
         for (const Block& b : f.blocks) {
             if (b.insts.empty()) {
@@ -254,29 +266,38 @@ private:
                     check_image_op(inst, f.name, b.label, i);
                 }
                 if (inst.op == spv::OpSelectionMerge || inst.op == spv::OpLoopMerge) {
-                    check_merge(f, b, i, labels, merge_of);
+                    check_merge(f, b, i, label_to_idx, merge_of);
                 }
                 if (is_terminator(inst.op)) {
-                    std::vector<Id> succ;
+                    succ.clear();
                     successors(inst, succ);
                     for (Id s : succ) {
-                        if (!labels.count(s)) {
+                        const uint32_t s_idx = s < label_to_idx.size() ? label_to_idx[s] : kNoBlock;
+                        if (s_idx == kNoBlock) {
                             report(f.name, b.label, i, "branch target %" + std::to_string(s) + " is not a block of the function", &inst);
-                        } else if (std::find(preds[s].begin(), preds[s].end(), b.label) == preds[s].end()) {
-                            preds[s].push_back(b.label);
+                        } else {
+                            auto& ps = preds[s_idx];
+                            if (std::find(ps.begin(), ps.end(), b.label) == ps.end()) {
+                                ps.push_back(b.label);
+                            }
                         }
                     }
                 }
             }
         }
-        if (!preds[f.blocks.front().label].empty()) {
+        if (!preds[0].empty()) {
             report(f.name, f.blocks.front().label, 0, "the entry block is the target of a branch");
         }
-        for (const Block& b : f.blocks) check_phis(f, b, preds[b.label]);
+        std::vector<Id> parents_buf;
+        std::vector<Id> expected_buf;
+        for (size_t bi = 0; bi < f.blocks.size(); ++bi) {
+            check_phis(f, f.blocks[bi], preds[bi], parents_buf, expected_buf);
+        }
     }
 
-    void check_merge(const Function& f, const Block& b, size_t i, const std::unordered_set<Id>& labels,
-                     std::unordered_map<Id, Id>& merge_of) {
+    void check_merge(const Function& f, const Block& b, size_t i, const std::vector<uint32_t>& label_to_idx,
+                     std::vector<Id>& merge_of) {
+        constexpr uint32_t kNoBlock = ~0u;
         const Inst& inst = b.insts[i];
         bool loop = inst.op == spv::OpLoopMerge;
         if (i + 2 != b.insts.size()) {
@@ -290,30 +311,42 @@ private:
         size_t targets = loop ? 2 : 1;
         for (size_t k = 0; k < targets && k < inst.operands.size(); ++k) {
             Id t = inst.operands[k].value;
-            if (!labels.count(t)) {
+            const uint32_t t_idx = t < label_to_idx.size() ? label_to_idx[t] : kNoBlock;
+            if (t_idx == kNoBlock) {
                 report(f.name, b.label, i, "merge/continue target %" + std::to_string(t) + " is not a block of the function", &inst);
                 continue;
             }
             if (k == 1) continue; // a continue target may also be reached otherwise; only merges must be unique
-            auto [it, fresh] = merge_of.emplace(t, b.label);
-            if (!fresh) {
+            if (merge_of[t_idx] != 0) {
                 report(f.name, b.label, i, "block %" + std::to_string(t) + " is already the merge block of header %" +
-                                               std::to_string(it->second), &inst);
+                                               std::to_string(merge_of[t_idx]), &inst);
+            } else {
+                merge_of[t_idx] = b.label;
             }
         }
     }
 
-    void check_phis(const Function& f, const Block& b, const std::vector<Id>& preds) {
+    void check_phis(const Function& f, const Block& b, const std::vector<Id>& preds,
+                    std::vector<Id>& parents, std::vector<Id>& expected) {
+        if (b.insts.empty() || b.insts[0].op != spv::OpPhi) return;
+        expected = preds;
+        std::sort(expected.begin(), expected.end());
         for (size_t i = 0; i < b.insts.size() && b.insts[i].op == spv::OpPhi; ++i) {
             const Inst& phi = b.insts[i];
             if (phi.operands.size() % 2 != 0) {
                 report(f.name, b.label, i, "OpPhi operands are not (value, parent) pairs", &phi);
                 continue;
             }
-            std::set<Id> parents;
-            for (size_t k = 1; k < phi.operands.size(); k += 2) parents.insert(phi.operands[k].value);
-            std::set<Id> expected(preds.begin(), preds.end());
-            if (parents != expected || parents.size() != phi.operands.size() / 2) {
+            const size_t n_pairs = phi.operands.size() / 2;
+            bool ok = (n_pairs == expected.size());
+            if (ok) {
+                parents.clear();
+                parents.reserve(n_pairs);
+                for (size_t k = 1; k < phi.operands.size(); k += 2) parents.push_back(phi.operands[k].value);
+                std::sort(parents.begin(), parents.end());
+                ok = (parents == expected);
+            }
+            if (!ok) {
                 report(f.name, b.label, i, "OpPhi parents do not match the block's " + std::to_string(preds.size()) +
                                                " predecessor(s)", &phi);
             }
@@ -321,6 +354,7 @@ private:
     }
 
     void check_entry_points() {
+        std::vector<uint8_t> listed(m_.bound(), 0);
         for (const EntryPoint& ep : m_.entry_points) {
             auto fit = std::find_if(m_.functions.begin(), m_.functions.end(),
                                     [&](const Function& f) { return f.id == ep.function; });
@@ -328,14 +362,21 @@ private:
                 report("", 0, 0, "entry point '" + ep.name + "' names a function that does not exist");
                 continue;
             }
-            std::unordered_set<Id> listed(ep.interface_ids.begin(), ep.interface_ids.end());
+            for (Id id : ep.interface_ids) {
+                if (id < listed.size()) listed[id] = 1;
+            }
             std::set<Id> missing;
             for (const Block& b : fit->blocks) {
                 for (const Inst& inst : b.insts) {
                     for (const Operand& o : inst.operands) {
-                        if (o.is_id() && global_vars_.count(o.value) && !listed.count(o.value)) missing.insert(o.value);
+                        if (o.is_id() && o.value < global_vars_.size() && global_vars_[o.value] && !listed[o.value]) {
+                            missing.insert(o.value);
+                        }
                     }
                 }
+            }
+            for (Id id : ep.interface_ids) {
+                if (id < listed.size()) listed[id] = 0;
             }
             for (Id v : missing) {
                 report(fit->name, 0, 0, "global variable %" + std::to_string(v) + " is used but not in the entry point interface");

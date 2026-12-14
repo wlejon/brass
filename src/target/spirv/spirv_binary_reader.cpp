@@ -241,7 +241,7 @@ void classify_operands(spv::Op op, std::span<const uint32_t> raw,
     }
 }
 
-uint64_t eval_spec_op(spv::Op op, const std::vector<Operand>& ops,
+uint64_t eval_spec_op(spv::Op op, const SmallOperands& ops,
                       const std::unordered_map<Id, uint64_t>& consts) {
     auto get = [&](size_t idx) -> uint64_t {
         if (idx >= ops.size()) return 0;

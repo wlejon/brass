@@ -83,13 +83,17 @@ KernelLayout SpirvISel::lower(const brass::Function& mir_fn) {
     mir_ = &mir_fn;
     origin_ = nullptr;
     ids_.clear();
+    ids_.reserve(mir_fn.current_next_value_id());
     bools_.clear();
+    bools_.reserve(mir_fn.current_next_value_id());
     shared_.clear();
     local_.clear();
     coop_.clear();
+    alloca_analysis_.clear();
     num_local_vars_ = 0;
     load_vars_.clear();
     value_uses_.clear();
+    value_uses_.reserve(mir_fn.current_next_value_id());
     prologue_cache_.clear();
     prologue_args_.clear();
     descriptors_.clear();
@@ -98,6 +102,7 @@ KernelLayout SpirvISel::lower(const brass::Function& mir_fn) {
     StructuredCfg cfg = structurize(mir_fn);
     cfg_ = &cfg;
     analyze_uses();
+    analyze_allocas();
 
     Id void_t = m_.t_void();
     m_.add_function(name, void_t, m_.t_function(void_t, {}));
@@ -640,18 +645,17 @@ Id SpirvISel::psb_pointer(Id pointee) {
     return m_.t_pointer(spv::StorageClassPhysicalStorageBuffer, pointee);
 }
 
-const std::vector<Id>& SpirvISel::ids_of(const Value* v, const char* what) {
+const SpirvISel::IdList& SpirvISel::ids_of(const Value* v, const char* what) {
     if (!v) fail(std::string("malformed instruction (missing ") + what + ")");
-    if (shared_.count(v)) {
+    if (!shared_.empty() && shared_.count(v)) {
         fail("shared-memory pointer %" + std::to_string(v->id()) + " used as " + what +
              "; on SPIR-V a ptx_shared_alloc_* result may only be offset with add and passed to the ptx_shared_* intrinsics");
     }
-    if (local_.count(v)) {
+    if (!local_.empty() && local_.count(v)) {
         fail("local alloca pointer %" + std::to_string(v->id()) + " used as " + what +
              "; on SPIR-V an alloca result may only be offset with add and used by load/store/load_indexed/store_indexed");
     }
-    auto it = ids_.find(v);
-    if (it != ids_.end()) return it->second;
+    if (const IdList* found = ids_.find(v)) return *found;
     const brass::Instruction* def = v->is_instruction() ? v->defining_instruction() : nullptr;
     if (def && def->opcode() == brass::Opcode::iconst_i32) {
         define(v, m_.c_int(32, static_cast<uint32_t>(def->imm_i32())));
@@ -662,12 +666,11 @@ const std::vector<Id>& SpirvISel::ids_of(const Value* v, const char* what) {
     } else {
         fail(std::string(what) + " refers to a value (%" + std::to_string(v->id()) + ") with no SPIR-V id");
     }
-    return ids_.at(v);
+    return *ids_.find(v);
 }
 
 Id SpirvISel::cond_of(const Value* v) {
-    auto it = bools_.find(v);
-    if (it != bools_.end()) return it->second;
+    if (const Id* found = bools_.find(v)) return *found;
     Id x = id_of(v, "condition");
     Type t = v->type();
     if (t.is_float()) {
@@ -678,8 +681,8 @@ Id SpirvISel::cond_of(const Value* v) {
 }
 
 bool SpirvISel::has_value_uses(const Value* v) const {
-    auto it = value_uses_.find(v);
-    return it != value_uses_.end() && it->second > 0;
+    const uint32_t* found = value_uses_.find(v);
+    return found && *found > 0;
 }
 
 bool SpirvISel::const_int(const Value* v, int64_t* out) const {

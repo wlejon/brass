@@ -41,11 +41,81 @@ struct Operand {
     bool is_id() const { return kind == Kind::id; }
 };
 
+// Inline small-vector for instruction operands (4 inline = 32 B, covers >98%
+// of SPIR-V instructions without a heap allocation).
+class SmallOperands {
+public:
+    static constexpr size_t kInline = 4;
+
+    SmallOperands() = default;
+    size_t size() const noexcept { return count_; }
+    bool empty() const noexcept { return count_ == 0; }
+    Operand* data() noexcept { return count_ <= kInline ? inline_ : heap_.data(); }
+    const Operand* data() const noexcept { return count_ <= kInline ? inline_ : heap_.data(); }
+    Operand* begin() noexcept { return data(); }
+    Operand* end() noexcept { return data() + count_; }
+    const Operand* begin() const noexcept { return data(); }
+    const Operand* end() const noexcept { return data() + count_; }
+    Operand& operator[](size_t i) noexcept { return data()[i]; }
+    const Operand& operator[](size_t i) const noexcept { return data()[i]; }
+    Operand& back() noexcept { return data()[count_ - 1]; }
+    const Operand& back() const noexcept { return data()[count_ - 1]; }
+
+    void push_back(Operand op) {
+        if (count_ < kInline) {
+            inline_[count_++] = op;
+        } else {
+            if (count_ == kInline) {
+                heap_.reserve(8);
+                heap_.assign(inline_, inline_ + kInline);
+            }
+            heap_.push_back(op);
+            ++count_;
+        }
+    }
+
+    void reserve(size_t n) {
+        if (n > kInline) heap_.reserve(n);
+    }
+
+    void resize(size_t n) {
+        if (n <= kInline) {
+            if (count_ > kInline) {
+                for (size_t i = 0; i < n; ++i) inline_[i] = heap_[i];
+                heap_.clear();
+            } else {
+                for (size_t i = count_; i < n; ++i) inline_[i] = Operand{};
+            }
+            count_ = static_cast<uint32_t>(n);
+        } else {
+            if (count_ <= kInline) {
+                heap_.assign(inline_, inline_ + count_);
+            }
+            heap_.resize(n);
+            count_ = static_cast<uint32_t>(n);
+        }
+    }
+
+    void pop_back() noexcept {
+        if (count_ > 0) resize(count_ - 1);
+    }
+
+    void clear() noexcept {
+        count_ = 0;
+        heap_.clear();
+    }
+
+private:
+    Operand inline_[kInline]{};
+    std::vector<Operand> heap_;
+    uint32_t count_ = 0;
+};
+
 struct Inst {
     spv::Op op = spv::OpNop;
     Id type = 0;   // result type id, 0 when the opcode has none
     Id result = 0; // result id, 0 when the opcode has none
-    std::vector<Operand> operands;
+    SmallOperands operands;
     const brass::Instruction* origin = nullptr; // MIR instruction this came from
 
     Inst() = default;
@@ -99,8 +169,14 @@ public:
     Id new_id() { return bound_++; }
     uint32_t bound() const { return bound_; }
     void reset_from_binary(uint32_t version, Id bound);
-    void register_type(Id id, const TypeInfo& info) { types_[id] = info; }
-    void register_value_type(Id id, Id type_id) { value_types_[id] = type_id; }
+    void register_type(Id id, const TypeInfo& info) {
+        if (id >= types_.size()) types_.resize(static_cast<size_t>(id) + 1);
+        types_[id] = info;
+    }
+    void register_value_type(Id id, Id type_id) {
+        if (id >= value_types_.size()) value_types_.resize(static_cast<size_t>(id) + 1, 0);
+        value_types_[id] = type_id;
+    }
 
     // ---- module header sections ------------------------------------------
     void add_capability(spv::Capability c);
@@ -180,9 +256,21 @@ private:
     spv::AddressingModel addressing_ = spv::AddressingModelLogical;
     spv::MemoryModel memory_model_ = spv::MemoryModelGLSL450;
     std::map<std::vector<uint32_t>, Id> interned_;
-    std::unordered_map<Id, TypeInfo> types_;
-    std::unordered_map<Id, Id> value_types_;
+    std::vector<TypeInfo> types_;
+    std::vector<Id> value_types_;
     std::unordered_map<std::string, Id> cache_;
+    // Hot primitive type & constant fast caches (reset in reset_from_binary).
+    Id t_void_ = 0;
+    Id t_bool_ = 0;
+    Id t_u32_ = 0;
+    Id t_s32_ = 0;
+    Id t_u64_ = 0;
+    Id t_f32_ = 0;
+    Id t_f64_ = 0;
+    Id glsl_450_ = 0;
+    std::unordered_map<uint32_t, Id> c_u32_cache_;
+    std::unordered_map<uint32_t, Id> c_f32_cache_;
+    std::unordered_map<uint64_t, Id> c_u64_cache_;
 };
 
 // ---- binary writer / reader ---------------------------------------------------

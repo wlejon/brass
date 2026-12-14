@@ -20,18 +20,18 @@ void SpirvISel::lower_binary(const brass::Instruction& inst, spv::Op int_op, spv
     Type t = inst.type();
     spv::Op o = element_of(t).is_float() ? float_op : int_op;
     if (o == spv::OpNop) malformed(inst, "operation not defined for this operand type");
-    const std::vector<Id> a = ids_of(inst.operand(0), "operand 0");
-    const std::vector<Id> b = ids_of(inst.operand(1), "operand 1");
+    const IdList a = ids_of(inst.operand(0), "operand 0");
+    const IdList b = ids_of(inst.operand(1), "operand 1");
     if (a.size() != b.size()) malformed(inst, "operand widths differ");
     Id pt = part_type(t);
     const bool no_contract = element_of(t).is_float() && inst.no_contraction();
-    std::vector<Id> out;
+    IdList out;
     for (size_t k = 0; k < a.size(); ++k) {
         Id r = op(o, pt, {a[k], b[k]});
         if (no_contract) m_.decorate(r, spv::DecorationNoContraction);
         out.push_back(r);
     }
-    define(inst.result(), std::move(out));
+    define(inst.result(), out);
 }
 
 // MIR integer division follows x64, where MIN / -1 wraps (and MIN % -1 is
@@ -71,11 +71,11 @@ void SpirvISel::lower_int_div_rem(const brass::Instruction& inst, bool is_rem, b
 }
 
 void SpirvISel::lower_unary_glsl(const brass::Instruction& inst, uint32_t glsl_inst) {
-    const std::vector<Id> a = ids_of(inst.operand(0), "operand 0");
+    const IdList a = ids_of(inst.operand(0), "operand 0");
     Id pt = part_type(inst.type());
-    std::vector<Id> out;
+    IdList out;
     for (Id x : a) out.push_back(ext(glsl_inst, pt, {x}));
-    define(inst.result(), std::move(out));
+    define(inst.result(), out);
 }
 
 // The comparison yields a bool kept for br_if/select; the i32 0/1 MIR value
@@ -95,13 +95,13 @@ void SpirvISel::lower_comparison(const brass::Instruction& inst, spv::Op int_op,
 
 void SpirvISel::lower_select(const brass::Instruction& inst) {
     Id c = cond_of(inst.operand(0));
-    const std::vector<Id> a = ids_of(inst.operand(1), "true value");
-    const std::vector<Id> b = ids_of(inst.operand(2), "false value");
+    const IdList a = ids_of(inst.operand(1), "true value");
+    const IdList b = ids_of(inst.operand(2), "false value");
     if (a.size() != b.size()) malformed(inst, "operand widths differ");
     Id pt = part_type(inst.type());
-    std::vector<Id> out;
+    IdList out;
     for (size_t k = 0; k < a.size(); ++k) out.push_back(op(spv::OpSelect, pt, {c, a[k], b[k]}));
-    define(inst.result(), std::move(out));
+    define(inst.result(), out);
 }
 
 // sext/zext/trunc are OpSConvert/OpUConvert between the 32- and 64-bit

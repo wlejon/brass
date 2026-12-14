@@ -19,13 +19,16 @@
 //
 // See docs/spirv_backend_design.md.
 
+#include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/function.hpp>
 #include <brass/mir/instruction.hpp>
 #include <brass/target/spirv/spirv_ir.hpp>
 #include <brass/target/spirv_target.hpp>
 
+#include <array>
 #include <cstdint>
 #include <initializer_list>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -97,6 +100,45 @@ private:
         Id mat_type = 0;
     };
 
+    // Up to 4 SPIR-V part IDs stored inline (1 for scalars, 2–4 for 256-bit / narrow vectors).
+    struct IdList {
+        std::array<Id, 4> data_{};
+        uint32_t count_ = 0;
+
+        IdList() = default;
+        IdList(Id single) : count_(1) { data_[0] = single; }
+        IdList(size_t n, Id fill) : count_(static_cast<uint32_t>(n)) {
+            for (size_t i = 0; i < n && i < 4; ++i) data_[i] = fill;
+        }
+        IdList(const std::vector<Id>& v) : count_(static_cast<uint32_t>(v.size())) {
+            for (size_t i = 0; i < v.size() && i < 4; ++i) data_[i] = v[i];
+        }
+        size_t size() const noexcept { return count_; }
+        bool empty() const noexcept { return count_ == 0; }
+        Id front() const noexcept { return data_[0]; }
+        Id& operator[](size_t i) noexcept { return data_[i]; }
+        Id operator[](size_t i) const noexcept { return data_[i]; }
+        Id at(size_t i) const {
+            if (i >= count_) throw std::out_of_range("IdList::at");
+            return data_[i];
+        }
+        void push_back(Id id) noexcept { data_[count_++] = id; }
+        const Id* begin() const noexcept { return data_.data(); }
+        const Id* end() const noexcept { return data_.data() + count_; }
+        Id* begin() noexcept { return data_.data(); }
+        Id* end() noexcept { return data_.data() + count_; }
+    };
+
+    struct AllocaAnalysis {
+        bool has_4 = false;
+        bool has_8 = false;
+        bool any_float = false;
+        bool all_float = true;
+        bool can_const_init = false;
+        bool seen_load_in_entry = false;
+        std::vector<std::pair<const brass::Instruction*, int64_t>> entry_stores; // (store inst, derived base offset)
+    };
+
     // ---- state -----------------------------------------------------------------
     Module& m_;
     target::SpirvOptions opts_;
@@ -105,15 +147,16 @@ private:
     size_t fn_index_ = 0;
     size_t cur_ = 0;                                          // current block index
     const brass::Instruction* origin_ = nullptr;
-    std::unordered_map<const Value*, std::vector<Id>> ids_;   // value -> one id per 16-byte part (1 for scalars)
-    std::unordered_map<const Value*, Id> bools_;              // comparison result -> bool id
+    DenseIdMap<Value, IdList> ids_;                           // value -> one id per 16-byte part (1 for scalars)
+    DenseIdMap<Value, Id> bools_;                             // comparison result -> bool id
     std::unordered_map<const Value*, SharedRef> shared_;
     std::unordered_map<const Value*, LocalRef> local_;
     std::unordered_map<const Value*, CoopRef> coop_;
     std::unordered_map<const Value*, Id> ray_queries_;
+    std::unordered_map<const Value*, AllocaAnalysis> alloca_analysis_;
     size_t num_local_vars_ = 0;
     std::unordered_map<Id, Id> load_vars_;                    // pointee type -> its loads' pointer variable (loads_through_variable)
-    std::unordered_map<const Value*, uint32_t> value_uses_;   // uses other than as a br_if/select condition
+    DenseIdMap<Value, uint32_t> value_uses_;                  // uses other than as a br_if/select condition
     std::unordered_map<std::string, Id> prologue_cache_;      // per-kernel values computed in the prologue
     std::vector<Id> prologue_args_;                           // kernel parameter values when the entry has phis
     std::vector<size_t> node_block_;                          // cfg node -> block index (kNoNode: none)
@@ -123,6 +166,7 @@ private:
 
     // ---- driver (spirv_isel.cpp) --------------------------------------------------
     void analyze_uses();
+    void analyze_allocas();
     void lower_params(KernelLayout& layout);
     void lower_node(size_t node);
     void fill_phis();
@@ -167,10 +211,11 @@ private:
     uint32_t part_count(Type t) const;      // 1 for scalars, size/16 for vectors
     Id psb_pointer(Id pointee);             // PhysicalStorageBuffer pointer type
 
-    const std::vector<Id>& ids_of(const Value* v, const char* what);
+    const IdList& ids_of(const Value* v, const char* what);
     Id id_of(const Value* v, const char* what) { return ids_of(v, what).front(); }
-    void define(const Value* v, Id id) { ids_[v] = {id}; }
-    void define(const Value* v, std::vector<Id> ids) { ids_[v] = std::move(ids); }
+    void define(const Value* v, Id id) { ids_[v] = IdList(id); }
+    void define(const Value* v, const IdList& ids) { ids_[v] = ids; }
+    void define(const Value* v, const std::vector<Id>& ids) { ids_[v] = IdList(ids); }
     Id cond_of(const Value* v);             // bool for a br_if/select condition
     bool has_value_uses(const Value* v) const;
     bool const_int(const Value* v, int64_t* out) const;

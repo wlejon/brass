@@ -77,6 +77,10 @@ void Module::reset_from_binary(uint32_t version, Id bound) {
     types_.clear();
     value_types_.clear();
     cache_.clear();
+    t_void_ = t_bool_ = t_u32_ = t_s32_ = t_u64_ = t_f32_ = t_f64_ = glsl_450_ = 0;
+    c_u32_cache_.clear();
+    c_f32_cache_.clear();
+    c_u64_cache_.clear();
 }
 
 void Module::add_capability(spv::Capability c) {
@@ -92,11 +96,16 @@ void Module::add_extension(const std::string& name) {
 }
 
 Id Module::glsl_std_450() {
+    if (glsl_450_) return glsl_450_;
     for (const auto& imp : ext_imports) {
-        if (imp.second == "GLSL.std.450") return imp.first;
+        if (imp.second == "GLSL.std.450") {
+            glsl_450_ = imp.first;
+            return glsl_450_;
+        }
     }
     Id id = new_id();
     ext_imports.emplace_back(id, "GLSL.std.450");
+    glsl_450_ = id;
     return id;
 }
 
@@ -131,40 +140,57 @@ void Module::member_decorate(Id struct_type, uint32_t member, spv::Decoration d,
 }
 
 Id Module::intern(Inst inst, const TypeInfo* info) {
-    std::vector<uint32_t> key = {static_cast<uint32_t>(inst.op), inst.type};
+    std::vector<uint32_t> key;
+    key.reserve(2 + inst.operands.size());
+    key.push_back(static_cast<uint32_t>(inst.op));
+    key.push_back(inst.type);
     for (const Operand& o : inst.operands) key.push_back(o.value);
     auto it = interned_.find(key);
     if (it != interned_.end()) return it->second;
     Id id = new_id();
     inst.result = id;
-    if (info) types_[id] = *info;
-    else if (inst.type) value_types_[id] = inst.type;
+    if (info) register_type(id, *info);
+    else if (inst.type) register_value_type(id, inst.type);
     globals.push_back(std::move(inst));
     interned_.emplace(std::move(key), id);
     return id;
 }
 
 Id Module::t_void() {
+    if (t_void_) return t_void_;
     TypeInfo ti{spv::OpTypeVoid};
-    return intern(Inst(spv::OpTypeVoid), &ti);
+    return t_void_ = intern(Inst(spv::OpTypeVoid), &ti);
 }
 
 Id Module::t_bool() {
+    if (t_bool_) return t_bool_;
     TypeInfo ti{spv::OpTypeBool};
-    return intern(Inst(spv::OpTypeBool), &ti);
+    return t_bool_ = intern(Inst(spv::OpTypeBool), &ti);
 }
 
 Id Module::t_int(uint32_t width, uint32_t signedness) {
+    if (width == 32 && signedness == 0 && t_u32_) return t_u32_;
+    if (width == 32 && signedness == 1 && t_s32_) return t_s32_;
+    if (width == 64 && signedness == 0 && t_u64_) return t_u64_;
     if (width == 64) add_capability(spv::CapabilityInt64);
     TypeInfo ti{spv::OpTypeInt, width};
-    return intern(Inst(spv::OpTypeInt).lit(width).lit(signedness), &ti);
+    Id id = intern(Inst(spv::OpTypeInt).lit(width).lit(signedness), &ti);
+    if (width == 32 && signedness == 0) t_u32_ = id;
+    else if (width == 32 && signedness == 1) t_s32_ = id;
+    else if (width == 64 && signedness == 0) t_u64_ = id;
+    return id;
 }
 
 Id Module::t_float(uint32_t width) {
+    if (width == 32 && t_f32_) return t_f32_;
+    if (width == 64 && t_f64_) return t_f64_;
     if (width == 16) add_capability(spv::CapabilityFloat16);
     if (width == 64) add_capability(spv::CapabilityFloat64);
     TypeInfo ti{spv::OpTypeFloat, width};
-    return intern(Inst(spv::OpTypeFloat).lit(width), &ti);
+    Id id = intern(Inst(spv::OpTypeFloat).lit(width), &ti);
+    if (width == 32) t_f32_ = id;
+    else if (width == 64) t_f64_ = id;
+    return id;
 }
 
 Id Module::t_vector(Id elem, uint32_t count) {
@@ -186,14 +212,14 @@ Id Module::t_array(Id elem, uint32_t length) {
 Id Module::t_array_fresh(Id elem, uint32_t length) {
     Id id = new_id();
     Id len = c_u32(length);
-    types_[id] = TypeInfo{spv::OpTypeArray, length, elem};
+    register_type(id, TypeInfo{spv::OpTypeArray, length, elem});
     globals.push_back(Inst(spv::OpTypeArray, 0, id).id(elem).id(len));
     return id;
 }
 
 Id Module::t_runtime_array(Id elem) {
     Id id = new_id();
-    types_[id] = TypeInfo{spv::OpTypeRuntimeArray, 0, elem};
+    register_type(id, TypeInfo{spv::OpTypeRuntimeArray, 0, elem});
     globals.push_back(Inst(spv::OpTypeRuntimeArray, 0, id).id(elem));
     return id;
 }
@@ -202,7 +228,7 @@ Id Module::t_struct(const std::vector<Id>& members) {
     Id id = new_id();
     Inst inst(spv::OpTypeStruct, 0, id);
     for (Id m : members) inst.id(m);
-    types_[id] = TypeInfo{spv::OpTypeStruct, static_cast<uint32_t>(members.size())};
+    register_type(id, TypeInfo{spv::OpTypeStruct, static_cast<uint32_t>(members.size())});
     globals.push_back(std::move(inst));
     return id;
 }
@@ -271,14 +297,31 @@ Id Module::t_function(Id ret, const std::vector<Id>& params) {
 }
 
 const TypeInfo* Module::type_info(Id type) const {
-    auto it = types_.find(type);
-    return it == types_.end() ? nullptr : &it->second;
+    if (type >= types_.size() || types_[type].op == spv::OpNop) return nullptr;
+    return &types_[type];
 }
 
 Id Module::c_int(uint32_t width, uint64_t bits) {
+    if (width == 32) {
+        const uint32_t w = static_cast<uint32_t>(bits);
+        auto it = c_u32_cache_.find(w);
+        if (it != c_u32_cache_.end()) return it->second;
+        Id id = intern(Inst(spv::OpConstant, t_int(32)).lit(w), nullptr);
+        c_u32_cache_.emplace(w, id);
+        return id;
+    }
+    if (width == 64) {
+        auto it = c_u64_cache_.find(bits);
+        if (it != c_u64_cache_.end()) return it->second;
+        Id id = intern(Inst(spv::OpConstant, t_int(64))
+                           .lit(static_cast<uint32_t>(bits))
+                           .lit(static_cast<uint32_t>(bits >> 32)),
+                       nullptr);
+        c_u64_cache_.emplace(bits, id);
+        return id;
+    }
     Inst inst(spv::OpConstant, t_int(width));
-    if (width == 64) inst.lit(static_cast<uint32_t>(bits)).lit(static_cast<uint32_t>(bits >> 32));
-    else inst.lit(static_cast<uint32_t>(bits & (width == 32 ? 0xFFFFFFFFull : ((1ull << width) - 1))));
+    inst.lit(static_cast<uint32_t>(bits & ((1ull << width) - 1)));
     return intern(std::move(inst), nullptr);
 }
 
@@ -293,7 +336,11 @@ Id Module::c_sint(uint32_t width, int64_t v) {
 Id Module::c_f32(float v) {
     uint32_t bits = 0;
     std::memcpy(&bits, &v, 4);
-    return intern(Inst(spv::OpConstant, t_float(32)).lit(bits), nullptr);
+    auto it = c_f32_cache_.find(bits);
+    if (it != c_f32_cache_.end()) return it->second;
+    Id id = intern(Inst(spv::OpConstant, t_float(32)).lit(bits), nullptr);
+    c_f32_cache_.emplace(bits, id);
+    return id;
 }
 
 Id Module::c_f64(double v) {
@@ -321,7 +368,7 @@ Id Module::spec_constant_u32(uint32_t default_value, uint32_t spec_id) {
     Id id = new_id();
     Id t = t_int(32);
     globals.push_back(Inst(spv::OpSpecConstant, t, id).lit(default_value));
-    value_types_[id] = t;
+    register_value_type(id, t);
     decorate(id, spv::DecorationSpecId, {spec_id});
     return id;
 }
@@ -331,19 +378,18 @@ Id Module::spec_composite(Id type, const std::vector<Id>& parts) {
     Inst inst(spv::OpSpecConstantComposite, type, id);
     for (Id p : parts) inst.id(p);
     globals.push_back(std::move(inst));
-    value_types_[id] = type;
+    register_value_type(id, type);
     return id;
 }
 
 Id Module::type_of_value(Id value) const {
-    auto it = value_types_.find(value);
-    return it == value_types_.end() ? 0 : it->second;
+    return value < value_types_.size() ? value_types_[value] : 0;
 }
 
 Id Module::variable(Id pointer_type, spv::StorageClass sc) {
     Id id = new_id();
     globals.push_back(Inst(spv::OpVariable, pointer_type, id).lit(static_cast<uint32_t>(sc)));
-    value_types_[id] = pointer_type;
+    register_value_type(id, pointer_type);
     return id;
 }
 
@@ -362,7 +408,21 @@ Function& Module::add_function(std::string name, Id return_type, Id fn_type) {
 // ---------------------------------------------------------------------------
 
 std::vector<uint32_t> write(const Module& m) {
-    std::vector<uint32_t> out = {kMagic, m.version(), 0 /* generator */, m.bound(), 0 /* schema */};
+    auto inst_words = [](const Inst& inst) -> size_t {
+        return 1 + (inst.type ? 1 : 0) + (inst.result ? 1 : 0) + inst.operands.size();
+    };
+    size_t est = 5 + m.capabilities.size() * 2 + m.execution_modes.size() * 4 + m.annotations.size() * 4 +
+                 m.globals.size() * 4 + m.names.size() * 6 + 64;
+    for (const Function& f : m.functions) {
+        est += 6 + f.params.size() * 3;
+        for (const Block& b : f.blocks) {
+            est += 2;
+            for (const Inst& inst : b.insts) est += inst_words(inst);
+        }
+    }
+    std::vector<uint32_t> out;
+    out.reserve(est);
+    out.insert(out.end(), {kMagic, m.version(), 0 /* generator */, m.bound(), 0 /* schema */});
 
     for (spv::Capability c : m.capabilities) encode(out, Inst(spv::OpCapability).lit(static_cast<uint32_t>(c)));
     for (const std::string& e : m.extensions) encode_with_string(out, spv::OpExtension, {}, e);
