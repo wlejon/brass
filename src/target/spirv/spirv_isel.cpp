@@ -117,7 +117,7 @@ KernelLayout SpirvISel::lower(const brass::Function& mir_fn) {
     for (size_t n : cfg.order) {
         Block b;
         b.label = m_.new_id();
-        m_.set_name(b.label, cfg.nodes[n].name);
+        if (opts_.emit_block_names) m_.set_name(b.label, cfg.nodes[n].name);
         node_block_[n] = fn().blocks.size();
         fn().blocks.push_back(std::move(b));
     }

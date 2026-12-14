@@ -73,8 +73,10 @@ SpirvKernel SpirvTarget::compile(const Function& fn, const SpirvOptions& opts) {
 }
 
 std::string SpirvTarget::dump_function(const Function& fn, const SpirvOptions& opts) {
-    spirv::Module m(opts.spirv_version);
-    lower_one(m, fn, opts);
+    SpirvOptions dump_opts = opts;
+    dump_opts.emit_block_names = true;
+    spirv::Module m(dump_opts.spirv_version);
+    lower_one(m, fn, dump_opts);
     check(m, "kernel '" + std::string(fn.name()) + "'");
     return spirv::dump(m);
 }

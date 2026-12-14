@@ -105,6 +105,9 @@ struct SpirvOptions {
     // SignedZeroInfNanPreserve 32 so drivers that default to fast-math
     // (notably MoltenVK/Metal) preserve IEEE-754 NaN, Inf, and signed zero.
     bool preserve_signed_zero_inf_nan = false;
+    // Emits OpName debug names for every basic block label (enabled by
+    // SpirvTarget::dump_function; off by default to avoid ~12% binary bloat).
+    bool emit_block_names = false;
 };
 
 struct SpirvParam {
