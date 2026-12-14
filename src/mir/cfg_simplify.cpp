@@ -61,17 +61,15 @@ public:
                 iter_changed |= remove_unreachable_blocks();
             }
 
-            bool have_use_counts = false;
             if (options_.enable_param_elimination) {
-                iter_changed |= eliminate_dead_block_params(&have_use_counts);
+                iter_changed |= eliminate_dead_block_params();
             }
 
             bool tramp_changed = false;
             if (options_.enable_trampoline_elimination) {
-                tramp_changed = eliminate_trampolines(have_use_counts);
+                tramp_changed = eliminate_trampolines();
                 iter_changed |= tramp_changed;
             }
-            use_counts_.clear();
 
             if (tramp_changed && options_.enable_dead_block_removal) {
                 iter_changed |= remove_unreachable_blocks();
@@ -87,6 +85,7 @@ public:
 
             if (options_.enable_branch_simplify && options_.enable_switch_formation) {
                 if (fold_switch_chains()) {
+                    use_counts_valid_ = false;
                     fn_.rebuild_cfg_predecessors();
                     iter_changed = true;
                 }
@@ -120,7 +119,15 @@ private:
     // argument. What `count_uses` over the whole function answered, without
     // the walk.
     UseCounts use_counts_;
+    bool use_counts_valid_ = false;
     DenseIdMap<BasicBlock, uint8_t> reachable_;
+
+    void ensure_use_counts() {
+        if (!use_counts_valid_) {
+            compute_use_counts_into(fn_, use_counts_);
+            use_counts_valid_ = true;
+        }
+    }
 
     Value* resolve(Value* v) const {
         while (v) {
@@ -135,14 +142,17 @@ private:
         to = resolve(to);
         if (!from || !to || from == to) return;
         forward_[from] = to;
-        if (uint32_t* moved = use_counts_.find(from)) {
-            const uint32_t n = *moved;
-            *moved = 0;
-            use_counts_[to] += n;
+        if (use_counts_valid_) {
+            if (uint32_t* moved = use_counts_.find(from)) {
+                const uint32_t n = *moved;
+                *moved = 0;
+                use_counts_[to] += n;
+            }
         }
     }
 
     void drop_use(Value* v) {
+        if (!use_counts_valid_) return;
         v = resolve(v);
         if (!v) return;
         if (uint32_t* n = use_counts_.find(v); n && *n > 0) --*n;
@@ -179,6 +189,11 @@ private:
                 if (def && def->opcode() == Opcode::iconst_i32) {
                     int32_t val = def->imm_i32();
                     BranchTarget target = (val != 0) ? term->true_target() : term->false_target();
+                    if (use_counts_valid_) {
+                        drop_use(cond);
+                        const BranchTarget& dropped = (val != 0) ? term->false_target() : term->true_target();
+                        for (Value* a : dropped.args) drop_use(a);
+                    }
                     term->set_opcode(Opcode::br);
                     term->true_target() = BranchTarget();
                     term->false_target() = BranchTarget();
@@ -189,6 +204,10 @@ private:
                 } else if (term->true_target().block == term->false_target().block &&
                            term->true_target().args == term->false_target().args) {
                     BranchTarget target = term->true_target();
+                    if (use_counts_valid_) {
+                        drop_use(cond);
+                        for (Value* a : term->false_target().args) drop_use(a);
+                    }
                     term->set_opcode(Opcode::br);
                     term->true_target() = BranchTarget();
                     term->false_target() = BranchTarget();
@@ -214,6 +233,7 @@ private:
                     term->set_branch_target(std::move(chosen));
                     term->switch_cases().clear();
                     term->operands().clear();
+                    use_counts_valid_ = false;
                     if (options_.stats) options_.stats->branches_simplified++;
                     changed = true;
                 }
@@ -263,6 +283,11 @@ private:
         if (!to_remove.empty()) {
             std::unordered_set<BasicBlock*> dead_set(to_remove.begin(), to_remove.end());
             for (BasicBlock* bb : to_remove) {
+                if (use_counts_valid_) {
+                    for (Instruction* inst : *bb) {
+                        if (inst) for_each_use(*inst, [&](Value* v) { drop_use(v); });
+                    }
+                }
                 for (BasicBlock* succ : bb->successors()) {
                     if (succ) {
                         succ->remove_predecessor(bb);
@@ -277,7 +302,7 @@ private:
         return changed;
     }
 
-    bool eliminate_dead_block_params(bool* have_use_counts = nullptr) {
+    bool eliminate_dead_block_params() {
         bool any_candidate = false;
         for (BasicBlock* bb : fn_.blocks()) {
             if (bb && bb != fn_.entry_block() && bb->param_count() > 0 &&
@@ -288,8 +313,7 @@ private:
         }
         if (!any_candidate) return false;
         bool changed = false;
-        compute_use_counts_into(fn_, use_counts_);
-        if (have_use_counts) *have_use_counts = true;
+        ensure_use_counts();
         struct Sweep {
             CfgSimplifier& self;
             ~Sweep() {
@@ -526,8 +550,12 @@ private:
                 for (size_t p_i = 0; p_i < S->param_count(); ++p_i) {
                     Value* arg = (p_i < branch_args.size()) ? branch_args[p_i] : nullptr;
                     if (arg) {
+                        drop_use(arg);
                         forward(S->param(p_i), arg);
                     }
+                }
+                for (size_t p_i = S->param_count(); p_i < branch_args.size(); ++p_i) {
+                    drop_use(branch_args[p_i]);
                 }
                 S->params().clear();
 
@@ -579,14 +607,13 @@ private:
         return changed;
     }
 
-    bool eliminate_trampolines(bool have_use_counts = false) {
+    bool eliminate_trampolines() {
         bool changed = false;
         // An identity trampoline T(p...): br Target(p...) can be bypassed only
         // when its branch is the parameters' one use. A parameter read
         // elsewhere (a loop-invariant step, say, merged in T and used inside
         // the loop T enters) is defined by T alone, and once T's predecessors
         // jump straight to Target that use is no longer dominated.
-        bool uses_computed = have_use_counts;
 
         for (BasicBlock* T : fn_.blocks()) {
             if (!T || T == fn_.entry_block() || resume_targets_.find(T) != resume_targets_.end()) {
@@ -608,10 +635,7 @@ private:
             // Identity forwarding or empty forwarding trampoline
             bool is_identity = (T->param_count() > 0 && term->branch_target().args == T->params());
             if (is_identity) {
-                if (!uses_computed) {
-                    compute_use_counts_into(fn_, use_counts_);
-                    uses_computed = true;
-                }
+                ensure_use_counts();
                 for (Value* p : T->params()) {
                     const uint32_t* n = use_counts_.find(p);
                     if (n && *n > 1) {

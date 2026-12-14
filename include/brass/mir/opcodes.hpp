@@ -227,10 +227,39 @@ enum class Opcode : uint16_t {
 };
 
 std::string_view opcode_name(Opcode op) noexcept;
-bool is_terminator(Opcode op) noexcept;
-bool is_branch(Opcode op) noexcept;
-bool is_call(Opcode op) noexcept;
-bool is_constant(Opcode op) noexcept;
+inline constexpr bool is_terminator(Opcode op) noexcept {
+    switch (op) {
+        case Opcode::br:
+        case Opcode::br_if:
+        case Opcode::switch_:
+        case Opcode::ret:
+        case Opcode::unreachable:
+        case Opcode::throw_:
+        case Opcode::invoke:
+        case Opcode::resume:
+            return true;
+        default:
+            return false;
+    }
+}
+inline constexpr bool is_branch(Opcode op) noexcept {
+    return op == Opcode::br || op == Opcode::br_if || op == Opcode::switch_ || op == Opcode::invoke;
+}
+inline constexpr bool is_call(Opcode op) noexcept {
+    return op == Opcode::call || op == Opcode::call_indirect || op == Opcode::patchable_call || op == Opcode::invoke;
+}
+inline constexpr bool is_constant(Opcode op) noexcept {
+    switch (op) {
+        case Opcode::iconst_i32:
+        case Opcode::iconst_i64:
+        case Opcode::fconst_f64:
+        case Opcode::patchable_const_i32:
+        case Opcode::patchable_const_i64:
+            return true;
+        default:
+            return false;
+    }
+}
 bool is_conversion(Opcode op) noexcept;
 bool is_arithmetic(Opcode op) noexcept;
 bool is_bitwise(Opcode op) noexcept;
@@ -240,10 +269,57 @@ bool is_atomic(Opcode op) noexcept;
 bool is_write_barrier(Opcode op) noexcept;
 bool is_select(Opcode op) noexcept;
 bool is_vector_op(Opcode op) noexcept;
-bool is_coro_op(Opcode op) noexcept;
-bool is_coro_suspend(Opcode op) noexcept;
-bool is_coro_resume(Opcode op) noexcept;
-bool has_side_effects(Opcode op) noexcept;
+inline constexpr bool is_coro_op(Opcode op) noexcept {
+    return op == Opcode::coro_create || op == Opcode::coro_suspend ||
+           op == Opcode::coro_resume || op == Opcode::coro_destroy;
+}
+inline constexpr bool is_coro_suspend(Opcode op) noexcept { return op == Opcode::coro_suspend; }
+inline constexpr bool is_coro_resume(Opcode op) noexcept { return op == Opcode::coro_resume; }
+inline constexpr bool has_side_effects(Opcode op) noexcept {
+    switch (op) {
+        case Opcode::br:
+        case Opcode::br_if:
+        case Opcode::switch_:
+        case Opcode::ret:
+        case Opcode::unreachable:
+        case Opcode::throw_:
+        case Opcode::invoke:
+        case Opcode::resume:
+        case Opcode::call:
+        case Opcode::call_indirect:
+        case Opcode::patchable_call:
+        case Opcode::coro_create:
+        case Opcode::coro_suspend:
+        case Opcode::coro_resume:
+        case Opcode::coro_destroy:
+        case Opcode::atomic_load:
+        case Opcode::atomic_store:
+        case Opcode::atomic_add:
+        case Opcode::atomic_sub:
+        case Opcode::atomic_and:
+        case Opcode::atomic_or:
+        case Opcode::atomic_xor:
+        case Opcode::atomic_xchg:
+        case Opcode::atomic_cmpxchg:
+        case Opcode::cpu_pause:
+        case Opcode::alloca_:
+        case Opcode::store:
+        case Opcode::store_indexed:
+        case Opcode::vstore:
+        case Opcode::write_barrier:
+        case Opcode::pinned_tls_read:
+        case Opcode::pinned_tls_write:
+        case Opcode::read_sp:
+        case Opcode::safepoint:
+        case Opcode::keep_alive:
+        case Opcode::guard:
+        case Opcode::resume_point:
+        case Opcode::landing_pad:
+            return true;
+        default:
+            return false;
+    }
+}
 
 std::ostream& operator<<(std::ostream& os, Opcode op);
 

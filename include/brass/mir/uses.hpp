@@ -66,22 +66,34 @@ void for_each_use(const Instruction& inst, F&& f) {
 template <typename F>
 void for_each_edge(Instruction& inst, F&& f) {
     if (!inst.has_extra()) return;
-    if (inst.branch_target().block) f(inst.branch_target());
-    if (inst.true_target().block) f(inst.true_target());
-    if (inst.false_target().block) f(inst.false_target());
-    for (SwitchCase& sc : inst.switch_cases()) {
-        if (sc.target.block) f(sc.target);
+    const Opcode op = inst.opcode();
+    if (op == Opcode::br) {
+        if (inst.branch_target().block) f(inst.branch_target());
+    } else if (op == Opcode::br_if || op == Opcode::invoke) {
+        if (inst.true_target().block) f(inst.true_target());
+        if (inst.false_target().block) f(inst.false_target());
+    } else if (op == Opcode::switch_) {
+        if (inst.branch_target().block) f(inst.branch_target());
+        for (SwitchCase& sc : inst.switch_cases()) {
+            if (sc.target.block) f(sc.target);
+        }
     }
 }
 
 template <typename F>
 void for_each_edge(const Instruction& inst, F&& f) {
     if (!inst.has_extra()) return;
-    if (inst.branch_target().block) f(inst.branch_target());
-    if (inst.true_target().block) f(inst.true_target());
-    if (inst.false_target().block) f(inst.false_target());
-    for (const SwitchCase& sc : inst.switch_cases()) {
-        if (sc.target.block) f(sc.target);
+    const Opcode op = inst.opcode();
+    if (op == Opcode::br) {
+        if (inst.branch_target().block) f(inst.branch_target());
+    } else if (op == Opcode::br_if || op == Opcode::invoke) {
+        if (inst.true_target().block) f(inst.true_target());
+        if (inst.false_target().block) f(inst.false_target());
+    } else if (op == Opcode::switch_) {
+        if (inst.branch_target().block) f(inst.branch_target());
+        for (const SwitchCase& sc : inst.switch_cases()) {
+            if (sc.target.block) f(sc.target);
+        }
     }
 }
 

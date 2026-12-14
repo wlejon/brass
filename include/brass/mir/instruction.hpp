@@ -85,6 +85,133 @@ struct SwitchCase {
     SwitchCase(int64_t v, BranchTarget t) : value(v), target(std::move(t)) {}
 };
 
+// Inline small-vector for MIR instruction operands (4 inline pointers = 40 B total,
+// zero heap allocation for unary/binary/ternary/4-arg instructions).
+class SmallOperandVec {
+public:
+    static constexpr uint32_t kInline = 4;
+    using value_type = Value*;
+    using iterator = Value**;
+    using const_iterator = Value* const*;
+
+    SmallOperandVec() noexcept = default;
+    ~SmallOperandVec() {
+        if (cap_ > kInline) delete[] heap_;
+    }
+    SmallOperandVec(const SmallOperandVec& o) : count_(o.count_) {
+        if (count_ <= kInline) {
+            cap_ = kInline;
+            for (uint32_t i = 0; i < count_; ++i) inline_[i] = o.inline_[i];
+        } else {
+            cap_ = count_;
+            heap_ = new Value*[cap_];
+            Value* const* src = o.data();
+            for (uint32_t i = 0; i < count_; ++i) heap_[i] = src[i];
+        }
+    }
+    SmallOperandVec& operator=(const SmallOperandVec& o) {
+        if (this == &o) return *this;
+        if (o.count_ > cap_) {
+            if (cap_ > kInline) delete[] heap_;
+            cap_ = o.count_;
+            heap_ = new Value*[cap_];
+        }
+        count_ = o.count_;
+        Value** dst = data();
+        Value* const* src = o.data();
+        for (uint32_t i = 0; i < count_; ++i) dst[i] = src[i];
+        return *this;
+    }
+    SmallOperandVec(SmallOperandVec&& o) noexcept : count_(o.count_), cap_(o.cap_) {
+        if (cap_ > kInline) {
+            heap_ = o.heap_;
+        } else {
+            for (uint32_t i = 0; i < count_; ++i) inline_[i] = o.inline_[i];
+        }
+        o.count_ = 0;
+        o.cap_ = kInline;
+    }
+    SmallOperandVec& operator=(SmallOperandVec&& o) noexcept {
+        if (this == &o) return *this;
+        if (cap_ > kInline) delete[] heap_;
+        count_ = o.count_;
+        cap_ = o.cap_;
+        if (cap_ > kInline) {
+            heap_ = o.heap_;
+        } else {
+            for (uint32_t i = 0; i < count_; ++i) inline_[i] = o.inline_[i];
+        }
+        o.count_ = 0;
+        o.cap_ = kInline;
+        return *this;
+    }
+
+    size_t size() const noexcept { return count_; }
+    bool empty() const noexcept { return count_ == 0; }
+    Value** data() noexcept { return cap_ <= kInline ? inline_ : heap_; }
+    Value* const* data() const noexcept { return cap_ <= kInline ? inline_ : heap_; }
+    Value** begin() noexcept { return data(); }
+    Value** end() noexcept { return data() + count_; }
+    Value* const* begin() const noexcept { return data(); }
+    Value* const* end() const noexcept { return data() + count_; }
+    Value*& operator[](size_t i) noexcept { return data()[i]; }
+    Value* operator[](size_t i) const noexcept { return data()[i]; }
+    Value*& front() noexcept { return data()[0]; }
+    Value* front() const noexcept { return data()[0]; }
+    Value*& back() noexcept { return data()[count_ - 1]; }
+    Value* back() const noexcept { return data()[count_ - 1]; }
+
+    void push_back(Value* v) {
+        if (count_ == cap_) grow(count_ + 1);
+        data()[count_++] = v;
+    }
+    void pop_back() noexcept {
+        if (count_ > 0) --count_;
+    }
+    void clear() noexcept { count_ = 0; }
+    void reserve(size_t n) {
+        if (n > cap_) grow(static_cast<uint32_t>(n));
+    }
+    void resize(size_t n, Value* v = nullptr) {
+        if (n > cap_) grow(static_cast<uint32_t>(n));
+        Value** dst = data();
+        for (size_t i = count_; i < n; ++i) dst[i] = v;
+        count_ = static_cast<uint32_t>(n);
+    }
+    Value** erase(Value** pos) noexcept {
+        Value** base = data();
+        const uint32_t idx = static_cast<uint32_t>(pos - base);
+        if (idx >= count_) return base + count_;
+        for (uint32_t i = idx; i + 1 < count_; ++i) base[i] = base[i + 1];
+        --count_;
+        return base + idx;
+    }
+    template <typename It>
+    void assign(It first, It last) {
+        clear();
+        for (; first != last; ++first) push_back(*first);
+    }
+
+private:
+    void grow(uint32_t min_cap) {
+        uint32_t new_cap = cap_ <= kInline ? 8u : cap_ * 2u;
+        while (new_cap < min_cap) new_cap *= 2u;
+        Value** buf = new Value*[new_cap];
+        Value* const* src = data();
+        for (uint32_t i = 0; i < count_; ++i) buf[i] = src[i];
+        if (cap_ > kInline) delete[] heap_;
+        heap_ = buf;
+        cap_ = new_cap;
+    }
+
+    union {
+        Value* inline_[kInline]{};
+        Value** heap_;
+    };
+    uint32_t count_ = 0;
+    uint32_t cap_ = kInline;
+};
+
 class Instruction {
 public:
     explicit Instruction(Opcode op = Opcode::unreachable, Type type = Type::void_type()) noexcept
@@ -108,8 +235,8 @@ public:
     Instruction* next() const noexcept { return next_; }
     void set_next(Instruction* n) noexcept { next_ = n; }
 
-    const std::vector<Value*>& operands() const noexcept { return operands_; }
-    std::vector<Value*>& operands() noexcept { return operands_; }
+    const SmallOperandVec& operands() const noexcept { return operands_; }
+    SmallOperandVec& operands() noexcept { return operands_; }
     Value* operand(size_t idx) const noexcept {
         return (idx < operands_.size()) ? operands_[idx] : nullptr;
     }
@@ -302,7 +429,7 @@ private:
     int64_t imm_bits_ = 0;
 
     std::string_view symbol_;
-    std::vector<Value*> operands_;
+    SmallOperandVec operands_;
     std::unique_ptr<ExtraData> extra_;
     DebugLoc loc_;
 
