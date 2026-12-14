@@ -88,7 +88,9 @@ public:
         }
     }
 
-    void insert(const K& key, V val) {
+    // Single hash + probe: returns the existing value if present, otherwise
+    // inserts `val` and returns nullptr.
+    V lookup_or_insert(const K& key, V val) {
         if (scope_marks_.empty()) enter_scope();
         if (buckets_.empty()) rehash(64);
         else if ((live_ + tombstones_ + 1) * 10 >= buckets_.size() * 7) {
@@ -108,12 +110,24 @@ public:
                 buckets_[dst] = Slot{key, val, h, 1};
                 ++live_;
                 undo_.push_back({key, h});
-                return;
+                return nullptr;
             }
-            if (s.state == 1 && s.hash == h && s.key == key) return;
+            if (s.state == 1 && s.hash == h && s.key == key) return s.val;
             if (s.state == 2 && first_tomb == ~size_t(0)) first_tomb = i;
             i = (i + 1) & mask;
         }
+    }
+
+    void clear() {
+        for (Slot& s : buckets_) s.state = 0;
+        live_ = 0;
+        tombstones_ = 0;
+        undo_.clear();
+        scope_marks_.clear();
+    }
+
+    void insert(const K& key, V val) {
+        (void)lookup_or_insert(key, val);
     }
 
 private:
@@ -171,9 +185,12 @@ public:
 
     Value* lookup_expression(const GvnExpression& expr) const;
     void insert_expression(const GvnExpression& expr, Value* val);
+    Value* lookup_or_insert_expression(const GvnExpression& expr, Value* val);
 
     Value* lookup_load(const AvailableLoadKey& key) const;
     void insert_load(const AvailableLoadKey& key, Value* val);
+    Value* lookup_or_insert_load(const AvailableLoadKey& key, Value* val);
+    void clear();
 
 private:
     FlatScopedMap<GvnExpression, Value*, GvnExprHash> expr_map_;

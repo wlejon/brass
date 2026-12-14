@@ -32,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace brass::gpu {
@@ -139,6 +140,17 @@ private:
         std::vector<std::pair<const brass::Instruction*, int64_t>> entry_stores; // (store inst, derived base offset)
     };
 
+    struct CachedDescriptor {
+        Id var = 0;
+        target::SpirvDescriptorBinding db;
+    };
+
+    struct CachedBufferVar {
+        Id var = 0;
+        target::SpirvDescriptorBinding db;
+        bool vec4_rows = false;
+    };
+
     // ---- state -----------------------------------------------------------------
     Module& m_;
     target::SpirvOptions opts_;
@@ -162,6 +174,9 @@ private:
     std::vector<size_t> node_block_;                          // cfg node -> block index (kNoNode: none)
     std::vector<std::vector<Id>> node_phis_;                  // cfg node -> its phi ids, in parameter/part order
     std::vector<target::SpirvDescriptorBinding> descriptors_; // descriptor bindings referenced by this kernel
+    std::unordered_map<uint64_t, CachedDescriptor> desc_vars_;
+    std::unordered_map<uint64_t, CachedBufferVar> buffer_vars_;
+    std::unordered_set<uint64_t> vec4_buffer_bindings_;
     uint32_t shared_bytes_ = 0;
 
     // ---- driver (spirv_isel.cpp) --------------------------------------------------

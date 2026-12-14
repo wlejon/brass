@@ -28,7 +28,9 @@ void for_each_target_pointing_to(Instruction* term, BasicBlock* target_bb, auto&
 class CfgSimplifier {
 public:
     CfgSimplifier(Function& fn, const CfgSimplifyOptions& options)
-        : fn_(fn), options_(options) {
+        : fn_(fn), options_(options),
+          forward_(fn.current_next_value_id()),
+          reachable_(fn.current_next_block_id()) {
         for (const auto& rp : fn_.resume_points()) {
             if (rp.second) {
                 resume_targets_.insert(rp.second);
@@ -79,7 +81,9 @@ public:
                 iter_changed |= merge_linear_blocks();
             }
 
-            fn_.rebuild_cfg_predecessors();
+            if (iter_changed) {
+                fn_.rebuild_cfg_predecessors();
+            }
 
             if (options_.enable_branch_simplify && options_.enable_switch_formation) {
                 if (fold_switch_chains()) {
@@ -116,6 +120,7 @@ private:
     // argument. What `count_uses` over the whole function answered, without
     // the walk.
     UseCounts use_counts_;
+    DenseIdMap<BasicBlock, uint8_t> reachable_;
 
     Value* resolve(Value* v) const {
         while (v) {
@@ -150,7 +155,9 @@ private:
             for (Instruction* inst : *bb) {
                 if (!inst) continue;
                 for_each_use_slot(*inst, [&](Value*& slot) {
-                    if (slot) slot = resolve(slot);
+                    if (slot) {
+                        if (Value* const* next = forward_.find(slot)) slot = resolve(*next);
+                    }
                 });
             }
         }
@@ -173,6 +180,8 @@ private:
                     int32_t val = def->imm_i32();
                     BranchTarget target = (val != 0) ? term->true_target() : term->false_target();
                     term->set_opcode(Opcode::br);
+                    term->true_target() = BranchTarget();
+                    term->false_target() = BranchTarget();
                     term->set_branch_target(std::move(target));
                     term->operands().clear();
                     if (options_.stats) options_.stats->branches_simplified++;
@@ -181,6 +190,8 @@ private:
                            term->true_target().args == term->false_target().args) {
                     BranchTarget target = term->true_target();
                     term->set_opcode(Opcode::br);
+                    term->true_target() = BranchTarget();
+                    term->false_target() = BranchTarget();
                     term->set_branch_target(std::move(target));
                     term->operands().clear();
                     if (options_.stats) options_.stats->branches_simplified++;
@@ -214,18 +225,19 @@ private:
 
     bool remove_unreachable_blocks() {
         bool changed = false;
-        DenseIdMap<BasicBlock, uint8_t> reachable(fn_.current_next_block_id());
+        reachable_.clear();
+        reachable_.reserve(fn_.current_next_block_id());
         std::vector<BasicBlock*> worklist;
         worklist.reserve(fn_.block_count());
 
         BasicBlock* entry = fn_.entry_block();
         if (entry) {
-            reachable.insert(entry, 1);
+            reachable_.insert(entry, 1);
             worklist.push_back(entry);
         }
 
         for (BasicBlock* r_target : resume_targets_) {
-            if (r_target && reachable.insert(r_target, 1)) {
+            if (r_target && reachable_.insert(r_target, 1)) {
                 worklist.push_back(r_target);
             }
         }
@@ -235,7 +247,7 @@ private:
             worklist.pop_back();
 
             for (BasicBlock* succ : curr->successors()) {
-                if (succ && reachable.insert(succ, 1)) {
+                if (succ && reachable_.insert(succ, 1)) {
                     worklist.push_back(succ);
                 }
             }
@@ -243,7 +255,7 @@ private:
 
         std::vector<BasicBlock*> to_remove;
         for (BasicBlock* bb : fn_.blocks()) {
-            if (bb && !reachable.contains(bb)) {
+            if (bb && !reachable_.contains(bb)) {
                 to_remove.push_back(bb);
             }
         }
@@ -276,7 +288,7 @@ private:
         }
         if (!any_candidate) return false;
         bool changed = false;
-        use_counts_ = compute_use_counts(fn_);
+        compute_use_counts_into(fn_, use_counts_);
         if (have_use_counts) *have_use_counts = true;
         struct Sweep {
             CfgSimplifier& self;
@@ -296,24 +308,17 @@ private:
                 BasicBlock* pred = bb->predecessors().front();
                 Instruction* term = pred ? pred->terminator() : nullptr;
                 if (term) {
-                    std::vector<BranchTarget*> targets_to_bb;
-                    if (term->opcode() == Opcode::br && term->branch_target().block == bb) {
-                        targets_to_bb.push_back(&term->branch_target());
-                    } else if (term->opcode() == Opcode::br_if) {
-                        if (term->true_target().block == bb) targets_to_bb.push_back(&term->true_target());
-                        if (term->false_target().block == bb) targets_to_bb.push_back(&term->false_target());
-                    } else if (term->opcode() == Opcode::switch_) {
-                        if (term->default_target().block == bb) targets_to_bb.push_back(&term->default_target());
-                        for (auto& sc : term->switch_cases()) {
-                            if (sc.target.block == bb) targets_to_bb.push_back(&sc.target);
+                    BranchTarget* single_bt = nullptr;
+                    size_t target_count = 0;
+                    for_each_edge(*term, [&](BranchTarget& bt) {
+                        if (bt.block == bb) {
+                            single_bt = &bt;
+                            ++target_count;
                         }
-                    } else if (term->opcode() == Opcode::invoke) {
-                        if (term->normal_target().block == bb) targets_to_bb.push_back(&term->normal_target());
-                        if (term->unwind_target().block == bb) targets_to_bb.push_back(&term->unwind_target());
-                    }
+                    });
 
-                    if (targets_to_bb.size() == 1) {
-                        BranchTarget* bt = targets_to_bb.front();
+                    if (target_count == 1) {
+                        BranchTarget* bt = single_bt;
                         if (bt->args.size() == bb->param_count()) {
                             for (size_t i = 0; i < bb->param_count(); ++i) {
                                 drop_use(bt->args[i]);
@@ -501,21 +506,21 @@ private:
             CfgSimplifier& self;
             ~Sweep() { self.apply_forwarding(); }
         } sweep{*this};
-        std::unordered_set<BasicBlock*> merged_dead;
+        DenseIdMap<BasicBlock, uint8_t> merged_dead(fn_.current_next_block_id());
 
         for (size_t i = 0; i < fn_.block_count(); ++i) {
             BasicBlock* P = fn_.blocks()[i];
-            if (!P || merged_dead.count(P)) continue;
+            if (!P || merged_dead.contains(P)) continue;
             Instruction* p_term = P->terminator();
             if (!p_term || p_term->opcode() != Opcode::br) continue;
 
             BasicBlock* S = p_term->branch_target().block;
             if (!S || S == P || S == fn_.entry_block() || resume_targets_.find(S) != resume_targets_.end() ||
-                merged_dead.count(S)) {
+                merged_dead.contains(S)) {
                 continue;
             }
 
-            if (S->predecessors().size() == 1 && P->successors().size() == 1) {
+            if (S->predecessors().size() == 1) {
                 // Forward any block parameters of S
                 const auto& branch_args = p_term->branch_target().args;
                 for (size_t p_i = 0; p_i < S->param_count(); ++p_i) {
@@ -531,7 +536,7 @@ private:
 
                 // Copy S's successors BEFORE moving instructions from S,
                 // because S->successors() queries S's terminator which is removed below.
-                std::vector<BasicBlock*> s_successors = S->successors();
+                const SuccessorList s_successors = S->successors();
 
                 // Move all instructions from S to P
                 Instruction* cur = S->head();
@@ -555,7 +560,7 @@ private:
                 }
 
                 S->predecessors().clear();
-                merged_dead.insert(S);
+                merged_dead.insert(S, 1);
                 if (options_.stats) options_.stats->blocks_merged++;
                 changed = true;
                 --i; // Re-check P with its new instructions/terminator
@@ -563,7 +568,12 @@ private:
         }
 
         if (!merged_dead.empty()) {
-            fn_.remove_blocks(merged_dead);
+            std::unordered_set<BasicBlock*> dead_set;
+            dead_set.reserve(merged_dead.size());
+            merged_dead.for_each([&](const BasicBlock* b, uint8_t) {
+                dead_set.insert(const_cast<BasicBlock*>(b));
+            });
+            fn_.remove_blocks(dead_set);
         }
 
         return changed;
@@ -599,7 +609,7 @@ private:
             bool is_identity = (T->param_count() > 0 && term->branch_target().args == T->params());
             if (is_identity) {
                 if (!uses_computed) {
-                    use_counts_ = compute_use_counts(fn_);
+                    compute_use_counts_into(fn_, use_counts_);
                     uses_computed = true;
                 }
                 for (Value* p : T->params()) {

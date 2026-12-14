@@ -78,8 +78,9 @@ bool has_uses(const Function& fn, const Value* val) {
     return false;
 }
 
-UseCounts compute_use_counts(const Function& fn) {
-    UseCounts counts(fn.current_next_value_id());
+void compute_use_counts_into(const Function& fn, UseCounts& counts) {
+    counts.clear();
+    counts.reserve(fn.current_next_value_id());
     for (const BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
         for (const Instruction* inst : *bb) {
@@ -87,6 +88,11 @@ UseCounts compute_use_counts(const Function& fn) {
             for_each_use(*inst, [&](const Value* v) { ++counts[v]; });
         }
     }
+}
+
+UseCounts compute_use_counts(const Function& fn) {
+    UseCounts counts;
+    compute_use_counts_into(fn, counts);
     return counts;
 }
 

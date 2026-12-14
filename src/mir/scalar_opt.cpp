@@ -135,22 +135,21 @@ namespace {
 // allocated in the function, so a recorded pointer is never reused.
 class PendingReplacements {
 public:
+    PendingReplacements() = default;
+    explicit PendingReplacements(size_t value_ids) : map_(value_ids) {}
+
     Value* resolve(Value* v) {
-        Value* root = v;
-        for (Value** next = map_.find(root); next; next = map_.find(root)) root = *next;
-        while (v != root) {  // path compression
-            Value** slot = map_.find(v);
-            Value* next = *slot;
-            *slot = root;
-            v = next;
-        }
-        return root;
+        Value** first = map_.find(v);
+        if (!first) return v;
+        return resolve_from(v, *first);
     }
 
     void remap(Instruction& inst) {
         if (map_.empty()) return;
         for_each_use_slot(inst, [&](Value*& slot) {
-            if (slot) slot = resolve(slot);
+            if (slot) {
+                if (Value** first = map_.find(slot)) slot = resolve_from(slot, *first);
+            }
         });
     }
 
@@ -173,6 +172,17 @@ public:
     }
 
 private:
+    Value* resolve_from(Value* v, Value* root) {
+        for (Value** next = map_.find(root); next; next = map_.find(root)) root = *next;
+        while (v != root) {  // path compression
+            Value** slot = map_.find(v);
+            Value* next = *slot;
+            *slot = root;
+            v = next;
+        }
+        return root;
+    }
+
     // Looked up for every operand of every instruction a pass visits, so
     // indexed by value id rather than hashed.
     DenseIdMap<Value, Value*> map_;
@@ -291,7 +301,7 @@ bool fold_constants(Function& fn) {
     bool changed = false;
     Builder b(*fn.parent());
     b.set_function(&fn);
-    PendingReplacements pending;
+    PendingReplacements pending(fn.current_next_value_id());
     std::optional<number_bits::Facts> facts;
 
     for (BasicBlock* bb : fn.blocks()) {
@@ -763,7 +773,7 @@ bool dominator_cse(Function& fn) {
         }
     };
     std::vector<std::pair<ExprKey, size_t>> undo;
-    PendingReplacements pending;
+    PendingReplacements pending(fn.current_next_value_id());
 
     // An explicit stack: a deep dominator tree must not overflow the C++ one.
     struct Frame {

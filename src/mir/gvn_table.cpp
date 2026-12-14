@@ -234,12 +234,25 @@ void GvnTable::insert_expression(const GvnExpression& expr, Value* val) {
     expr_map_.insert(expr, val);
 }
 
+Value* GvnTable::lookup_or_insert_expression(const GvnExpression& expr, Value* val) {
+    return expr_map_.lookup_or_insert(expr, val);
+}
+
 Value* GvnTable::lookup_load(const AvailableLoadKey& key) const {
     return load_map_.lookup(key);
 }
 
 void GvnTable::insert_load(const AvailableLoadKey& key, Value* val) {
     load_map_.insert(key, val);
+}
+
+Value* GvnTable::lookup_or_insert_load(const AvailableLoadKey& key, Value* val) {
+    return load_map_.lookup_or_insert(key, val);
+}
+
+void GvnTable::clear() {
+    expr_map_.clear();
+    load_map_.clear();
 }
 
 } // namespace brass

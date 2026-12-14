@@ -24,11 +24,18 @@ void for_each_use_slot(Instruction& inst, F&& f) {
     for (Value*& v : inst.operands()) f(v);
     if (!inst.has_extra()) return;
     for (Value*& v : inst.state_map()) f(v);
-    for (Value*& v : inst.branch_target().args) f(v);
-    for (Value*& v : inst.true_target().args) f(v);
-    for (Value*& v : inst.false_target().args) f(v);
-    for (SwitchCase& sc : inst.switch_cases()) {
-        for (Value*& v : sc.target.args) f(v);
+    const Opcode op = inst.opcode();
+    if (!is_terminator(op)) return;
+    if (op == Opcode::br) {
+        for (Value*& v : inst.branch_target().args) f(v);
+    } else if (op == Opcode::br_if || op == Opcode::invoke) {
+        for (Value*& v : inst.true_target().args) f(v);
+        for (Value*& v : inst.false_target().args) f(v);
+    } else if (op == Opcode::switch_) {
+        for (Value*& v : inst.branch_target().args) f(v);
+        for (SwitchCase& sc : inst.switch_cases()) {
+            for (Value*& v : sc.target.args) f(v);
+        }
     }
 }
 
@@ -38,11 +45,18 @@ void for_each_use(const Instruction& inst, F&& f) {
     for (Value* v : inst.operands()) if (v) f(v);
     if (!inst.has_extra()) return;
     for (Value* v : inst.state_map()) if (v) f(v);
-    for (Value* v : inst.branch_target().args) if (v) f(v);
-    for (Value* v : inst.true_target().args) if (v) f(v);
-    for (Value* v : inst.false_target().args) if (v) f(v);
-    for (const SwitchCase& sc : inst.switch_cases()) {
-        for (Value* v : sc.target.args) if (v) f(v);
+    const Opcode op = inst.opcode();
+    if (!is_terminator(op)) return;
+    if (op == Opcode::br) {
+        for (Value* v : inst.branch_target().args) if (v) f(v);
+    } else if (op == Opcode::br_if || op == Opcode::invoke) {
+        for (Value* v : inst.true_target().args) if (v) f(v);
+        for (Value* v : inst.false_target().args) if (v) f(v);
+    } else if (op == Opcode::switch_) {
+        for (Value* v : inst.branch_target().args) if (v) f(v);
+        for (const SwitchCase& sc : inst.switch_cases()) {
+            for (Value* v : sc.target.args) if (v) f(v);
+        }
     }
 }
 
@@ -97,6 +111,7 @@ bool has_uses(const Function& fn, const Value* val);
 
 // Use counts of every value `fn` reads; a value it never reads has none.
 using UseCounts = DenseIdMap<Value, uint32_t>;
+void compute_use_counts_into(const Function& fn, UseCounts& counts);
 UseCounts compute_use_counts(const Function& fn);
 
 // Removes parameter `index` of `bb` and the matching argument on every edge

@@ -42,6 +42,15 @@ Id SpirvISel::builtin_fvec4_component(spv::BuiltIn b, uint32_t component) {
 }
 
 Id SpirvISel::descriptor_var(const target::SpirvDescriptorBinding& db, Id handle_type, spv::StorageClass sc) {
+    const uint64_t dkey = (static_cast<uint64_t>(db.set) << 32) | db.binding;
+    auto it = desc_vars_.find(dkey);
+    if (it != desc_vars_.end()) {
+        if (!(it->second.db == db)) {
+            fail("descriptor (set=" + std::to_string(db.set) + ", binding=" + std::to_string(db.binding) +
+                 ") used as two different descriptors");
+        }
+        return it->second.var;
+    }
     std::string key = "desc." + std::to_string(db.set) + "." + std::to_string(db.binding);
     Id& var = m_.cached(key);
     if (!var) {
@@ -52,16 +61,17 @@ Id SpirvISel::descriptor_var(const target::SpirvDescriptorBinding& db, Id handle
         m_.set_name(var, "desc_s" + std::to_string(db.set) + "_b" + std::to_string(db.binding));
         descriptors_.push_back(db);
     } else {
-        auto it = std::find_if(descriptors_.begin(), descriptors_.end(), [&](const target::SpirvDescriptorBinding& d) {
+        auto dit = std::find_if(descriptors_.begin(), descriptors_.end(), [&](const target::SpirvDescriptorBinding& d) {
             return d.set == db.set && d.binding == db.binding;
         });
-        if (it == descriptors_.end() || !(*it == db)) {
+        if (dit == descriptors_.end() || !(*dit == db)) {
             fail("descriptor (set=" + std::to_string(db.set) + ", binding=" + std::to_string(db.binding) +
                  ") used as two different descriptors");
         }
     }
     Id vid = var;
     use_global(vid);
+    desc_vars_.emplace(dkey, CachedDescriptor{vid, db});
     return vid;
 }
 
@@ -460,26 +470,22 @@ Id SpirvISel::Intrinsics::buffer_var(SpirvISel& isel, const brass::Instruction& 
     if (store && !storage) isel.fail(std::string(inst.symbol()) + ": a uniform buffer is read-only");
     if (!storage && db.bytes == 0) isel.fail(std::string(inst.symbol()) + ": a uniform block needs a size");
     const spv::StorageClass sc = storage ? spv::StorageClassStorageBuffer : spv::StorageClassUniform;
+    const uint64_t bkey = (static_cast<uint64_t>(db.set) << 32) | db.binding;
+    if (auto it = isel.buffer_vars_.find(bkey); it != isel.buffer_vars_.end()) {
+        if (!(it->second.db == db)) {
+            isel.fail("descriptor (set=" + std::to_string(db.set) + ", binding=" + std::to_string(db.binding) +
+                      ") used as two different descriptors");
+        }
+        storage_out = storage;
+        vec4_rows_out = it->second.vec4_rows;
+        return it->second.var;
+    }
     Id u32 = isel.t_u32();
     std::string key = "buffer_block." + std::to_string(db.set) + "." + std::to_string(db.binding);
     Id& block = m.cached(key);
     Id& vec4_flag = m.cached(key + ".vec4");
     if (!block) {
-        bool vec4_rows = !storage;
-        if (storage && isel.mir_) {
-            for (const BasicBlock* bb : isel.mir_->blocks()) {
-                for (const Instruction* in = bb->head(); in && !vec4_rows; in = in->next()) {
-                    if (in->opcode() == Opcode::call && in->symbol() == "spirv_buffer_load" &&
-                        in->type().is_vector() && in->operand_count() >= 2) {
-                        int64_t iset = -1, ibind = -1;
-                        if (isel.const_int(in->operand(0), &iset) && isel.const_int(in->operand(1), &ibind) &&
-                            iset == set && ibind == binding) {
-                            vec4_rows = true;
-                        }
-                    }
-                }
-            }
-        }
+        const bool vec4_rows = !storage || isel.vec4_buffer_bindings_.count(bkey) != 0;
         vec4_flag = vec4_rows ? 1 : 0;
         Id arr = 0;
         if (storage && !vec4_rows) {
@@ -498,7 +504,9 @@ Id SpirvISel::Intrinsics::buffer_var(SpirvISel& isel, const brass::Instruction& 
     }
     storage_out = storage;
     vec4_rows_out = (vec4_flag != 0);
-    return isel.descriptor_var(db, block, sc);
+    Id var = isel.descriptor_var(db, block, sc);
+    isel.buffer_vars_.emplace(bkey, CachedBufferVar{var, db, vec4_rows_out});
+    return var;
 }
 
 void SpirvISel::Intrinsics::buffer_load(SpirvISel& isel, const brass::Instruction& inst) {

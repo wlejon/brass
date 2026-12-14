@@ -87,37 +87,42 @@ private:
     DenseIdMap<BasicBlock, uint8_t> exec_out_bits_; // bit 0: br / br_if.true, bit 1: br_if.false
     DenseIdMap<BasicBlock, uint8_t> executable_blocks_;
 
-    std::vector<Value*> ssa_worklist_;
-    DenseIdMap<Value, uint8_t> in_ssa_worklist_;
-    DenseIdMap<Value, LatticeValue> lattice_;
+    struct LatEntry {
+        LatticeValue val = LatticeValue::make_top();
+        uint8_t in_worklist = 0;
+    };
+    struct Range {
+        uint32_t off = 0;
+        uint32_t cnt = 0;
+    };
 
-    // Flat CSR def-use tables (zero per-value heap allocations).
-    DenseIdMap<Value, uint32_t> user_off_;
-    DenseIdMap<Value, uint32_t> user_cnt_;
+    std::vector<Value*> ssa_worklist_;
+    DenseIdMap<Value, LatEntry> lattice_;
+
+    // Flat CSR def-use tables (zero per-value heap allocations, single map each).
+    DenseIdMap<Value, Range> user_range_;
     std::vector<Instruction*> user_data_;
 
-    DenseIdMap<Value, uint32_t> phi_off_;
-    DenseIdMap<Value, uint32_t> phi_cnt_;
+    DenseIdMap<Value, Range> phi_range_;
     std::vector<PhiArgUse> phi_data_;
 
     std::unordered_set<BasicBlock*> resume_targets_;
 
     LatticeValue get_lattice(const Value* v) const {
         if (!v) return LatticeValue::make_top();
-        if (const LatticeValue* found = lattice_.find(v)) {
-            return *found;
+        if (const LatEntry* found = lattice_.find(v)) {
+            return found->val;
         }
         return LatticeValue::make_top();
     }
 
     void set_lattice(Value* v, const LatticeValue& new_val) {
         if (!v) return;
-        LatticeValue& slot = lattice_.get_or_insert(v, LatticeValue::make_top());
-        if (slot != new_val) {
-            slot = new_val;
-            uint8_t& queued = in_ssa_worklist_.get_or_insert(v, 0);
-            if (!queued) {
-                queued = 1;
+        LatEntry& slot = lattice_.get_or_insert(v, LatEntry{});
+        if (slot.val != new_val) {
+            slot.val = new_val;
+            if (!slot.in_worklist) {
+                slot.in_worklist = 1;
                 ssa_worklist_.push_back(v);
             }
         }
@@ -168,12 +173,9 @@ private:
         const size_t n_vals = fn_.current_next_value_id();
         exec_out_bits_.reserve(n_blocks);
         executable_blocks_.reserve(n_blocks);
-        in_ssa_worklist_.reserve(n_vals);
         lattice_.reserve(n_vals);
-        user_off_.reserve(n_vals);
-        user_cnt_.reserve(n_vals);
-        phi_off_.reserve(n_vals);
-        phi_cnt_.reserve(n_vals);
+        user_range_.reserve(n_vals);
+        phi_range_.reserve(n_vals);
 
         for (const auto& rp : fn_.resume_points()) {
             if (rp.second) {
@@ -190,14 +192,14 @@ private:
                 if (!inst) continue;
                 for (size_t i = 0; i < inst->operand_count(); ++i) {
                     if (Value* op = inst->operand(i)) {
-                        ++user_cnt_[op];
+                        ++user_range_[op].cnt;
                         ++total_users;
                     }
                 }
                 if (inst->has_extra()) {
                     for (Value* sv : inst->state_map()) {
                         if (sv) {
-                            ++user_cnt_[sv];
+                            ++user_range_[sv].cnt;
                             ++total_users;
                         }
                     }
@@ -205,7 +207,7 @@ private:
                         if (!bt.block) return;
                         for (Value* arg : bt.args) {
                             if (arg) {
-                                ++phi_cnt_[arg];
+                                ++phi_range_[arg].cnt;
                                 ++total_phis;
                             }
                         }
@@ -230,37 +232,42 @@ private:
         user_data_.resize(total_users);
         phi_data_.resize(total_phis);
         uint32_t u_pos = 0;
-        user_cnt_.for_each([&](const Value* v, uint32_t cnt) {
-            user_off_.insert(v, u_pos);
-            u_pos += cnt;
+        user_range_.for_each_mut([&](const Value*, Range& r) {
+            r.off = u_pos;
+            u_pos += r.cnt;
+            r.cnt = 0;
         });
         uint32_t p_pos = 0;
-        phi_cnt_.for_each([&](const Value* v, uint32_t cnt) {
-            phi_off_.insert(v, p_pos);
-            p_pos += cnt;
+        phi_range_.for_each_mut([&](const Value*, Range& r) {
+            r.off = p_pos;
+            p_pos += r.cnt;
+            r.cnt = 0;
         });
 
-        // Pass 2: fill CSR arrays using user_cnt_/phi_cnt_ as write cursors (then restore counts via offset diff, or separate cursor).
-        DenseIdMap<Value, uint32_t> u_cur = user_off_;
-        DenseIdMap<Value, uint32_t> p_cur = phi_off_;
+        // Pass 2: fill CSR arrays in-place using `r.cnt` as the write cursor.
         for (BasicBlock* bb : fn_.blocks()) {
             if (!bb) continue;
             for (Instruction* inst : *bb) {
                 if (!inst) continue;
                 for (size_t i = 0; i < inst->operand_count(); ++i) {
                     if (Value* op = inst->operand(i)) {
-                        user_data_[(*u_cur.find(op))++] = inst;
+                        Range& r = *user_range_.find(op);
+                        user_data_[r.off + r.cnt++] = inst;
                     }
                 }
                 if (inst->has_extra()) {
                     for (Value* sv : inst->state_map()) {
-                        if (sv) user_data_[(*u_cur.find(sv))++] = inst;
+                        if (sv) {
+                            Range& r = *user_range_.find(sv);
+                            user_data_[r.off + r.cnt++] = inst;
+                        }
                     }
                     auto record_target_args = [&](const BranchTarget& bt) {
                         if (!bt.block) return;
                         for (size_t i = 0; i < bt.args.size(); ++i) {
                             if (Value* arg = bt.args[i]) {
-                                phi_data_[(*p_cur.find(arg))++] = PhiArgUse{bb, bt.block, i};
+                                Range& r = *phi_range_.find(arg);
+                                phi_data_[r.off + r.cnt++] = PhiArgUse{bb, bt.block, i};
                             }
                         }
                     };
@@ -502,12 +509,11 @@ private:
             while (!ssa_worklist_.empty()) {
                 Value* val = ssa_worklist_.back();
                 ssa_worklist_.pop_back();
-                if (uint8_t* q = in_ssa_worklist_.find(val)) *q = 0;
+                if (LatEntry* e = lattice_.find(val)) e->in_worklist = 0;
 
-                if (const uint32_t* cnt = user_cnt_.find(val)) {
-                    const uint32_t off = *user_off_.find(val);
-                    const uint32_t end = off + *cnt;
-                    for (uint32_t i = off; i < end; ++i) {
+                if (const Range* r = user_range_.find(val)) {
+                    const uint32_t end = r->off + r->cnt;
+                    for (uint32_t i = r->off; i < end; ++i) {
                         Instruction* user_inst = user_data_[i];
                         if (executable_blocks_.value_or(user_inst->parent(), 0)) {
                             evaluate_instruction(user_inst);
@@ -515,10 +521,9 @@ private:
                     }
                 }
 
-                if (const uint32_t* cnt = phi_cnt_.find(val)) {
-                    const uint32_t off = *phi_off_.find(val);
-                    const uint32_t end = off + *cnt;
-                    for (uint32_t i = off; i < end; ++i) {
+                if (const Range* r = phi_range_.find(val)) {
+                    const uint32_t end = r->off + r->cnt;
+                    for (uint32_t i = r->off; i < end; ++i) {
                         const auto& entry = phi_data_[i];
                         if (is_edge_executable(entry.from_bb, entry.dest_bb)) {
                             evaluate_block_param(entry.dest_bb, entry.param_idx);
@@ -587,6 +592,8 @@ private:
                     if (c_lat.is_constant()) {
                         BranchTarget target = (c_lat.as_i32() != 0) ? term->true_target() : term->false_target();
                         term->set_opcode(Opcode::br);
+                        term->true_target() = BranchTarget();
+                        term->false_target() = BranchTarget();
                         term->set_branch_target(std::move(target));
                         term->operands().clear();
                         if (options_.stats) options_.stats->branches_folded++;

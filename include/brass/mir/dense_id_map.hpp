@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -29,42 +30,41 @@ public:
     explicit DenseIdMap(size_t ids) { reserve(ids); }
 
     void reserve(size_t ids) {
-        if (owner_.size() < ids) {
-            owner_.resize(ids, nullptr);
-            vals_.resize(ids);
+        if (slots_.size() < ids) {
+            slots_.resize(ids);
         }
     }
 
     // Inserts `v` for `k`; false (and nothing changes) when `k` is present.
     bool insert(const Key* k, const T& v) {
         const uint32_t id = k->id();
-        if (id >= owner_.size()) {
+        if (id >= slots_.size()) {
             // An id far past any function's count is no index to size by.
             if (id >= kMaxDenseId) return spill(k, v);
             reserve(grow_to(id));
         }
-        const Key*& slot = owner_[id];
-        if (slot == nullptr) {
-            slot = k;
-            vals_[id] = v;
+        Slot& s = slots_[id];
+        if (s.owner == nullptr) {
+            s.owner = k;
+            s.val = v;
             ++size_;
             return true;
         }
-        if (slot == k) return false;
+        if (s.owner == k) return false;
         return spill(k, v);
     }
 
     // The payload of `k`, inserting `init` first when it is absent.
     T& get_or_insert(const Key* k, const T& init) {
         const uint32_t id = k->id();
-        if (id < owner_.size()) {
-            const Key*& slot = owner_[id];
-            if (slot == k) return vals_[id];
-            if (slot == nullptr) {
-                slot = k;
-                vals_[id] = init;
+        if (id < slots_.size()) {
+            Slot& s = slots_[id];
+            if (s.owner == k) return s.val;
+            if (s.owner == nullptr) {
+                s.owner = k;
+                s.val = init;
                 ++size_;
-                return vals_[id];
+                return s.val;
             }
             auto [it, inserted] = spill_.emplace(k, init);
             if (inserted) ++size_;
@@ -76,16 +76,17 @@ public:
             return it->second;
         }
         reserve(grow_to(id));
-        owner_[id] = k;
-        vals_[id] = init;
+        Slot& s = slots_[id];
+        s.owner = k;
+        s.val = init;
         ++size_;
-        return vals_[id];
+        return s.val;
     }
     T& operator[](const Key* k) { return get_or_insert(k, T{}); }
 
     T* find(const Key* k) {
         const uint32_t id = k->id();
-        if (id < owner_.size() && owner_[id] == k) return &vals_[id];
+        if (id < slots_.size() && slots_[id].owner == k) return &slots_[id].val;
         if (spill_.empty()) return nullptr;
         auto it = spill_.find(k);
         return it == spill_.end() ? nullptr : &it->second;
@@ -103,15 +104,21 @@ public:
 
     // Drops every entry and keeps the storage for the next fill.
     void clear() {
-        std::fill(owner_.begin(), owner_.end(), nullptr);
+        for (Slot& s : slots_) {
+            if (s.owner) {
+                s.owner = nullptr;
+                if constexpr (!std::is_trivially_destructible_v<T>) s.val = T{};
+            }
+        }
         spill_.clear();
         size_ = 0;
     }
 
     bool erase(const Key* k) {
         const uint32_t id = k->id();
-        if (id < owner_.size() && owner_[id] == k) {
-            owner_[id] = nullptr;
+        if (id < slots_.size() && slots_[id].owner == k) {
+            slots_[id].owner = nullptr;
+            if constexpr (!std::is_trivially_destructible_v<T>) slots_[id].val = T{};
             --size_;
             return true;
         }
@@ -124,22 +131,27 @@ public:
     // Every (key, payload) pair, in no particular order.
     template <typename Fn>
     void for_each(Fn&& fn) const {
-        for (size_t i = 0; i < owner_.size(); ++i) {
-            if (owner_[i]) fn(owner_[i], vals_[i]);
+        for (const Slot& s : slots_) {
+            if (s.owner) fn(s.owner, s.val);
         }
         for (const auto& [k, v] : spill_) fn(k, v);
     }
 
     template <typename Fn>
     void for_each_mut(Fn&& fn) {
-        for (size_t i = 0; i < owner_.size(); ++i) {
-            if (owner_[i]) fn(owner_[i], vals_[i]);
+        for (Slot& s : slots_) {
+            if (s.owner) fn(s.owner, s.val);
         }
         for (auto& [k, v] : spill_) fn(k, v);
     }
 
 private:
     static constexpr uint32_t kMaxDenseId = 1u << 24;
+
+    struct Slot {
+        const Key* owner = nullptr;
+        T val{};
+    };
 
     bool spill(const Key* k, const T& v) {
         const bool fresh = spill_.emplace(k, v).second;
@@ -150,8 +162,7 @@ private:
         const size_t want = static_cast<size_t>(id) + 1;
         return want < 64 ? 64 : want + want / 2;
     }
-    std::vector<const Key*> owner_;
-    std::vector<T> vals_;
+    std::vector<Slot> slots_;
     std::unordered_map<const Key*, T> spill_;
     size_t size_ = 0;
 };

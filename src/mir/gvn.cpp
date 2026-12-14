@@ -68,49 +68,29 @@ void apply_substitutions(Function& fn, const DenseIdMap<Value, Value*>& subst_ma
                 }
             }
             if (!inst->has_extra()) continue;
-            for (size_t i = 0; i < inst->branch_target().args.size(); ++i) {
-                Value* op = inst->branch_target().args[i];
-                Value* r = resolve(op);
-                if (r != op) {
-                    inst->branch_target().args[i] = r;
-                }
-            }
-            for (size_t i = 0; i < inst->true_target().args.size(); ++i) {
-                Value* op = inst->true_target().args[i];
-                Value* r = resolve(op);
-                if (r != op) {
-                    inst->true_target().args[i] = r;
-                }
-            }
-            for (size_t i = 0; i < inst->false_target().args.size(); ++i) {
-                Value* op = inst->false_target().args[i];
-                Value* r = resolve(op);
-                if (r != op) {
-                    inst->false_target().args[i] = r;
-                }
-            }
-            for (size_t i = 0; i < inst->default_target().args.size(); ++i) {
-                Value* op = inst->default_target().args[i];
-                Value* r = resolve(op);
-                if (r != op) {
-                    inst->default_target().args[i] = r;
-                }
-            }
-            for (auto& sc : inst->switch_cases()) {
-                for (size_t i = 0; i < sc.target.args.size(); ++i) {
-                    Value* op = sc.target.args[i];
-                    Value* r = resolve(op);
-                    if (r != op) {
-                        sc.target.args[i] = r;
-                    }
-                }
-            }
             for (size_t i = 0; i < inst->state_map().size(); ++i) {
                 Value* op = inst->state_map()[i];
                 Value* r = resolve(op);
                 if (r != op) {
                     inst->state_map()[i] = r;
                 }
+            }
+            const Opcode iop = inst->opcode();
+            if (!is_terminator(iop)) continue;
+            auto remap_args = [&](std::vector<Value*>& args) {
+                for (Value*& op : args) {
+                    Value* r = resolve(op);
+                    if (r != op) op = r;
+                }
+            };
+            if (iop == Opcode::br) {
+                remap_args(inst->branch_target().args);
+            } else if (iop == Opcode::br_if || iop == Opcode::invoke) {
+                remap_args(inst->true_target().args);
+                remap_args(inst->false_target().args);
+            } else if (iop == Opcode::switch_) {
+                remap_args(inst->default_target().args);
+                for (auto& sc : inst->switch_cases()) remap_args(sc.target.args);
             }
         }
     }
@@ -246,38 +226,66 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
 
     bool any_changed = false;
 
+    // Reusable per-iteration scratch structures.
+    GvnTable table;
+    std::vector<Instruction*> to_remove;
+    DenseIdMap<Value, Value*> subst_map(fn.current_next_value_id());
+    std::vector<std::pair<const Value*, Instruction*>> tagged_reads;
+    std::vector<size_t> tagged_scopes;
+    struct FactUndo {
+        const Value* val;
+        bool had_prev;
+        int32_t prev;
+    };
+    DenseIdMap<Value, int32_t> active_facts(fn.current_next_value_id());
+    std::vector<FactUndo> fact_undos;
+    std::vector<size_t> fact_scopes;
+
+    // Check once whether the function contains any MIR loads or stores that
+    // RLE / DSE can act on (GPU shaders mostly use descriptor intrinsics).
+    bool has_loads = false;
+    bool has_stores = false;
+    if (options.enable_rle || options.enable_dse) {
+        for (const BasicBlock* bb : fn.blocks()) {
+            if (!bb) continue;
+            for (const Instruction* inst : *bb) {
+                if (!inst) continue;
+                const Opcode op = inst->opcode();
+                if (op == Opcode::load || op == Opcode::vload) has_loads = true;
+                else if (op == Opcode::store || op == Opcode::vstore) has_stores = true;
+            }
+            if (has_loads && has_stores) break;
+        }
+    }
+
     // Run GVN up to 3 fixed-point iterations (CFG and DominatorTree are invariant).
     for (size_t iter = 0; iter < 3; ++iter) {
         bool iter_changed = false;
+        const bool run_rle = options.enable_rle && has_loads;
+        const bool run_dse = options.enable_dse && has_stores;
 
         std::optional<AliasAnalysis> aa_opt;
         std::optional<MemorySSA> mssa_opt;
-        if (options.enable_rle || options.enable_dse) {
+        if (run_rle || run_dse) {
             aa_opt.emplace(fn);
-            if (options.enable_rle) mssa_opt.emplace(fn, dom, *aa_opt);
+            if (run_rle) mssa_opt.emplace(fn, dom, *aa_opt);
         }
-        GvnTable table;
-
-        std::vector<Instruction*> to_remove;
-        DenseIdMap<Value, Value*> subst_map(fn.current_next_value_id());
+        table.clear();
+        to_remove.clear();
+        subst_map.clear();
+        subst_map.reserve(fn.current_next_value_id());
         // Lazy GcFreePaths: only constructed if the function contains tagged bitcasts.
         std::optional<GcFreePaths> gc_free;
         auto get_gc_free = [&]() -> GcFreePaths& {
             if (!gc_free) gc_free.emplace(fn, dom);
             return *gc_free;
         };
-        std::vector<std::pair<const Value*, Instruction*>> tagged_reads;
-        std::vector<size_t> tagged_scopes;
-
-        // Active dominating branch/guard facts in O(1) via DenseIdMap + undo log.
-        struct FactUndo {
-            const Value* val;
-            bool had_prev;
-            int32_t prev;
-        };
-        DenseIdMap<Value, int32_t> active_facts(fn.current_next_value_id());
-        std::vector<FactUndo> fact_undos;
-        std::vector<size_t> fact_scopes;
+        tagged_reads.clear();
+        tagged_scopes.clear();
+        active_facts.clear();
+        active_facts.reserve(fn.current_next_value_id());
+        fact_undos.clear();
+        fact_scopes.clear();
         size_t active_fact_count = 0;
         auto push_fact = [&](const Value* v, int32_t imm) {
             if (int32_t* cur = active_facts.find(v)) {
@@ -341,7 +349,7 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                         }
                     }
                 }
-                if (cur->has_extra()) {
+                if (cur->has_extra() && is_terminator(op)) {
                     auto apply_facts_to_args = [&](std::vector<Value*>& args) {
                         for (Value*& arg : args) {
                             Value* r = resolve(arg);
@@ -358,11 +366,16 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                             }
                         }
                     };
-                    apply_facts_to_args(cur->branch_target().args);
-                    apply_facts_to_args(cur->true_target().args);
-                    apply_facts_to_args(cur->false_target().args);
-                    for (auto& sc : cur->switch_cases()) {
-                        apply_facts_to_args(sc.target.args);
+                    if (op == Opcode::br) {
+                        apply_facts_to_args(cur->branch_target().args);
+                    } else if (op == Opcode::br_if || op == Opcode::invoke) {
+                        apply_facts_to_args(cur->true_target().args);
+                        apply_facts_to_args(cur->false_target().args);
+                    } else if (op == Opcode::switch_) {
+                        apply_facts_to_args(cur->branch_target().args);
+                        for (auto& sc : cur->switch_cases()) {
+                            apply_facts_to_args(sc.target.args);
+                        }
                     }
                     if (op == Opcode::br_if && cur->operand_count() >= 1 && cur->operand(0) &&
                         cur->operand(0)->type().is_i32()) {
@@ -437,7 +450,7 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                 // 1. Pure Expression CSE with Commutative Canonicalization
                 if (options.enable_cse && is_pure_gvn_op(cur)) {
                     GvnExpression expr = GvnExpression::from_instruction(cur);
-                    Value* existing = table.lookup_expression(expr);
+                    Value* existing = table.lookup_or_insert_expression(expr, cur->result());
                     if (existing && existing != cur->result()) {
                         Value* leader = resolve(existing);
                         subst_map[cur->result()] = leader;
@@ -446,13 +459,11 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                         iter_changed = true;
                         cur = next;
                         continue;
-                    } else {
-                        table.insert_expression(expr, cur->result());
                     }
                 }
 
                 // 2. Redundant Load Elimination (RLE)
-                if (options.enable_rle && (op == Opcode::load || op == Opcode::vload)) {
+                if (run_rle && (op == Opcode::load || op == Opcode::vload)) {
                     const AliasAnalysis& aa = *aa_opt;
                     MemorySSA& mssa = *mssa_opt;
                     Value* res_val = cur->result();
@@ -496,7 +507,7 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                     int32_t total_off = off + static_cast<int32_t>(dummy);
                     AvailableLoadKey load_key{ underlying_base ? underlying_base : base, total_off, mtype, mem_id };
 
-                    Value* dominating_load_val = table.lookup_load(load_key);
+                    Value* dominating_load_val = table.lookup_or_insert_load(load_key, res_val);
                     if (dominating_load_val && dominating_load_val != res_val) {
                         dominating_load_val = resolve(dominating_load_val);
                         subst_map[res_val] = dominating_load_val;
@@ -505,8 +516,6 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
                         iter_changed = true;
                         cur = next;
                         continue;
-                    } else {
-                        table.insert_load(load_key, res_val);
                     }
                 }
 
@@ -550,7 +559,7 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
         }
 
         // 3. Dead Store Elimination (DSE)
-        if (options.enable_dse) {
+        if (run_dse) {
             iter_changed |= run_dse_pass(fn, *aa_opt, options.stats);
         }
 

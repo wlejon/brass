@@ -144,10 +144,12 @@ bool hoist_pure_gpu_loop_invariants(Function& fn) {
     if (loops.empty()) return false;
 
     bool changed = false;
+    DenseIdMap<Value, uint8_t> invariant_defs(fn.current_next_value_id());
+    std::vector<std::pair<BasicBlock*, Instruction*>> to_hoist;
+    std::vector<Instruction*> needed_consts;
     for (LoopInfo* loop : loops) {
         if (!loop) continue;
-        std::unordered_set<const Value*> invariant_defs;
-        std::vector<std::pair<BasicBlock*, Instruction*>> to_hoist;
+        to_hoist.clear();
 
         bool progress = true;
         while (progress) {
@@ -156,12 +158,12 @@ bool hoist_pure_gpu_loop_invariants(Function& fn) {
                 if (!bb || bb == loop->preheader()) continue;
                 for (Instruction* inst : *bb) {
                     if (!inst || !inst->produces_value() || !is_pure_hoistable_gpu_op(inst->opcode())) continue;
-                    if (invariant_defs.count(inst->result())) continue;
+                    if (invariant_defs.contains(inst->result())) continue;
                     bool ops_invariant = true;
-                    std::vector<Instruction*> needed_consts;
+                    needed_consts.clear();
                     for (size_t i = 0; i < inst->operand_count(); ++i) {
                         const Value* op = inst->operand(i);
-                        if (!op || is_defined_outside_loop(*loop, op) || invariant_defs.count(op)) {
+                        if (!op || is_defined_outside_loop(*loop, op) || invariant_defs.contains(op)) {
                             continue;
                         }
                         if (op->is_instruction()) {
@@ -177,11 +179,11 @@ bool hoist_pure_gpu_loop_invariants(Function& fn) {
                     }
                     if (ops_invariant) {
                         for (Instruction* cinst : needed_consts) {
-                            if (cinst->result() && invariant_defs.insert(cinst->result()).second) {
+                            if (cinst->result() && invariant_defs.insert(cinst->result(), 1)) {
                                 to_hoist.push_back({cinst->parent(), cinst});
                             }
                         }
-                        invariant_defs.insert(inst->result());
+                        invariant_defs.insert(inst->result(), 1);
                         to_hoist.push_back({bb, inst});
                         progress = true;
                     }
@@ -190,6 +192,9 @@ bool hoist_pure_gpu_loop_invariants(Function& fn) {
         }
 
         if (to_hoist.empty()) continue;
+        for (const auto& [bb_h, inst_h] : to_hoist) {
+            if (inst_h->result()) invariant_defs.erase(inst_h->result());
+        }
         BasicBlock* preheader = LoopAnalysis::ensure_preheader(fn, *loop);
         if (!preheader || !preheader->terminator()) continue;
 

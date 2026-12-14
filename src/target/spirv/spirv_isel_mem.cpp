@@ -98,6 +98,12 @@ void SpirvISel::analyze_allocas() {
             } else if (op == Opcode::load || op == Opcode::load_indexed || op == Opcode::vload ||
                        op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore) {
                 mem_ops.emplace_back(bb, u);
+            } else if (op == Opcode::call && u->type().is_vector() && u->symbol() == "spirv_buffer_load" &&
+                       u->operand_count() >= 2) {
+                int64_t iset = -1, ibind = -1;
+                if (const_int(u->operand(0), &iset) && const_int(u->operand(1), &ibind) && iset >= 0 && ibind >= 0) {
+                    vec4_buffer_bindings_.insert((static_cast<uint64_t>(iset) << 32) | static_cast<uint32_t>(ibind));
+                }
             }
         }
     }
