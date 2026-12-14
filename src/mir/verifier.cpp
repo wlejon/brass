@@ -20,13 +20,13 @@ namespace {
 // Whether some guard of `fn` without an exit-stub function resumes in a
 // resume_table block of its id.
 bool guards_resume_in_table(const Function& fn) {
+    if (fn.resume_points().empty()) return false;
     for (const BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
         for (const Instruction* inst : *const_cast<BasicBlock*>(bb)) {
             if (inst && inst->opcode() == Opcode::guard && !fn.guard_exit_stub(*inst) &&
-                fn.get_resume_target(inst->resume_id())) {
+                fn.get_resume_target(inst->resume_id()))
                 return true;
-            }
         }
     }
     return false;
@@ -36,15 +36,11 @@ bool guards_resume_in_table(const Function& fn) {
 
 void Verifier::report_error(std::string msg) {
     has_error_ = true;
-    if (diag_) {
-        diag_->error(std::move(msg));
-    }
+    if (diag_) diag_->error(std::move(msg));
 }
 
 void Verifier::report_warning(std::string msg) {
-    if (diag_) {
-        diag_->warning(std::move(msg));
-    }
+    if (diag_) diag_->warning(std::move(msg));
 }
 
 bool Verifier::verify_module(const Module& mod) {
@@ -132,6 +128,11 @@ bool Verifier::verify_function(const Function& fn) {
 
     // Compute Dominance
     DominanceCalculator dom(fn);
+    int table_guards_cached = -1;  // -1: unknown, 0: false, 1: true
+    auto has_table_guards = [&]() -> bool {
+        if (table_guards_cached < 0) table_guards_cached = guards_resume_in_table(fn) ? 1 : 0;
+        return table_guards_cached != 0;
+    };
 
     // Verify each block and instruction. The report prefixes are rebuilt in
     // place, not allocated per instruction of every verified function.
@@ -776,7 +777,7 @@ bool Verifier::verify_function(const Function& fn) {
                                 }
                             }
                         }
-                    } else if (guards_resume_in_table(fn)) {
+                    } else if (has_table_guards()) {
                         // The function resumes its guards in resume_table
                         // blocks, but not this one: Tier 0 would have nowhere
                         // to go when it fails (text MIR written when every

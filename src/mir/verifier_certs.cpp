@@ -227,6 +227,69 @@ void verify_guard_elim_certificates(
 
     DominatorTree dom(fn);
 
+    // Pre-index guard and conditional-branch witnesses once in O(I) so
+    // DominatedSameCond checks stay O(1) amortized instead of O(Certs * I).
+    std::unordered_map<const Value*, std::vector<const BasicBlock*>> guard_cond_blocks;
+    std::vector<const BasicBlock*> always_leave_guard_blocks;
+    struct BranchWitness {
+        const BasicBlock* from = nullptr;
+        const BasicBlock* target = nullptr;
+    };
+    std::unordered_map<const Value*, std::vector<BranchWitness>> branch_cond_edges;
+    bool guard_index_built = false;
+    auto build_guard_index = [&]() {
+        if (guard_index_built) return;
+        guard_index_built = true;
+        auto collect_and = [](auto& self, const Value* cond, int depth, auto&& visit) -> void {
+            if (!cond || depth > 8) return;
+            visit(cond);
+            const Instruction* def = cond->is_instruction() ? cond->defining_instruction() : nullptr;
+            if (def && def->opcode() == Opcode::and_ && def->operand_count() == 2) {
+                self(self, def->operand(0), depth + 1, visit);
+                self(self, def->operand(1), depth + 1, visit);
+            }
+        };
+        auto collect_or = [](auto& self, const Value* cond, int depth, auto&& visit) -> void {
+            if (!cond || depth > 8) return;
+            visit(cond);
+            const Instruction* def = cond->is_instruction() ? cond->defining_instruction() : nullptr;
+            if (def && def->opcode() == Opcode::or_ && def->operand_count() == 2) {
+                self(self, def->operand(0), depth + 1, visit);
+                self(self, def->operand(1), depth + 1, visit);
+            }
+        };
+        for (const BasicBlock* dbb : fn.blocks()) {
+            if (!dbb) continue;
+            for (const Instruction* inst : *dbb) {
+                if (!inst) continue;
+                if (inst->opcode() == Opcode::guard && inst->operand_count() > 0 && inst->operand(0)) {
+                    const Value* cond = inst->operand(0);
+                    collect_and(collect_and, cond, 0, [&](const Value* v) {
+                        auto& vec = guard_cond_blocks[v];
+                        if (vec.empty() || vec.back() != dbb) vec.push_back(dbb);
+                    });
+                    int64_t g_imm = -1;
+                    if (cert_const_int(cond, g_imm) && g_imm == 0) {
+                        if (always_leave_guard_blocks.empty() || always_leave_guard_blocks.back() != dbb) {
+                            always_leave_guard_blocks.push_back(dbb);
+                        }
+                    }
+                } else if (inst->opcode() == Opcode::br_if && inst->operand_count() > 0 && inst->operand(0) &&
+                           inst->true_target().block != inst->false_target().block) {
+                    const Value* cond = inst->operand(0);
+                    const BasicBlock* t_blk = inst->true_target().block;
+                    const BasicBlock* f_blk = inst->false_target().block;
+                    collect_and(collect_and, cond, 0, [&](const Value* v) {
+                        branch_cond_edges[v].push_back({dbb, t_blk});
+                    });
+                    collect_or(collect_or, cond, 0, [&](const Value* v) {
+                        branch_cond_edges[v].push_back({dbb, f_blk});
+                    });
+                }
+            }
+        }
+    };
+
     for (const GuardElimCert& cert : fn.guard_elim_certs()) {
         const std::string cert_prefix = fn_prefix + "GuardElimCert (resume_id " +
                                         std::to_string(cert.eliminated_resume_id) + "): ";
@@ -279,26 +342,6 @@ void verify_guard_elim_certificates(
                 // nothing about a constant.
                 int64_t c_imm = -1;
                 const bool always_leaves = cert_const_int(w_val, c_imm) && c_imm == 0;
-                auto guard_establishes = [](auto& self, const Value* cond, const Value* target, int depth) -> bool {
-                    if (!cond || !target || depth > 8) return false;
-                    if (cond == target) return true;
-                    const Instruction* def = cond->is_instruction() ? cond->defining_instruction() : nullptr;
-                    if (def && def->opcode() == Opcode::and_ && def->operand_count() == 2) {
-                        return self(self, def->operand(0), target, depth + 1) ||
-                               self(self, def->operand(1), target, depth + 1);
-                    }
-                    return false;
-                };
-                auto false_edge_establishes = [](auto& self, const Value* cond, const Value* target, int depth) -> bool {
-                    if (!cond || !target || depth > 8) return false;
-                    if (cond == target) return true;
-                    const Instruction* def = cond->is_instruction() ? cond->defining_instruction() : nullptr;
-                    if (def && def->opcode() == Opcode::or_ && def->operand_count() == 2) {
-                        return self(self, def->operand(0), target, depth + 1) ||
-                               self(self, def->operand(1), target, depth + 1);
-                    }
-                    return false;
-                };
                 auto edge_dominates = [&](const BasicBlock* from, const BasicBlock* target) -> bool {
                     if (!from || !target || target == from || !dom.dominates(target, bb)) return false;
                     for (const BasicBlock* pred : target->predecessors()) {
@@ -308,31 +351,33 @@ void verify_guard_elim_certificates(
                 };
 
                 // Verify that some dominating block has a matching guard or dominating branch edge for w_val.
+                build_guard_index();
                 bool has_dom_guard_or_branch = false;
-                for (const BasicBlock* dbb : fn.blocks()) {
-                    if (!dbb || !dom.dominates(dbb, bb)) continue;
-                    for (const Instruction* inst : *dbb) {
-                        if (!inst) continue;
-                        int64_t g_imm = -1;
-                        if (inst->opcode() == Opcode::guard &&
-                            (guard_establishes(guard_establishes, inst->operand(0), w_val, 0) ||
-                             (always_leaves && cert_const_int(inst->operand(0), g_imm) && g_imm == 0))) {
+                if (auto it = guard_cond_blocks.find(w_val); it != guard_cond_blocks.end()) {
+                    for (const BasicBlock* dbb : it->second) {
+                        if (dom.dominates(dbb, bb)) {
                             has_dom_guard_or_branch = true;
                             break;
                         }
-                        if (inst->opcode() == Opcode::br_if && dbb != bb && !always_leaves &&
-                            inst->true_target().block != inst->false_target().block) {
-                            const bool t_ok = edge_dominates(dbb, inst->true_target().block) &&
-                                              guard_establishes(guard_establishes, inst->operand(0), w_val, 0);
-                            const bool f_ok = edge_dominates(dbb, inst->false_target().block) &&
-                                              false_edge_establishes(false_edge_establishes, inst->operand(0), w_val, 0);
-                            if (t_ok || f_ok) {
+                    }
+                }
+                if (!has_dom_guard_or_branch && always_leaves) {
+                    for (const BasicBlock* dbb : always_leave_guard_blocks) {
+                        if (dom.dominates(dbb, bb)) {
+                            has_dom_guard_or_branch = true;
+                            break;
+                        }
+                    }
+                }
+                if (!has_dom_guard_or_branch && !always_leaves) {
+                    if (auto it = branch_cond_edges.find(w_val); it != branch_cond_edges.end()) {
+                        for (const BranchWitness& bw : it->second) {
+                            if (bw.from != bb && dom.dominates(bw.from, bb) && edge_dominates(bw.from, bw.target)) {
                                 has_dom_guard_or_branch = true;
                                 break;
                             }
                         }
                     }
-                    if (has_dom_guard_or_branch) break;
                 }
                 if (!has_dom_guard_or_branch) {
                     report_error(cert_prefix + "DominatedSameCond witness %" +
