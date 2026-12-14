@@ -54,6 +54,7 @@ public:
         make_loops();
         compute_order();
         place_merges();
+        if (order_dirty_) compute_order();
         g_.order = rpo_;
         for (size_t n = 0; n < g_.nodes.size(); ++n) {
             if (g_.nodes[n].kind == CfgNode::Kind::unreachable) g_.order.push_back(n);
@@ -67,18 +68,39 @@ private:
     StructuredCfg g_;
     std::vector<size_t> rpo_;
     std::vector<size_t> rpo_index_; // kNoNode when unreachable
+    std::vector<uint64_t> order_key_; // topological key matching RPO; midpoint-split on claim()
     std::vector<size_t> idom_;
+    bool order_dirty_ = false;
     std::vector<size_t> loops_;     // loop header nodes, outer before inner
+    std::unordered_map<size_t, size_t> loop_index_of_; // loop header node -> index in loops_
     std::unordered_map<size_t, std::vector<size_t>> absorbed_; // loop header -> returning exit regions taken into the loop
     std::vector<bool> claimed_;
-    // Every edit of the graph (or of absorbed_) bumps version_. The loop
-    // bodies and each node's innermost loop are computed once per version
-    // (refresh_loops), so the selections between two edits share them.
-    size_t version_ = 0;
-    size_t loops_version_ = kNoNode;
-    std::vector<std::vector<bool>> bodies_; // loop_body(loops_[i])
+    // Loop nesting forest: every node maps to its innermost loop index (or
+    // kNoNode), and Euler-tour intervals (loop_tin_/loop_tout_) answer
+    // "is node inside loop i?" in O(1) without storing L x N bitsets.
+    bool loops_dirty_ = true;
     std::vector<size_t> innermost_;         // node -> index into loops_ of its innermost loop, or kNoNode
+    std::vector<size_t> loop_parent_;       // loop idx -> enclosing loop idx, or kNoNode
+    std::vector<size_t> loop_tin_;
+    std::vector<size_t> loop_tout_;
+    mutable std::vector<uint32_t> stamp_;   // reusable visited marks
+    mutable uint32_t stamp_gen_ = 0;
     std::vector<uint8_t> side_;             // first_common's marks (bit 0: from a, bit 1: from b); zero between calls
+
+    uint32_t next_stamp() const {
+        if (stamp_.size() < g_.nodes.size()) stamp_.resize(g_.nodes.size(), 0);
+        if (++stamp_gen_ == 0) {
+            std::fill(stamp_.begin(), stamp_.end(), 0);
+            stamp_gen_ = 1;
+        }
+        return stamp_gen_;
+    }
+
+    bool in_loop(size_t node, size_t loop_idx) const {
+        if (loop_idx == kNoNode) return true;
+        size_t cur = innermost_[node];
+        return cur != kNoNode && loop_tin_[loop_idx] <= loop_tin_[cur] && loop_tin_[cur] <= loop_tout_[loop_idx];
+    }
 
     [[noreturn]] void fail(const std::string& what) const {
         throw std::runtime_error(std::string(backend_name_) + ": kernel '" + std::string(fn_.name()) + "': " + what);
@@ -96,12 +118,10 @@ private:
         node.name = std::move(name);
         g_.nodes.push_back(std::move(node));
         claimed_.push_back(false);
-        ++version_;
         return g_.nodes.size() - 1;
     }
 
     size_t add_edge(size_t from, size_t to, const BranchTarget* target) {
-        ++version_;
         g_.edges.push_back(CfgEdge{from, to, target});
         size_t e = g_.edges.size() - 1;
         g_.nodes[from].out.push_back(e);
@@ -110,7 +130,6 @@ private:
     }
 
     void redirect(size_t e, size_t to) {
-        ++version_;
         auto& old_in = g_.nodes[g_.edges[e].to].in;
         old_in.erase(std::remove(old_in.begin(), old_in.end(), e), old_in.end());
         g_.edges[e].to = to;
@@ -217,7 +236,12 @@ private:
         }
         rpo_.assign(post.rbegin(), post.rend());
         rpo_index_.assign(n, kNoNode);
-        for (size_t i = 0; i < rpo_.size(); ++i) rpo_index_[rpo_[i]] = i;
+        order_key_.assign(n, 0);
+        for (size_t i = 0; i < rpo_.size(); ++i) {
+            rpo_index_[rpo_[i]] = i;
+            order_key_[rpo_[i]] = (static_cast<uint64_t>(i) + 1) << 32;
+        }
+        order_dirty_ = false;
 
         // Cooper, Harvey, Kennedy: "A Simple, Fast Dominance Algorithm".
         idom_.assign(n, kNoNode);
@@ -250,12 +274,26 @@ private:
     }
 
     bool dominates(size_t a, size_t b) const {
-        if (rpo_index_[b] == kNoNode || rpo_index_[a] == kNoNode) return false;
+        if (idom_[b] == kNoNode || idom_[a] == kNoNode) return false;
         while (true) {
             if (a == b) return true;
             if (b == 0) return false;
             b = idom_[b];
         }
+    }
+
+    // Lowest common ancestor in the dominator tree without needing rpo_index_.
+    size_t dom_lca(size_t a, size_t b) const {
+        uint32_t s = next_stamp();
+        for (size_t x = a;; x = idom_[x]) {
+            stamp_[x] = s;
+            if (x == 0) break;
+        }
+        for (size_t y = b;; y = idom_[y]) {
+            if (stamp_[y] == s) return y;
+            if (y == 0) break;
+        }
+        return 0;
     }
 
     // ---- 2./3. loops ------------------------------------------------------------
@@ -306,28 +344,39 @@ private:
             add_edge(cont, header, nullptr);
             for (size_t e : latches[h]) redirect(e, cont);
             g_.nodes[header].cont = cont;
+            loop_index_of_[header] = loops_.size();
             loops_.push_back(header);
         }
+        loops_dirty_ = true;
     }
 
     // The loop's blocks: its header plus everything that reaches the
-    // continue node backward without passing the header.
-    std::vector<bool> loop_body(size_t header) const {
-        std::vector<bool> in(g_.nodes.size(), false);
-        in[header] = true;
+    // continue node backward without passing the header, plus absorbed exits.
+    // Touches only nodes inside the loop (O(|body|), not O(N)).
+    std::vector<size_t> loop_body_nodes(size_t header) const {
+        uint32_t s = next_stamp();
+        std::vector<size_t> members;
+        stamp_[header] = s;
+        members.push_back(header);
         std::vector<size_t> work = {g_.nodes[header].cont};
         while (!work.empty()) {
             size_t n = work.back();
             work.pop_back();
-            if (in[n]) continue;
-            in[n] = true;
+            if (stamp_[n] == s) continue;
+            stamp_[n] = s;
+            members.push_back(n);
             for (size_t e : g_.nodes[n].in) work.push_back(g_.edges[e].from);
         }
         auto it = absorbed_.find(header);
         if (it != absorbed_.end()) {
-            for (size_t n : it->second) in[n] = true;
+            for (size_t n : it->second) {
+                if (stamp_[n] != s) {
+                    stamp_[n] = s;
+                    members.push_back(n);
+                }
+            }
         }
-        return in;
+        return members;
     }
 
     // Nodes reachable from `start` without taking a back edge.
@@ -386,7 +435,7 @@ private:
         }
         for (size_t i : dead) {
             if (i == keep) continue;
-            ++version_;
+            loops_dirty_ = true;
             for (size_t n = 0; n < g_.nodes.size(); ++n) {
                 if (regions[i][n]) absorbed_[h].push_back(n);
             }
@@ -399,8 +448,7 @@ private:
     void place_merges() {
         std::vector<size_t> headers;
         for (size_t n : rpo_) {
-            bool loop = std::find(loops_.begin(), loops_.end(), n) != loops_.end();
-            if (loop || g_.nodes[n].out.size() == 2) headers.push_back(n);
+            if (g_.nodes[n].cont != kNoNode || g_.nodes[n].out.size() == 2) headers.push_back(n);
         }
         for (size_t h : headers) {
             if (g_.nodes[h].cont != kNoNode) place_loop_merge(h);
@@ -411,7 +459,10 @@ private:
     size_t unreachable_merge(size_t header) {
         size_t u = add_node(CfgNode::Kind::unreachable, nullptr, nullptr, "unreachable_" + node_name(header));
         claimed_[u] = true;
-        compute_order(); // keeps the per-node tables sized
+        rpo_index_.push_back(kNoNode);
+        order_key_.push_back(0);
+        idom_.push_back(kNoNode);
+        if (!loops_dirty_) innermost_.push_back(kNoNode);
         return u;
     }
 
@@ -421,34 +472,86 @@ private:
     void claim(size_t header, size_t m, const std::function<bool(size_t)>& region) {
         if (claimed_[m] || !dominates(header, m)) {
             size_t f = make_forward(m, CfgNode::Kind::forward, "merge");
+            rpo_index_.push_back(kNoNode);
+            order_key_.push_back(0);
+            idom_.push_back(kNoNode);
+            if (!loops_dirty_) {
+                // f has sole outgoing edge f -> m, so f is in the same loops as m
+                // except any loop whose header IS m.
+                size_t im = innermost_[m];
+                if (g_.nodes[m].cont != kNoNode) {
+                    auto it = loop_index_of_.find(m);
+                    im = (it != loop_index_of_.end()) ? loop_parent_[it->second] : im;
+                }
+                innermost_.push_back(im);
+            }
+
             std::vector<size_t> into = g_.nodes[m].in;
             for (size_t e : into) {
                 size_t from = g_.edges[e].from;
                 if (from != f && region(from)) redirect(e, f);
             }
+
+            // Incremental dominator & topological key update for f (O(deg(f) + deg(m))):
+            // inserting f on edges into m never alters dominance between existing nodes.
+            size_t new_idom_f = kNoNode;
+            uint64_t max_from_key = 0;
+            for (size_t e : g_.nodes[f].in) {
+                size_t p = g_.edges[e].from;
+                if (idom_[p] == kNoNode) continue;
+                new_idom_f = (new_idom_f == kNoNode) ? p : dom_lca(p, new_idom_f);
+                if (order_key_[p] > max_from_key) max_from_key = order_key_[p];
+            }
+            idom_[f] = new_idom_f;
+            if (new_idom_f != kNoNode) {
+                // f dominates m iff every other reachable predecessor of m is dominated by m.
+                bool m_has_other_entry = false;
+                for (size_t e : g_.nodes[m].in) {
+                    size_t p = g_.edges[e].from;
+                    if (p == f || idom_[p] == kNoNode) continue;
+                    if (!dominates(m, p)) {
+                        m_has_other_entry = true;
+                        break;
+                    }
+                }
+                if (!m_has_other_entry) idom_[m] = f;
+
+                uint64_t hi = order_key_[m];
+                if (max_from_key < hi && (hi - max_from_key) >= 2) {
+                    order_key_[f] = max_from_key + (hi - max_from_key) / 2;
+                    order_dirty_ = true;
+                } else {
+                    compute_order();
+                }
+            } else {
+                order_dirty_ = true;
+            }
             m = f;
-            compute_order();
         }
         claimed_[m] = true;
         g_.nodes[header].merge = m;
     }
 
     void place_loop_merge(size_t h) {
-        std::vector<bool> body = loop_body(h);
+        std::vector<size_t> members = loop_body_nodes(h);
+        uint32_t s = next_stamp();
+        for (size_t n : members) stamp_[n] = s;
         std::vector<size_t> targets;
         std::vector<std::pair<size_t, size_t>> exit_edges;
-        for (size_t n = 0; n < g_.nodes.size(); ++n) {
-            if (!body[n]) continue;
+        for (size_t n : members) {
             for (size_t e : g_.nodes[n].out) {
                 size_t to = g_.edges[e].to;
-                if (body[to]) continue;
+                if (stamp_[to] == s) continue;
                 exit_edges.emplace_back(n, to);
                 if (std::find(targets.begin(), targets.end(), to) == targets.end()) targets.push_back(to);
             }
         }
         if (targets.size() > 1) {
+            if (order_dirty_) compute_order();
             absorb_returning_exits(h, targets, exit_edges);
-            body = loop_body(h);
+            members = loop_body_nodes(h);
+            s = next_stamp();
+            for (size_t n : members) stamp_[n] = s;
         }
         if (targets.empty()) {
             g_.nodes[h].merge = unreachable_merge(h);
@@ -460,45 +563,69 @@ private:
             fail("the loop headed by " + node_name(g_.edges[g_.nodes[h].out[0]].to) + " exits to more than one block (" +
                  list + "); a SPIR-V loop has a single merge block, so route every break through one exit block");
         }
-        claim(h, targets[0], [&](size_t from) { return body[from]; });
+        // Snapshot membership via a small hash/vector since claim() won't mutate members,
+        // and dom_lca() inside claim() reuses stamp_.
+        std::vector<uint8_t> in_body(g_.nodes.size(), 0);
+        for (size_t n : members) in_body[n] = 1;
+        claim(h, targets[0], [&](size_t from) { return from < in_body.size() && in_body[from] != 0; });
     }
 
-    // Recomputes bodies_ and innermost_ if the graph changed since they were.
-    // A node's innermost loop is the smallest body holding it, the first in
-    // loops_ order on a tie.
+    // Recomputes the loop nesting forest (innermost_, loop_parent_, Euler tour)
+    // in O(sum |body(L)|) without storing L x N bitsets.
     void refresh_loops() {
-        if (loops_version_ == version_) return;
-        loops_version_ = version_;
+        if (!loops_dirty_) return;
+        loops_dirty_ = false;
         size_t n = g_.nodes.size();
-        bodies_.clear();
+        size_t L = loops_.size();
         innermost_.assign(n, kNoNode);
+        loop_parent_.assign(L, kNoNode);
+        loop_tin_.assign(L, 0);
+        loop_tout_.assign(L, 0);
+        if (L == 0) return;
+
         std::vector<size_t> best_size(n, 0);
-        for (size_t i = 0; i < loops_.size(); ++i) {
-            bodies_.push_back(loop_body(loops_[i]));
-            const std::vector<bool>& body = bodies_.back();
-            size_t size = static_cast<size_t>(std::count(body.begin(), body.end(), true));
-            for (size_t m = 0; m < n; ++m) {
-                if (!body[m]) continue;
-                if (innermost_[m] == kNoNode || size < best_size[m]) {
+        std::vector<size_t> header_parent_size(L, 0);
+        for (size_t i = 0; i < L; ++i) {
+            std::vector<size_t> members = loop_body_nodes(loops_[i]);
+            size_t sz = members.size();
+            for (size_t m : members) {
+                if (innermost_[m] == kNoNode || sz < best_size[m]) {
                     innermost_[m] = i;
-                    best_size[m] = size;
+                    best_size[m] = sz;
+                }
+                if (g_.nodes[m].cont != kNoNode && m != loops_[i]) {
+                    auto it = loop_index_of_.find(m);
+                    if (it != loop_index_of_.end()) {
+                        size_t child = it->second;
+                        if (loop_parent_[child] == kNoNode || sz < header_parent_size[child]) {
+                            loop_parent_[child] = i;
+                            header_parent_size[child] = sz;
+                        }
+                    }
                 }
             }
         }
-    }
 
-    // The innermost loop (header node) whose body contains `n`, or kNoNode.
-    size_t innermost_loop(size_t n, std::vector<bool>* body_out) {
-        refresh_loops();
-        size_t i = innermost_[n];
-        if (i == kNoNode) return kNoNode;
-        *body_out = bodies_[i];
-        return loops_[i];
+        // Build children lists and Euler tour (tin/tout) over the L-node loop forest.
+        std::vector<std::vector<size_t>> children(L);
+        std::vector<size_t> roots;
+        for (size_t i = 0; i < L; ++i) {
+            if (loop_parent_[i] == kNoNode) roots.push_back(i);
+            else children[loop_parent_[i]].push_back(i);
+        }
+        size_t timer = 0;
+        std::function<void(size_t)> dfs = [&](size_t u) {
+            loop_tin_[u] = ++timer;
+            for (size_t c : children[u]) dfs(c);
+            loop_tout_[u] = timer;
+        };
+        for (size_t r : roots) dfs(r);
     }
 
     void place_selection_merge(size_t x) {
-        std::vector<bool> body;
-        size_t loop = innermost_loop(x, &body);
+        refresh_loops();
+        size_t loop_idx = innermost_[x];
+        size_t loop = (loop_idx == kNoNode) ? kNoNode : loops_[loop_idx];
         auto terminal = [&](size_t to) {
             return loop != kNoNode && (to == g_.nodes[loop].cont || to == g_.nodes[loop].merge);
         };
@@ -507,7 +634,7 @@ private:
         for (size_t e : g_.nodes[x].out) {
             size_t to = g_.edges[e].to;
             if (terminal(to)) continue;
-            if (loop != kNoNode && !body[to]) {
+            if (loop != kNoNode && !in_loop(to, loop_idx)) {
                 fail("the branch " + node_name(x) + " -> " + node_name(to) +
                      " leaves its loop other than through the loop's merge block (a multi-level break or continue)");
             }
@@ -522,12 +649,11 @@ private:
         if (arms.size() == 1) {
             m = arms[0];
         } else {
-            m = first_common(arms[0], arms[1], loop, body);
+            m = first_common(arms[0], arms[1], loop, loop_idx);
             if (m == kNoNode) {
-                std::vector<bool> ra = reach(arms[0], loop, body);
-                std::vector<bool> rb = reach(arms[1], loop, body);
-                auto count = [](const std::vector<bool>& r) { return std::count(r.begin(), r.end(), true); };
-                m = count(ra) > count(rb) ? arms[0] : arms[1];
+                size_t ca = reach_count(arms[0], loop, loop_idx);
+                size_t cb = reach_count(arms[1], loop, loop_idx);
+                m = ca > cb ? arms[0] : arms[1];
             }
         }
         size_t merge_target = m;
@@ -535,27 +661,29 @@ private:
     }
 
     // Whether reach() takes the edge into `to`.
-    bool reach_takes(size_t to, size_t loop, const std::vector<bool>& body) const {
-        return loop == kNoNode || (to != g_.nodes[loop].cont && to != g_.nodes[loop].merge && body[to]);
+    bool reach_takes(size_t to, size_t loop, size_t loop_idx) const {
+        return loop == kNoNode || (to != g_.nodes[loop].cont && to != g_.nodes[loop].merge && in_loop(to, loop_idx));
     }
 
-    // Nodes reachable from `start` without taking a back edge, and, inside a
-    // loop, without leaving it through its continue or merge node.
-    std::vector<bool> reach(size_t start, size_t loop, const std::vector<bool>& body) const {
-        std::vector<bool> seen(g_.nodes.size(), false);
+    // Count nodes reachable from `start` without taking a back edge, and, inside
+    // a loop, without leaving it through its continue or merge node.
+    size_t reach_count(size_t start, size_t loop, size_t loop_idx) const {
+        uint32_t s = next_stamp();
+        size_t count = 0;
         std::vector<size_t> work = {start};
         while (!work.empty()) {
             size_t n = work.back();
             work.pop_back();
-            if (seen[n]) continue;
-            seen[n] = true;
+            if (stamp_[n] == s) continue;
+            stamp_[n] = s;
+            ++count;
             if (g_.nodes[n].kind == CfgNode::Kind::loop_continue) continue;
             for (size_t e : g_.nodes[n].out) {
                 size_t to = g_.edges[e].to;
-                if (reach_takes(to, loop, body)) work.push_back(to);
+                if (reach_takes(to, loop, loop_idx)) work.push_back(to);
             }
         }
-        return seen;
+        return count;
     }
 
     // The first node in reverse postorder that reach(a) and reach(b) both
@@ -564,14 +692,14 @@ private:
     // takes nodes in that order has seen every way into a node before it
     // takes it: the first node it takes from both is the answer, found
     // without walking the rest of either region.
-    size_t first_common(size_t a, size_t b, size_t loop, const std::vector<bool>& body) {
+    size_t first_common(size_t a, size_t b, size_t loop, size_t loop_idx) {
         side_.resize(g_.nodes.size(), 0);
         std::vector<size_t> touched;
-        std::priority_queue<std::pair<size_t, size_t>, std::vector<std::pair<size_t, size_t>>, std::greater<>> heap;
+        std::priority_queue<std::pair<uint64_t, size_t>, std::vector<std::pair<uint64_t, size_t>>, std::greater<>> heap;
         auto visit = [&](size_t n, uint8_t side) {
             if (side_[n] == 0) {
                 touched.push_back(n);
-                heap.emplace(rpo_index_[n], n);
+                heap.emplace(order_key_[n], n);
             }
             side_[n] |= side;
         };
@@ -588,7 +716,7 @@ private:
             if (g_.nodes[n].kind == CfgNode::Kind::loop_continue) continue;
             for (size_t e : g_.nodes[n].out) {
                 size_t to = g_.edges[e].to;
-                if (reach_takes(to, loop, body)) visit(to, side_[n]);
+                if (reach_takes(to, loop, loop_idx)) visit(to, side_[n]);
             }
         }
         for (size_t n : touched) side_[n] = 0;
