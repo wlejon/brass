@@ -908,3 +908,73 @@ TEST_CASE("Bytecode Compiler - Parallel Moves with Multi-Cycles and Fan-Out") {
     }
 }
 
+TEST_CASE("Bytecode Compiler - Deep CFG chain and intra-block register reuse safepoints") {
+    Module mod("deep_chain_sp_mod");
+    Builder b(mod);
+
+    Function* helper = mod.create_function("helper", Type::i64(), {Type::i64()});
+    b.set_function(helper);
+    BasicBlock* hb = b.append_block("entry");
+    b.position_at_end(hb);
+    Value* ha = b.add_block_param(hb, Type::i64());
+    b.build_ret(b.build_add(ha, b.build_iconst_i64(1)));
+
+    Function* fn = mod.create_function("deep_chain", Type::i64(), {Type::i64()});
+    b.set_function(fn);
+    constexpr int kChain = 150;
+    std::vector<BasicBlock*> blocks;
+    blocks.reserve(kChain + 1);
+    for (int i = 0; i <= kChain; ++i) blocks.push_back(b.append_block("b" + std::to_string(i)));
+
+    b.position_at_end(blocks[0]);
+    Value* x = b.add_block_param(blocks[0], Type::i64());
+    Value* live_long = b.build_add(x, b.build_iconst_i64(10));
+    Value* short_a = b.build_add(x, b.build_iconst_i64(20));
+    b.build_br(blocks[1]);
+
+    // Block 1: short_a is live at call 0, dies before call 1, then a fresh
+    // value reusing short_a's register is defined after call 1 and live at call 2.
+    b.position_at_end(blocks[1]);
+    Value* c0 = b.build_call("helper", Type::i64(), {short_a});
+    Value* c1 = b.build_call("helper", Type::i64(), {c0});
+    Value* short_b = b.build_add(c1, b.build_iconst_i64(30));
+    Value* c2 = b.build_call("helper", Type::i64(), {short_b});
+    b.build_br(blocks[2]);
+
+    Value* acc = c2;
+    for (int i = 2; i < kChain; ++i) {
+        b.position_at_end(blocks[i]);
+        acc = b.build_call("helper", Type::i64(), {acc});
+        b.build_br(blocks[i + 1]);
+    }
+
+    b.position_at_end(blocks[kChain]);
+    b.build_ret(b.build_add(acc, live_long));
+
+    BytecodeCompiler compiler;
+    auto bfn = compiler.compile(*fn);
+    REQUIRE(bfn != nullptr);
+    REQUIRE_EQ(bfn->gc_safepoints.size(), size_t{3 + (kChain - 2)});
+
+    const BcReg long_reg = bfn->ssa_to_reg[live_long->id()];
+    const BcReg a_reg = bfn->ssa_to_reg[short_a->id()];
+    const BcReg b_reg = bfn->ssa_to_reg[short_b->id()];
+    auto live_at = [&](size_t k, BcReg r) {
+        const auto& sp = bfn->gc_safepoints[k];
+        for (uint32_t i = 0; i < sp.count; ++i) {
+            if (bfn->gc_live_regs[sp.first + i] == r) return true;
+        }
+        return false;
+    };
+    CHECK(live_at(0, long_reg));
+    CHECK(live_at(0, a_reg));
+    CHECK(live_at(1, long_reg));
+    CHECK(!live_at(1, a_reg));
+    CHECK(live_at(2, long_reg));
+    CHECK(live_at(2, b_reg));
+    CHECK(live_at(bfn->gc_safepoints.size() - 1, long_reg));
+
+    check_same_i64(mod, *fn, {RuntimeValue::from_i64(5)}, 5 + 20 + 1 + 1 + 30 + 1 + (kChain - 2) + (5 + 10));
+}
+
+

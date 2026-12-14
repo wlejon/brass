@@ -44,7 +44,11 @@ struct RegisterAssignment {
     // (by liveness, not by interval: an interval may hold a point where its
     // value was never written; its operands included, its result not): what
     // a collection run while a frame is stopped there has to root.
-    std::unordered_map<const Instruction*, std::vector<BcReg>> live_at_safepoint;
+    // Stored flat in emission order: safepoint i is safepoint_insts[i] with
+    // sorted live registers safepoint_regs[safepoint_offsets[i]..safepoint_offsets[i+1]].
+    std::vector<const Instruction*> safepoint_insts;
+    std::vector<uint32_t> safepoint_offsets;
+    std::vector<BcReg> safepoint_regs;
 };
 
 // Whether a collection may run while a frame is stopped at `inst`.

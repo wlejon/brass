@@ -52,17 +52,29 @@ bool is_safepoint_op(BytecodeOp op) noexcept {
 
 // The live registers of the call or safepoint lowered from `from` on, at
 // its word's pc. The scratch registers may carry an operand into it.
-void record_gc_safepoint(BytecodeFunction& bfn, uint32_t from, const std::vector<BcReg>& live, BcReg scratch,
-                         BcReg scratch2) {
+void record_gc_safepoint(BytecodeFunction& bfn, uint32_t from, const BcReg* live, uint32_t live_count,
+                         BcReg scratch, BcReg scratch2) {
     for (size_t pc = from; pc < bfn.code.size(); pc += bytecode_inst_words(decode_op(bfn.code[pc]))) {
         if (!is_safepoint_op(decode_op(bfn.code[pc]))) continue;
         BytecodeFunction::GcSafepoint sp;
         sp.pc = static_cast<uint32_t>(pc);
+        const uint32_t total = live_count + 2;
+        if (!bfn.gc_safepoints.empty()) {
+            const auto& prev = bfn.gc_safepoints.back();
+            if (prev.count == total &&
+                (live_count == 0 ||
+                 std::memcmp(bfn.gc_live_regs.data() + prev.first, live, live_count * sizeof(BcReg)) == 0)) {
+                sp.first = prev.first;
+                sp.count = prev.count;
+                bfn.gc_safepoints.push_back(sp);
+                return;
+            }
+        }
         sp.first = static_cast<uint32_t>(bfn.gc_live_regs.size());
-        bfn.gc_live_regs.insert(bfn.gc_live_regs.end(), live.begin(), live.end());
+        bfn.gc_live_regs.insert(bfn.gc_live_regs.end(), live, live + live_count);
         bfn.gc_live_regs.push_back(scratch);
         bfn.gc_live_regs.push_back(scratch2);
-        sp.count = static_cast<uint32_t>(bfn.gc_live_regs.size()) - sp.first;
+        sp.count = total;
         bfn.gc_safepoints.push_back(sp);
         return;
     }
@@ -100,6 +112,7 @@ std::unique_ptr<BytecodeFunction> BytecodeCompiler::compile(const Function& fn) 
     const auto uses = count_uses(fn, layout);
     ctx.block_pc_map.reserve(fn.current_next_block_id());
     bfn->pc_block_map.reserve(layout.order.size());
+    size_t sp_cursor = 0;
     for (size_t bi = 0; bi < layout.order.size(); ++bi) {
         const BasicBlock* bb = layout.order[bi];
         ctx.next_block = bi + 1 < layout.order.size() ? layout.order[bi + 1] : nullptr;
@@ -134,8 +147,12 @@ std::unique_ptr<BytecodeFunction> BytecodeCompiler::compile(const Function& fn) 
             }
             const uint32_t inst_pc = static_cast<uint32_t>(bfn->current_pc());
             ctx.lower_instruction(*inst);
-            if (auto live = regs.live_at_safepoint.find(inst); live != regs.live_at_safepoint.end()) {
-                record_gc_safepoint(*bfn, inst_pc, live->second, ctx.scratch_reg, ctx.scratch_reg2);
+            if (sp_cursor < regs.safepoint_insts.size() && regs.safepoint_insts[sp_cursor] == inst) {
+                const uint32_t beg = regs.safepoint_offsets[sp_cursor];
+                const uint32_t end = regs.safepoint_offsets[sp_cursor + 1];
+                record_gc_safepoint(*bfn, inst_pc, regs.safepoint_regs.data() + beg, end - beg,
+                                    ctx.scratch_reg, ctx.scratch_reg2);
+                ++sp_cursor;
             }
         }
         ctx.fused_compare = nullptr;
