@@ -56,6 +56,7 @@ bool sync_interval_consistency(BVInterval& iv, uint32_t w) noexcept {
     }
     if (iv.umin > iv.umax) return false;
 
+    if (w == 0 || w > 64) return true;
     const uint64_t sign_bit = 1ULL << (w - 1);
     if ((iv.umax & sign_bit) == 0) {
         iv.smin = std::max(iv.smin, static_cast<int64_t>(iv.umin));

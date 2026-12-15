@@ -88,6 +88,16 @@ struct Reader {
         p += n;
         return out;
     }
+    uint32_t count(size_t min_bytes_per_elem) {
+        const uint32_t n = u32();
+        if (!ok) return 0;
+        const size_t rem = static_cast<size_t>(end - p);
+        if (min_bytes_per_elem > 0 && static_cast<size_t>(n) > rem / min_bytes_per_elem) {
+            ok = false;
+            return 0;
+        }
+        return n;
+    }
     bool at_end() const noexcept { return ok && p == end; }
 };
 
@@ -352,7 +362,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     out.local_alias_name = sub.from_placeholder(r.str());
     out.code = r.bytes();
 
-    const uint32_t reloc_n = r.u32();
+    const uint32_t reloc_n = r.count(21);
     if (!r.ok) return false;
     out.relocations.resize(reloc_n);
     for (uint32_t i = 0; i < reloc_n; ++i) {
@@ -362,6 +372,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
         rel.symbol_name = sub.from_placeholder(r.str());
         rel.addend = r.i64();
         rel.symbol_index = 0;
+        if (!r.ok || rel.offset >= out.code.size()) return false;
     }
 
     object::CompiledFunctionInfo& cfi = out.info;
@@ -370,7 +381,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     cfi.text_size = static_cast<size_t>(r.u64());
     cfi.prologue_size = static_cast<size_t>(r.u64());
     cfi.return_type = Type(static_cast<TypeKind>(r.u8()));
-    const uint32_t param_n = r.u32();
+    const uint32_t param_n = r.count(1);
     if (!r.ok) return false;
     cfi.param_types.resize(param_n);
     for (uint32_t i = 0; i < param_n; ++i) {
@@ -382,18 +393,18 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     codegen::FrameInfo& fi = cfi.frame_info;
     fi.num_spill_slots = static_cast<size_t>(r.u64());
     fi.local_frame_bytes = static_cast<size_t>(r.u64());
-    const uint32_t tl_n = r.u32();
+    const uint32_t tl_n = r.count(8);
     if (!r.ok) return false;
     fi.tagged_locals.resize(tl_n);
     for (uint32_t i = 0; i < tl_n; ++i) {
         fi.tagged_locals[i].first = r.u32();
         fi.tagged_locals[i].second = r.u32();
     }
-    const uint32_t gcr_n = r.u32();
+    const uint32_t gcr_n = r.count(1);
     if (!r.ok) return false;
     fi.spill_slot_is_gcref.resize(gcr_n);
     for (uint32_t i = 0; i < gcr_n; ++i) fi.spill_slot_is_gcref[i] = r.b();
-    const uint32_t cs_n = r.u32();
+    const uint32_t cs_n = r.count(12);
     if (!r.ok) return false;
     fi.constant_slots.resize(cs_n);
     for (uint32_t i = 0; i < cs_n; ++i) {
@@ -409,18 +420,18 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     fi.is_leaf = r.b();
 
     // Safepoints
-    const uint32_t sp_n = r.u32();
+    const uint32_t sp_n = r.count(20);
     if (!r.ok) return false;
     cfi.safepoints.resize(sp_n);
     for (uint32_t i = 0; i < sp_n; ++i) {
         auto& sp = cfi.safepoints[i];
         sp.code_offset = static_cast<size_t>(r.u64());
         sp.safepoint_id = r.u32();
-        const uint32_t off_n = r.u32();
+        const uint32_t off_n = r.count(4);
         if (!r.ok) return false;
         sp.live_gcref_spill_offsets.resize(off_n);
         for (uint32_t j = 0; j < off_n; ++j) sp.live_gcref_spill_offsets[j] = r.i32();
-        const uint32_t reg_n = r.u32();
+        const uint32_t reg_n = r.count(1);
         if (!r.ok) return false;
         sp.live_gcref_registers.resize(reg_n);
         for (uint32_t j = 0; j < reg_n; ++j) sp.live_gcref_registers[j] = static_cast<x64::GPR>(r.u8());
@@ -433,7 +444,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     sm.slot_area_lo = r.i32();
     sm.slot_area_hi = r.i32();
     sm.records_sorted = r.b();
-    const uint32_t sm_n = r.u32();
+    const uint32_t sm_n = r.count(16);
     if (!r.ok) return false;
     sm.records.resize(sm_n);
     for (uint32_t i = 0; i < sm_n; ++i) {
@@ -441,7 +452,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
         rec.instruction_offset = r.u32();
         rec.frame_size = r.u32();
         rec.safepoint_id = r.u32();
-        const uint32_t root_n = r.u32();
+        const uint32_t root_n = r.count(8);
         if (!r.ok) return false;
         rec.roots.resize(root_n);
         for (uint32_t j = 0; j < root_n; ++j) {
@@ -455,17 +466,18 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     }
 
     // ResumeTable
-    const uint32_t rt_n = r.u32();
+    const uint32_t rt_n = r.count(16);
     if (!r.ok) return false;
     for (uint32_t i = 0; i < rt_n; ++i) {
         const uint32_t rid = r.u32();
         const size_t off = static_cast<size_t>(r.u64());
         const std::string bname = r.str();
+        if (!r.ok) return false;
         cfi.resume_table.add_entry(rid, off, bname);
     }
 
     // PatchSites
-    const uint32_t ps_n = r.u32();
+    const uint32_t ps_n = r.count(41);
     if (!r.ok) return false;
     cfi.patch_sites.resize(ps_n);
     for (uint32_t i = 0; i < ps_n; ++i) {
@@ -477,6 +489,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
         ps.inst_size = static_cast<size_t>(r.u64());
         ps.initial_value = r.i64();
         ps.target_symbol = sub.from_placeholder(r.str());
+        if (!r.ok) return false;
     }
 
     // ExceptionTable
@@ -485,18 +498,19 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     runtime::FunctionExceptionTable et(et_name, 0, et_code_sz);
     et.set_frame_size(r.u32());
     et.set_saved_callee_gprs(r.u32());
-    const uint32_t sc_n = r.u32();
+    const uint32_t sc_n = r.count(12);
     if (!r.ok) return false;
     for (uint32_t i = 0; i < sc_n; ++i) {
         const uint32_t b = r.u32();
         const uint32_t e = r.u32();
         const uint32_t lp = r.u32();
+        if (!r.ok) return false;
         et.add_scope(b, e, lp);
     }
     cfi.exception_table = std::move(et);
 
     // StackAdjustRegions
-    const uint32_t sar_n = r.u32();
+    const uint32_t sar_n = r.count(12);
     if (!r.ok) return false;
     cfi.stack_adjust_regions.resize(sar_n);
     for (uint32_t i = 0; i < sar_n; ++i) {
@@ -527,7 +541,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     out.debug_table.set_decl_file(r.u32());
     out.debug_table.set_decl_line(r.u32());
     out.debug_table.set_prologue_size(r.u32());
-    const uint32_t le_n = r.u32();
+    const uint32_t le_n = r.count(20);
     if (!r.ok) return false;
     std::vector<DebugLineEntry> lines(le_n);
     for (uint32_t i = 0; i < le_n; ++i) {
@@ -538,7 +552,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
         lines[i].loc.inlined_at_id = r.u32();
     }
     out.debug_table.set_line_entries(std::move(lines));
-    const uint32_t dv_n = r.u32();
+    const uint32_t dv_n = r.count(25);
     if (!r.ok) return false;
     std::vector<DebugVariable> vars(dv_n);
     for (uint32_t i = 0; i < dv_n; ++i) {
@@ -549,6 +563,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
         vars[i].decl_file = r.u32();
         vars[i].decl_line = r.u32();
         vars[i].decl_column = r.u32();
+        if (!r.ok) return false;
     }
     out.debug_table.set_variables(std::move(vars));
     return r.ok;
@@ -601,12 +616,12 @@ std::optional<object::detail::EmittedFunction> decode_emitted_function(
     const uint32_t version = r.u32();
     if (!r.ok || magic != kFnArtifactMagic || version != kFnArtifactVersion) return std::nullopt;
 
-    const uint32_t file_n = r.u32();
+    const uint32_t file_n = r.count(4);
     if (!r.ok) return std::nullopt;
     std::vector<std::string> local_files(file_n);
     for (uint32_t i = 0; i < file_n; ++i) local_files[i] = r.str();
 
-    const uint32_t scope_n = r.u32();
+    const uint32_t scope_n = r.count(24);
     if (!r.ok) return std::nullopt;
     std::vector<InlinedScope> local_scopes(scope_n);
     for (uint32_t i = 0; i < scope_n; ++i) {

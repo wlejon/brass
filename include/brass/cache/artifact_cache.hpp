@@ -153,7 +153,11 @@ struct BlobRef {
 class Artifact {
 public:
     size_t size() const noexcept { return blobs_.size(); }
-    std::string_view name(size_t i) const noexcept { return blobs_[i].name; }
+    std::string_view name(size_t i) const noexcept {
+        const Entry& e = blobs_[i];
+        const auto* base = reinterpret_cast<const char*>(buffer_.data());
+        return std::string_view(base + e.name_offset, e.name_size);
+    }
     bool has(std::string_view name) const noexcept;
     // Empty for a blob that is not there.
     std::span<const uint8_t> bytes(std::string_view name) const noexcept;
@@ -172,7 +176,8 @@ public:
 private:
     friend struct ArtifactCodec;
     struct Entry {
-        std::string_view name;
+        size_t name_offset = 0;
+        size_t name_size = 0;
         size_t offset = 0;
         size_t size = 0;
     };

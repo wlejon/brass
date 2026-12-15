@@ -485,6 +485,11 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
         if (!sec_runtime_base) continue;
 
         for (const auto& r : sec.relocations) {
+            if (r.offset >= sec.data.size() || sec.data.size() - r.offset < 4) {
+                std::cerr << "JIT Error: Out-of-bounds relocation offset " << r.offset
+                          << " in section '" << sec.name << "' (size " << sec.data.size() << ")\n";
+                return false;
+            }
             uint8_t* patch_loc = sec_runtime_base + r.offset;
             void* target_addr = nullptr;
 

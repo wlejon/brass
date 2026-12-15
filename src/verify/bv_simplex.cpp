@@ -11,7 +11,9 @@ namespace brass::verify {
 
 namespace {
 
-constexpr i128 kMaxRatMag = (static_cast<i128>(1) << 100);
+// Cap numerator and denominator at 2^62 so a.num * b.den in rat_cmp() stays
+// strictly within signed i128 (2^124 < 2^127 - 1) without overflow UB.
+constexpr i128 kMaxRatMag = (static_cast<i128>(1) << 62);
 
 i128 abs128(i128 x) noexcept { return x < 0 ? -x : x; }
 

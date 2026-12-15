@@ -80,8 +80,13 @@ BVInterval BVContext::compute_interval(const BVNode& n) const noexcept {
     if (n.op == BVOp::Extract) {
         const auto& a = intervals_[n.a];
         uint32_t lo = n.extra;
-        iv.known_zeros = ((a.known_zeros >> lo) & m) | ~m;
-        iv.known_ones = (a.known_ones >> lo) & m;
+        if (lo < 64 && nodes_[n.a].width <= 64) {
+            iv.known_zeros = ((a.known_zeros >> lo) & m) | ~m;
+            iv.known_ones = (a.known_ones >> lo) & m;
+        } else {
+            iv.known_zeros = ~m;
+            iv.known_ones = 0;
+        }
         iv.umin = iv.known_ones;
         iv.umax = m & ~iv.known_zeros;
         uint64_t sign_bit = (w >= 64) ? (1ULL << 63) : (1ULL << (w - 1));
@@ -281,10 +286,10 @@ BVNodeId BVContext::make_extract(BVNodeId a, uint32_t hi, uint32_t lo) {
     if (lo == 0 && hi + 1 == na.width) {
         return a;
     }
-    if (na.op == BVOp::Const) {
+    if (na.op == BVOp::Const && lo < 64 && na.width <= 64) {
         return make_const((na.imm >> lo) & w_mask, w);
     }
-    if (((intervals_[a].known_zeros >> lo) & w_mask) == w_mask) {
+    if (lo < 64 && na.width <= 64 && ((intervals_[a].known_zeros >> lo) & w_mask) == w_mask) {
         return make_const(0, w);
     }
     if (na.op == BVOp::Extract) {
@@ -344,7 +349,7 @@ BVNodeId BVContext::make_concat(BVNodeId hi, BVNodeId lo) {
     const BVNode nhi = nodes_[hi];
     const BVNode nlo = nodes_[lo];
     uint32_t w = nhi.width + nlo.width;
-    if (nhi.op == BVOp::Const && nlo.op == BVOp::Const) {
+    if (nhi.op == BVOp::Const && nlo.op == BVOp::Const && w <= 64 && nlo.width < 64) {
         uint64_t v = ((nhi.imm & width_mask(nhi.width)) << nlo.width) | (nlo.imm & width_mask(nlo.width));
         return make_const(v, w);
     }

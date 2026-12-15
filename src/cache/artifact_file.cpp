@@ -149,16 +149,17 @@ private:
 // ---------------------------------------------------------------------------
 
 bool Artifact::has(std::string_view name) const noexcept {
+    const auto* base = reinterpret_cast<const char*>(buffer_.data());
     for (const Entry& e : blobs_) {
-        if (e.name == name) return true;
+        if (std::string_view(base + e.name_offset, e.name_size) == name) return true;
     }
     return false;
 }
 
 std::span<const uint8_t> Artifact::bytes(std::string_view name) const noexcept {
+    const auto* base = reinterpret_cast<const uint8_t*>(buffer_.data());
     for (const Entry& e : blobs_) {
-        if (e.name == name) {
-            const auto* base = reinterpret_cast<const uint8_t*>(buffer_.data());
+        if (std::string_view(reinterpret_cast<const char*>(base) + e.name_offset, e.name_size) == name) {
             return std::span<const uint8_t>(base + e.offset, e.size);
         }
     }
@@ -257,7 +258,8 @@ std::optional<Artifact> ArtifactCodec::parse_blob_table(Artifact& art, size_t en
         at += pad16(16 + name_len);
         if (at > end || data_len > end - at) return miss(Miss::Corrupt);
         Artifact::Entry e;
-        e.name = std::string_view(reinterpret_cast<const char*>(base + name_at), name_len);
+        e.name_offset = name_at;
+        e.name_size = name_len;
         e.offset = at;
         e.size = static_cast<size_t>(data_len);
         at += pad16(e.size);
