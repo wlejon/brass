@@ -219,15 +219,20 @@ bool try_concrete_search(const BVContext& ctx, BVNodeId bad_cond, std::vector<ui
             };
             auto draw_bounded = [&](const VarBounds& b, uint64_t r) -> int64_t {
                 // Endpoints a quarter of the time each way, else uniform.
-                const int64_t lo = b.lo == INT64_MIN ? (b.hi < 0 ? b.hi - 0xFFFF : 0) : b.lo;
-                const int64_t hi = b.hi == INT64_MAX ? lo + 0xFFFFF : b.hi;
+                const int64_t lo = b.lo == INT64_MIN
+                    ? (b.hi < 0 ? (b.hi < INT64_MIN + 0xFFFF ? INT64_MIN : b.hi - 0xFFFF) : 0)
+                    : b.lo;
+                const int64_t hi = b.hi == INT64_MAX
+                    ? (lo > INT64_MAX - 0xFFFFF ? INT64_MAX : lo + 0xFFFFF)
+                    : b.hi;
                 if (hi <= lo) return lo;
                 switch (r & 7) {
                 case 0: return lo;
                 case 1: return hi;
                 default: {
                     const uint64_t span = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
-                    return lo + static_cast<int64_t>(span == ~0ULL ? (r >> 3) : (r >> 3) % (span + 1));
+                    const uint64_t off = span == ~0ULL ? (r >> 3) : (r >> 3) % (span + 1);
+                    return static_cast<int64_t>(static_cast<uint64_t>(lo) + off);
                 }
                 }
             };
@@ -296,10 +301,10 @@ bool try_concrete_search(const BVContext& ctx, BVNodeId bad_cond, std::vector<ui
             cands.push_back(n.imm + 1ULL);
             cands.push_back(n.imm - 1ULL);
             cands.push_back(~n.imm);
-            int64_t sv = sign_extend_bits(n.imm, n.width);
-            cands.push_back(static_cast<uint64_t>(sv));
-            cands.push_back(static_cast<uint64_t>(sv - 1));
-            cands.push_back(static_cast<uint64_t>(sv + 1));
+            const uint64_t sv = static_cast<uint64_t>(sign_extend_bits(n.imm, n.width));
+            cands.push_back(sv);
+            cands.push_back(sv - 1ULL);
+            cands.push_back(sv + 1ULL);
         }
     }
 
