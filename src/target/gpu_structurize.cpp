@@ -180,8 +180,13 @@ private:
             reachable.push_back(bb);
             const brass::Instruction* term = bb->terminator();
             if (!term) fail("block " + block_name(bb) + " has no terminator");
-            if (term->opcode() == brass::Opcode::br) work.push_back(term->branch_target().block);
+            if (term->opcode() == brass::Opcode::br) {
+                if (!term->branch_target().block) fail("block " + block_name(bb) + " has null branch target");
+                work.push_back(term->branch_target().block);
+            }
             if (term->opcode() == brass::Opcode::br_if) {
+                if (!term->true_target().block || !term->false_target().block)
+                    fail("block " + block_name(bb) + " has null conditional branch target");
                 work.push_back(term->true_target().block);
                 work.push_back(term->false_target().block);
             }

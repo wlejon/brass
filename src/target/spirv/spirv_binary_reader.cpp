@@ -47,7 +47,8 @@ void classify_memory_access(std::span<const uint32_t> raw, size_t mask_idx, Inst
 }
 
 void classify_operands(spv::Op op, std::span<const uint32_t> raw,
-                       const std::unordered_map<Id, TypeInfo>& types, Inst& inst) {
+                       const std::unordered_map<Id, TypeInfo>& types,
+                       const std::unordered_map<Id, Id>& value_types, Inst& inst) {
     switch (op) {
         case spv::OpCapability:
         case spv::OpMemoryModel:
@@ -184,17 +185,23 @@ void classify_operands(spv::Op op, std::span<const uint32_t> raw,
             if (raw.size() >= 2) inst.id(raw[1]);
             // Selector may be 64-bit integer (2 literal words per case) or 32-bit (1 literal word per case).
             bool wide = false;
-            if (!raw.empty()) {
-                // Check if remaining words are a multiple of 3 but not 2, or check selector type if known.
-                size_t rem = raw.size() - 2;
-                if (rem % 3 == 0 && rem % 2 != 0) wide = true;
+            if (raw.size() > 2) {
+                auto vt = value_types.find(raw[0]);
+                if (vt != value_types.end()) {
+                    auto ti = types.find(vt->second);
+                    if (ti != types.end() && ti->second.op == spv::OpTypeInt && ti->second.width > 32) {
+                        wide = true;
+                    }
+                } else {
+                    const size_t rem = raw.size() - 2;
+                    if (rem % 3 == 0 && rem % 2 != 0) wide = true;
+                }
             }
-            size_t step = wide ? 3 : 2;
+            const size_t step = wide ? 3 : 2;
             for (size_t i = 2; i < raw.size(); i += step) {
                 for (size_t k = 0; k + 1 < step && i + k < raw.size(); ++k) inst.lit(raw[i + k]);
                 if (i + step - 1 < raw.size()) inst.id(raw[i + step - 1]);
             }
-            (void)types;
             return;
         }
 
@@ -250,17 +257,29 @@ uint64_t eval_spec_op(spv::Op op, const SmallOperands& ops,
     };
     uint64_t a = get(1), b = get(2), c = get(3);
     switch (op) {
-        case spv::OpSNegate: return static_cast<uint64_t>(-static_cast<int64_t>(a));
+        case spv::OpSNegate: return uint64_t{0} - a;
         case spv::OpNot: return ~a;
         case spv::OpLogicalNot: return a == 0 ? 1 : 0;
         case spv::OpIAdd: return a + b;
         case spv::OpISub: return a - b;
         case spv::OpIMul: return a * b;
         case spv::OpUDiv: return b != 0 ? a / b : 0;
-        case spv::OpSDiv: return b != 0 ? static_cast<uint64_t>(static_cast<int64_t>(a) / static_cast<int64_t>(b)) : 0;
+        case spv::OpSDiv: {
+            const int64_t sa = static_cast<int64_t>(a);
+            const int64_t sb = static_cast<int64_t>(b);
+            if (sb == 0) return 0;
+            if (sa == INT64_MIN && sb == -1) return a;
+            return static_cast<uint64_t>(sa / sb);
+        }
         case spv::OpUMod: return b != 0 ? a % b : 0;
         case spv::OpSRem:
-        case spv::OpSMod: return b != 0 ? static_cast<uint64_t>(static_cast<int64_t>(a) % static_cast<int64_t>(b)) : 0;
+        case spv::OpSMod: {
+            const int64_t sa = static_cast<int64_t>(a);
+            const int64_t sb = static_cast<int64_t>(b);
+            if (sb == 0) return 0;
+            if (sa == INT64_MIN && sb == -1) return 0;
+            return static_cast<uint64_t>(sa % sb);
+        }
         case spv::OpShiftRightLogical: return (b < 64) ? (a >> b) : 0;
         case spv::OpShiftRightArithmetic: return (b < 64) ? static_cast<uint64_t>(static_cast<int64_t>(a) >> b) : 0;
         case spv::OpShiftLeftLogical: return (b < 64) ? (a << b) : 0;
@@ -329,8 +348,10 @@ bool parse_binary(std::span<const uint32_t> words, Module& out_mod, std::string*
         return set_err(err_out, "unsupported or malformed SPIR-V version word");
     }
     Id bound = words[3];
-    if (bound == 0) {
-        return set_err(err_out, "invalid SPIR-V id bound 0");
+    const uint64_t max_bound =
+        std::min<uint64_t>(4194304ull, std::max<uint64_t>(65536ull, static_cast<uint64_t>(words.size()) * 16ull));
+    if (bound == 0 || bound > max_bound) {
+        return set_err(err_out, "invalid SPIR-V id bound " + std::to_string(bound));
     }
     if (words[4] != 0) {
         return set_err(err_out, "non-zero SPIR-V header schema word");
@@ -340,6 +361,7 @@ bool parse_binary(std::span<const uint32_t> words, Module& out_mod, std::string*
 
     std::unordered_map<Id, std::string> id_names;
     std::unordered_map<Id, TypeInfo> parsed_types;
+    std::unordered_map<Id, Id> value_types;
     std::unordered_map<Id, uint64_t> const_vals;
 
     Function* cur_fn = nullptr;
@@ -428,7 +450,8 @@ bool parse_binary(std::span<const uint32_t> words, Module& out_mod, std::string*
         Id type_id = has_result_type ? words[cur++] : 0;
         Id result_id = has_result ? words[cur++] : 0;
         Inst inst(op, type_id, result_id);
-        classify_operands(op, words.subspan(cur, inst_end - cur), parsed_types, inst);
+        classify_operands(op, words.subspan(cur, inst_end - cur), parsed_types, value_types, inst);
+        if (result_id && type_id) value_types[result_id] = type_id;
 
         if (op == spv::OpCapability) {
             if (!inst.operands.empty()) {

@@ -74,7 +74,8 @@ Id SpirvISel::Intrinsics::shuffle(SpirvISel& isel, const brass::Instruction& ins
     switch (mode) {
         case Shfl::down: {
             Id j = isel.op(spv::OpIAdd, u32, {raw, d});
-            Id ok = isel.op(spv::OpULessThanEqual, isel.t_bool(), {isel.op(spv::OpIAdd, u32, {seg, d}), m.c_u32(31)});
+            // Compare d <= 31 - seg instead of seg + d <= 31 so large d cannot wrap.
+            Id ok = isel.op(spv::OpULessThanEqual, isel.t_bool(), {d, isel.op(spv::OpISub, u32, {m.c_u32(31), seg})});
             src = isel.op(spv::OpSelect, u32, {ok, j, raw});
             break;
         }
@@ -134,6 +135,10 @@ void SpirvISel::Intrinsics::atom(SpirvISel& isel, const brass::Instruction& inst
     spv::Scope scope = spv::ScopeDevice;
     if constexpr (Shared) {
         const SharedRef& ref = isel.shared_ref(inst.operand(0), "atomic pointer");
+        if constexpr (A != Atom::exch) {
+            if (ref.elem.is_float() != vt.is_float())
+                isel.malformed(inst, "shared atomic value type does not match shared element type");
+        }
         ptr = isel.shared_element_pointer(ref, nullptr, false, vt);
         elem_t = isel.scalar_type(ref.elem);
         scope = spv::ScopeWorkgroup;

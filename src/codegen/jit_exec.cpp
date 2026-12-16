@@ -485,7 +485,9 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
         if (!sec_runtime_base) continue;
 
         for (const auto& r : sec.relocations) {
-            if (r.offset >= sec.data.size() || sec.data.size() - r.offset < 4) {
+            size_t reloc_width = 4;
+            if (r.kind == object::RelocKind::Abs64) reloc_width = 8;
+            if (r.offset >= sec.data.size() || sec.data.size() - r.offset < reloc_width) {
                 std::cerr << "JIT Error: Out-of-bounds relocation offset " << r.offset
                           << " in section '" << sec.name << "' (size " << sec.data.size() << ")\n";
                 return false;
@@ -641,7 +643,7 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                 }
                 case object::RelocKind::Abs64: {
                     uint64_t val = reinterpret_cast<uint64_t>(target_addr) + static_cast<uint64_t>(r.addend);
-                    *reinterpret_cast<uint64_t*>(patch_loc) = val;
+                    std::memcpy(patch_loc, &val, sizeof(val));
                     break;
                 }
                 case object::RelocKind::GotPCRel32: {

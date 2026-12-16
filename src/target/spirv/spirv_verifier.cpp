@@ -219,7 +219,9 @@ private:
         }
         if (term.op == spv::OpSwitch && term.operands.size() >= 2) {
             out.push_back(term.operands[1].value);
-            for (size_t i = 3; i < term.operands.size(); i += 2) out.push_back(term.operands[i].value);
+            for (size_t i = 2; i < term.operands.size(); ++i) {
+                if (term.operands[i].is_id()) out.push_back(term.operands[i].value);
+            }
         }
     }
 
