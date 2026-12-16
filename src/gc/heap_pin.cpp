@@ -176,7 +176,12 @@ BRASS_PIN_NOINLINE void scan_from_here(StackScan& scan) {
 }
 
 // Puts the callee-saved registers in this frame, where scan_from_here reads
-// them: a reference a caller keeps only in a register is seen too.
+// them: a reference a caller keeps only in a register is seen too. Keep
+// `registers` on the real hardware stack under ASan (never on ASan's
+// heap-allocated FakeStack, which scan_from_here does not walk).
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((no_sanitize("address")))
+#endif
 BRASS_PIN_NOINLINE void scan_thread_stacks(StackScan& scan) {
 #if defined(_WIN32) && defined(_M_X64)
     // Only the callee-saved registers (integer plus XMM6..XMM15 on Win64,
@@ -256,6 +261,9 @@ BRASS_PIN_NOINLINE void scan_thread_stacks(StackScan& scan) {
 // caller.
 constexpr size_t kScanFrameWords = 1024;
 
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((no_sanitize("address")))
+#endif
 BRASS_PIN_NOINLINE void clear_scan_frames() {
     volatile uint64_t words[kScanFrameWords];
     for (size_t i = 0; i < kScanFrameWords; ++i) words[i] = 0;

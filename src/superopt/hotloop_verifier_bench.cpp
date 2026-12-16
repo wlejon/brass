@@ -77,6 +77,9 @@ CompiledHotloop compile_hotloop_jit(const Function& fn) {
     return out;
 }
 
+#if defined(__clang__)
+__attribute__((no_sanitize("function")))
+#endif
 uint64_t invoke_abi(void* fn_ptr, HotloopAbiKind abi,
                     const void* buf_a, const void* buf_b, int64_t n, int32_t extra) {
     switch (abi) {
