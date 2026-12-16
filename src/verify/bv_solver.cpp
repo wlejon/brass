@@ -286,8 +286,11 @@ BVNodeId BVContext::make_extract(BVNodeId a, uint32_t hi, uint32_t lo) {
     if (lo == 0 && hi + 1 == na.width) {
         return a;
     }
-    if (na.op == BVOp::Const && lo < 64 && na.width <= 64) {
-        return make_const((na.imm >> lo) & w_mask, w);
+    // A constant keeps 64 bits (make_const masks it); one wider than 64 is
+    // that value zero-extended, so its bits from 64 up are zero. The fold is
+    // exact at any width, and lo >= 64 (a shift past the word) reads zero.
+    if (na.op == BVOp::Const) {
+        return make_const(lo < 64 ? (na.imm >> lo) & w_mask : 0, w);
     }
     if (lo < 64 && na.width <= 64 && ((intervals_[a].known_zeros >> lo) & w_mask) == w_mask) {
         return make_const(0, w);
