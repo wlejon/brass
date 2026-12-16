@@ -129,6 +129,11 @@ private:
 
 static constexpr uint32_t kMaxMultiReductions = 8;
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4324) // structure was padded due to alignment specifier
+#endif
+
 struct alignas(64) ParallelWorker {
     uint32_t id = 0;
     int64_t red_i64 = 0;
@@ -211,6 +216,10 @@ private:
 
     mutable std::mutex dispatch_mutex_;
 };
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 // The entry points generated code calls, by symbol name: brass registers
 // these addresses with its JITs and calls them from its interpreters.
