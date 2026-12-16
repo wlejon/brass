@@ -63,7 +63,8 @@ void SpirvISel::lower_int_div_rem(const brass::Instruction& inst, bool is_rem, b
         define(inst.result(), quotient_or_rem(d));
         return;
     }
-    Id is_m1 = op(spv::OpIEqual, t_bool(), {d, m_.c_int(w, ~0ull)});
+    const Id bty = t_bool();
+    Id is_m1 = op(spv::OpIEqual, bty, {d, m_.c_int(w, ~0ull)});
     Id safe = op(spv::OpSelect, ty, {is_m1, m_.c_int(w, 1), d});
     Id q = quotient_or_rem(safe);
     Id wrapped = is_rem ? m_.c_int(w, 0) : op(spv::OpSNegate, ty, {a});
@@ -86,10 +87,12 @@ void SpirvISel::lower_comparison(const brass::Instruction& inst, spv::Op int_op,
     if (!lhs || !rhs) malformed(inst, "missing operand");
     if (lhs->type().is_vector()) malformed(inst, "vector comparison");
     spv::Op o = lhs->type().is_float() ? float_op : int_op;
-    Id b = op(o, t_bool(), {id_of(lhs, "operand 0"), id_of(rhs, "operand 1")});
+    const Id bty = t_bool();
+    Id b = op(o, bty, {id_of(lhs, "operand 0"), id_of(rhs, "operand 1")});
     bools_[inst.result()] = b;
     if (has_value_uses(inst.result())) {
-        define(inst.result(), op(spv::OpSelect, t_u32(), {b, m_.c_u32(1), m_.c_u32(0)}));
+        const Id u32 = t_u32();
+        define(inst.result(), op(spv::OpSelect, u32, {b, m_.c_u32(1), m_.c_u32(0)}));
     }
 }
 
@@ -115,7 +118,8 @@ void SpirvISel::lower_convert(const brass::Instruction& inst, spv::Op o, Type ds
         fail(std::string(brass::opcode_name(inst.opcode())) + " of an " + std::string(src->type().name()) +
              " value; SPIR-V kernels have no 8/16-bit integer values (use ptx_load_u8/u16)");
     }
-    define(inst.result(), op(o, scalar_type(dst), {id_of(src, "operand 0")}));
+    const Id ty = scalar_type(dst);
+    define(inst.result(), op(o, ty, {id_of(src, "operand 0")}));
 }
 
 // `add` with a shared-memory or local-alloca pointer operand: Workgroup and

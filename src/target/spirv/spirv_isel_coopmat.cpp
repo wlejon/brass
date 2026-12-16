@@ -54,7 +54,8 @@ Id SpirvISel::Intrinsics::coop_ptr_and_stride(SpirvISel& isel,
         } else if (shift == 0u) {
             out_stride = isel.as_u32(stride_elems, "stride");
         } else {
-            out_stride = isel.op(spv::OpShiftRightLogical, m.t_int(32),
+            const Id u32 = m.t_int(32);
+            out_stride = isel.op(spv::OpShiftRightLogical, u32,
                                  {isel.as_u32(stride_elems, "stride"), m.c_u32(shift)});
         }
         out_is_psb = false;

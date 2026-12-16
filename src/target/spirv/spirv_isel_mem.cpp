@@ -29,7 +29,8 @@ uint32_t log2_of(uint32_t v) {
 
 Id SpirvISel::address(Id base_u64, int64_t offset) {
     if (offset == 0) return base_u64;
-    return op(spv::OpIAdd, t_u64(), {base_u64, m_.c_int(64, static_cast<uint64_t>(offset))});
+    const Id u64 = t_u64();
+    return op(spv::OpIAdd, u64, {base_u64, m_.c_int(64, static_cast<uint64_t>(offset))});
 }
 
 // base + sext(index) * scale + offset; a constant index folds into the
@@ -40,8 +41,9 @@ Id SpirvISel::indexed_address(const brass::Instruction& inst, const Value* base,
     int64_t c = 0;
     if (const_int(index, &c)) return address(b, c * inst.scale() + inst.offset());
     Id idx = as_u64(index, "index");
-    if (inst.scale() > 1) idx = op(spv::OpIMul, t_u64(), {idx, m_.c_int(64, inst.scale())});
-    return address(op(spv::OpIAdd, t_u64(), {b, idx}), inst.offset());
+    const Id u64 = t_u64();
+    if (inst.scale() > 1) idx = op(spv::OpIMul, u64, {idx, m_.c_int(64, inst.scale())});
+    return address(op(spv::OpIAdd, u64, {b, idx}), inst.offset());
 }
 
 Id SpirvISel::load_global(Id addr, Id type, uint32_t align) {
@@ -274,7 +276,12 @@ Id SpirvISel::local_element_pointer(const LocalRef& ref, int64_t inst_offset, co
     Id dyn = 0;
     auto add_dyn = [&](Id x) { dyn = dyn ? op(spv::OpIAdd, t_u32(), {dyn, x}) : x; };
     if (ref.dyn_off) {
-        add_dyn(shift > 0 ? op(spv::OpShiftRightLogical, t_u32(), {ref.dyn_off, m_.c_u32(shift)}) : ref.dyn_off);
+        if (shift > 0) {
+            const Id u32 = t_u32();
+            add_dyn(op(spv::OpShiftRightLogical, u32, {ref.dyn_off, m_.c_u32(shift)}));
+        } else {
+            add_dyn(ref.dyn_off);
+        }
     }
     if (index) {
         int64_t c = 0;
@@ -282,13 +289,14 @@ Id SpirvISel::local_element_pointer(const LocalRef& ref, int64_t inst_offset, co
             const_bytes += c * static_cast<int64_t>(scale);
         } else {
             Id x = as_u32(index, "local index");
+            const Id u32 = t_u32();
             if (scale == esz) {
                 add_dyn(x);
             } else if (scale > esz && (scale % esz) == 0) {
-                add_dyn(op(spv::OpIMul, t_u32(), {x, m_.c_u32(scale / esz)}));
+                add_dyn(op(spv::OpIMul, u32, {x, m_.c_u32(scale / esz)}));
             } else {
-                Id b_off = scale > 1 ? op(spv::OpIMul, t_u32(), {x, m_.c_u32(scale)}) : x;
-                add_dyn(shift > 0 ? op(spv::OpShiftRightLogical, t_u32(), {b_off, m_.c_u32(shift)}) : b_off);
+                Id b_off = scale > 1 ? op(spv::OpIMul, u32, {x, m_.c_u32(scale)}) : x;
+                add_dyn(shift > 0 ? op(spv::OpShiftRightLogical, u32, {b_off, m_.c_u32(shift)}) : b_off);
             }
         }
     }
@@ -481,7 +489,10 @@ Id SpirvISel::shared_element_pointer(const SharedRef& ref, const Value* extra, b
     int64_t const_index = ref.const_off / esz;
     Id dyn = 0;
     auto add_dyn = [&](Id x) { dyn = dyn ? op(spv::OpIAdd, t_u32(), {dyn, x}) : x; };
-    if (ref.dyn_off) add_dyn(op(spv::OpShiftRightLogical, t_u32(), {ref.dyn_off, m_.c_u32(shift)}));
+    if (ref.dyn_off) {
+        const Id u32 = t_u32();
+        add_dyn(op(spv::OpShiftRightLogical, u32, {ref.dyn_off, m_.c_u32(shift)}));
+    }
     if (extra) {
         int64_t c = 0;
         if (const_int(extra, &c)) {
@@ -491,7 +502,8 @@ Id SpirvISel::shared_element_pointer(const SharedRef& ref, const Value* extra, b
             const_index += extra_is_index ? c : c / esz;
         } else {
             Id x = as_u32(extra, extra_is_index ? "shared index" : "shared byte offset");
-            add_dyn(extra_is_index ? x : op(spv::OpShiftRightLogical, t_u32(), {x, m_.c_u32(shift)}));
+            const Id u32 = t_u32();
+            add_dyn(extra_is_index ? x : op(spv::OpShiftRightLogical, u32, {x, m_.c_u32(shift)}));
         }
     }
     Id index = m_.c_u32(static_cast<uint32_t>(const_index));
@@ -538,17 +550,18 @@ Id SpirvISel::shared_load_f32_from_v4(const SharedRef& ref, const Value* f32_ind
         fail("ptx_shared_load_f32_from_v4 base offset must be 4-byte aligned");
     }
     Id idx = as_u32(f32_index, "f32 index");
+    const Id u32 = t_u32();
     if (ref.const_off != 0) {
-        idx = op(spv::OpIAdd, t_u32(), {idx, m_.c_u32(static_cast<uint32_t>(ref.const_off / 4))});
+        idx = op(spv::OpIAdd, u32, {idx, m_.c_u32(static_cast<uint32_t>(ref.const_off / 4))});
     }
     if (ref.dyn_off) {
-        Id d4 = op(spv::OpShiftRightLogical, t_u32(), {ref.dyn_off, m_.c_u32(2)});
-        idx = op(spv::OpIAdd, t_u32(), {idx, d4});
+        Id d4 = op(spv::OpShiftRightLogical, u32, {ref.dyn_off, m_.c_u32(2)});
+        idx = op(spv::OpIAdd, u32, {idx, d4});
     }
-    Id v4_idx = op(spv::OpShiftRightLogical, t_u32(), {idx, m_.c_u32(2)});
-    Id lane = op(spv::OpBitwiseAnd, t_u32(), {idx, m_.c_u32(3)});
-    Id p = op(spv::OpAccessChain, m_.t_pointer(spv::StorageClassWorkgroup, t_u32()), {ref.var, v4_idx, lane});
-    Id bits = op(spv::OpLoad, t_u32(), {p});
+    Id v4_idx = op(spv::OpShiftRightLogical, u32, {idx, m_.c_u32(2)});
+    Id lane = op(spv::OpBitwiseAnd, u32, {idx, m_.c_u32(3)});
+    Id p = op(spv::OpAccessChain, m_.t_pointer(spv::StorageClassWorkgroup, u32), {ref.var, v4_idx, lane});
+    Id bits = op(spv::OpLoad, u32, {p});
     return op(spv::OpBitcast, t_f32(), {bits});
 }
 

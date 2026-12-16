@@ -216,7 +216,8 @@ void SpirvISel::lower_params(KernelLayout& layout) {
         m_.set_name(var, std::string(mir_->name()) + "_param_ptr");
         use_global(var);
 
-        Id base_ptr = op(spv::OpAccessChain, m_.t_pointer(spv::StorageClassPushConstant, ptr_u64_t), {var, m_.c_u32(0)});
+        const Id ptr_ty = m_.t_pointer(spv::StorageClassPushConstant, ptr_u64_t);
+        Id base_ptr = op(spv::OpAccessChain, ptr_ty, {var, m_.c_u32(0)});
         Id base_u64 = op(spv::OpLoad, ptr_u64_t, {base_ptr});
         for (size_t i = 0; i < members.size(); ++i) {
             Id p_addr = address(base_u64, layout.params[i].offset);
@@ -237,7 +238,8 @@ void SpirvISel::lower_params(KernelLayout& layout) {
     use_global(var);
 
     for (uint32_t i = 0; i < members.size(); ++i) {
-        Id member_ptr = op(spv::OpAccessChain, m_.t_pointer(spv::StorageClassPushConstant, members[i]), {var, m_.c_u32(i)});
+        const Id ptr_ty = m_.t_pointer(spv::StorageClassPushConstant, members[i]);
+        Id member_ptr = op(spv::OpAccessChain, ptr_ty, {var, m_.c_u32(i)});
         Id value = op(spv::OpLoad, members[i], {member_ptr});
         if (entry_has_phis) prologue_args_.push_back(value);
         else define(entry->param(i), value);
@@ -379,7 +381,8 @@ void SpirvISel::lower_instruction(const brass::Instruction& inst) {
         case Opcode::mul: lower_binary(inst, spv::OpIMul, spv::OpFMul); break;
         case Opcode::fma_f32:
         case Opcode::fma_f64: {
-            Id r = ext(GLSLstd450Fma, part_type(inst.type()),
+            const Id ty = part_type(inst.type());
+            Id r = ext(GLSLstd450Fma, ty,
                        {id_of(inst.operand(0), "operand 0"), id_of(inst.operand(1), "operand 1"),
                         id_of(inst.operand(2), "operand 2")});
             if (inst.no_contraction()) m_.decorate(r, spv::DecorationNoContraction);
@@ -397,7 +400,8 @@ void SpirvISel::lower_instruction(const brass::Instruction& inst) {
             break;
         case Opcode::umod: lower_int_div_rem(inst, true, true); break;
         case Opcode::neg: {
-            Id r = op(inst.type().is_float() ? spv::OpFNegate : spv::OpSNegate, scalar_type(inst.type()),
+            const Id ty = scalar_type(inst.type());
+            Id r = op(inst.type().is_float() ? spv::OpFNegate : spv::OpSNegate, ty,
                       {id_of(inst.operand(0), "operand 0")});
             if (inst.type().is_float() && inst.no_contraction()) m_.decorate(r, spv::DecorationNoContraction);
             define(inst.result(), r);
@@ -421,9 +425,11 @@ void SpirvISel::lower_instruction(const brass::Instruction& inst) {
         case Opcode::and_: lower_binary(inst, spv::OpBitwiseAnd, spv::OpNop); break;
         case Opcode::or_:  lower_binary(inst, spv::OpBitwiseOr, spv::OpNop); break;
         case Opcode::xor_: lower_binary(inst, spv::OpBitwiseXor, spv::OpNop); break;
-        case Opcode::not_:
-            define(inst.result(), op(spv::OpNot, scalar_type(inst.type()), {id_of(inst.operand(0), "operand 0")}));
+        case Opcode::not_: {
+            const Id ty = scalar_type(inst.type());
+            define(inst.result(), op(spv::OpNot, ty, {id_of(inst.operand(0), "operand 0")}));
             break;
+        }
         case Opcode::shl:  lower_binary(inst, spv::OpShiftLeftLogical, spv::OpNop); break;
         case Opcode::lshr: lower_binary(inst, spv::OpShiftRightLogical, spv::OpNop); break;
         case Opcode::ashr: lower_binary(inst, spv::OpShiftRightArithmetic, spv::OpNop); break;
@@ -680,7 +686,8 @@ Id SpirvISel::cond_of(const Value* v) {
         Id zero = t.kind() == TypeKind::F32 ? m_.c_f32(0.0f) : m_.c_f64(0.0);
         return op(spv::OpFUnordNotEqual, t_bool(), {x, zero});
     }
-    return op(spv::OpINotEqual, t_bool(), {x, m_.c_int(t.is_i32() ? 32 : 64, 0)});
+    const Id bty = t_bool();
+    return op(spv::OpINotEqual, bty, {x, m_.c_int(t.is_i32() ? 32 : 64, 0)});
 }
 
 bool SpirvISel::has_value_uses(const Value* v) const {

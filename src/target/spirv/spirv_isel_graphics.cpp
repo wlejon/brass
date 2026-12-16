@@ -448,7 +448,10 @@ void SpirvISel::Intrinsics::buffer_length(SpirvISel& isel, const brass::Instruct
     if (!storage) isel.fail(std::string(inst.symbol()) + ": a uniform buffer has a fixed size");
     Id r = isel.m_.new_id();
     isel.emit(Inst(spv::OpArrayLength, isel.t_u32(), r).id(var).lit(0));
-    if (vec4_rows) r = isel.op(spv::OpShiftLeftLogical, isel.t_u32(), {r, isel.m_.c_u32(2)});
+    if (vec4_rows) {
+        const Id u32 = isel.t_u32();
+        r = isel.op(spv::OpShiftLeftLogical, u32, {r, isel.m_.c_u32(2)});
+    }
     isel.define(inst.result(), r);
 }
 
@@ -522,7 +525,8 @@ void SpirvISel::Intrinsics::buffer_load(SpirvISel& isel, const brass::Instructio
                      ? m.c_u32(static_cast<uint32_t>(const_off) >> 4)
                      : isel.op(spv::OpShiftRightLogical, u32,
                                {isel.as_u32(inst.operand(3), "byte offset"), m.c_u32(4)});
-        Id ptr = isel.op(spv::OpAccessChain, m.t_pointer(sc, uvec4), {var, m.c_u32(0), row});
+        const Id ptr_ty = m.t_pointer(sc, uvec4);
+        Id ptr = isel.op(spv::OpAccessChain, ptr_ty, {var, m.c_u32(0), row});
         Id vec = isel.op(spv::OpLoad, uvec4, {ptr});
         if (inst.type() == Type::f32x4()) vec = isel.op(spv::OpBitcast, m.t_vector(isel.t_f32(), 4), {vec});
         isel.define(inst.result(), vec);
@@ -541,8 +545,13 @@ void SpirvISel::Intrinsics::buffer_store(SpirvISel& isel, const brass::Instructi
     if (!v || (v->type() != Type::f32() && v->type() != Type::i32())) {
         isel.malformed(inst, "spirv_buffer_store stores an f32 or an i32");
     }
-    Id word = v->type() == Type::f32() ? isel.op(spv::OpBitcast, isel.t_u32(), {isel.id_of(v, "value")})
-                                       : isel.as_u32(v, "value");
+    Id word = 0;
+    if (v->type() == Type::f32()) {
+        const Id u32 = isel.t_u32();
+        word = isel.op(spv::OpBitcast, u32, {isel.id_of(v, "value")});
+    } else {
+        word = isel.as_u32(v, "value");
+    }
     isel.emit(Inst(spv::OpStore).id(ptr).id(word));
 }
 
@@ -725,7 +734,8 @@ void SpirvISel::Intrinsics::derivative(SpirvISel& isel, const brass::Instruction
     require_fragment(isel, inst);
     const Value* a = inst.operand(0);
     if (!a || a->type() != Type::f32()) isel.malformed(inst, "argument 0 must be f32");
-    isel.define(inst.result(), isel.op(O, isel.t_f32(), {isel.id_of(a, "argument 0")}));
+    const Id f32 = isel.t_f32();
+    isel.define(inst.result(), isel.op(O, f32, {isel.id_of(a, "argument 0")}));
 }
 template void SpirvISel::Intrinsics::derivative<spv::OpDPdx>(SpirvISel&, const brass::Instruction&);
 template void SpirvISel::Intrinsics::derivative<spv::OpDPdy>(SpirvISel&, const brass::Instruction&);
@@ -752,7 +762,8 @@ void SpirvISel::Intrinsics::is_helper_invocation(SpirvISel& isel, const brass::I
     isel.m_.add_capability(spv::CapabilityDemoteToHelperInvocation);
     if (isel.opts_.spirv_version < 0x00010600) isel.m_.add_extension("SPV_EXT_demote_to_helper_invocation");
     Id helper = isel.op(spv::OpIsHelperInvocationEXT, isel.t_bool(), {});
-    isel.define(inst.result(), isel.op(spv::OpSelect, isel.t_u32(), {helper, isel.m_.c_u32(1), isel.m_.c_u32(0)}));
+    const Id u32 = isel.t_u32();
+    isel.define(inst.result(), isel.op(spv::OpSelect, u32, {helper, isel.m_.c_u32(1), isel.m_.c_u32(0)}));
 }
 
 // BuiltIn FrontFacing is a bool input; the call yields i32 1 (front) or 0.
@@ -769,7 +780,8 @@ void SpirvISel::Intrinsics::front_facing(SpirvISel& isel, const brass::Instructi
     isel.use_global(vid);
     isel.define(inst.result(), isel.prologue_value(key, [&] {
         Id front = isel.op(spv::OpLoad, isel.t_bool(), {vid});
-        return isel.op(spv::OpSelect, isel.t_u32(), {front, m.c_u32(1), m.c_u32(0)});
+        const Id u32 = isel.t_u32();
+        return isel.op(spv::OpSelect, u32, {front, m.c_u32(1), m.c_u32(0)});
     }));
 }
 

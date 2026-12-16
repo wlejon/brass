@@ -75,7 +75,8 @@ Id SpirvISel::Intrinsics::shuffle(SpirvISel& isel, const brass::Instruction& ins
         case Shfl::down: {
             Id j = isel.op(spv::OpIAdd, u32, {raw, d});
             // Compare d <= 31 - seg instead of seg + d <= 31 so large d cannot wrap.
-            Id ok = isel.op(spv::OpULessThanEqual, isel.t_bool(), {d, isel.op(spv::OpISub, u32, {m.c_u32(31), seg})});
+            const Id bty = isel.t_bool();
+            Id ok = isel.op(spv::OpULessThanEqual, bty, {d, isel.op(spv::OpISub, u32, {m.c_u32(31), seg})});
             src = isel.op(spv::OpSelect, u32, {ok, j, raw});
             break;
         }
@@ -94,7 +95,8 @@ Id SpirvISel::Intrinsics::shuffle(SpirvISel& isel, const brass::Instruction& ins
             src = isel.op(spv::OpBitwiseOr, u32, {base, isel.op(spv::OpBitwiseAnd, u32, {d, m.c_u32(31)})});
             break;
     }
-    return isel.op(spv::OpGroupNonUniformShuffle, isel.scalar_type(value->type()),
+    const Id ty = isel.scalar_type(value->type());
+    return isel.op(spv::OpGroupNonUniformShuffle, ty,
                    {m.c_u32(spv::ScopeSubgroup), isel.id_of(value, "shfl value"), src});
 }
 
@@ -143,7 +145,8 @@ void SpirvISel::Intrinsics::atom(SpirvISel& isel, const brass::Instruction& inst
         elem_t = isel.scalar_type(ref.elem);
         scope = spv::ScopeWorkgroup;
     } else {
-        ptr = isel.op(spv::OpConvertUToPtr, isel.psb_pointer(t), {isel.id_of(inst.operand(0), "atomic pointer")});
+        const Id ptr_ty = isel.psb_pointer(t);
+        ptr = isel.op(spv::OpConvertUToPtr, ptr_ty, {isel.id_of(inst.operand(0), "atomic pointer")});
     }
 
     if constexpr (A == Atom::cas) {
@@ -220,9 +223,10 @@ template void SpirvISel::Intrinsics::atom<SpirvISel::Intrinsics::Atom::cas, true
 template <bool Signed>
 void SpirvISel::Intrinsics::mul_wide(SpirvISel& isel, const brass::Instruction& inst) {
     spv::Op ext = Signed ? spv::OpSConvert : spv::OpUConvert;
-    Id a = isel.op(ext, isel.t_u64(), {isel.id_of(inst.operand(0), "argument 0")});
-    Id b = isel.op(ext, isel.t_u64(), {isel.id_of(inst.operand(1), "argument 1")});
-    isel.define(inst.result(), isel.op(spv::OpIMul, isel.t_u64(), {a, b}));
+    const Id u64 = isel.t_u64();
+    Id a = isel.op(ext, u64, {isel.id_of(inst.operand(0), "argument 0")});
+    Id b = isel.op(ext, u64, {isel.id_of(inst.operand(1), "argument 1")});
+    isel.define(inst.result(), isel.op(spv::OpIMul, u64, {a, b}));
 }
 template void SpirvISel::Intrinsics::mul_wide<false>(SpirvISel&, const brass::Instruction&);
 template void SpirvISel::Intrinsics::mul_wide<true>(SpirvISel&, const brass::Instruction&);
@@ -238,8 +242,9 @@ void SpirvISel::Intrinsics::mul_hi_u32(SpirvISel& isel, const brass::Instruction
 }
 
 void SpirvISel::Intrinsics::mad_lo_u32(SpirvISel& isel, const brass::Instruction& inst) {
-    Id p = isel.op(spv::OpIMul, isel.t_u32(), {isel.id_of(inst.operand(0), "argument 0"), isel.id_of(inst.operand(1), "argument 1")});
-    isel.define(inst.result(), isel.op(spv::OpIAdd, isel.t_u32(), {p, isel.id_of(inst.operand(2), "argument 2")}));
+    const Id u32 = isel.t_u32();
+    Id p = isel.op(spv::OpIMul, u32, {isel.id_of(inst.operand(0), "argument 0"), isel.id_of(inst.operand(1), "argument 1")});
+    isel.define(inst.result(), isel.op(spv::OpIAdd, u32, {p, isel.id_of(inst.operand(2), "argument 2")}));
 }
 
 // ---------------------------------------------------------------------------
@@ -324,7 +329,8 @@ Id SpirvISel::Intrinsics::byte_address(SpirvISel& isel, const Value* ptr, const 
     if (!offset) return base;
     int64_t c = 0;
     if (isel.const_int(offset, &c)) return isel.address(base, c);
-    return isel.op(spv::OpIAdd, isel.t_u64(), {base, isel.as_u64(offset, "byte offset")});
+    const Id u64 = isel.t_u64();
+    return isel.op(spv::OpIAdd, u64, {base, isel.as_u64(offset, "byte offset")});
 }
 
 template <uint32_t Bits, bool Signed>
@@ -398,7 +404,8 @@ void SpirvISel::Intrinsics::subgroup_broadcast_first(SpirvISel& isel, const bras
     Module& m = isel.m_;
     m.add_capability(spv::CapabilityGroupNonUniform);
     m.add_capability(spv::CapabilityGroupNonUniformBallot);
-    isel.define(inst.result(), isel.op(spv::OpGroupNonUniformBroadcastFirst, isel.scalar_type(v->type()),
+    const Id ty = isel.scalar_type(v->type());
+    isel.define(inst.result(), isel.op(spv::OpGroupNonUniformBroadcastFirst, ty,
                                        {m.c_u32(spv::ScopeSubgroup), isel.id_of(v, "subgroup value")}));
 }
 
@@ -411,10 +418,12 @@ void SpirvISel::Intrinsics::subgroup_vote(SpirvISel& isel, const brass::Instruct
     Module& m = isel.m_;
     m.add_capability(spv::CapabilityGroupNonUniform);
     m.add_capability(spv::CapabilityGroupNonUniformVote);
-    Id pred = isel.op(spv::OpINotEqual, isel.t_bool(), {isel.id_of(v, "subgroup predicate"), m.c_u32(0)});
-    Id r = isel.op(All ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny, isel.t_bool(),
+    const Id bty = isel.t_bool();
+    Id pred = isel.op(spv::OpINotEqual, bty, {isel.id_of(v, "subgroup predicate"), m.c_u32(0)});
+    Id r = isel.op(All ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny, bty,
                    {m.c_u32(spv::ScopeSubgroup), pred});
-    isel.define(inst.result(), isel.op(spv::OpSelect, isel.t_u32(), {r, m.c_u32(1), m.c_u32(0)}));
+    const Id u32 = isel.t_u32();
+    isel.define(inst.result(), isel.op(spv::OpSelect, u32, {r, m.c_u32(1), m.c_u32(0)}));
 }
 template void SpirvISel::Intrinsics::subgroup_vote<true>(SpirvISel&, const brass::Instruction&);
 template void SpirvISel::Intrinsics::subgroup_vote<false>(SpirvISel&, const brass::Instruction&);

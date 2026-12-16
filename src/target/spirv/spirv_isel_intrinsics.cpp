@@ -34,7 +34,8 @@ Id SpirvISel::Intrinsics::raw_subgroup_lane(SpirvISel& isel) {
 Id SpirvISel::Intrinsics::lane_id(SpirvISel& isel) {
     Id raw = raw_subgroup_lane(isel);
     return isel.prologue_value("laneid", [&] {
-        return isel.op(spv::OpBitwiseAnd, isel.t_u32(), {raw, isel.m_.c_u32(31)});
+        const Id u32 = isel.t_u32();
+        return isel.op(spv::OpBitwiseAnd, u32, {raw, isel.m_.c_u32(31)});
     });
 }
 
@@ -57,7 +58,8 @@ template <bool Wide>
 void SpirvISel::Intrinsics::clock(SpirvISel& isel, const brass::Instruction& inst) {
     isel.m_.add_capability(spv::CapabilityShaderClockKHR);
     isel.m_.add_extension("SPV_KHR_shader_clock");
-    Id t = isel.op(spv::OpReadClockKHR, isel.t_u64(), {isel.m_.c_u32(spv::ScopeSubgroup)});
+    const Id u64 = isel.t_u64();
+    Id t = isel.op(spv::OpReadClockKHR, u64, {isel.m_.c_u32(spv::ScopeSubgroup)});
     isel.define(inst.result(), Wide ? t : isel.op(spv::OpUConvert, isel.t_u32(), {t}));
 }
 
@@ -69,14 +71,16 @@ template <uint32_t Glsl>
 void SpirvISel::Intrinsics::glsl_unary(SpirvISel& isel, const brass::Instruction& inst) {
     const Value* a = inst.operand(0);
     if (!a || !a->type().is_float()) isel.malformed(inst, "argument 0 must be f32 or f64");
-    isel.define(inst.result(), isel.ext(Glsl, isel.scalar_type(a->type()), {isel.id_of(a, "argument 0")}));
+    const Id ty = isel.scalar_type(a->type());
+    isel.define(inst.result(), isel.ext(Glsl, ty, {isel.id_of(a, "argument 0")}));
 }
 
 template <uint32_t Glsl>
 void SpirvISel::Intrinsics::glsl_binary(SpirvISel& isel, const brass::Instruction& inst) {
     const Value* a = inst.operand(0);
     if (!a || !a->type().is_float()) isel.malformed(inst, "argument 0 must be f32 or f64");
-    isel.define(inst.result(), isel.ext(Glsl, isel.scalar_type(a->type()),
+    const Id ty = isel.scalar_type(a->type());
+    isel.define(inst.result(), isel.ext(Glsl, ty,
                                         {isel.id_of(a, "argument 0"), isel.id_of(inst.operand(1), "argument 1")}));
 }
 
@@ -84,18 +88,21 @@ template <uint32_t Glsl>
 void SpirvISel::Intrinsics::glsl_ternary(SpirvISel& isel, const brass::Instruction& inst) {
     const Value* a = inst.operand(0);
     if (!a || !a->type().is_float()) isel.malformed(inst, "argument 0 must be f32 or f64");
-    isel.define(inst.result(), isel.ext(Glsl, isel.scalar_type(a->type()),
+    const Id ty = isel.scalar_type(a->type());
+    isel.define(inst.result(), isel.ext(Glsl, ty,
                                         {isel.id_of(a, "argument 0"),
                                          isel.id_of(inst.operand(1), "argument 1"),
                                          isel.id_of(inst.operand(2), "argument 2")}));
 }
 
 void SpirvISel::Intrinsics::rcp(SpirvISel& isel, const brass::Instruction& inst) {
-    isel.define(inst.result(), isel.op(spv::OpFDiv, isel.t_f32(), {isel.m_.c_f32(1.0f), isel.id_of(inst.operand(0), "argument 0")}));
+    const Id f32 = isel.t_f32();
+    isel.define(inst.result(), isel.op(spv::OpFDiv, f32, {isel.m_.c_f32(1.0f), isel.id_of(inst.operand(0), "argument 0")}));
 }
 
 void SpirvISel::Intrinsics::fdiv(SpirvISel& isel, const brass::Instruction& inst) {
-    isel.define(inst.result(), isel.op(spv::OpFDiv, isel.t_f32(),
+    const Id f32 = isel.t_f32();
+    isel.define(inst.result(), isel.op(spv::OpFDiv, f32,
                                        {isel.id_of(inst.operand(0), "argument 0"), isel.id_of(inst.operand(1), "argument 1")}));
 }
 
@@ -111,7 +118,8 @@ void SpirvISel::Intrinsics::convert(SpirvISel& isel, const brass::Instruction& i
 
 // The low 16 bits of the i32 as an IEEE half (UnpackHalf2x16, component 0).
 void SpirvISel::Intrinsics::f16_to_f32(SpirvISel& isel, const brass::Instruction& inst) {
-    Id v2 = isel.ext(GLSLstd450UnpackHalf2x16, isel.m_.t_vector(isel.t_f32(), 2), {isel.id_of(inst.operand(0), "argument 0")});
+    const Id f32v2 = isel.m_.t_vector(isel.t_f32(), 2);
+    Id v2 = isel.ext(GLSLstd450UnpackHalf2x16, f32v2, {isel.id_of(inst.operand(0), "argument 0")});
     Id r = isel.m_.new_id();
     isel.emit(Inst(spv::OpCompositeExtract, isel.t_f32(), r).id(v2).lit(0));
     isel.define(inst.result(), r);
@@ -119,7 +127,8 @@ void SpirvISel::Intrinsics::f16_to_f32(SpirvISel& isel, const brass::Instruction
 
 // The high 16 bits of the i32 as an IEEE half (UnpackHalf2x16, component 1).
 void SpirvISel::Intrinsics::f16_hi_to_f32(SpirvISel& isel, const brass::Instruction& inst) {
-    Id v2 = isel.ext(GLSLstd450UnpackHalf2x16, isel.m_.t_vector(isel.t_f32(), 2), {isel.id_of(inst.operand(0), "argument 0")});
+    const Id f32v2 = isel.m_.t_vector(isel.t_f32(), 2);
+    Id v2 = isel.ext(GLSLstd450UnpackHalf2x16, f32v2, {isel.id_of(inst.operand(0), "argument 0")});
     Id r = isel.m_.new_id();
     isel.emit(Inst(spv::OpCompositeExtract, isel.t_f32(), r).id(v2).lit(1));
     isel.define(inst.result(), r);
@@ -129,7 +138,8 @@ void SpirvISel::Intrinsics::f16_hi_to_f32(SpirvISel& isel, const brass::Instruct
 // rounds to nearest even (IEEE), unlike GLSL PackHalf2x16 which uses RTZ on RADV.
 void SpirvISel::Intrinsics::f32_to_f16(SpirvISel& isel, const brass::Instruction& inst) {
     Id f16v2 = isel.m_.t_vector(isel.m_.t_float(16), 2);
-    Id v2 = isel.op(spv::OpCompositeConstruct, isel.m_.t_vector(isel.t_f32(), 2),
+    const Id f32v2 = isel.m_.t_vector(isel.t_f32(), 2);
+    Id v2 = isel.op(spv::OpCompositeConstruct, f32v2,
                     {isel.id_of(inst.operand(0), "argument 0"), isel.m_.c_f32(0.0f)});
     Id h2 = isel.op(spv::OpFConvert, f16v2, {v2});
     isel.define(inst.result(), isel.op(spv::OpBitcast, isel.t_u32(), {h2}));
@@ -137,14 +147,16 @@ void SpirvISel::Intrinsics::f32_to_f16(SpirvISel& isel, const brass::Instruction
 
 void SpirvISel::Intrinsics::pack_f16x2(SpirvISel& isel, const brass::Instruction& inst) {
     Id f16v2 = isel.m_.t_vector(isel.m_.t_float(16), 2);
-    Id v2 = isel.op(spv::OpCompositeConstruct, isel.m_.t_vector(isel.t_f32(), 2),
+    const Id f32v2 = isel.m_.t_vector(isel.t_f32(), 2);
+    Id v2 = isel.op(spv::OpCompositeConstruct, f32v2,
                     {isel.id_of(inst.operand(0), "lo"), isel.id_of(inst.operand(1), "hi")});
     Id h2 = isel.op(spv::OpFConvert, f16v2, {v2});
     isel.define(inst.result(), isel.op(spv::OpBitcast, isel.t_u32(), {h2}));
 }
 
 void SpirvISel::Intrinsics::ldexp_f32(SpirvISel& isel, const brass::Instruction& inst) {
-    isel.define(inst.result(), isel.ext(GLSLstd450Ldexp, isel.t_f32(),
+    const Id f32 = isel.t_f32();
+    isel.define(inst.result(), isel.ext(GLSLstd450Ldexp, f32,
                                         {isel.id_of(inst.operand(0), "x"), isel.as_u32(inst.operand(1), "exp")}));
 }
 
@@ -158,7 +170,8 @@ void SpirvISel::Intrinsics::sdot4(SpirvISel& isel, const brass::Instruction& ins
                   .id(isel.as_u32(inst.operand(0), "a"))
                   .id(isel.as_u32(inst.operand(1), "b"))
                   .lit(spv::PackedVectorFormatPackedVectorFormat4x8BitKHR));
-    isel.define(inst.result(), isel.op(spv::OpIAdd, isel.t_u32(), {d, isel.as_u32(inst.operand(2), "acc")}));
+    const Id u32 = isel.t_u32();
+    isel.define(inst.result(), isel.op(spv::OpIAdd, u32, {d, isel.as_u32(inst.operand(2), "acc")}));
 }
 
 // Round-to-nearest-even + quiet-NaN f32 -> bf16 bits in low 16 bits of u32.
@@ -183,7 +196,8 @@ void SpirvISel::Intrinsics::f32_to_bf16(SpirvISel& isel, const brass::Instructio
 
 void SpirvISel::Intrinsics::bf16_to_f32(SpirvISel& isel, const brass::Instruction& inst) {
     Id u = isel.as_u32(inst.operand(0), "argument 0");
-    Id shifted = isel.op(spv::OpShiftLeftLogical, isel.t_u32(), {u, isel.m_.c_u32(16)});
+    const Id u32 = isel.t_u32();
+    Id shifted = isel.op(spv::OpShiftLeftLogical, u32, {u, isel.m_.c_u32(16)});
     isel.define(inst.result(), isel.op(spv::OpBitcast, isel.t_f32(), {shifted}));
 }
 

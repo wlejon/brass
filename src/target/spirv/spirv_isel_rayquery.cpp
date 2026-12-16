@@ -93,7 +93,8 @@ void SpirvISel::Intrinsics::rq_proceed(SpirvISel& isel, const brass::Instruction
     if (inst.operand_count() < 1) isel.malformed(inst, "spirv_rq_proceed requires rq operand");
     Id rq = rq_var(isel, inst.operand(0), "spirv_rq_proceed target");
     Id b = isel.op(spv::OpRayQueryProceedKHR, isel.t_bool(), {rq});
-    isel.define(inst.result(), isel.op(spv::OpSelect, isel.t_u32(), {b, isel.m_.c_u32(1), isel.m_.c_u32(0)}));
+    const Id u32 = isel.t_u32();
+    isel.define(inst.result(), isel.op(spv::OpSelect, u32, {b, isel.m_.c_u32(1), isel.m_.c_u32(0)}));
 }
 
 void SpirvISel::Intrinsics::rq_terminate(SpirvISel& isel, const brass::Instruction& inst) {
@@ -149,14 +150,16 @@ void SpirvISel::Intrinsics::rq_get_front_face(SpirvISel& isel, const brass::Inst
     Id rq = rq_var(isel, inst.operand(0), "spirv_rq_front_face target");
     Id kind = rq_intersection_kind(isel, inst, 1);
     Id b = isel.op(spv::OpRayQueryGetIntersectionFrontFaceKHR, isel.t_bool(), {rq, kind});
-    isel.define(inst.result(), isel.op(spv::OpSelect, isel.t_u32(), {b, isel.m_.c_u32(1), isel.m_.c_u32(0)}));
+    const Id u32 = isel.t_u32();
+    isel.define(inst.result(), isel.op(spv::OpSelect, u32, {b, isel.m_.c_u32(1), isel.m_.c_u32(0)}));
 }
 
 void SpirvISel::Intrinsics::rq_get_candidate_aabb_opaque(SpirvISel& isel, const brass::Instruction& inst) {
     if (inst.operand_count() < 1) isel.malformed(inst, "spirv_rq_candidate_aabb_opaque requires rq");
     Id rq = rq_var(isel, inst.operand(0), "spirv_rq_candidate_aabb_opaque target");
     Id b = isel.op(spv::OpRayQueryGetIntersectionCandidateAABBOpaqueKHR, isel.t_bool(), {rq});
-    isel.define(inst.result(), isel.op(spv::OpSelect, isel.t_u32(), {b, isel.m_.c_u32(1), isel.m_.c_u32(0)}));
+    const Id u32 = isel.t_u32();
+    isel.define(inst.result(), isel.op(spv::OpSelect, u32, {b, isel.m_.c_u32(1), isel.m_.c_u32(0)}));
 }
 
 template <spv::Op O>
