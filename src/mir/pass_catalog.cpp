@@ -40,6 +40,7 @@
 #include <brass/pgo/profile_data.hpp>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 namespace brass::passes {
@@ -355,15 +356,30 @@ PassStep loop_distribution(const LoopOptOptions& options) {
     LoopDistributionOptions o;
     if (options.stats) o.stats = &options.stats->distribution_stats;
     // It reads its callees (is a call to a pure leaf?): over a module, as
-    // they were when the step's concurrent run began.
-    auto leaves = std::make_shared<PureLeafFunctions>();
-    PassStep s = loop_step("loop_distribution", [o, leaves](Function& fn) {
+    // they were when the step's concurrent run began. Store an immutable
+    // snapshot behind a mutex so concurrent runs sharing a Pipeline never race.
+    struct PureLeafStore {
+        std::mutex mu;
+        std::shared_ptr<const PureLeafFunctions> snapshot;
+    };
+    auto store = std::make_shared<PureLeafStore>();
+    PassStep s = loop_step("loop_distribution", [o, store](Function& fn) {
+        std::shared_ptr<const PureLeafFunctions> snap;
+        {
+            std::lock_guard<std::mutex> lock(store->mu);
+            snap = store->snapshot;
+        }
         LoopDistributionOptions with = o;
-        with.pure_leaves = leaves.get();
+        with.pure_leaves = snap.get();
         DominatorTree dom(fn);
         return loop_distribution_pass(fn, dom, with);
     }, dce_only(options));
-    s.prepare = [leaves](Module& mod) { leaves->record(mod); };
+    s.prepare = [store](Module& mod) {
+        auto next = std::make_shared<PureLeafFunctions>();
+        next->record(mod);
+        std::lock_guard<std::mutex> lock(store->mu);
+        store->snapshot = std::move(next);
+    };
     return serial_when(o.stats != nullptr, std::move(s));
 }
 

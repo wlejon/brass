@@ -410,6 +410,7 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         Function* opt_fn = clone_function(fn, *opt_mod);
         PipelineRunOptions run_opts;
         run_opts.threads = 1;
+        run_opts.skip_prepare = true;
         run_pipeline(*opt_mod, *cfg.mir_pipe, {}, run_opts);
         for (Function* mf : opt_mod->functions()) {
             if (!mf) continue;
@@ -432,6 +433,7 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         const bool input_valid = verify_function(*opt_fn);
         PipelineRunOptions run_opts;
         run_opts.threads = 1;
+        run_opts.skip_prepare = true;
         const bool optimized = input_valid && run_pipeline(*opt_mod, *loops, {}, run_opts).changed;
         for (Function* mf : opt_mod->functions()) {
             if (!mf) continue;

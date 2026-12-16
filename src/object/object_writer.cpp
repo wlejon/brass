@@ -163,6 +163,9 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
             loop_opts.enable_f64_demote = false;
             loop_opts.enable_fp_reassociation = reassoc != 0;
             loop_pipes[reassoc] = std::make_unique<Pipeline>(loop_pipeline(loop_opts));
+            for (const PassStep& step : loop_pipes[reassoc]->steps()) {
+                if (step.prepare) step.prepare(const_cast<Module&>(mod));
+            }
             cfg.loop_pipes[reassoc] = loop_pipes[reassoc].get();
         }
     }

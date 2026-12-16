@@ -201,8 +201,10 @@ PipelineResult run_pipeline(Module& mod, const Pipeline& pipeline, const PassPip
         // A maximal run of concurrent function steps: one stage.
         size_t end = i;
         while (end < steps.size() && steps[end].scope == PassScope::Function && steps[end].concurrent) ++end;
-        for (size_t s = i; s < end; ++s) {
-            if (steps[s].prepare) steps[s].prepare(mod);
+        if (!run.skip_prepare) {
+            for (size_t s = i; s < end; ++s) {
+                if (steps[s].prepare) steps[s].prepare(mod);
+            }
         }
         const std::vector<size_t> stage_live = live_function_indices(mod, fns);
         if (!stepwise) {

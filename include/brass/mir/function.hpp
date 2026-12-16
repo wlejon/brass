@@ -95,8 +95,8 @@ public:
     void own_body_arena();
     // Whether the body was built at least once: a lazy function that was
     // never built has never run, while one released has.
-    bool built_before() const noexcept { return built_before_; }
-    void note_built() noexcept { built_before_ = true; }
+    bool built_before() const noexcept { return built_before_.load(std::memory_order_acquire); }
+    void note_built() noexcept { built_before_.store(true, std::memory_order_release); }
     // A body something keeps pointers into beyond any read of it (an OSR
     // entry's plan names its blocks and values): never released.
     void pin_body() const noexcept { body_pinned_.store(true, std::memory_order_release); }
@@ -256,7 +256,7 @@ private:
     std::atomic<bool> provided_body_{false};
     mutable std::atomic<bool> dispatch_referenced_{false};
     mutable std::atomic<bool> body_pinned_{false};
-    bool built_before_ = false;
+    std::atomic<bool> built_before_{false};
     std::unique_ptr<Arena> body_arena_;
     // The last body's arena size, and the ids the body is built from.
     size_t body_bytes_ = 0;

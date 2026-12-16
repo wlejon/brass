@@ -27,7 +27,7 @@ namespace {
 
 // What a frame of a module with no interrupt poll compares its backedges
 // against: no frame address is below zero, so the poll never fires.
-const uint64_t kNoInterruptWord = 0;
+uint64_t kNoInterruptWord = 0;
 
 // Deopt stress (runtime/deopt_stress.hpp): whether this evaluation of a
 // passing guard must fail. Only a guard the guard op can exit without a
@@ -43,6 +43,12 @@ bool stress_fails_guard(const GuardInfo& g, const Module* module, bool has_handl
 
 template <typename T>
 inline uint64_t load_unaligned(uintptr_t addr) noexcept {
+    if constexpr (sizeof(T) == 4 || sizeof(T) == 8) {
+        if ((addr & (alignof(T) - 1)) == 0) {
+            return static_cast<uint64_t>(
+                std::atomic_ref<T>(*reinterpret_cast<T*>(addr)).load(std::memory_order_relaxed));
+        }
+    }
     T v;
     std::memcpy(&v, reinterpret_cast<const void*>(addr), sizeof(T));
     return static_cast<uint64_t>(v);
@@ -145,7 +151,7 @@ RuntimeValue FastInterpreter::execute_frame(FastFrame& frame) {
     do {                                                                                      \
         total_instructions_executed_ += static_cast<uint64_t>(-static_cast<int64_t>(off)) + 1; \
         if (BRASS_UNLIKELY(total_instructions_executed_ > insn_limit)) throw_instruction_limit(); \
-        if (BRASS_UNLIKELY(poll_sp < *reinterpret_cast<const volatile uint64_t*>(poll_word))) { \
+        if (BRASS_UNLIKELY(poll_sp < std::atomic_ref<uint64_t>(*const_cast<uint64_t*>(poll_word)).load(std::memory_order_relaxed))) { \
             run_interrupt_handler(frame, static_cast<uint32_t>(pc - code_base));              \
         }                                                                                     \
         if (BRASS_UNLIKELY(osr_on)) {                                                         \

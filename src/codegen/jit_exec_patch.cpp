@@ -7,6 +7,7 @@
 #include <brass/runtime/patcher.hpp>
 #include <brass/runtime/resume_table.hpp>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -61,6 +62,7 @@ void JitExecutionEngine::register_seh_tables(const object::ObjectFile& obj, uint
 // Apple platforms).
 extern "C" void __register_frame(void*);
 extern "C" void __deregister_frame(void*);
+std::mutex& eh_frame_registration_mutex() noexcept;
 #endif
 
 void JitExecutionEngine::register_eh_frame(uint8_t* eh_frame, size_t eh_size) {
@@ -108,8 +110,11 @@ void JitExecutionEngine::register_eh_frame(uint8_t* eh_frame, size_t eh_size) {
 #else
     (void)eh_size;
     // libgcc takes the whole zero-terminated section.
-    __register_frame(eh_frame);
-    brass_note_unwind_info_changed();
+    {
+        std::lock_guard<std::mutex> lock(eh_frame_registration_mutex());
+        __register_frame(eh_frame);
+        brass_note_unwind_info_changed();
+    }
     regs_.fdes.push_back(eh_frame);
 #endif
 #else
@@ -125,9 +130,12 @@ void JitExecutionEngine::LoadRegistrations::release_eh_frame() noexcept {
         unregister_apple_dynamic_unwind(text_base);
     }
 #endif
-    for (auto it = fdes.rbegin(); it != fdes.rend(); ++it) {
-        __deregister_frame(*it);
-        brass_note_unwind_info_changed();
+    if (!fdes.empty()) {
+        std::lock_guard<std::mutex> lock(eh_frame_registration_mutex());
+        for (auto it = fdes.rbegin(); it != fdes.rend(); ++it) {
+            __deregister_frame(*it);
+            brass_note_unwind_info_changed();
+        }
     }
 #endif
     fdes.clear();

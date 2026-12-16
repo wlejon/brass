@@ -37,6 +37,11 @@ extern "C" void __deregister_frame(void*);
 
 namespace brass::codegen {
 
+std::mutex& eh_frame_registration_mutex() noexcept {
+    static auto* m = new std::mutex();
+    return *m;
+}
+
 namespace {
 std::vector<std::pair<uintptr_t, uintptr_t>>& jit_ranges() {
     static auto* ranges = new std::vector<std::pair<uintptr_t, uintptr_t>>();
@@ -284,8 +289,11 @@ bool JitMemoryBlock::register_unwind_info(size_t offset, uint32_t count) {
         p += 4 + len;
     }
 #else
-    __register_frame(table);
-    brass_note_unwind_info_changed();
+    {
+        std::lock_guard<std::mutex> lock(eh_frame_registration_mutex());
+        __register_frame(table);
+        brass_note_unwind_info_changed();
+    }
 #endif
     unwind_table_ = table;
     return true;
@@ -322,8 +330,11 @@ void JitMemoryBlock::unregister_unwind_info() noexcept {
         p += 4 + len;
     }
 #else
-    __deregister_frame(unwind_table_);
-    brass_note_unwind_info_changed();
+    {
+        std::lock_guard<std::mutex> lock(eh_frame_registration_mutex());
+        __deregister_frame(unwind_table_);
+        brass_note_unwind_info_changed();
+    }
 #endif
 #endif
     unwind_table_ = nullptr;

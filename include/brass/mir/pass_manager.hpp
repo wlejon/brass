@@ -107,6 +107,9 @@ struct PipelineRunOptions {
     // A thread per this many blocks of the functions a stage runs on, at
     // most `threads`: below it, starting a thread costs more than it saves.
     size_t min_blocks_per_thread = 2000;
+    // Set when the caller already ran every step's `prepare` on the whole
+    // module before fanning out cloned single-function modules across threads.
+    bool skip_prepare = false;
 };
 
 // Runs `pipeline` on `mod`. Function steps visit the functions the module had
