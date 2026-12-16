@@ -50,6 +50,7 @@ add_executable(brass_unit_tests
     unit/test_x64_pinned_constants.cpp
     unit/test_regalloc_held_pregs.cpp
     unit/test_peephole.cpp
+    unit/test_peephole_cross_block.cpp
     unit/test_reload_reuse.cpp
     unit/test_local_addr_fold.cpp
     unit/test_div_magic.cpp
