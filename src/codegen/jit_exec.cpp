@@ -526,9 +526,12 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                                     // ldr x16, #8 (0x58000050)
                                     // br x16      (0xD61F0200)
                                     // [64-bit target_addr]
-                                    *reinterpret_cast<uint32_t*>(t) = 0x58000050u;
-                                    *reinterpret_cast<uint32_t*>(t + 4) = 0xD61F0200u;
-                                    *reinterpret_cast<uint64_t*>(t + 8) = reinterpret_cast<uint64_t>(target_addr);
+                                    uint32_t ldr = 0x58000050u;
+                                    uint32_t br = 0xD61F0200u;
+                                    uint64_t addr = reinterpret_cast<uint64_t>(target_addr);
+                                    std::memcpy(t, &ldr, sizeof(ldr));
+                                    std::memcpy(t + 4, &br, sizeof(br));
+                                    std::memcpy(t + 8, &addr, sizeof(addr));
                                     trampolines[r.symbol_name] = t;
                                     tramp_addr = t;
                                 }
@@ -571,7 +574,8 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                                     // Emit: FF 25 00 00 00 00 (jmp qword ptr [rip + 0]) ; [64-bit target_addr]
                                     t[0] = 0xFF; t[1] = 0x25;
                                     t[2] = 0x00; t[3] = 0x00; t[4] = 0x00; t[5] = 0x00;
-                                    *reinterpret_cast<uint64_t*>(t + 6) = reinterpret_cast<uint64_t>(target_addr);
+                                    uint64_t addr = reinterpret_cast<uint64_t>(target_addr);
+                                    std::memcpy(t + 6, &addr, sizeof(addr));
                                     trampolines[r.symbol_name] = t;
                                     tramp_addr = t;
                                 }
@@ -585,7 +589,8 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                                       << "' is out of range and the trampoline area is full\n";
                             return false;
                         }
-                        *reinterpret_cast<int32_t*>(patch_loc) = static_cast<int32_t>(disp);
+                        int32_t disp32 = static_cast<int32_t>(disp);
+                        std::memcpy(patch_loc, &disp32, sizeof(disp32));
                     }
                     break;
                 }
@@ -612,7 +617,8 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                         } else if (got_ptr && got_used < got_slots) {
                             slot = got_ptr + got_used * 8;
                             ++got_used;
-                            *reinterpret_cast<uint64_t*>(slot) = reinterpret_cast<uint64_t>(target_addr);
+                            uint64_t addr = reinterpret_cast<uint64_t>(target_addr);
+                            std::memcpy(slot, &addr, sizeof(addr));
                             got_slot_of[r.symbol_name] = slot;
                         } else {
                             std::cerr << "JIT Error: no GOT slot for '" << r.symbol_name << "'\n";
@@ -638,7 +644,8 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                                   << "' is out of 32-bit range\n";
                         return false;
                     }
-                    *reinterpret_cast<int32_t*>(patch_loc) = static_cast<int32_t>(disp);
+                    int32_t disp32 = static_cast<int32_t>(disp);
+                    std::memcpy(patch_loc, &disp32, sizeof(disp32));
                     break;
                 }
                 case object::RelocKind::Abs64: {
@@ -656,7 +663,8 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                     if (direct >= INT32_MIN && direct <= INT32_MAX && r.offset >= 2 &&
                         patch_loc[-2] == 0x8B) {
                         patch_loc[-2] = 0x8D;
-                        *reinterpret_cast<int32_t*>(patch_loc) = static_cast<int32_t>(direct);
+                        int32_t direct32 = static_cast<int32_t>(direct);
+                        std::memcpy(patch_loc, &direct32, sizeof(direct32));
                         break;
                     }
                     uint8_t* slot = nullptr;
@@ -666,14 +674,16 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                     } else if (got_ptr && got_used < got_slots) {
                         slot = got_ptr + got_used * 8;
                         ++got_used;
-                        *reinterpret_cast<uint64_t*>(slot) = reinterpret_cast<uint64_t>(target_addr);
+                        uint64_t addr = reinterpret_cast<uint64_t>(target_addr);
+                        std::memcpy(slot, &addr, sizeof(addr));
                         got_slot_of[r.symbol_name] = slot;
                     } else {
                         std::cerr << "JIT Error: no GOT slot for '" << r.symbol_name << "'\n";
                         return false;
                     }
                     int64_t disp = reinterpret_cast<int64_t>(slot) + r.addend - reinterpret_cast<int64_t>(patch_loc);
-                    *reinterpret_cast<int32_t*>(patch_loc) = static_cast<int32_t>(disp);
+                    int32_t disp32 = static_cast<int32_t>(disp);
+                    std::memcpy(patch_loc, &disp32, sizeof(disp32));
                     break;
                 }
                 case object::RelocKind::SecRel32:
@@ -693,7 +703,8 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                             trampoline_used += 16;
                             t[0] = 0xFF; t[1] = 0x25;
                             t[2] = 0x00; t[3] = 0x00; t[4] = 0x00; t[5] = 0x00;
-                            *reinterpret_cast<uint64_t*>(t + 6) = reinterpret_cast<uint64_t>(target_addr);
+                            uint64_t addr = reinterpret_cast<uint64_t>(target_addr);
+                            std::memcpy(t + 6, &addr, sizeof(addr));
                             trampolines[r.symbol_name] = t;
                             tramp_addr = t;
                         }
@@ -704,16 +715,18 @@ bool JitExecutionEngine::load_object(const object::ObjectFile& obj, size_t code_
                                   << "' is outside the JIT image's 4 GB range\n";
                         return false;
                     }
-                    *reinterpret_cast<uint32_t*>(patch_loc) = static_cast<uint32_t>(rva);
+                    uint32_t rva32 = static_cast<uint32_t>(rva);
+                    std::memcpy(patch_loc, &rva32, sizeof(rva32));
                     break;
                 }
                 case object::RelocKind::Abs32: {
                     uint32_t val = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(target_addr) + static_cast<uintptr_t>(r.addend));
-                    *reinterpret_cast<uint32_t*>(patch_loc) = val;
+                    std::memcpy(patch_loc, &val, sizeof(val));
                     break;
                 }
                 case object::RelocKind::SecIdx: {
-                    *reinterpret_cast<uint16_t*>(patch_loc) = 1;
+                    uint16_t secIdx = 1;
+                    std::memcpy(patch_loc, &secIdx, sizeof(secIdx));
                     break;
                 }
             }
