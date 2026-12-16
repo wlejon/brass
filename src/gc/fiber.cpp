@@ -27,6 +27,17 @@
 #include <unistd.h>
 #endif
 
+#if defined(__SANITIZE_ADDRESS__)
+#define BRASS_ASAN_FIBER 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define BRASS_ASAN_FIBER 1
+#endif
+#endif
+#if defined(BRASS_ASAN_FIBER)
+#include <sanitizer/common_interface_defs.h>
+#endif
+
 #if defined(_MSC_VER)
 #define BRASS_FIBER_NOINLINE __declspec(noinline)
 #else
@@ -85,6 +96,10 @@ struct StackRecord {
 #else
     void* saved_sp = nullptr;        // what brass_fiber_swap left on it
     uintptr_t top = 0;               // the stack's base (highest address); 0 for the thread's own
+#if defined(BRASS_ASAN_FIBER)
+    const void* asan_stack_bottom = nullptr;
+    size_t asan_stack_size = 0;
+#endif
 #if defined(_WIN32)
     CONTEXT context;                 // made from the saved frame when a collection walks it
 #endif
@@ -94,6 +109,9 @@ struct StackRecord {
 thread_local StackRecord t_own_stack;
 thread_local StackRecord* t_running = nullptr;       // null: the thread's own stack
 thread_local StackRecord* t_switched_out = nullptr;  // head of the list
+#if defined(BRASS_ASAN_FIBER) && !defined(BRASS_FIBER_SYSTEM)
+thread_local StackRecord* t_asan_prev = nullptr;
+#endif
 
 StackRecord* running_record() noexcept { return t_running ? t_running : &t_own_stack; }
 
@@ -247,7 +265,21 @@ BRASS_FIBER_NOINLINE void machine_switch(StackRecord* from, StackRecord* to, boo
     SwitchToFiber(to->handle);
 #else
     (void)from_stays;
+#if defined(BRASS_ASAN_FIBER)
+    void* fake_stack_save = nullptr;
+    t_asan_prev = from;
+    __sanitizer_start_switch_fiber(&fake_stack_save, to->asan_stack_bottom, to->asan_stack_size);
+#endif
     brass_fiber_swap(&from->saved_sp, to->saved_sp);
+#if defined(BRASS_ASAN_FIBER)
+    const void* prev_bottom = nullptr;
+    size_t prev_size = 0;
+    __sanitizer_finish_switch_fiber(fake_stack_save, &prev_bottom, &prev_size);
+    if (t_asan_prev && t_asan_prev->asan_stack_bottom == nullptr) {
+        t_asan_prev->asan_stack_bottom = prev_bottom;
+        t_asan_prev->asan_stack_size = prev_size;
+    }
+#endif
 #endif
 }
 
@@ -309,6 +341,17 @@ thread_local FiberPool t_fiber_pool;
 // it); when it returns the fiber is finished and switches back. If pooled and
 // reused by a subsequent Fiber::create, it resumes at the loop back-edge.
 void fiber_main(Fiber::Impl* impl) noexcept {
+#if defined(BRASS_ASAN_FIBER) && !defined(BRASS_FIBER_SYSTEM)
+    {
+        const void* prev_bottom = nullptr;
+        size_t prev_size = 0;
+        __sanitizer_finish_switch_fiber(nullptr, &prev_bottom, &prev_size);
+        if (t_asan_prev && t_asan_prev->asan_stack_bottom == nullptr) {
+            t_asan_prev->asan_stack_bottom = prev_bottom;
+            t_asan_prev->asan_stack_size = prev_size;
+        }
+    }
+#endif
     for (;;) {
         impl->entry(impl->arg);
         impl->finished = true;
@@ -399,6 +442,10 @@ std::unique_ptr<Fiber> Fiber::create(Entry entry, void* arg, size_t stack_bytes)
     }
     impl->mapping = mem;
     impl->mapping_bytes = total;
+#if defined(BRASS_ASAN_FIBER)
+    impl->rec.asan_stack_bottom = static_cast<const char*>(mem) + page;
+    impl->rec.asan_stack_size = bytes;
+#endif
     // The frame brass_fiber_swap pops the first time it switches here (its
     // layout in gc_msvc_x64.asm): the fiber in r12, a null rbp, the new
     // stack's TIB bounds, a return into brass_fiber_start with the stack
@@ -427,6 +474,10 @@ std::unique_ptr<Fiber> Fiber::create(Entry entry, void* arg, size_t stack_bytes)
     }
     impl->mapping = mem;
     impl->mapping_bytes = total;
+#if defined(BRASS_ASAN_FIBER)
+    impl->rec.asan_stack_bottom = static_cast<const char*>(mem) + page;
+    impl->rec.asan_stack_size = bytes;
+#endif
     // The frame brass_fiber_swap pops the first time it switches here: the
     // fiber in a callee-saved register, a null frame pointer, and a return
     // into brass_fiber_start, the stack pointer then 16-byte aligned.

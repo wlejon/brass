@@ -137,6 +137,9 @@ void describe_generated_frames(const HeapState& s, std::vector<Range>& described
 // Every word of [lo, hi) outside the described ranges that names an address
 // in the young generation (and, when the scan asks for them, the old),
 // untagged or under a reference tag.
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((no_sanitize("address")))
+#endif
 void scan_words(void* context, uintptr_t lo, uintptr_t hi) {
     auto& scan = *static_cast<StackScan*>(context);
     lo = (lo + sizeof(uint64_t) - 1) & ~(uintptr_t{sizeof(uint64_t)} - 1);
@@ -161,7 +164,11 @@ void scan_words(void* context, uintptr_t lo, uintptr_t hi) {
 }
 
 // The stacks from this frame up: below its caller's, whose spilled registers
-// it therefore reads.
+// it therefore reads. Keep `marker` on the real hardware stack under ASan
+// (never on ASan's heap-allocated FakeStack).
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((no_sanitize("address")))
+#endif
 BRASS_PIN_NOINLINE void scan_from_here(StackScan& scan) {
     volatile uintptr_t marker = 0;
     for_each_thread_stack(reinterpret_cast<uintptr_t>(&marker), &scan_words, &scan);
