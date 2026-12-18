@@ -5,8 +5,6 @@ name: CI
 # This is the signal behind the "CI" badge.
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
