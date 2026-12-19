@@ -21,6 +21,7 @@
 
 namespace brass::codegen {
 class BranchThreading;
+struct LirVerifyResult;
 }
 
 namespace brass::aarch64 {
@@ -63,6 +64,7 @@ class AArch64EmitContext {
 public:
     AArch64EmitContext(const codegen::LirFunction& fn, const Target& target);
 
+    void set_clobber_verify(codegen::LirVerifyResult* out) noexcept { clobber_verify_ = out; }
     AArch64CompilationResult compile();
 
 private:
@@ -79,6 +81,7 @@ private:
     std::unordered_map<uint64_t, aarch64::Label> pool_labels_;
     std::vector<uint64_t> pool_order_;
     const codegen::BranchThreading* threading_ = nullptr;
+    codegen::LirVerifyResult* clobber_verify_ = nullptr;
 
     struct PendingExceptionScope {
         size_t call_start = 0;

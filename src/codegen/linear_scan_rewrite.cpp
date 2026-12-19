@@ -18,6 +18,11 @@ namespace brass::codegen {
 // Fabs64 was overwritten by the mask before its use.
 static void note_x64_emitter_scratch(LirInst& inst, bool x64_avx) {
     using namespace brass::x64;
+    if (is_atomic_lir(inst.opcode) && inst.opcode != LirOpcode::CpuPause) {
+        // emit_alu.cpp uses R10 for the pointer operand and R11 for the value/CAS scratch.
+        inst.clobbered_gprs |= reg_mask(GPR::R10) | reg_mask(GPR::R11);
+        return;
+    }
     auto in_memory = [](const LirOperand& op) { return op.is_mem() || op.is_spill_slot(); };
     if (!x64_avx &&
         (inst.opcode == LirOpcode::Fabs32 || inst.opcode == LirOpcode::Fabs64 ||
@@ -106,6 +111,11 @@ static std::optional<int64_t> slot_constant(const LirInst& inst) {
 // the next store, was stored as the 0 the first one wrote.
 static void note_aarch64_emitter_scratch(LirInst& inst) {
     using namespace brass::aarch64;
+    if (is_atomic_lir(inst.opcode) && inst.opcode != LirOpcode::CpuPause) {
+        // aarch64_emit_alu.cpp uses X15 for the loaded/old/store value across all atomic ops.
+        inst.clobbered_gprs |= reg_mask(GPR::X15);
+        return;
+    }
     if (inst.opcode != LirOpcode::Mov && inst.opcode != LirOpcode::Mov32) return;
     if (inst.defs.empty() || inst.uses.empty() || !inst.defs[0].is_mem()) return;
     if (inst.uses[0].is_preg()) return;

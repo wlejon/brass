@@ -23,6 +23,8 @@
 
 namespace brass::codegen {
 
+struct LirVerifyResult;
+
 // Code (function-relative [begin, end)) that runs with RSP `bytes` below
 // the frame the prologue built: a guard exit's deopt record. The unwind
 // info describes it with a chained entry, so a stack walk or exception
@@ -64,6 +66,7 @@ public:
     EmitContext(const LirFunction& fn, const Target& target);
 
     void set_cold_split(bool on) noexcept { cold_split_ = on; }
+    void set_clobber_verify(LirVerifyResult* out) noexcept { clobber_verify_ = out; }
     CompilationResult compile();
 
 private:
@@ -108,6 +111,7 @@ private:
     // clears them first (vzeroupper), as the x64 ABIs expect, or the
     // legacy-SSE code that runs next pays a merge on each instruction.
     bool dirties_upper_ = false;
+    LirVerifyResult* clobber_verify_ = nullptr;
     std::unordered_set<const LirInst*> tail_calls_;
     void analyze_tail_calls();
     void emit_tail_call(const LirInst& inst);

@@ -1,4 +1,5 @@
 #include <brass/target/aarch64/aarch64_emit.hpp>
+#include <brass/codegen/lir_verifier.hpp>
 #include <brass/codegen/branch_threading.hpp>
 #include <brass/codegen/lir_flags.hpp>
 #include <iostream>
@@ -349,6 +350,7 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
     block_labels_.clear();
     pending_exception_scopes_.clear();
     patch_sites_.clear();
+    if (clobber_verify_) *clobber_verify_ = {};
 
     // 1. Compute frame layout
     frame_ = fn_.frame;
@@ -447,6 +449,11 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
                 continue;
             }
             emit_instruction(inst, b_idx == 0, i_idx == 0);
+            if (clobber_verify_) {
+                codegen::verify_aarch64_emitted_inst_clobbers(
+                    inst, buffer_.data() + cur_offset, buffer_.size() - cur_offset,
+                    fn_.calling_conv, fn_.reserved_gprs, fn_.name, *clobber_verify_);
+            }
         }
 
         if (closing.conditional) {

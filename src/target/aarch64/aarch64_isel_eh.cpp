@@ -162,6 +162,16 @@ void AArch64ISel::lower_invoke(const Instruction& inst, LirBlock& lir_bb) {
 
     call_lir->clobbered_gprs = cc_.aarch64_caller_saved_gpr_mask();
     call_lir->clobbered_xmms = cc_.aarch64_caller_saved_fpr_mask();
+    if (inst.type() != Type::void_type()) {
+        const Type ret_t = inst.type();
+        uint8_t ret_sz = static_cast<uint8_t>(ret_t.size_in_bytes());
+        if (ret_sz == 0) ret_sz = 8;
+        if (ret_t.is_float() || ret_t.is_vector()) {
+            call_lir->add_def(LirOperand::preg_aarch64_fpr(FPR::V0, ret_sz), FixedConstraint::aarch64_fpr(FPR::V0));
+        } else {
+            call_lir->add_def(LirOperand::preg_aarch64_gpr(GPR::X0, ret_sz), FixedConstraint::aarch64_gpr(GPR::X0));
+        }
+    }
     call_lir->add_use(LirOperand::symbol(std::string(inst.symbol())));
     call_lir->mir_origin = &inst;
     lir_bb.append_inst(std::move(call_lir));

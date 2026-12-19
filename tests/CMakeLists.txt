@@ -49,6 +49,7 @@ add_executable(brass_unit_tests
     unit/test_x64_gvn_func_addr_and_spill_store.cpp
     unit/test_x64_pinned_constants.cpp
     unit/test_regalloc_held_pregs.cpp
+    unit/test_lir_verifier.cpp
     unit/test_peephole.cpp
     unit/test_peephole_cross_block.cpp
     unit/test_reload_reuse.cpp

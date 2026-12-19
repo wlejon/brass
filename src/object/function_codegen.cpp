@@ -8,6 +8,7 @@
 #include <brass/codegen/linear_scan.hpp>
 #include <brass/codegen/live_range.hpp>
 #include <brass/codegen/peephole.hpp>
+#include <brass/codegen/lir_verifier.hpp>
 #include <brass/codegen/software_pipeline.hpp>
 #include <brass/mir/interrupt_poll.hpp>
 #include <brass/mir/loop_opt.hpp>
@@ -584,10 +585,23 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
                          codegen::format_lir_annotated(*lir) + "\n";
     }
 
+    const bool verify_lir = codegen::lir_verification_enabled();
+    if (verify_lir) {
+        codegen::LirVerifyResult lv = codegen::verify_post_ra_lir(*lir, cfg.cc);
+        if (!lv.ok) {
+            throw std::runtime_error("Post-RA LIR verification failed:\n" + lv.format_errors());
+        }
+    }
+
     if (cfg.target.is_aarch64()) {
         // 4. AArch64 Machine Code Emission
         aarch64::AArch64EmitContext emit_ctx(*lir, cfg.target);
+        codegen::LirVerifyResult clobber_res;
+        if (verify_lir) emit_ctx.set_clobber_verify(&clobber_res);
         aarch64::AArch64CompilationResult res = emit_ctx.compile();
+        if (verify_lir && !clobber_res.ok) {
+            throw std::runtime_error("AArch64 emitter clobber check failed:\n" + clobber_res.format_errors());
+        }
         out.alignment = kAArch64FunctionAlignment;
         take_result(out, fn, *lir, res, res.code_buffer);
         aarch64::AArch64FrameLayout::compute_layout(out.info.frame_info, cfg.cc);
@@ -595,7 +609,12 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         // 4. Machine Code Emission
         codegen::EmitContext emit_ctx(*lir, cfg.target);
         emit_ctx.set_cold_split(cfg.enable_cold_splitting);
+        codegen::LirVerifyResult clobber_res;
+        if (verify_lir) emit_ctx.set_clobber_verify(&clobber_res);
         codegen::CompilationResult res = emit_ctx.compile();
+        if (verify_lir && !clobber_res.ok) {
+            throw std::runtime_error("x64 emitter clobber check failed:\n" + clobber_res.format_errors());
+        }
         out.alignment = kX64FunctionAlignment;
         out.block_map = block_map_lines(fn.name(), *lir, res.block_offsets, res.inst_offsets);
         out.info.stack_adjust_regions = std::move(res.stack_adjust_regions);

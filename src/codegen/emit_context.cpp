@@ -1,4 +1,5 @@
 #include <brass/codegen/emit_context.hpp>
+#include <brass/codegen/lir_verifier.hpp>
 #include <brass/codegen/branch_threading.hpp>
 #include <brass/runtime/deopt.hpp>
 #include <iostream>
@@ -284,6 +285,7 @@ CompilationResult EmitContext::compile_once() {
 
     // 2. Create labels for all blocks
     block_cold_.clear();
+    if (clobber_verify_) *clobber_verify_ = {};
     for (const auto& block : fn_.blocks) {
         block_labels_[block->id] = buffer_.create_label();
         if (block->id >= block_cold_.size()) block_cold_.resize(size_t{block->id} + 1, 0);
@@ -399,6 +401,7 @@ CompilationResult EmitContext::compile_once() {
                 break;
             }
             emit_instruction(inst, b_idx == 0, i_idx == 0);
+            if (clobber_verify_) verify_x64_emitted_inst_clobbers(inst, buffer_.data() + cur_offset, buffer_.size() - cur_offset, fn_.calling_conv, fn_.reserved_gprs, fn_.name, *clobber_verify_);
         }
 
         if (closing.conditional) {
