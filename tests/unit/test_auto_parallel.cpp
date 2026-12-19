@@ -230,3 +230,47 @@ TEST_CASE("Auto-Parallelization: Cost Model Threshold") {
     CHECK(!changed);
     CHECK(stats.loops_rejected_cost > 0u);
 }
+
+TEST_CASE("Auto-Parallelization: rejects header instruction escaping via exit edge argument") {
+    Module mod("exit_edge_escape_mod");
+    Function* fn = mod.create_function("escape_header_val", Type::f64(), {Type::i32()});
+    Builder b(mod);
+    b.set_function(fn);
+
+    BasicBlock* entry = b.append_block("entry");
+    Value* limit = b.add_block_param(entry, Type::i32());
+    b.position_at_end(entry);
+
+    BasicBlock* hdr = b.create_block("hdr");
+    BasicBlock* body = b.create_block("body");
+    BasicBlock* exit = b.create_block("exit");
+
+    Value* zero = b.build_iconst_i32(0);
+    Value* two = b.build_iconst_i32(2);
+    b.build_br(hdr, {zero});
+
+    fn->append_block(hdr);
+    b.position_at_end(hdr);
+    Value* iv = b.add_block_param(hdr, Type::i32());
+    Value* iv_f64 = b.build_sitofp_f64_i32(iv);
+    Value* cond = b.build_slt(iv, limit);
+    b.build_br_if(cond, body, {}, exit, {iv, iv_f64});
+
+    fn->append_block(body);
+    b.position_at_end(body);
+    Value* next_iv = b.build_add(iv, two);
+    b.build_br(hdr, {next_iv});
+
+    fn->append_block(exit);
+    b.position_at_end(exit);
+    (void)b.add_block_param(exit, Type::i32());
+    Value* out_f64 = b.add_block_param(exit, Type::f64());
+    b.build_ret(out_f64);
+
+    fn->rebuild_cfg_predecessors();
+    DominatorTree dom(*fn);
+    ParallelLoopOptions opts;
+    opts.parallel_threshold = 1;
+
+    CHECK(!auto_parallelize_function(*fn, dom, opts));
+}

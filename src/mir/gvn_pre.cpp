@@ -131,6 +131,9 @@ Value* insert_hoisted_expression(
             if (exemplar->non_trapping_load()) {
                 inst->set_non_trapping_load(true);
             }
+            if (exemplar->non_moving_load()) {
+                inst->set_non_moving_load(true);
+            }
         }
     }
 

@@ -390,6 +390,7 @@ bool try_if_convert_load_diamond(
     ml_inst->set_memory_type(t_load->memory_type());
     ml_inst->set_alias_class(t_load->alias_class() == f_load->alias_class() ? t_load->alias_class() : 0);
     ml_inst->set_non_trapping_load(t_load->non_trapping_load() && f_load->non_trapping_load());
+    ml_inst->set_non_moving_load(t_load->non_moving_load() && f_load->non_moving_load());
 
     // Move the shared post-load cast chain from true_bb onto merged_load.
     Value* cur_val = merged_load;

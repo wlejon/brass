@@ -43,15 +43,20 @@ std::unique_ptr<LirFunction> make_a64_fn(std::string name) {
 
 } // namespace
 
-TEST_CASE("LIR Verifier - rejects float/vector access to a GC-ref spill slot (d431343c class)") {
+TEST_CASE("LIR Verifier - rejects float/vector sharing of a GC-ref spill slot (d431343c class)") {
+    // Direct vreg_table collision: a double VReg assigned to a GC-ref spill slot.
     auto fn = make_x64_fn("slot_clash");
     fn->frame.num_spill_slots = 2;
     fn->frame.spill_slot_is_gcref = {true, false};
+    VReg f64_v = fn->allocate_vreg(RegClass::XMM, 8, /*is_gcref=*/false);
+    fn->get_vreg_info(f64_v).is_spilled = true;
+    fn->get_vreg_info(f64_v).assigned_spill_slot = 0;
     LirBlock* b0 = fn->create_block("b0");
 
-    auto st = std::make_unique<LirInst>(LirOpcode::Movsd);
-    st->add_def(LirOperand::slot(0, 8));
+    auto st = std::make_unique<LirInst>(LirOpcode::Addsd);
+    st->add_def(LirOperand::preg_xmm(x64::XMM::XMM0, 8));
     st->add_use(LirOperand::preg_xmm(x64::XMM::XMM0, 8));
+    st->add_use(LirOperand::slot(0, 8));
     b0->append_inst(std::move(st));
 
     auto ret = std::make_unique<LirInst>(LirOpcode::Ret);
@@ -60,7 +65,30 @@ TEST_CASE("LIR Verifier - rejects float/vector access to a GC-ref spill slot (d4
 
     const LirVerifyResult r = verify_post_ra_lir(*fn, fn->calling_conv);
     CHECK(!r.ok);
+    CHECK(has_error_substr(r, "shares GC-ref spill slot 0"));
     CHECK(has_error_substr(r, "XMM/FPR instruction accesses GC-ref spill slot 0"));
+
+    // Raw 8-byte Movsd bitcast copy between XMM and a GC-ref spill slot is valid
+    // (direct_slot_copy folds Movq_gx/Movq_xg for NaN-boxed tagged values).
+    auto fn_ok = make_x64_fn("tagged_movsd_bitcast");
+    fn_ok->frame.num_spill_slots = 1;
+    fn_ok->frame.spill_slot_is_gcref = {true};
+    VReg tag_v = fn_ok->allocate_vreg(RegClass::GPR, 8, /*is_gcref=*/true, /*is_tagged=*/true);
+    fn_ok->get_vreg_info(tag_v).is_spilled = true;
+    fn_ok->get_vreg_info(tag_v).assigned_spill_slot = 0;
+    LirBlock* okb = fn_ok->create_block("b0");
+    auto st0 = std::make_unique<LirInst>(LirOpcode::Mov);
+    st0->add_def(LirOperand::slot(0, 8));
+    st0->add_use(LirOperand::preg_gpr(x64::GPR::RDI, 8));
+    okb->append_inst(std::move(st0));
+    auto ld_f = std::make_unique<LirInst>(LirOpcode::Movsd);
+    ld_f->add_def(LirOperand::preg_xmm(x64::XMM::XMM0, 8));
+    ld_f->add_use(LirOperand::slot(0, 8));
+    okb->append_inst(std::move(ld_f));
+    auto ret_ok = std::make_unique<LirInst>(LirOpcode::Ret);
+    ret_ok->add_use(LirOperand::preg_gpr(x64::GPR::RAX, 8));
+    okb->append_inst(std::move(ret_ok));
+    CHECK(verify_post_ra_lir(*fn_ok, fn_ok->calling_conv).ok);
 
     // Wide 16-byte vector slot overlapping GC-ref slot 0 (x64 slots grow downward: slot 1 covers {0, 1}).
     auto fn2 = make_x64_fn("wide_overlap");

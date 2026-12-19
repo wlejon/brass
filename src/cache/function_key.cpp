@@ -352,6 +352,7 @@ CacheKey compute_function_cache_key(
             ir_out.b(inst->inline_hint());
             ir_out.b(inst->fresh_in_twin());
             ir_out.b(inst->non_trapping_load());
+            ir_out.b(inst->non_moving_load());
             ir_out.b(inst->no_contraction());
             ir_out.u8(static_cast<uint8_t>(inst->barrier_cert()));
             const std::string_view sym = inst->symbol();

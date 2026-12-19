@@ -190,6 +190,34 @@ LirVerifyResult verify_post_ra_lir(const LirFunction& fn, const CallingConventio
                fn.frame.spill_slot_is_gcref[static_cast<size_t>(slot)];
     };
 
+    // Check spilled VReg assignments against GC-ref spill-slot flags (d431343c class):
+    // a float/vector or non-GC-ref VReg must never share a spill slot marked as a GC ref,
+    // and every spilled GC-ref VReg must sit in a GC-ref spill slot.
+    for (const VRegInfo& vi : fn.vreg_table) {
+        if (!vi.is_spilled || vi.assigned_spill_slot < 0) continue;
+        int32_t lo = 0, hi = 0;
+        if (!slot_span(vi.assigned_spill_slot, vi.vreg.size, is_a64, lo, hi) ||
+            static_cast<size_t>(hi) >= num_slots) {
+            res.add_error(fn_prefix + "spilled VReg %v" + std::to_string(vi.vreg.id) + " slot " +
+                          std::to_string(vi.assigned_spill_slot) + " is out of frame bounds.");
+            continue;
+        }
+        if (vi.vreg.is_gcref) {
+            if (!slot_is_gcref(vi.assigned_spill_slot)) {
+                res.add_error(fn_prefix + "GC-ref VReg %v" + std::to_string(vi.vreg.id) +
+                              " is assigned non-GC-ref spill slot " +
+                              std::to_string(vi.assigned_spill_slot) + ".");
+            }
+        } else {
+            for (int32_t s = lo; s <= hi; ++s) {
+                if (slot_is_gcref(s)) {
+                    res.add_error(fn_prefix + "non-GC-ref VReg %v" + std::to_string(vi.vreg.id) +
+                                  " shares GC-ref spill slot " + std::to_string(s) + ".");
+                }
+            }
+        }
+    }
+
     const uint32_t callee_gprs = cc.callee_saved_gpr_mask();
     const uint32_t callee_xmms = cc.callee_saved_xmm_mask();
     const uint32_t caller_gprs = cc.caller_saved_gpr_mask();
@@ -293,12 +321,20 @@ LirVerifyResult verify_post_ra_lir(const LirFunction& fn, const CallingConventio
                         }
                     }
                     const SlotAccessClass cls = slot_access_class(inst, is_def, idx, op);
+                    // LinearScanAllocator::direct_slot_copy intentionally folds 8-byte
+                    // Movq_gx / Movq_xg (bitcasting NaN-boxed f64 bits of a tagged value)
+                    // directly into 8-byte Movsd on the spill slot.
+                    const bool is_raw_64b_movsd =
+                        inst.opcode == LirOpcode::Movsd && op.size == 8 &&
+                        inst.defs.size() == 1 && inst.uses.size() == 1 &&
+                        ((is_def && inst.uses[0].is_preg() && inst.uses[0].preg_val.is_xmm()) ||
+                         (!is_def && inst.defs[0].is_preg() && inst.defs[0].preg_val.is_xmm()));
                     for (int32_t s = lo; s <= hi; ++s) {
                         if (!slot_is_gcref(s)) continue;
                         if (op.size > 8) {
                             res.add_error(where() + "wide (" + std::to_string(op.size) +
                                           "-byte) access overlaps GC-ref spill slot " + std::to_string(s) + ".");
-                        } else if (cls == SlotAccessClass::Xmm) {
+                        } else if (cls == SlotAccessClass::Xmm && !is_raw_64b_movsd) {
                             res.add_error(where() + "XMM/FPR instruction accesses GC-ref spill slot " +
                                           std::to_string(s) + ".");
                         }

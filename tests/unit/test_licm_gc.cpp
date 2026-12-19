@@ -731,4 +731,39 @@ bb0:
   ret %r
 }
 )"));
+
+    // 7. Load marked non_moving_load (e.g. Shape* in NonMovingArena) dereferenced after a GC point -> accepted;
+    //    without non_moving_load -> rejected.
+    {
+        const std::string src = R"(module @m
+extern @gc
+func @f(%t: tagged) -> i64 {
+bb0:
+  %bits = bitcast.i64.tagged %t
+  %meta = load.i64 %bits, 8
+  call @gc()
+  %w = load.i64 %meta, 96
+  ret %w
+}
+)";
+        DiagnosticReporter diag;
+        auto mod = parse_module(src, &diag);
+        REQUIRE(mod != nullptr);
+        DiagnosticReporter vdiag1;
+        CHECK(!verify_module(*mod, &vdiag1));
+
+        Function* fn = mod->get_function("f");
+        REQUIRE(fn != nullptr);
+        Instruction* meta_load = nullptr;
+        for (Instruction* inst : *fn->entry_block()) {
+            if (inst->opcode() == Opcode::load && inst->offset() == 8) {
+                meta_load = inst;
+                break;
+            }
+        }
+        REQUIRE(meta_load != nullptr);
+        meta_load->set_non_moving_load(true);
+        DiagnosticReporter vdiag2;
+        CHECK(verify_module(*mod, &vdiag2));
+    }
 }

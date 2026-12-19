@@ -51,6 +51,12 @@ int GcSensitive::state(const Value* root) {
                 out = 0;
                 return true;
             }
+            if ((d->opcode() == Opcode::load || d->opcode() == Opcode::load_indexed) &&
+                d->non_moving_load()) {
+                memo_[v] = 0;
+                out = 0;
+                return true;
+            }
             if (d->opcode() == Opcode::bitcast_i64_tagged) {
                 memo_[v] = 1;
                 out = 1;

@@ -506,6 +506,19 @@ bool analyze_parallel_loop(
         }
     }
 
+    // Any value passed on the exit edge to `exit_bb` must either be defined
+    // outside the loop or be a header parameter (whose final value is known).
+    // `affine::used_outside` only scans blocks outside `loop`, so a value
+    // defined inside the loop that escapes via the header's own exit edge
+    // arguments would violate SSA dominance on the parallel dispatch path.
+    for (const Value* arg : hdr_term->false_target().args) {
+        if (!arg) continue;
+        if (!affine::defined_outside(loop, arg) &&
+            !(arg->is_block_param() && arg->defining_block() == header)) {
+            return reject("loop value escapes through exit edge argument");
+        }
+    }
+
     // Header parameters other than the induction variable.
     const bool allow_fp = options.allow_fp_reassociation || fn.allow_fp_reassociation() ||
                           (fn.parent() && fn.parent()->allow_fp_reassociation());
