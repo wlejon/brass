@@ -210,6 +210,7 @@ add_executable(brass_unit_tests
     unit/test_gc_heap_incremental.cpp
     unit/test_gc_heap_marking_mutator.cpp
     unit/test_gc_heap_lazy_sweep.cpp
+    unit/test_gc_protocol_model.cpp
     unit/test_gc_heap_parallel_minor.cpp
     unit/test_gc_heap_copy_order.cpp
     unit/test_gc_tracer_run.cpp
