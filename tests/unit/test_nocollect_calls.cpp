@@ -2,6 +2,7 @@
 #include <brass/brass.hpp>
 #include <brass/codegen/linear_scan.hpp>
 #include <brass/codegen/live_range.hpp>
+#include <brass/mir/inliner.hpp>
 #include <brass/mir/interrupt_poll.hpp>
 #include <brass/mir/verifier.hpp>
 #include <brass/target/aarch64/aarch64_isel.hpp>
@@ -319,4 +320,63 @@ done(%r: i64):
     CHECK(needs_interrupt_polls(*fn));
     mod->add_symbol_role("spin", SymbolRole::NoCollect);
     CHECK_FALSE(needs_interrupt_polls(*fn));
+}
+
+// Inlined, its loop would be the caller's, and be polled there.
+TEST_CASE("nocollect - a nocollect function's loop is not inlined into a polled function") {
+    const char* text = R"(module @m
+
+func @spin(%n: i64) -> i64 {
+entry:
+  br loop(%n)
+loop(%i: i64):
+  %one = iconst.i64 1
+  %j = sub.i64 %i, %one
+  %zero = iconst.i64 0
+  %more = sgt.i64 %j, %zero
+  br_if %more, loop(%j), done(%j)
+done(%r: i64):
+  ret %r
+}
+
+func @twice(%n: i64) -> i64 {
+entry:
+  %r = add.i64 %n, %n
+  ret %r
+}
+
+func @f(%n: i64) -> i64 {
+entry:
+  %a = call.i64 @spin(%n)
+  %b = call.i64 @twice(%a)
+  ret %b
+}
+)";
+    // The calls left in @f: to @spin and to @twice.
+    auto calls_left = [&](bool polled, bool nocollect) {
+        auto mod = parse_module(text);
+        REQUIRE(mod != nullptr);
+        if (polled) {
+            mod->set_pinned_tls_register(true);
+            mod->set_interrupt_poll(64, "handler");
+        }
+        if (nocollect) {
+            mod->add_symbol_role("spin", SymbolRole::NoCollect);
+            mod->add_symbol_role("twice", SymbolRole::NoCollect);
+        }
+        for (Function* fn : mod->functions()) fn->rebuild_cfg_predecessors();
+        inline_module(*mod);
+        std::pair<int, int> left{0, 0};
+        for (const BasicBlock* bb : mod->get_function("f")->blocks()) {
+            for (const Instruction* inst : *bb) {
+                if (inst->opcode() != Opcode::call) continue;
+                if (inst->symbol() == "spin") ++left.first;
+                if (inst->symbol() == "twice") ++left.second;
+            }
+        }
+        return left;
+    };
+    CHECK(calls_left(true, true) == std::pair<int, int>(1, 0));
+    CHECK(calls_left(true, false) == std::pair<int, int>(0, 0));
+    CHECK(calls_left(false, true) == std::pair<int, int>(0, 0));
 }

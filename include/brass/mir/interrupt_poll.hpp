@@ -23,6 +23,11 @@ namespace brass {
 // True when `fn`'s module has an interrupt poll and `fn` has a back edge.
 bool needs_interrupt_polls(const Function& fn);
 
+// True when `callee` is NoCollect and has a loop, and `caller` is polled:
+// inlined there, the loop would be polled, and so collect where the callee's
+// contract says nothing does.
+bool inlining_would_poll(const Function& caller, const Function& callee);
+
 // Inserts the polls into `fn` (whose module must have an interrupt poll):
 // one cold handler block per loop header. Returns the number of back edges
 // polled. Predecessor lists are rebuilt.

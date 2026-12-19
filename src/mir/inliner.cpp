@@ -1,6 +1,7 @@
 #include <brass/mir/inliner.hpp>
 #include <brass/mir/inline_transform.hpp>
 #include <brass/mir/devirtualize.hpp>
+#include <brass/mir/interrupt_poll.hpp>
 #include <brass/mir/sroa.hpp>
 #include <brass/mir/gvn.hpp>
 #include <brass/mir/sccp.hpp>
@@ -133,6 +134,7 @@ InlineGate inline_gate(
     if (site.instruction && !site.instruction->extra_symbol().empty()) return no;
     if (caller.name().starts_with("__wrapper_") || callee.name().starts_with("__wrapper_")) return no;
     if (callee.blocks().empty() || !callee.entry_block()) return no;
+    if (inlining_would_poll(caller, callee)) return no;
 
     // Reject recursive cycles to prevent code explosion
     if (cg.is_recursive(&callee)) return no;

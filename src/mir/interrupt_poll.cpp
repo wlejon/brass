@@ -182,6 +182,12 @@ bool needs_interrupt_polls(const Function& fn) {
     return polled(fn) && !back_edges(fn).empty();
 }
 
+bool inlining_would_poll(const Function& caller, const Function& callee) {
+    const Module* mod = callee.parent();
+    return mod && mod->has_symbol_role(callee.name(), SymbolRole::NoCollect) && polled(caller) &&
+           !back_edges(callee).empty();
+}
+
 size_t insert_interrupt_polls(Function& fn) {
     Module* mod = fn.parent();
     if (!polled(fn)) return 0;
