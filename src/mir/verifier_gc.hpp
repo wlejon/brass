@@ -13,6 +13,15 @@ void verify_derived_gcrefs(
     const std::function<void(const std::string&)>& report_error
 );
 
+// Checks that no address derived from a movable tagged object (gc_remat.hpp
+// GcSensitive) is dereferenced or re-tagged while stale across a GC point or
+// across a polled back edge when it cannot be rematerialized.
+void verify_gc_sensitive_addresses(
+    const Function& fn,
+    const std::string& fn_prefix,
+    const std::function<void(const std::string&)>& report_error
+);
+
 // A function its module declares `nocollect` (SymbolRole::NoCollect) is
 // called as no GC point: its callers keep references in registers across the
 // call and record no stack map there. Its body must then reach no GC point

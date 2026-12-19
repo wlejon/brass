@@ -316,7 +316,9 @@ done:
 
 TEST_CASE("Tagged allocator - scalar replacement leaves an escaping object alone") {
     auto mod = parse(fn_with("kept", "%x: i64, %y: i64", R"(  %r = call.i64 @ta_sink(%ob)
-  %a = load.i64 %p, 0
+  %ob2 = bitcast.i64.tagged %o
+  %p2 = and.i64 %ob2, %mask
+  %a = load.i64 %p2, 0
   ret %a
 )"));
     Function& fn = *mod->get_function("kept");
@@ -330,13 +332,17 @@ TEST_CASE("Tagged allocator - scalar replacement leaves an object live into a la
     // reads would need a parameter there, and no edge passes the pad values.
     auto mod = parse(fn_with("pad", "%x: i64, %y: i64", R"(  %r1 = invoke.i64 @ta_work(%x), n1, pad
 n1:
-  store.i64 %p, 0, %r1
+  %ob1 = bitcast.i64.tagged %o
+  %p1 = and.i64 %ob1, %mask
+  store.i64 %p1, 0, %r1
   %r2 = invoke.i64 @ta_work(%r1), n2, pad
 n2:
   ret %r2
 pad:
   %e = landing_pad
-  %v = load.i64 %p, 0
+  %ob2 = bitcast.i64.tagged %o
+  %p2 = and.i64 %ob2, %mask
+  %v = load.i64 %p2, 0
   ret %v
 )") + "func @ta_work(%v: i64) -> i64 {\nb0:\n  ret %v\n}\n");
     Function& fn = *mod->get_function("pad");

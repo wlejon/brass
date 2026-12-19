@@ -104,7 +104,35 @@ TEST_CASE("LICM - a tagged value's bits and loads through them leave a loop with
 }
 
 TEST_CASE("LICM - a GC point in the loop keeps what reads where the object is") {
-    auto mod = parse_ok(sum_loop("", "  call @gc_point()\n"));
+    // The call follows the load through `%blk` so the input MIR itself does
+    // not dereference a stale address, while still placing a GC point inside
+    // the loop body (so LICM must keep `%bits`, `%len`, and `%blk` inside).
+    auto mod = parse_ok(R"(module @m
+extern @gc_point
+
+func @f(%t: tagged, %n: i64) -> i64 {
+entry:
+  %z = iconst.i64 0
+  br head(%z, %z)
+head(%i: i64, %acc: i64):
+  %more = slt.i64 %i, %n
+  br_if %more, body, done(%acc)
+body:
+  %bits = bitcast.i64.tagged %t
+  %len = load.i32 %bits, 8
+  %blk = load.i64 %bits, 24
+  %e = load_indexed.i64 %blk, %i, 8, 8
+  call @gc_point()
+  %l64 = zext.i64 %len
+  %s = add.i64 %e, %l64
+  %acc2 = add.i64 %acc, %s
+  %one = iconst.i64 1
+  %i2 = add.i64 %i, %one
+  br head(%i2, %acc2)
+done(%r: i64):
+  ret %r
+}
+)");
     Function* fn = mod->get_function("f");
     hoist_loop_invariants(*fn);
     verify_ok(*fn);
@@ -592,4 +620,115 @@ TEST_CASE("LICM - non_trapping_load view_data chain hoists past invariant-load b
         CHECK_EQ(count_in(*fn, Opcode::load, "after_check"), size_t{3});
         CHECK_EQ(count_in(*fn, Opcode::select, "after_check"), size_t{1});
     }
+}
+
+TEST_CASE("Verifier GC validity - rejects stale GcSensitive addresses across GC points and polled back edges") {
+    auto verifies = [](const std::string& src) {
+        DiagnosticReporter diag;
+        auto mod = parse_module(src, &diag);
+        REQUIRE(mod != nullptr);
+        DiagnosticReporter vdiag;
+        return verify_module(*mod, &vdiag);
+    };
+
+    // 1. Derived address from bitcast.i64.tagged dereferenced after a GC call -> rejected.
+    CHECK(!verifies(R"(module @m
+extern @gc
+func @f(%t: tagged) -> i64 {
+bb0:
+  %bits = bitcast.i64.tagged %t
+  %mask = iconst.i64 281474976710655
+  %p = and.i64 %bits, %mask
+  call @gc()
+  %v = load.i64 %p, 8
+  ret %v
+}
+)"));
+
+    // 2. Loaded pointer field dereferenced after a GC call on a loop back edge -> rejected.
+    CHECK(!verifies(R"(module @m
+extern @gc
+func @f(%t: tagged, %n: i64) -> i64 {
+entry:
+  %bits = bitcast.i64.tagged %t
+  %blk = load.i64 %bits, 24
+  %z = iconst.i64 0
+  br head(%z, %z)
+head(%i: i64, %acc: i64):
+  %more = slt.i64 %i, %n
+  br_if %more, body, done(%acc)
+body:
+  %e = load_indexed.i64 %blk, %i, 8, 8
+  call @gc()
+  %acc2 = add.i64 %acc, %e
+  %one = iconst.i64 1
+  %i2 = add.i64 %i, %one
+  br head(%i2, %acc2)
+done(%r: i64):
+  ret %r
+}
+)"));
+
+    // 3. Re-tagging stale bits across a GC point -> rejected.
+    CHECK(!verifies(R"(module @m
+extern @gc
+func @f(%t: tagged) -> tagged {
+bb0:
+  %bits = bitcast.i64.tagged %t
+  call @gc()
+  %stale = bitcast.tagged.i64 %bits
+  ret %stale
+}
+)"));
+
+    // 4. Non-clonable GcSensitive pointer IV across a polled back edge -> rejected.
+    CHECK(!verifies(std::string("module @m\n") + kPolled + R"(extern @handler
+func @f(%t: tagged, %n: i64) -> i64 {
+entry:
+  %bits = bitcast.i64.tagged %t
+  %z = iconst.i64 0
+  br head(%z, %bits)
+head(%i: i64, %p: i64):
+  %more = slt.i64 %i, %n
+  br_if %more, body, done(%i)
+body:
+  %v = load.i64 %p, 0
+  %eight = iconst.i64 8
+  %p2 = add.i64 %p, %eight
+  %one = iconst.i64 1
+  %i2 = add.i64 %i, %one
+  br head(%i2, %p2)
+done(%r: i64):
+  ret %r
+}
+)"));
+
+    // 5. Recomputing from the tagged root after a GC point -> accepted.
+    CHECK(verifies(R"(module @m
+extern @gc
+func @f(%t: tagged) -> i64 {
+bb0:
+  %bits1 = bitcast.i64.tagged %t
+  %v1 = load.i64 %bits1, 8
+  call @gc()
+  %bits2 = bitcast.i64.tagged %t
+  %v2 = load.i64 %bits2, 8
+  %sum = add.i64 %v1, %v2
+  ret %sum
+}
+)"));
+
+    // 6. Scalar i64 field loaded before a GC point and used as an integer (not an address) -> accepted.
+    CHECK(verifies(R"(module @m
+extern @gc
+func @f(%t: tagged) -> i64 {
+bb0:
+  %bits = bitcast.i64.tagged %t
+  %len = load.i64 %bits, 16
+  call @gc()
+  %one = iconst.i64 1
+  %r = add.i64 %len, %one
+  ret %r
+}
+)"));
 }
