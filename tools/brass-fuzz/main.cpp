@@ -64,6 +64,8 @@ static void print_usage(const char* prog) {
               << "  --baseline                 Also run the x64 baseline JIT (Tier 1) on the original\n"
               << "                             module; programs it rejects at compile time are counted\n"
               << "                             and skipped\n"
+              << "  --smt-verify               Verify MIR equivalence via SMT after every optimization\n"
+              << "                             pass and report proven/unknown/unsupported counts\n"
               << "  --sandboxed                Enable OS process isolation & memory quota (Windows Job Objects)\n";
 }
 
@@ -180,6 +182,8 @@ int run_chunked(int argc, char** argv, uint64_t first_seed, uint32_t iterations,
     };
     std::map<std::string, Agg> classes;
     uint64_t passed = 0, failed = 0, lost = 0;
+    SmtPassStats smt_totals;
+    bool has_smt_totals = false;
     std::vector<std::string> crashed;
     std::filesystem::create_directories(repro_dir);
 
@@ -204,6 +208,16 @@ int run_chunked(int argc, char** argv, uint64_t first_seed, uint32_t iterations,
                 finished = true;
             } else if (line.rfind(" Failures           : ", 0) == 0) {
                 failed += std::stoull(line.substr(22));
+            } else if (line.rfind(" SMT verify         : ", 0) == 0) {
+                unsigned long long p = 0, u = 0, us = 0, c = 0;
+                if (std::sscanf(line.c_str() + 22, "proven=%llu unknown=%llu unsupported=%llu counterexample=%llu",
+                                &p, &u, &us, &c) == 4) {
+                    smt_totals.proven += p;
+                    smt_totals.unknown += u;
+                    smt_totals.unsupported += us;
+                    smt_totals.counterexample += c;
+                    has_smt_totals = true;
+                }
             } else if (line.rfind(" Failure classes", 0) == 0) {
                 in_table = true;
             } else if (in_table && line.rfind("   ", 0) == 0) {
@@ -246,6 +260,12 @@ int run_chunked(int argc, char** argv, uint64_t first_seed, uint32_t iterations,
               << " Chunked campaign: " << iterations << " programs from seed " << first_seed << " in chunks of "
               << chunk << "\n Passed: " << passed << "  Failed: " << failed << "  (in finished chunks)\n"
               << " Crashed chunks: " << lost << "\n";
+    if (has_smt_totals) {
+        std::cout << " SMT verify: proven=" << smt_totals.proven
+                  << " unknown=" << smt_totals.unknown
+                  << " unsupported=" << smt_totals.unsupported
+                  << " counterexample=" << smt_totals.counterexample << "\n";
+    }
     for (const std::string& c : crashed) std::cout << "   " << c << "\n";
     std::cout << " Failure classes (a crashed chunk counts each class it reached once):\n";
     for (const auto& [cls, a] : classes) {
@@ -295,6 +315,7 @@ int main(int argc, char** argv) {
     bool unopt_only = false;
     bool no_fast_interp = false;
     bool baseline = false;
+    bool smt_verify = false;
     std::string dump_opt_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -356,6 +377,8 @@ int main(int argc, char** argv) {
             no_fast_interp = true;
         } else if (arg == "--baseline") {
             baseline = true;
+        } else if (arg == "--smt-verify") {
+            smt_verify = true;
         } else if (arg.rfind("--chunk-size=", 0) == 0) {
             chunk_size = static_cast<uint32_t>(std::stoul(arg.substr(13)));
         } else {
@@ -378,6 +401,7 @@ int main(int argc, char** argv) {
     diff_opts.bisect = bisect;
     diff_opts.skip_passes = skip_passes;
     diff_opts.tier6_baseline = baseline;
+    diff_opts.smt_verify_passes = smt_verify;
     if (jit_only || no_fast_interp) {
         diff_opts.tier4_fast_interp = false;
         diff_opts.tier5_fast_interp_opt = false;
@@ -456,9 +480,19 @@ int main(int argc, char** argv) {
                           << ", JIT unopt=" << res.tier1_jit_unopt.value
                           << ", JIT opt=" << res.tier2_jit_opt.value
                           << ", Interp opt=" << res.tier3_interp_opt.value << ")\n";
+                if (smt_verify) {
+                    const SmtPassStats& s = res.smt_stats.total;
+                    std::cout << "SMT verify: proven=" << s.proven << " unknown=" << s.unknown
+                              << " unsupported=" << s.unsupported << " counterexample=" << s.counterexample << "\n";
+                }
                 return 0;
             }
             std::cout << "Result: FAILED [" << res.failure_class << "]: " << res.mismatch_reason << "\n";
+            if (smt_verify) {
+                const SmtPassStats& s = res.smt_stats.total;
+                std::cout << "SMT verify: proven=" << s.proven << " unknown=" << s.unknown
+                          << " unsupported=" << s.unsupported << " counterexample=" << s.counterexample << "\n";
+            }
             return (expect_class.empty() || res.failure_class == expect_class) ? 2 : 3;
         }
 
@@ -500,7 +534,8 @@ int main(int argc, char** argv) {
                                                            (jit_only ? " --jit-only" : "") +
                                                            (unopt_only ? " --unopt-only" : "") +
                                                            (no_fast_interp ? " --no-fast-interp" : "") +
-                                                           (baseline ? " --baseline" : ""),
+                                                           (baseline ? " --baseline" : "") +
+                                                           (smt_verify ? " --smt-verify" : ""),
                                                  "");
             return system_exit_code(std::system(cmd.c_str())) == 2;
         };
@@ -541,6 +576,7 @@ int main(int argc, char** argv) {
     uint32_t pass_count = 0;
     uint32_t baseline_rejected_count = 0;
     std::map<std::string, uint32_t> baseline_reject_reasons;
+    SmtVerifyStats smt_stats;
     uint32_t fail_count = 0;
     struct ClassInfo {
         uint32_t count = 0;
@@ -601,6 +637,9 @@ int main(int argc, char** argv) {
         };
 
         DiffResult res = fuzzer.run_test(mod, "fuzz_fn", args, seed);
+        if (smt_verify) {
+            smt_stats.merge(res.smt_stats);
+        }
         if (res.baseline_rejected) {
             baseline_rejected_count++;
             baseline_reject_reasons[res.tier6_baseline.fault_message]++;
@@ -663,6 +702,20 @@ int main(int argc, char** argv) {
                   << " (compile-time rejection; not compared)\n";
         for (const auto& [why, n] : baseline_reject_reasons) {
             std::cout << "   " << std::setw(6) << n << "  " << why << "\n";
+        }
+    }
+    if (smt_verify) {
+        const SmtPassStats& tot = smt_stats.total;
+        std::cout << " SMT verify         : proven=" << tot.proven
+                  << " unknown=" << tot.unknown
+                  << " unsupported=" << tot.unsupported
+                  << " counterexample=" << tot.counterexample << "\n";
+        for (const auto& [pname, st] : smt_stats.per_pass) {
+            std::cout << "   " << std::left << std::setw(28) << pname << std::right
+                      << " proven=" << std::setw(4) << st.proven
+                      << " unknown=" << std::setw(4) << st.unknown
+                      << " unsup=" << std::setw(4) << st.unsupported
+                      << " cex=" << std::setw(4) << st.counterexample << "\n";
         }
     }
     if (!classes.empty()) {

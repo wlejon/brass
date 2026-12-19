@@ -6,6 +6,7 @@
 #include <brass/mir/loop_opt.hpp>
 #include <brass/fuzz/fuzz_pipeline.hpp>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,6 +34,36 @@ struct TierResult {
     double duration_ms = 0.0;
 };
 
+struct SmtPassStats {
+    uint64_t proven = 0;
+    uint64_t counterexample = 0;
+    uint64_t unknown = 0;
+    uint64_t unsupported = 0;
+
+    uint64_t total() const noexcept {
+        return proven + counterexample + unknown + unsupported;
+    }
+
+    void merge(const SmtPassStats& other) noexcept {
+        proven += other.proven;
+        counterexample += other.counterexample;
+        unknown += other.unknown;
+        unsupported += other.unsupported;
+    }
+};
+
+struct SmtVerifyStats {
+    SmtPassStats total;
+    std::map<std::string, SmtPassStats> per_pass;
+
+    void merge(const SmtVerifyStats& other) {
+        total.merge(other.total);
+        for (const auto& [name, st] : other.per_pass) {
+            per_pass[name].merge(st);
+        }
+    }
+};
+
 struct DiffResult {
     bool passed = false;
     TierResult tier0_interp;      // interpreter, original module
@@ -56,6 +87,7 @@ struct DiffResult {
     // reproducer's header comment (and read back by `brass-fuzz --repro`).
     std::string reproducer_note;
     std::string reproducer_path;
+    SmtVerifyStats smt_stats;
 };
 
 struct DiffFuzzerOptions {
@@ -99,6 +131,7 @@ struct OptimizeOutcome {
     std::string message;
     // The step that broke verification, crashed or hung.
     std::string pass;
+    SmtVerifyStats smt_stats;
 };
 
 class DiffFuzzer {
@@ -184,6 +217,9 @@ private:
     // `schedule` runs the pre- and post-RA instruction schedulers, as
     // brass-opt's JIT and AOT paths do by default; the optimized tier uses
     // them so the unoptimized tier checks scheduled code against unscheduled.
+    OptimizeOutcome optimize_impl(const Module& mod,
+                                  const std::function<bool(std::string_view, const Module&)>& after_step,
+                                  bool allow_smt);
     TierResult run_jit(const Module& mod, std::string_view fn_name,
                        const std::vector<RuntimeValue>& args, std::string_view label, bool schedule);
     std::string bisect_first_bad_step(const Module& mod, std::string_view fn_name,

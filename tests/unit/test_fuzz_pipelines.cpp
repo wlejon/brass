@@ -11,7 +11,10 @@
 #include <brass/mir/parser.hpp>
 #include <brass/mir/printer.hpp>
 #include <brass/mir/verifier.hpp>
+#include <bit>
+#include <cmath>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -118,5 +121,92 @@ TEST_CASE("Fuzz - every pipeline step name is unique and skip names are checked"
         const std::vector<std::string> names = fuzz_pipeline(p).names();
         CHECK(!names.empty());
         CHECK(unknown_skip_names(p, {"cfg_simplify", "no_such_pass"}) == std::vector<std::string>{"no_such_pass"});
+    }
+}
+
+TEST_CASE("Fuzz - float comparison is bit-exact except for NaN payloads") {
+    auto ok = [](const RuntimeValue& v) {
+        TierResult r;
+        r.status = ExecutionStatus::Success;
+        r.value = v;
+        return r;
+    };
+
+    // Tiny non-zero f64/f32 differences must NOT be masked by an absolute tolerance.
+    CHECK(!tier_results_match(ok(RuntimeValue::from_f64(1e-9)), ok(RuntimeValue::from_f64(2e-9))));
+    CHECK(!tier_results_match(ok(RuntimeValue::from_f32(1e-8f)), ok(RuntimeValue::from_f32(2e-8f))));
+    CHECK(!tier_results_match(ok(RuntimeValue::from_f64(0.0)), ok(RuntimeValue::from_f64(-0.0))));
+    CHECK(!tier_results_match(ok(RuntimeValue::from_f32(0.0f)), ok(RuntimeValue::from_f32(-0.0f))));
+    CHECK(!tier_results_match(ok(RuntimeValue::from_f64(std::numeric_limits<double>::denorm_min())),
+                              ok(RuntimeValue::from_f64(0.0))));
+    CHECK(!tier_results_match(ok(RuntimeValue::from_f64(1.0)), ok(RuntimeValue::from_f32(1.0f))));
+
+    // Exact matches (including signed zero and infinities).
+    CHECK(tier_results_match(ok(RuntimeValue::from_f64(-0.0)), ok(RuntimeValue::from_f64(-0.0))));
+    CHECK(tier_results_match(ok(RuntimeValue::from_f32(-0.0f)), ok(RuntimeValue::from_f32(-0.0f))));
+    CHECK(tier_results_match(ok(RuntimeValue::from_f64(1e-9)), ok(RuntimeValue::from_f64(1e-9))));
+
+    // NaNs match any NaN regardless of payload, never non-NaNs.
+    const double qnan1 = std::bit_cast<double>(uint64_t{0x7FF8000000000001ULL});
+    const double qnan2 = std::bit_cast<double>(uint64_t{0xFFF8000000000007ULL});
+    CHECK(tier_results_match(ok(RuntimeValue::from_f64(qnan1)), ok(RuntimeValue::from_f64(qnan2))));
+    CHECK(!tier_results_match(ok(RuntimeValue::from_f64(qnan1)), ok(RuntimeValue::from_f64(0.0))));
+
+    const float fnan1 = std::bit_cast<float>(uint32_t{0x7FC00001u});
+    const float fnan2 = std::bit_cast<float>(uint32_t{0xFFC00005u});
+    CHECK(tier_results_match(ok(RuntimeValue::from_f32(fnan1)), ok(RuntimeValue::from_f32(fnan2))));
+    CHECK(!tier_results_match(ok(RuntimeValue::from_f32(fnan1)), ok(RuntimeValue::from_f32(0.0f))));
+}
+
+TEST_CASE("Fuzz - smt_verify_passes records proven, unknown, and unsupported counts") {
+    DiffFuzzerOptions opts;
+    opts.pipeline = FuzzPipeline::Production;
+    opts.smt_verify_passes = true;
+    opts.save_reproducers = false;
+    opts.tier1_jit_unopt = false;
+    opts.tier2_jit_opt = false;
+    opts.tier4_fast_interp = false;
+    opts.tier5_fast_interp_opt = false;
+    DiffFuzzer fuzzer(opts);
+
+    // Pure arithmetic function: passes should produce proven checks.
+    {
+        DiagnosticReporter diag;
+        auto mod = parse_module(R"(module @pure_m
+func @fuzz_fn(%a: i64, %b: i64) -> i64 {
+bb0:
+  %c = add.i64 %a, %b
+  %d = add.i64 %c, %a
+  ret %d
+}
+)", &diag);
+        REQUIRE(mod != nullptr);
+        DiffResult res = fuzzer.run_test(*mod, "fuzz_fn",
+                                         {RuntimeValue::from_i64(3), RuntimeValue::from_i64(4)}, 1);
+        CHECK(res.passed);
+        CHECK(res.smt_stats.total.proven > 0);
+        CHECK_EQ(res.smt_stats.total.counterexample, uint64_t{0});
+        uint64_t sum = 0;
+        for (const auto& [name, st] : res.smt_stats.per_pass) sum += st.total();
+        CHECK_EQ(sum, res.smt_stats.total.total());
+    }
+
+    // Function with a stateful/unknown call: SMT verifier reports unsupported instead of silently passing as proven.
+    {
+        DiagnosticReporter diag;
+        auto mod = parse_module(R"(module @unsup_m
+extern @opaque_ext
+func @fuzz_fn(%a: i64) -> i64 {
+bb0:
+  %r = call.i64 @opaque_ext(%a)
+  ret %r
+}
+)", &diag);
+        REQUIRE(mod != nullptr);
+        OptimizeOutcome opt = fuzzer.optimize(*mod);
+        CHECK(opt.module != nullptr);
+        CHECK(opt.smt_stats.total.unsupported > 0);
+        CHECK_EQ(opt.smt_stats.total.proven, uint64_t{0});
+        CHECK_EQ(opt.smt_stats.total.counterexample, uint64_t{0});
     }
 }

@@ -26,18 +26,20 @@ double elapsed_ms(std::chrono::steady_clock::time_point t0) {
 }
 
 bool values_match(const RuntimeValue& v1, const RuntimeValue& v2) {
+    if (v1.kind() != v2.kind()) return false;
     if (v1.is_f64()) {
-        double d1 = v1.as_f64();
-        double d2 = v2.as_f64();
-        // NaN payloads are not part of the answer.
+        const double d1 = v1.as_f64();
+        const double d2 = v2.as_f64();
+        // NaN payloads are unspecified across tiers; all other IEEE-754 values
+        // (including +0.0 vs -0.0, subnormals, and small magnitudes) must be bit-exact.
         if (std::isnan(d1)) return std::isnan(d2);
-        return (v1.raw_bits() == v2.raw_bits()) || (std::abs(d1 - d2) < 1e-6);
+        return v1.raw_bits() == v2.raw_bits();
     }
     if (v1.is_f32()) {
-        float f1 = v1.as_f32();
-        float f2 = v2.as_f32();
+        const float f1 = v1.as_f32();
+        const float f2 = v2.as_f32();
         if (std::isnan(f1)) return std::isnan(f2);
-        return (v1.raw_bits() == v2.raw_bits()) || (std::abs(f1 - f2) < 1e-6f);
+        return static_cast<uint32_t>(v1.raw_bits()) == static_cast<uint32_t>(v2.raw_bits());
     }
     if (v1.is_vector()) {
         return v1 == v2;
@@ -238,6 +240,12 @@ TierResult DiffFuzzer::run_tier1_jit_unopt(const Module& mod, std::string_view f
 
 OptimizeOutcome DiffFuzzer::optimize(const Module& mod,
                                      const std::function<bool(std::string_view, const Module&)>& after_step) {
+    return optimize_impl(mod, after_step, options_.smt_verify_passes);
+}
+
+OptimizeOutcome DiffFuzzer::optimize_impl(const Module& mod,
+                                          const std::function<bool(std::string_view, const Module&)>& after_step,
+                                          bool smt_verify) {
     struct State {
         std::mutex mtx;
         std::string current;
@@ -254,11 +262,22 @@ OptimizeOutcome DiffFuzzer::optimize(const Module& mod,
     }
     const FuzzPipeline pipeline = options_.pipeline;
     const std::vector<std::string> skip = options_.skip_passes;
-    const bool smt_verify = options_.smt_verify_passes;
 
     auto task = [state, pipeline, skip, smt_verify, after_step]() {
         Module& m = *state->module;
         std::unique_ptr<Module> pre_pass_mod;
+        auto record_smt = [&](std::string_view pass_name, verify::EquivStatus st) {
+            auto bump = [&](SmtPassStats& s) {
+                switch (st) {
+                    case verify::EquivStatus::ProvenEquivalent: ++s.proven; break;
+                    case verify::EquivStatus::Counterexample:   ++s.counterexample; break;
+                    case verify::EquivStatus::Unknown:          ++s.unknown; break;
+                    case verify::EquivStatus::Unsupported:      ++s.unsupported; break;
+                }
+            };
+            bump(state->outcome.smt_stats.total);
+            bump(state->outcome.smt_stats.per_pass[std::string(pass_name)]);
+        };
         PassPipelineHooks hooks;
         hooks.before_pass = [&](std::string_view name) {
             {
@@ -279,6 +298,7 @@ OptimizeOutcome DiffFuzzer::optimize(const Module& mod,
             }
             if (smt_verify && pre_pass_mod) {
                 verify::EquivResult eq = verify::verify_mir_module_equivalence(*pre_pass_mod, m);
+                record_smt(name, eq.status);
                 if (eq.status == verify::EquivStatus::Counterexample) {
                     state->outcome.status = ExecutionStatus::VerificationFailure;
                     state->outcome.pass = std::string(name);
@@ -329,14 +349,14 @@ std::string DiffFuzzer::bisect_first_bad_step(const Module& mod, std::string_vie
                                               const TierResult& expected, char runner) {
     // runner: 'i' interpreter, 'j' JIT, 'f' FastInterpreter.
     std::string bad;
-    optimize(mod, [&](std::string_view step, const Module& cur) {
+    optimize_impl(mod, [&](std::string_view step, const Module& cur) {
         TierResult r = runner == 'j' ? run_jit(cur, fn_name, args, "bisect", true)
                      : runner == 'f' ? run_fast_interp(cur, fn_name, args)
                                      : run_tier0_interp(cur, fn_name, args);
         if (tier_results_match(expected, r)) return true;
         bad = std::string(step);
         return false;
-    });
+    }, /*allow_smt=*/false);
     // The last step's module is the one that failed, so finding no step
     // means the failure did not happen again: the answer is nondeterministic.
     return bad.empty() ? std::string("nondeterministic") : bad;
@@ -383,6 +403,7 @@ DiffResult DiffFuzzer::run_test(const Module& mod, std::string_view fn_name,
     OptimizeOutcome opt;
     if (options_.tier2_jit_opt || options_.tier3_interp_opt || options_.tier5_fast_interp_opt) {
         opt = optimize(mod);
+        result.smt_stats = opt.smt_stats;
         if (!opt.module) {
             std::string cls = opt.status == ExecutionStatus::VerificationFailure ? "verify"
                             : opt.status == ExecutionStatus::Timeout ? "pass-timeout" : "pass-fault";
