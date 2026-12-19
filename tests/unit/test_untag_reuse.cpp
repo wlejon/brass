@@ -5,6 +5,7 @@
 #include "test_framework.hpp"
 #include <brass/brass.hpp>
 #include <brass/mir/builder.hpp>
+#include <brass/mir/interrupt_poll.hpp>
 #include <brass/mir/untag_reuse.hpp>
 #include <brass/mir/verifier.hpp>
 
@@ -195,4 +196,48 @@ TEST_CASE("Untag reuse - a bare read past a GC point is not what the root holds"
     REQUIRE(verify_function(*fn));
     CHECK_EQ(reuse_untagged_addresses(*fn), 0ULL);
     CHECK_EQ(count_in(entry, Opcode::xor_), 2ULL);
+}
+
+TEST_CASE("Untag reuse - preserves clonable untag before a polled loop back-edge") {
+    // entry: w = call @alloc(); a = w ^ K; x = tagged(w); p = load [untag(x) + 80]; br head(0)
+    // head(i): store [p + i*4], i; i2 = i + 1; br_if (i2 < n), head(i2), exit
+    // With interrupt polls enabled, replacing untag(x) with bare `a` (w ^ K)
+    // would make `p` non-clonable, so insert_interrupt_polls would skip
+    // rematerializing `p` and leave a stale pointer across the polled back-edge.
+    Module mod("untag_polled_loop");
+    mod.set_pinned_tls_register(true);
+    mod.set_interrupt_poll(56, "bronze_interrupt_poll");
+    mod.add_external_symbol("bronze_interrupt_poll");
+    mod.add_external_symbol("alloc_obj");
+    Builder b(mod);
+    Function* fn = mod.create_function("untag_polled_loop", Type::i32(), {Type::i32()});
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    BasicBlock* pre = b.append_block("pre");
+    BasicBlock* head = b.append_block("head");
+    BasicBlock* exit = b.append_block("exit");
+    b.position_at_end(entry);
+    Value* n = b.add_block_param(entry, Type::i32());
+    Value* w = b.build_call("alloc_obj", Type::i64(), {});
+    Value* x = b.build_bitcast_tagged_i64(w);
+    Value* bare = b.build_xor(w, b.build_iconst_i64(kMask));
+    Value* ok = b.build_ult(bare, b.build_iconst_i64(int64_t{1} << 48));
+    b.build_br_if(ok, pre, exit);
+    b.position_at_end(pre);
+    Value* data = b.build_load(Type::i64(), untag(b, x), 80);
+    b.build_br(head, {b.build_iconst_i32(0)});
+    b.position_at_end(head);
+    Value* i = b.add_block_param(head, Type::i32());
+    b.build_store_indexed(Type::i32(), data, b.build_zext_i64(i), 4, 0, i);
+    Value* i2 = b.build_add(i, b.build_iconst_i32(1));
+    b.build_br_if(b.build_slt(i2, n), head, {i2}, exit, {});
+    b.position_at_end(exit);
+    b.build_ret(b.build_iconst_i32(0));
+    fn->rebuild_cfg_predecessors();
+    REQUIRE(verify_function(*fn));
+
+    CHECK_EQ(reuse_untagged_addresses(*fn), 0ULL);
+    CHECK(verify_function(*fn));
+    CHECK(insert_interrupt_polls(*fn) > 0ULL);
+    CHECK(verify_function(*fn));
 }

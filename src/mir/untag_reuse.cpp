@@ -4,8 +4,10 @@
 #include <brass/mir/critical_edge.hpp>
 #include <brass/mir/dominators.hpp>
 #include <brass/mir/gc_refs.hpp>
+#include <brass/mir/interrupt_poll.hpp>
 #include <brass/mir/uses.hpp>
 
+#include "gc_remat.hpp"
 #include "ir_clone.hpp"
 
 #include <algorithm>
@@ -106,7 +108,7 @@ std::vector<BasicBlock*> reverse_postorder(Function& fn) {
 
 class Reuse {
 public:
-    explicit Reuse(Function& fn) : fn_(fn), dom_(fn) {
+    explicit Reuse(Function& fn) : fn_(fn), dom_(fn), sensitive_(fn) {
         for (const auto& rp : fn.resume_points()) {
             if (rp.second) outside_.insert(rp.second);
         }
@@ -115,6 +117,9 @@ public:
             for (const Instruction* inst : *bb) {
                 if (makes_tagged(*inst)) rooted_.insert(inst->operand(0));
             }
+        }
+        if (needs_interrupt_polls(fn_)) {
+            compute_blocks_reaching_back_edges();
         }
     }
 
@@ -139,6 +144,21 @@ public:
                 if (!read_of(*inst, s, k)) continue;
                 if (Held* h = find(s, k)) {
                     resolve(*h);
+                    // Before `insert_interrupt_polls` runs, a clonable read
+                    // (`xor(bitcast_i64_tagged %t, mask)`) that can reach a
+                    // polled back-edge must not be replaced by a non-clonable
+                    // bare `xor(raw_i64, mask)` or join block parameter: doing
+                    // so breaks `GcSensitive::clonable`, causing
+                    // `insert_interrupt_polls` to skip rematerializing derived
+                    // addresses across the loop's poll handler.
+                    const Instruction* bits_unused = nullptr;
+                    const Instruction* mask_unused = nullptr;
+                    const bool inst_clonable = as_read(*inst, bits_unused, mask_unused);
+                    const bool held_clonable = h->value && sensitive_.clonable(h->value);
+                    if (inst_clonable && !held_clonable && reaches_poll_backedge_.count(bb) != 0) {
+                        *h = k;
+                        continue;
+                    }
                     if (!h->value) h->value = parameter(*h);
                     replaced_[inst->result()] = h->value;
                     dead_.push_back(inst);
@@ -300,9 +320,58 @@ private:
         }
     }
 
+    void compute_blocks_reaching_back_edges() {
+        std::unordered_map<const BasicBlock*, uint8_t> state;  // 1 on stack, 2 done
+        std::vector<const BasicBlock*> seeds;
+        auto dfs = [&](const BasicBlock* root) {
+            if (!root || state[root] != 0) return;
+            struct Frame {
+                const BasicBlock* bb;
+                SuccessorList succs;
+                size_t next;
+            };
+            std::vector<Frame> st;
+            state[root] = 1;
+            st.push_back({root, root->successors(), 0});
+            while (!st.empty()) {
+                Frame& f = st.back();
+                if (f.next == f.succs.size()) {
+                    state[f.bb] = 2;
+                    st.pop_back();
+                    continue;
+                }
+                const BasicBlock* s = f.succs[f.next++];
+                if (!s) continue;
+                const uint8_t ss = state[s];
+                if (ss == 0) {
+                    state[s] = 1;
+                    st.push_back({s, s->successors(), 0});
+                } else if (ss == 1) {
+                    seeds.push_back(f.bb);
+                }
+            }
+        };
+        dfs(fn_.entry_block());
+        for (const auto& rp : fn_.resume_points()) dfs(rp.second);
+        // Backward BFS from every back-edge source block.
+        std::vector<const BasicBlock*> work;
+        for (const BasicBlock* b : seeds) {
+            if (reaches_poll_backedge_.insert(b).second) work.push_back(b);
+        }
+        while (!work.empty()) {
+            const BasicBlock* b = work.back();
+            work.pop_back();
+            for (const BasicBlock* p : b->predecessors()) {
+                if (p && reaches_poll_backedge_.insert(p).second) work.push_back(p);
+            }
+        }
+    }
+
     Function& fn_;
     DominatorTree dom_;
+    GcSensitive sensitive_;
     std::unordered_set<const BasicBlock*> outside_;
+    std::unordered_set<const BasicBlock*> reaches_poll_backedge_;
     // The i64 values some tagged value is made from.
     std::unordered_set<const Value*> rooted_;
     std::unordered_map<const BasicBlock*, State> out_;
