@@ -69,19 +69,55 @@ private:
 // Persistent bounded worker pool reused across passes so large AOT builds do
 // not repeatedly create/join threads with 64 MB stacks. Allocated on the heap
 // intentionally so process teardown never races with idle workers.
+//
+// A pool serves one run at a time, and a run may take many seconds (a whole
+// module's build), so a run never waits for another: it has an idle pool, a
+// new one while there are fewer than kMostPools, or else the calling thread
+// alone.
 class ThreadPool {
 public:
-    static ThreadPool& instance() {
-        static auto* pool = new ThreadPool();
-        return *pool;
-    }
-
-    void run(size_t workers, const std::function<void()>& task) {
-        if (workers <= 1 || t_in_pool_worker) {
+    static void run_on_idle(size_t workers, const std::function<void()>& task) {
+        ThreadPool* pool = workers > 1 && !t_in_pool_worker ? take() : nullptr;
+        if (!pool) {
             task();
             return;
         }
-        std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+        struct Return {
+            ThreadPool* pool;
+            ~Return() {
+                std::lock_guard<std::mutex> lock(pools().mutex);
+                pool->taken_ = false;
+            }
+        } back{pool};
+        pool->run(workers, task);
+    }
+
+private:
+    static constexpr size_t kMostPools = 4;
+    struct Pools {
+        std::mutex mutex;
+        std::vector<ThreadPool*> all;
+    };
+    static Pools& pools() {
+        static auto* p = new Pools();
+        return *p;
+    }
+    static ThreadPool* take() {
+        Pools& p = pools();
+        std::lock_guard<std::mutex> lock(p.mutex);
+        for (ThreadPool* pool : p.all) {
+            if (!pool->taken_) {
+                pool->taken_ = true;
+                return pool;
+            }
+        }
+        if (p.all.size() >= kMostPools) return nullptr;
+        p.all.push_back(new ThreadPool());
+        p.all.back()->taken_ = true;
+        return p.all.back();
+    }
+
+    void run(size_t workers, const std::function<void()>& task) {
         const size_t need_helpers = workers - 1;
         ensure_workers(need_helpers);
         const size_t active = std::min(need_helpers, workers_.size());
@@ -106,7 +142,6 @@ public:
         }
     }
 
-private:
     void ensure_workers(size_t needed) {
         const uint64_t init_gen = generation_;
         while (workers_.size() < needed) {
@@ -136,7 +171,7 @@ private:
         }
     }
 
-    std::mutex dispatch_mutex_;
+    bool taken_ = false;  // under pools().mutex
     std::mutex state_mutex_;
     std::condition_variable cv_start_;
     std::condition_variable cv_done_;
@@ -209,7 +244,7 @@ void parallel_for_each(const std::vector<size_t>& order, size_t threads,
                 run_one(order[k]);
             }
         };
-        ThreadPool::instance().run(workers, loop);
+        ThreadPool::run_on_idle(workers, loop);
     }
     if (error) std::rethrow_exception(error);
 }

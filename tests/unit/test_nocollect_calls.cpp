@@ -376,7 +376,8 @@ entry:
         }
         return left;
     };
-    CHECK(calls_left(true, true) == std::pair<int, int>(1, 0));
-    CHECK(calls_left(true, false) == std::pair<int, int>(0, 0));
-    CHECK(calls_left(false, true) == std::pair<int, int>(0, 0));
+    // (The parentheses: a preprocessor that takes the type's comma for the macro's.)
+    CHECK((calls_left(true, true) == std::pair<int, int>(1, 0)));
+    CHECK((calls_left(true, false) == std::pair<int, int>(0, 0)));
+    CHECK((calls_left(false, true) == std::pair<int, int>(0, 0)));
 }

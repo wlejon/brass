@@ -17,9 +17,11 @@
 #include <brass/object/elf_writer.hpp>
 #include <brass/object/object_writer.hpp>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace brass;
@@ -135,6 +137,35 @@ TEST_CASE("loop analysis: loops come in block order, not address order") {
     const std::vector<LoopInfo*> order = analysis.post_order_loops();
     REQUIRE_EQ(order.size(), size_t{loops});
     for (int k = 0; k < loops; ++k) CHECK(order[k]->header()->name() == "l" + std::to_string(k));
+}
+
+TEST_CASE("parallel_for_each: a run does not wait for the one another thread is in") {
+    // More long runs than there are pools, each held open until a short one,
+    // begun while they all go on, has ended.
+    std::atomic<bool> release{false};
+    std::atomic<int> inside{0};
+    const std::vector<size_t> two{0, 1};
+    std::vector<std::thread> longs;
+    for (int t = 0; t < 6; ++t) {
+        longs.emplace_back([&] {
+            parallel_for_each(two, 2, [&](size_t i) {
+                if (i == 0) inside.fetch_add(1);
+                while (!release.load()) std::this_thread::yield();
+            });
+        });
+    }
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (inside.load() < 6 && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+    const int together = inside.load();
+    std::atomic<int> done{0};
+    std::thread brief([&] { parallel_for_each(two, 2, [&](size_t) { done.fetch_add(1); }); });
+    while (done.load() < 2 && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+    const int ended = done.load();
+    release.store(true);
+    brief.join();
+    for (std::thread& t : longs) t.join();
+    CHECK_EQ(together, 6);
+    CHECK_EQ(ended, 2);
 }
 
 TEST_CASE("parallel_for_each: every item once, and the smallest failing item's error") {
