@@ -11,6 +11,7 @@ add_executable(brass_unit_tests
     unit/test_mir_parser_strictness.cpp
     unit/test_mir_loop_opt.cpp
     unit/test_mir_autodiff.cpp
+    unit/test_mir_autodiff_verify.cpp
     unit/test_interpreter.cpp
     unit/test_bytecode_compiler.cpp
     unit/test_fast_interpreter.cpp
