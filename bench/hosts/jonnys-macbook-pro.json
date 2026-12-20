@@ -1,7 +1,7 @@
 {
   "cheney_gc": 1.445,
   "collatz": 1.03,
-  "compile_speed": 282.8,
+  "compile_speed": 493.9,
   "fib": 1.041,
   "fused_swiglu_neon": 0.398,
   "gc_model_speedup": 1.316,
