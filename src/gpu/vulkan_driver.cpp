@@ -225,6 +225,9 @@ bool open_device(Runtime& r) {
     const bool compute_sg = (sg_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
     c.subgroup_basic = compute_sg && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT);
     c.subgroup_shuffle = compute_sg && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
+    c.subgroup_ballot = compute_sg && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
+    c.subgroup_arithmetic = compute_sg && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
+    c.subgroup_vote = compute_sg && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT);
     c.buffer_int64_atomics = f12.shaderBufferInt64Atomics;
     c.shared_int64_atomics = f12.shaderSharedInt64Atomics;
     if (ext_atomic_float) {

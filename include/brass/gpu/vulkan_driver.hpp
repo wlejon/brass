@@ -56,6 +56,9 @@ struct VulkanDeviceCaps {
     bool storage_buffer_16bit = false;
     bool subgroup_basic = false;      // compute stage, VK_SUBGROUP_FEATURE_BASIC_BIT
     bool subgroup_shuffle = false;    // compute stage, VK_SUBGROUP_FEATURE_SHUFFLE_BIT
+    bool subgroup_ballot = false;     // compute stage, VK_SUBGROUP_FEATURE_BALLOT_BIT
+    bool subgroup_arithmetic = false; // compute stage, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT
+    bool subgroup_vote = false;       // compute stage, VK_SUBGROUP_FEATURE_VOTE_BIT
     bool buffer_float32_atomic_add = false;  // VK_EXT_shader_atomic_float
     bool shared_float32_atomic_add = false;
     bool buffer_float64_atomic_add = false;
