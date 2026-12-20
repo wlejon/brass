@@ -549,3 +549,150 @@ TEST_CASE("MIR AD: SPIR-V compilation of GPU VJP kernel") {
     CHECK(spirv::parse_binary(spv.words, spv_mod));
 }
 #endif
+
+TEST_CASE("MIR AD: interprocedural multi-function JVP and VJP") {
+    Module mod("ad_interproc");
+    Builder b(mod);
+
+    // Helper: double energy(double a, double c) { return a * a * c + 0.5 * c * c; }
+    Function* helper = mod.create_function("energy", Type::f64(), {Type::f64(), Type::f64()});
+    b.set_function(helper);
+    BasicBlock* he = b.append_block("entry");
+    Value* ha = b.add_block_param(he, Type::f64());
+    Value* hc = b.add_block_param(he, Type::f64());
+    Value* ha2c = b.build_mul(b.build_mul(ha, ha), hc);
+    Value* hc2 = b.build_mul(b.build_fconst_f64(0.5), b.build_mul(hc, hc));
+    b.build_ret(b.build_add(ha2c, hc2));
+    helper->rebuild_cfg_predecessors();
+
+    // Caller: double total(double x, double y) { e1 = energy(x, y); e2 = energy(e1, x); return e1 + e2; }
+    Function* caller = mod.create_function("total", Type::f64(), {Type::f64(), Type::f64()});
+    b.set_function(caller);
+    BasicBlock* ce = b.append_block("entry");
+    Value* cx = b.add_block_param(ce, Type::f64());
+    Value* cy = b.add_block_param(ce, Type::f64());
+    Value* e1 = b.build_call("energy", Type::f64(), {cx, cy});
+    Value* e2 = b.build_call("energy", Type::f64(), {e1, cx});
+    b.build_ret(b.build_add(e1, e2));
+    caller->rebuild_cfg_predecessors();
+
+    AdResult jvp = build_jvp(mod, *caller);
+    if (!jvp.ok) std::cerr << "interproc JVP diag: " << jvp.diagnostic << "\n";
+    REQUIRE(jvp.ok);
+
+    AdResult vjp = build_vjp(mod, *caller);
+    if (!vjp.ok) std::cerr << "interproc VJP diag: " << vjp.diagnostic << "\n";
+    REQUIRE(vjp.ok);
+
+    Interpreter interp;
+    const double xv = 1.4, yv = -0.7, vx = 0.6, vy = -1.2;
+    const double eps = 1e-6;
+    auto eval_f = [&](double a, double c) {
+        return interp.run(*caller, {RuntimeValue::from_f64(a), RuntimeValue::from_f64(c)}).as_f64();
+    };
+    const double fd_x = (eval_f(xv + eps, yv) - eval_f(xv - eps, yv)) / (2.0 * eps);
+    const double fd_y = (eval_f(xv, yv + eps) - eval_f(xv, yv - eps)) / (2.0 * eps);
+
+    double jvp_val = interp.run(*jvp.diff_fn, {
+        RuntimeValue::from_f64(xv), RuntimeValue::from_f64(yv),
+        RuntimeValue::from_f64(vx), RuntimeValue::from_f64(vy),
+    }).as_f64();
+
+    double gx = 0.0, gy = 0.0;
+    interp.run(*vjp.diff_fn, {
+        RuntimeValue::from_f64(xv), RuntimeValue::from_f64(yv),
+        RuntimeValue::from_f64(1.0),
+        RuntimeValue::from_ptr(&gx), RuntimeValue::from_ptr(&gy),
+    });
+
+    CHECK(approx(gx, fd_x, 1e-5));
+    CHECK(approx(gy, fd_y, 1e-5));
+    CHECK(approx(jvp_val, gx * vx + gy * vy, 1e-9));
+}
+
+TEST_CASE("MIR AD: Revolve binomial checkpointing on 2000-iter dynamic loop") {
+    Module mod("ad_revolve_2000");
+    // Same recurrence as JIT test, run for 2000 iterations with only 16 checkpoints & segment len 16!
+    // s_{k+1} = 0.99 * s_k + 0.005 * x * x
+    Function* fn = mod.create_function("long_rollout", Type::f64(), {Type::f64(), Type::i32()});
+    Builder b(mod);
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    Value* x = b.add_block_param(entry, Type::f64());
+    Value* n = b.add_block_param(entry, Type::i32());
+
+    BasicBlock* hdr = b.append_block("hdr");
+    Value* i_p = b.add_block_param(hdr, Type::i32());
+    Value* s_p = b.add_block_param(hdr, Type::f64());
+    BasicBlock* body = b.append_block("body");
+    BasicBlock* exit_bb = b.append_block("exit");
+
+    b.position_at_end(entry);
+    b.build_br(hdr, {b.build_iconst_i32(0), x});
+
+    b.position_at_end(hdr);
+    b.build_br_if(b.build_slt(i_p, n), body, exit_bb);
+
+    b.position_at_end(body);
+    Value* s_next = b.build_add(
+        b.build_mul(s_p, b.build_fconst_f64(0.99)),
+        b.build_mul(b.build_fconst_f64(0.005), b.build_mul(x, x)));
+    b.build_br(hdr, {b.build_add(i_p, b.build_iconst_i32(1)), s_next});
+
+    b.position_at_end(exit_bb);
+    b.build_ret(s_p);
+    fn->rebuild_cfg_predecessors();
+
+    AdConfig rv_cfg;
+    rv_cfg.active_params = {0};
+    rv_cfg.return_single_grad = true;
+    rv_cfg.checkpoint_slots = 16;
+    rv_cfg.checkpoint_segment_len = 16;
+    AdResult vjp = build_vjp(mod, *fn, rv_cfg);
+    if (!vjp.ok) std::cerr << "revolve VJP diag: " << vjp.diagnostic << "\n";
+    REQUIRE(vjp.ok);
+    CHECK(vjp.revolve_loops_checkpointed == 1);
+    // Bounded O(S + B) stack usage (< 2 KB) instead of 2000-iter flat tape (> 64 KB)!
+    CHECK(vjp.tape_alloca_bytes < 2048);
+
+    codegen::KernelJit jit;
+    auto k_vjp = jit.compile(*vjp.diff_fn);
+    REQUIRE(k_vjp.is_valid());
+    auto g_fn = k_vjp.as<double(*)(double, int32_t, double)>();
+
+    // Analytic: f_n(x) = 0.99^n * x + 0.5 * (1 - 0.99^n) * x^2
+    //           f'_n(x) = 0.99^n + (1 - 0.99^n) * x
+    const double xv = 1.75;
+    for (int32_t iters : {0, 1, 15, 16, 17, 100, 500, 2000}) {
+        const double p = std::pow(0.99, static_cast<double>(iters));
+        const double expected_g = p + (1.0 - p) * xv;
+        CHECK(approx(g_fn(xv, iters, 1.0), expected_g, 1e-8));
+    }
+}
+
+TEST_CASE("MIR AD: build_hvp helper produces exact second-order derivatives") {
+    Module mod("ad_build_hvp");
+    // f(x) = x^4 + 2*x^2
+    Function* fn = mod.create_function("quartic", Type::f64(), {Type::f64()});
+    Builder b(mod);
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    Value* x = b.add_block_param(entry, Type::f64());
+    Value* x2 = b.build_mul(x, x);
+    Value* x4 = b.build_mul(x2, x2);
+    b.build_ret(b.build_add(x4, b.build_mul(b.build_fconst_f64(2.0), x2)));
+    fn->rebuild_cfg_predecessors();
+
+    AdResult hvp = build_hvp(mod, *fn);
+    if (!hvp.ok) std::cerr << "build_hvp diag: " << hvp.diagnostic << "\n";
+    REQUIRE(hvp.ok);
+
+    Interpreter interp;
+    const double xv = 2.5, vv = 0.4;
+    // f''(x) = 12*x^2 + 4 => H*v = (12*6.25 + 4) * 0.4 = 79 * 0.4 = 31.6
+    // build_hvp signature for single scalar: (x, adj_ret, dx) -> d(df/dx)
+    double got = interp.run(*hvp.diff_fn, {
+        RuntimeValue::from_f64(xv), RuntimeValue::from_f64(1.0), RuntimeValue::from_f64(vv)
+    }).as_f64();
+    CHECK(approx(got, (12.0 * xv * xv + 4.0) * vv, 1e-9));
+}

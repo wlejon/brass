@@ -28,6 +28,113 @@ void emit_subgroup_reduced_atomic_add_f32(Builder& b, Module& mod, Value* ptr, V
 
 namespace {
 
+bool emit_interproc_call_pullback(VjpEmitContext& ctx, const Instruction* inst, Value* ret_adj) {
+    Builder& b = ctx.b;
+    const ActivityReport& act = ctx.act;
+    const Function* callee = ctx.mod.get_function(inst->symbol());
+    if (!callee || !callee->has_body()) return false;
+
+    AdConfig sub_cfg;
+    sub_cfg.differentiate_all_floats = false;
+    sub_cfg.nan_safe_guards = ctx.cfg.nan_safe_guards;
+    sub_cfg.atomic_ptr_grads = ctx.cfg.atomic_ptr_grads;
+    sub_cfg.enable_subgroup_reduction = ctx.cfg.enable_subgroup_reduction;
+    sub_cfg.max_loop_tape_iters = ctx.cfg.max_loop_tape_iters;
+    sub_cfg.checkpoint_slots = ctx.cfg.checkpoint_slots;
+    sub_cfg.checkpoint_segment_len = ctx.cfg.checkpoint_segment_len;
+    sub_cfg.return_single_grad = false;
+    sub_cfg.verify_output = false;
+
+    std::string suffix = "_a";
+    std::vector<size_t> active_scalar_args;
+    for (size_t i = 0; i < inst->operand_count(); ++i) {
+        const Value* arg = inst->operand(i);
+        const bool is_act_val = act.is_active(arg);
+        const bool is_act_ptr = arg && arg->type().is_pointer() &&
+                                (act.is_active_ptr(arg) || ctx.grad_ptr_of(arg) != nullptr);
+        const bool is_out_ptr = arg && arg->type().is_pointer() && ctx.output_ptr_roots.count(root_pointer(arg)) != 0;
+        if (is_out_ptr) {
+            sub_cfg.output_ptr_params.push_back(i);
+            suffix += 'o';
+        } else if (is_act_val || is_act_ptr) {
+            sub_cfg.active_params.push_back(i);
+            if (is_act_val) active_scalar_args.push_back(i);
+            suffix += '1';
+        } else {
+            suffix += '0';
+        }
+    }
+    std::vector<size_t> grad_arg_indices = sub_cfg.active_params;
+    for (size_t oi : sub_cfg.output_ptr_params) {
+        grad_arg_indices.push_back(oi);
+    }
+    if (grad_arg_indices.empty()) return true;
+
+    sub_cfg.output_name = std::string(callee->name()) + "__vjp" + suffix;
+    Function* sub_vjp = ctx.mod.get_function(sub_cfg.output_name);
+    if (!sub_vjp) {
+        AdResult sub_res = build_vjp(ctx.mod, *callee, sub_cfg);
+        if (!sub_res.ok) {
+            ctx.error = "build_vjp: interprocedural callee '" + std::string(callee->name()) +
+                        "' failed: " + sub_res.diagnostic;
+            return false;
+        }
+        sub_vjp = sub_res.diff_fn;
+    }
+
+    // Assemble call args: [primal_args..., [ret_adj if callee has active float return], grad_ptrs...]
+    std::vector<Value*> call_args;
+    call_args.reserve(sub_vjp->param_count());
+    for (const Value* a : inst->operands()) {
+        Value* pv = ctx.load_primal(a);
+        if (!pv) {
+            ctx.error = "build_vjp: missing saved primal argument for call '" + std::string(callee->name()) + "'";
+            return false;
+        }
+        call_args.push_back(pv);
+    }
+
+    const bool expects_ret_adj =
+        (sub_vjp->param_count() == inst->operand_count() + 1 + grad_arg_indices.size());
+    if (expects_ret_adj) {
+        call_args.push_back(ret_adj ? ret_adj : build_fp_zero(b, callee->return_type()));
+    }
+
+    // Allocate zeroed stack grad slots for scalar/vector active args; pass shadow ptrs for ptr args.
+    std::unordered_map<size_t, Value*> tmp_grad_slots;
+    for (size_t idx : grad_arg_indices) {
+        const Value* a = inst->operand(idx);
+        if (a->type().is_pointer()) {
+            Value* gp = ctx.grad_ptr_of(a);
+            if (!gp) {
+                ctx.error = "build_vjp: missing shadow pointer for call arg in '" + std::string(callee->name()) + "'";
+                return false;
+            }
+            call_args.push_back(gp);
+        } else {
+            const uint32_t sz = std::max<uint32_t>(static_cast<uint32_t>(a->type().size_in_bytes()), 4u);
+            BasicBlock* cur_bb = b.current_block();
+            BasicBlock* entry_bb = b.current_function()->entry_block();
+            b.position_before(entry_bb->terminator());
+            Value* slot = b.build_alloca(sz, type_align_bytes(a->type()));
+            b.position_at_end(cur_bb);
+            b.build_store(a->type(), slot, 0, build_fp_zero(b, a->type()));
+            tmp_grad_slots[idx] = slot;
+            call_args.push_back(slot);
+        }
+    }
+
+    b.build_call(sub_vjp->name(), Type::void_type(), call_args);
+
+    for (size_t idx : active_scalar_args) {
+        const Value* a = inst->operand(idx);
+        Value* slot = tmp_grad_slots[idx];
+        Value* contrib = is_fp_vector(a->type()) ? b.build_vload(a->type(), slot, 0) : b.build_load(a->type(), slot, 0);
+        ctx.add_adj(a, contrib);
+    }
+    return true;
+}
+
 void emit_ptr_grad_accumulate(VjpEmitContext& ctx, Value* base_grad_ptr, Value* index,
                               uint8_t scale, int32_t offset, Type mem_type, Value* contrib) {
     Builder& b = ctx.b;
@@ -162,6 +269,13 @@ bool emit_inst_pullback(VjpEmitContext& ctx, const Instruction* inst) {
             b.build_call(store_sym, Type::void_type(), {gsh, build_fp_zero(b, val->type())});
         }
         ctx.add_adj(val, g);
+        return true;
+    }
+
+    // Void interprocedural call with active pointer arguments.
+    if (op == Opcode::call && !inst->produces_value()) {
+        if (emit_interproc_call_pullback(ctx, inst, nullptr)) return true;
+        if (!ctx.error.empty()) return false;
         return true;
     }
 
@@ -357,7 +471,10 @@ bool emit_inst_pullback(VjpEmitContext& ctx, const Instruction* inst) {
                 }
                 return true;
             }
-            ctx.error = "build_vjp: unsupported differentiable call '" + std::string(inst->symbol()) + "'";
+            if (emit_interproc_call_pullback(ctx, inst, g)) return true;
+            if (ctx.error.empty()) {
+                ctx.error = "build_vjp: unsupported differentiable call '" + std::string(inst->symbol()) + "'";
+            }
             return false;
         }
 

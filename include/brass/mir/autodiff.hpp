@@ -48,6 +48,16 @@ struct AdConfig {
     /// loop tapes (bounds-clamped at runtime so dynamic loops never overflow).
     uint32_t max_loop_tape_iters = 1024;
 
+    /// Online binomial (Revolve) checkpointing for dynamic loops.
+    /// When `checkpoint_slots > 0` (e.g. 16) and a loop does not mutate external
+    /// memory in-place, VJP uses O(checkpoint_slots + checkpoint_segment_len)
+    /// stack storage instead of O(max_loop_tape_iters), supporting arbitrarily
+    /// long dynamic loops (10,000+ iterations) with exact bitwise gradients.
+    uint32_t checkpoint_slots = 0;
+
+    /// Local replay segment window size `B` used when `checkpoint_slots > 0`.
+    uint32_t checkpoint_segment_len = 16;
+
     /// When accumulating adjoints into pointer buffers (`load`/`load_indexed`),
     /// emit GPU `ptx_atom_add_f32` instead of non-atomic load-add-store.
     bool atomic_ptr_grads = false;
@@ -59,6 +69,9 @@ struct AdConfig {
     /// Guard non-smooth/singular derivative denominators (`sqrt`, `pow`, `asin`,
     /// `acos`, `abs`) with a `1e-12` floor to prevent NaN/Inf gradients.
     bool nan_safe_guards = true;
+
+    /// Eliminate dead pure primal/ad instructions after AD synthesis.
+    bool prune_dead_primal = true;
 
     /// Run `verify_module` on the synthesized function before returning.
     bool verify_output = true;
@@ -91,8 +104,10 @@ struct AdResult {
     Function* diff_fn = nullptr;
     ActivityReport activity;
     size_t loop_count = 0;
+    size_t revolve_loops_checkpointed = 0;
     size_t tape_alloca_bytes = 0;
     size_t shared_barriers_reversed = 0;
+    size_t pruned_dead_insts = 0;
 };
 
 /// Returns true for MIR types that carry differentiable floating-point values
@@ -121,5 +136,17 @@ AdResult build_jvp(Module& mod, const Function& primal, const AdConfig& cfg = {}
 ///       `fn__vjp(p0..p_{n-1}, [adj_ret if active float return], grad_p_{i0}.., [grad_out_{j}..]) -> void`
 ///     where each `grad_p` is a `ptr` receiving accumulated gradients (`+= dL/dp`).
 AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg = {});
+
+/// Synthesizes an exact second-order Hessian-vector product (HVP) MIR function
+/// by composing forward-mode `build_jvp` over reverse-mode `build_vjp`.
+/// - Single active scalar/vector float param + active float return:
+///     `fn__hvp(p0..p_{n-1}, adj_ret, dp, dadj_ret) -> typeof(p)`
+/// - General multi-param / pointer-buffer function:
+///     `fn__hvp(p0..p_{n-1}, [adj_ret], grad_p.., dp_i.., hvp_p..) -> void`
+AdResult build_hvp(Module& mod, const Function& primal, const AdConfig& cfg = {});
+
+/// Prunes dead pure instructions (primal values not needed by reverse pass or
+/// return) from a synthesized AD MIR function. Returns number of removed insts.
+size_t prune_dead_ad_code(Function& fn);
 
 } // namespace brass

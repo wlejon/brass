@@ -319,6 +319,49 @@ AdResult build_jvp(Module& mod, const Function& primal, const AdConfig& cfg) {
             if (op == Opcode::call && is_gpu_barrier(inst->symbol())) {
                 continue; // Cloned barrier already synchronizes both primal and shadow shared memory.
             }
+            if (op == Opcode::call && !inst->produces_value()) {
+                if (const Function* callee = mod.get_function(inst->symbol()); callee && callee->has_body()) {
+                    AdConfig sub_cfg;
+                    sub_cfg.differentiate_all_floats = false;
+                    sub_cfg.nan_safe_guards = cfg.nan_safe_guards;
+                    sub_cfg.verify_output = false;
+                    std::string suffix = "_a";
+                    std::vector<Value*> pargs;
+                    pargs.reserve(inst->operand_count());
+                    for (size_t i = 0; i < inst->operand_count(); ++i) {
+                        const Value* oa = inst->operand(i);
+                        pargs.push_back(get_primal(oa));
+                        const bool a = act.is_active(oa) || act.is_active_ptr(oa);
+                        suffix += a ? '1' : '0';
+                        if (a) sub_cfg.active_params.push_back(i);
+                    }
+                    if (!sub_cfg.active_params.empty()) {
+                        sub_cfg.output_name = std::string(callee->name()) + "__jvp" + suffix;
+                        Function* sub_jvp = mod.get_function(sub_cfg.output_name);
+                        if (!sub_jvp) {
+                            AdResult sub_res = build_jvp(mod, *callee, sub_cfg);
+                            if (!sub_res.ok) {
+                                result.diagnostic = "build_jvp: void callee '" + std::string(callee->name()) +
+                                                    "' failed: " + sub_res.diagnostic;
+                                return result;
+                            }
+                            sub_jvp = sub_res.diff_fn;
+                        }
+                        std::vector<Value*> call_args = pargs;
+                        for (size_t i : sub_cfg.active_params) {
+                            const Value* orig_a = inst->operand(i);
+                            if (orig_a->type().is_pointer()) {
+                                Value* dp = get_tan_ptr(orig_a);
+                                call_args.push_back(dp ? dp : get_primal(orig_a));
+                            } else {
+                                call_args.push_back(get_tan(orig_a));
+                            }
+                        }
+                        b.build_call(sub_jvp->name(), Type::void_type(), call_args);
+                    }
+                }
+                continue;
+            }
 
             // Scalar & vector arithmetic JVP rules.
             const Type rt = inst->type();
@@ -535,6 +578,9 @@ AdResult build_jvp(Module& mod, const Function& primal, const AdConfig& cfg) {
     }
 
     jvp->rebuild_cfg_predecessors();
+    if (cfg.prune_dead_primal) {
+        result.pruned_dead_insts = prune_dead_ad_code(*jvp);
+    }
 
     if (cfg.verify_output) {
         DiagnosticReporter diag;

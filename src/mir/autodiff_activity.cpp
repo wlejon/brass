@@ -127,6 +127,36 @@ ActivityReport analyze_activity(const Function& primal, const AdConfig& cfg) {
                         }
                         continue;
                     }
+                    // General call: propagate activity through pointer args even for void callees.
+                    if (!inst->result() || !is_differentiable_type(inst->result()->type())) {
+                        bool any_active_arg = false;
+                        for (const Value* a : inst->operands()) {
+                            if (rep.is_active(a) || rep.is_active_ptr(a)) {
+                                any_active_arg = true;
+                                break;
+                            }
+                        }
+                        if (any_active_arg) {
+                            for (const Value* a : inst->operands()) {
+                                if (a && a->type().is_pointer()) mark_ptr(a, changed);
+                            }
+                            if (rep.active_insts.insert(inst).second) changed = true;
+                        }
+                        continue;
+                    }
+                    // Float-returning call with active pointer or active float args.
+                    bool any_active_call_arg = false;
+                    for (const Value* a : inst->operands()) {
+                        if (rep.is_active(a) || rep.is_active_ptr(a)) {
+                            any_active_call_arg = true;
+                            break;
+                        }
+                    }
+                    if (any_active_call_arg) {
+                        mark_val(inst->result(), changed);
+                        if (rep.active_insts.insert(inst).second) changed = true;
+                    }
+                    continue;
                 }
 
                 // Branch edges propagate activity into target block parameters.

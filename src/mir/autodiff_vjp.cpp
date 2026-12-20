@@ -9,11 +9,8 @@
 
 namespace brass {
 
-namespace {
+namespace ad_detail {
 
-using namespace ad_detail;
-
-/// Clones a non-terminator instruction from `primal` into `b` using `val_map`.
 Value* clone_fwd_inst(Builder& b, const Instruction* inst,
                       const std::unordered_map<const Value*, Value*>& val_map) {
     auto map_op = [&](const Value* v) -> Value* {
@@ -44,20 +41,11 @@ Value* clone_fwd_inst(Builder& b, const Instruction* inst,
     return res;
 }
 
-uint8_t type_scale_bytes(Type t) noexcept {
-    size_t sz = t.size_in_bytes();
-    if (sz == 0) return 4;
-    if (sz > 32) return 32;
-    return static_cast<uint8_t>(sz);
-}
+} // namespace ad_detail
 
-uint32_t type_align_bytes(Type t) noexcept {
-    size_t sz = t.size_in_bytes();
-    if (sz <= 4) return 4;
-    if (sz <= 8) return 8;
-    if (sz <= 16) return 16;
-    return 32;
-}
+namespace {
+
+using namespace ad_detail;
 
 /// Computes a reverse-postorder traversal of `blocks` within `scope` starting from `root`.
 std::vector<const BasicBlock*> compute_rpo(const BasicBlock* root,
@@ -76,39 +64,21 @@ std::vector<const BasicBlock*> compute_rpo(const BasicBlock* root,
     return postorder;
 }
 
-/// Per-loop metadata for dynamic-loop taping and reverse-loop synthesis.
-struct LoopTapeInfo {
-    const LoopInfo* loop = nullptr;
-    const BasicBlock* header = nullptr;
-    std::unordered_set<const BasicBlock*> blocks;
-    std::vector<const BasicBlock*> rpo_blocks; // header first, then body in RPO
-    std::unordered_set<const Value*> defined_values;
-    std::vector<const Value*> active_defined_values;
-
-    Value* iter_slot = nullptr;   // alloca(4): number of header entries T
-    Value* k_slot = nullptr;      // alloca(4): current reverse index k
-    Value* has_carry_slot = nullptr; // alloca(4): 0 on k=T-1, 1 afterwards
-
-    // External (non-latch) incoming edges into header: (pred_block, args)
-    std::vector<std::pair<const BasicBlock*, std::vector<const Value*>>> entry_edges;
-    // Latch back-edges into header: (latch_block, args)
-    std::vector<std::pair<const BasicBlock*, std::vector<const Value*>>> latch_edges;
-
-    Value* entry_pred_slot = nullptr; // alloca(4): which external edge entered header
-    Value* latch_tape = nullptr;      // alloca(max_iters * 4): which latch jumped at iter k
-
-    // Per-block execution flag & predecessor tapes inside this loop
-    std::unordered_map<const BasicBlock*, Value*> ran_tape;
-    std::unordered_map<const BasicBlock*, Value*> pred_tape;
-    // Per-value taped storage inside this loop: val -> alloca(max_iters * sizeof(T))
-    std::unordered_map<const Value*, Value*> val_tape;
-    // Header param carry adjoint slots (from iter k+1 back into latch iter k)
-    std::unordered_map<const Value*, Value*> carry_adj;
-};
+bool loop_has_memory_writes(const LoopTapeInfo& lti) {
+    for (const BasicBlock* bb : lti.rpo_blocks) {
+        for (const Instruction* inst : *bb) {
+            const Opcode op = inst->opcode();
+            if (op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore) return true;
+            if (op == Opcode::call && (is_gpu_shared_store(inst->symbol()) || is_gpu_barrier(inst->symbol()))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 /// Collects all incoming edges `(pred_block, args)` targeting `target` in `primal`.
-std::vector<std::pair<const BasicBlock*, std::vector<const Value*>>> collect_incoming_edges(
-    const Function& primal, const BasicBlock* target) {
+IncomingEdgeList collect_incoming_edges(const Function& primal, const BasicBlock* target) {
     std::vector<std::pair<const BasicBlock*, std::vector<const Value*>>> edges;
     for (const BasicBlock* bb : primal.blocks()) {
         const Instruction* term = bb->terminator();
@@ -231,23 +201,59 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
             if (lti.blocks.count(edge.first)) lti.latch_edges.push_back(std::move(edge));
             else lti.entry_edges.push_back(std::move(edge));
         }
+        const uint32_t max_iters_cfg = std::max<uint32_t>(cfg.max_loop_tape_iters, 1u);
+        if (cfg.checkpoint_slots >= 2u && !loop_has_memory_writes(lti)) {
+            lti.use_revolve = true;
+            lti.ckpt_slots = cfg.checkpoint_slots;
+            lti.tape_cap = std::max<uint32_t>(cfg.checkpoint_segment_len, 1u);
+            ++result.revolve_loops_checkpointed;
+        } else {
+            lti.use_revolve = false;
+            lti.tape_cap = max_iters_cfg;
+        }
         loops.push_back(std::move(lti));
     }
     result.loop_count = loops.size();
 
-    // Collect every primal value needed during reverse pullback.
+    // Collect every primal value needed during reverse pullback (and outer operands for Revolve replay & interproc calls).
     std::unordered_set<const Value*> needed_values;
     for (const Value* v : act.active_values) needed_values.insert(v);
     for (const BasicBlock* bb : primal.blocks()) {
         for (const Instruction* inst : *bb) {
             if (!act.is_active(inst)) continue;
+            const bool is_user_call = (inst->opcode() == Opcode::call && !is_gpu_shared_load(inst->symbol()) &&
+                                       !is_gpu_shared_store(inst->symbol()) && !is_gpu_barrier(inst->symbol()));
             for (const Value* op : inst->operands()) {
-                if (op && !op->type().is_pointer() && !op->type().is_void()) {
+                if (op && !op->type().is_void() && (!op->type().is_pointer() || is_user_call)) {
                     needed_values.insert(op);
                 }
             }
             if (inst->produces_value() && !inst->type().is_pointer()) {
                 needed_values.insert(inst->result());
+            }
+        }
+    }
+    for (const LoopTapeInfo& lti : loops) {
+        if (!lti.use_revolve) continue;
+        for (const BasicBlock* lbb : lti.rpo_blocks) {
+            for (const Instruction* inst : *lbb) {
+                auto mark_outer = [&](const Value* v) {
+                    if (v && !v->type().is_void() && !lti.defined_values.count(v)) {
+                        needed_values.insert(v);
+                    }
+                };
+                for (const Value* op : inst->operands()) mark_outer(op);
+                if (inst->opcode() == Opcode::br) {
+                    for (const Value* a : inst->branch_target().args) mark_outer(a);
+                } else if (inst->opcode() == Opcode::br_if) {
+                    for (const Value* a : inst->true_target().args) mark_outer(a);
+                    for (const Value* a : inst->false_target().args) mark_outer(a);
+                } else if (inst->opcode() == Opcode::switch_) {
+                    for (const Value* a : inst->default_target().args) mark_outer(a);
+                    for (const auto& sc : inst->switch_cases()) {
+                        for (const Value* a : sc.target.args) mark_outer(a);
+                    }
+                }
             }
         }
     }
@@ -291,7 +297,6 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
         }
     }
 
-    const uint32_t max_iters = std::max<uint32_t>(cfg.max_loop_tape_iters, 1u);
     size_t total_tape_bytes = 0;
 
     // 1. Allocate scalar/vector value slots, adjoint slots, ran/pred flags, and loop tapes in setup_bb.
@@ -330,7 +335,7 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
 
     // Value slots for needed values outside loops, and per-iteration tape arrays for values inside loops.
     for (const Value* v : needed_values) {
-        if (!v || v->type().is_pointer() || v->type().is_void()) continue;
+        if (!v || v->type().is_void()) continue;
         const int li = def_loop_of(v);
         const uint32_t elem_sz = std::max<uint32_t>(static_cast<uint32_t>(v->type().size_in_bytes()), 4u);
         if (li < 0) {
@@ -338,9 +343,10 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
             ctx.val_slot[v] = s;
             total_tape_bytes += elem_sz;
         } else {
-            const uint32_t bytes = elem_sz * max_iters;
+            LoopTapeInfo& lti = loops[static_cast<size_t>(li)];
+            const uint32_t bytes = elem_sz * lti.tape_cap;
             Value* arr = b.build_alloca(bytes, type_align_bytes(v->type()));
-            loops[static_cast<size_t>(li)].val_tape[v] = arr;
+            lti.val_tape[v] = arr;
             total_tape_bytes += bytes;
         }
     }
@@ -371,17 +377,31 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
         total_tape_bytes += 16;
 
         if (lti.latch_edges.size() > 1) {
-            lti.latch_tape = b.build_alloca(max_iters * 4, 4);
-            total_tape_bytes += max_iters * 4;
+            lti.latch_tape = b.build_alloca(lti.tape_cap * 4, 4);
+            total_tape_bytes += lti.tape_cap * 4;
         }
         for (const BasicBlock* bb : lti.rpo_blocks) {
             if (bb != lti.header) {
-                lti.ran_tape[bb] = b.build_alloca(max_iters * 4, 4);
-                total_tape_bytes += max_iters * 4;
+                lti.ran_tape[bb] = b.build_alloca(lti.tape_cap * 4, 4);
+                total_tape_bytes += lti.tape_cap * 4;
                 if (block_in_edges[bb].size() > 1) {
-                    lti.pred_tape[bb] = b.build_alloca(max_iters * 4, 4);
-                    total_tape_bytes += max_iters * 4;
+                    lti.pred_tape[bb] = b.build_alloca(lti.tape_cap * 4, 4);
+                    total_tape_bytes += lti.tape_cap * 4;
                 }
+            }
+        }
+        if (lti.use_revolve) {
+            lti.ckpt_iter = b.build_alloca(lti.ckpt_slots * 4, 4);
+            lti.ckpt_count = b.build_alloca(4, 4);
+            lti.ckpt_stride = b.build_alloca(4, 4);
+            b.build_store(Type::i32(), lti.ckpt_count, 0, b.build_iconst_i32(0));
+            b.build_store(Type::i32(), lti.ckpt_stride, 0, b.build_iconst_i32(1));
+            total_tape_bytes += lti.ckpt_slots * 4 + 8;
+            lti.ckpt_hdr.reserve(lti.header->param_count());
+            for (const Value* hp : lti.header->params()) {
+                const uint32_t sz = std::max<uint32_t>(static_cast<uint32_t>(hp->type().size_in_bytes()), 4u);
+                lti.ckpt_hdr.push_back(b.build_alloca(lti.ckpt_slots * sz, type_align_bytes(hp->type())));
+                total_tape_bytes += lti.ckpt_slots * sz;
             }
         }
         for (const Value* hp : lti.header->params()) {
@@ -437,13 +457,17 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
                 if (!lti.blocks.count(from_bb)) {
                     // External entry into loop header: reset iter_slot to 0 and record entry edge index.
                     b.build_store(Type::i32(), lti.iter_slot, 0, b.build_iconst_i32(0));
+                    if (lti.use_revolve) {
+                        b.build_store(Type::i32(), lti.ckpt_count, 0, b.build_iconst_i32(0));
+                        b.build_store(Type::i32(), lti.ckpt_stride, 0, b.build_iconst_i32(1));
+                    }
                     for (size_t ei = 0; ei < lti.entry_edges.size(); ++ei) {
                         if (lti.entry_edges[ei].first == from_bb) {
                             b.build_store(Type::i32(), lti.entry_pred_slot, 0, b.build_iconst_i32(static_cast<int32_t>(ei)));
                             break;
                         }
                     }
-                } else if (lti.latch_tape && cur_loop_idx) {
+                } else if (!lti.use_revolve && lti.latch_tape && cur_loop_idx) {
                     for (size_t li = 0; li < lti.latch_edges.size(); ++li) {
                         if (lti.latch_edges[li].first == from_bb) {
                             b.build_store_indexed(Type::i32(), lti.latch_tape, cur_loop_idx, 4, 0,
@@ -455,13 +479,15 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
                 return;
             }
             // Non-header block inside loop.
-            if (auto pit = lti.pred_tape.find(to_bb); pit != lti.pred_tape.end() && cur_loop_idx) {
-                const auto& edges = block_in_edges[to_bb];
-                for (size_t ei = 0; ei < edges.size(); ++ei) {
-                    if (edges[ei].first == from_bb) {
-                        b.build_store_indexed(Type::i32(), pit->second, cur_loop_idx, 4, 0,
-                                              b.build_iconst_i32(static_cast<int32_t>(ei)));
-                        break;
+            if (!lti.use_revolve) {
+                if (auto pit = lti.pred_tape.find(to_bb); pit != lti.pred_tape.end() && cur_loop_idx) {
+                    const auto& edges = block_in_edges[to_bb];
+                    for (size_t ei = 0; ei < edges.size(); ++ei) {
+                        if (edges[ei].first == from_bb) {
+                            b.build_store_indexed(Type::i32(), pit->second, cur_loop_idx, 4, 0,
+                                                  b.build_iconst_i32(static_cast<int32_t>(ei)));
+                            break;
+                        }
                     }
                 }
             }
@@ -486,9 +512,19 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
 
         if (auto lit = block_to_loop.find(bb); lit != block_to_loop.end()) {
             LoopTapeInfo& lti = loops[lit->second];
-            if (bb == lti.header) {
+            if (lti.use_revolve) {
+                if (bb == lti.header) {
+                    Value* t = b.build_load(Type::i32(), lti.iter_slot, 0);
+                    b.build_store(Type::i32(), lti.iter_slot, 0, b.build_add(t, b.build_iconst_i32(1)));
+                    std::vector<Value*> hdr_vals;
+                    hdr_vals.reserve(bb->param_count());
+                    for (const Value* hp : bb->params()) hdr_vals.push_back(fwd_val_map[hp]);
+                    emit_revolve_forward_capture(b, lti, t, hdr_vals);
+                }
+                // cur_loop_idx stays nullptr so forward pass does zero per-iteration taping!
+            } else if (bb == lti.header) {
                 Value* t = b.build_load(Type::i32(), lti.iter_slot, 0);
-                Value* max_m1 = b.build_iconst_i32(static_cast<int32_t>(max_iters - 1));
+                Value* max_m1 = b.build_iconst_i32(static_cast<int32_t>(lti.tape_cap - 1));
                 Value* in_range = b.build_slt(t, max_m1);
                 cur_loop_idx = b.build_select(in_range, t, max_m1);
                 b.build_store(Type::i32(), lti.iter_slot, 0, b.build_add(t, b.build_iconst_i32(1)));
@@ -499,9 +535,9 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
                     }
                 }
             } else {
-                // Current iteration index is (iter_slot - 1), clamped to [0, max_iters - 1].
+                // Current iteration index is (iter_slot - 1), clamped to [0, tape_cap - 1].
                 Value* t_m1 = b.build_sub(b.build_load(Type::i32(), lti.iter_slot, 0), b.build_iconst_i32(1));
-                Value* max_m1 = b.build_iconst_i32(static_cast<int32_t>(max_iters - 1));
+                Value* max_m1 = b.build_iconst_i32(static_cast<int32_t>(lti.tape_cap - 1));
                 Value* clamped = b.build_select(b.build_slt(t_m1, max_m1), t_m1, max_m1);
                 cur_loop_idx = b.build_select(b.build_slt(clamped, b.build_iconst_i32(0)), b.build_iconst_i32(0), clamped);
                 b.build_store_indexed(Type::i32(), lti.ran_tape[bb], cur_loop_idx, 4, 0, b.build_iconst_i32(1));
@@ -673,9 +709,18 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
             if (!reversed_loops.insert(loop_idx).second) continue;
 
             LoopTapeInfo& lti = loops[loop_idx];
-            // Reverse loop header/body/latch for iterations k = min(T, max_iters) - 1 down to 0.
+            if (lti.use_revolve) {
+                if (!emit_revolve_reverse_loop(ctx, lti, block_in_edges, fwd_val_map,
+                                               emit_block_instructions_reverse, emit_block_param_pullback)) {
+                    result.diagnostic = ctx.error;
+                    mod.remove_function(vjp);
+                    return result;
+                }
+                continue;
+            }
+            // Reverse loop header/body/latch for iterations k = min(T, tape_cap) - 1 down to 0.
             Value* total_t = b.build_load(Type::i32(), lti.iter_slot, 0);
-            Value* cap_t = b.build_iconst_i32(static_cast<int32_t>(max_iters));
+            Value* cap_t = b.build_iconst_i32(static_cast<int32_t>(lti.tape_cap));
             Value* clamped_t = b.build_select(b.build_slt(total_t, cap_t), total_t, cap_t);
             Value* init_k = b.build_sub(clamped_t, b.build_iconst_i32(1));
             b.build_store(Type::i32(), lti.k_slot, 0, init_k);
@@ -833,6 +878,9 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
 
     vjp->rebuild_cfg_predecessors();
     result.shared_barriers_reversed = ctx.shared_barriers_reversed;
+    if (cfg.prune_dead_primal) {
+        result.pruned_dead_insts = prune_dead_ad_code(*vjp);
+    }
 
     if (cfg.verify_output) {
         DiagnosticReporter diag;
