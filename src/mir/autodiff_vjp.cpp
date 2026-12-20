@@ -334,6 +334,20 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
     }
 
     // Value slots for needed values outside loops, and per-iteration tape arrays for values inside loops.
+    // Loop-defined values that escape to post-loop blocks ALSO get a scalar `val_slot` holding their
+    // final exit value so `rev_<exit_bb>` can load them cleanly before reversing the loop.
+    std::unordered_set<const Value*> loop_escaped_vals;
+    for (const BasicBlock* bb : primal.blocks()) {
+        const int use_li = is_in_loop(bb) ? static_cast<int>(block_to_loop[bb]) : -1;
+        for (const Instruction* inst : *bb) {
+            if (!act.is_active(inst)) continue;
+            for (const Value* op : inst->operands()) {
+                const int dli = def_loop_of(op);
+                if (dli >= 0 && dli != use_li) loop_escaped_vals.insert(op);
+            }
+        }
+    }
+
     for (const Value* v : needed_values) {
         if (!v || v->type().is_void()) continue;
         const int li = def_loop_of(v);
@@ -348,6 +362,11 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
             Value* arr = b.build_alloca(bytes, type_align_bytes(v->type()));
             lti.val_tape[v] = arr;
             total_tape_bytes += bytes;
+            if (loop_escaped_vals.count(v)) {
+                Value* esc = b.build_alloca(elem_sz, type_align_bytes(v->type()));
+                ctx.val_slot[v] = esc;
+                total_tape_bytes += elem_sz;
+            }
         }
     }
 
@@ -435,12 +454,11 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
     // Helper: save a forward value `orig_v` (holding `fwd_v`) into its scalar slot or loop tape.
     auto save_fwd_value = [&](const Value* orig_v, Value* fwd_v, Value* loop_idx) {
         if (!orig_v || !fwd_v || !needed_values.count(orig_v)) return;
+        if (auto it = ctx.val_slot.find(orig_v); it != ctx.val_slot.end()) {
+            b.build_store(orig_v->type(), it->second, 0, fwd_v);
+        }
         const int li = def_loop_of(orig_v);
-        if (li < 0) {
-            if (auto it = ctx.val_slot.find(orig_v); it != ctx.val_slot.end()) {
-                b.build_store(orig_v->type(), it->second, 0, fwd_v);
-            }
-        } else if (loop_idx) {
+        if (li >= 0 && loop_idx) {
             auto& lti = loops[static_cast<size_t>(li)];
             if (auto it = lti.val_tape.find(orig_v); it != lti.val_tape.end()) {
                 b.build_store_indexed(orig_v->type(), it->second, loop_idx, type_scale_bytes(orig_v->type()), 0, fwd_v);
