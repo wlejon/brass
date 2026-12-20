@@ -1,9 +1,9 @@
 #include <brass/codegen/lir_verifier.hpp>
+#include <brass/core/env.hpp>
 #include <brass/target/aarch64/aarch64_registers.hpp>
 #include <brass/target/x64/x64_registers.hpp>
 
 #include <algorithm>
-#include <cstdlib>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,8 +20,8 @@ std::string LirVerifyResult::format_errors() const {
 
 bool lir_verification_enabled() noexcept {
     static const bool enabled = [] {
-        const char* env = std::getenv("BRASS_VERIFY_LIR");
-        return env && *env && std::string_view(env) != "0";
+        const std::string env = env_value("BRASS_VERIFY_LIR");
+        return !env.empty() && env != "0";
     }();
     return enabled;
 }
