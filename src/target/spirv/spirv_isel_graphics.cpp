@@ -412,13 +412,24 @@ void SpirvISel::Intrinsics::img_store(SpirvISel& isel, const brass::Instruction&
 // (std140 for a uniform buffer, std430 for storage): a uniform buffer is
 // uvec4 data[size / 16], a storage buffer uint data[], and the offset (a
 // multiple of 4) picks a word, which an f32 reads as its bits.
+//
+// A storage buffer an i64 is loaded from, stored to or atomically changed in
+// is uint64_t data[] instead, and holds nothing else: every access to it is
+// of 64 bits, at an offset that is a multiple of 8.
 
-Id SpirvISel::Intrinsics::buffer_word(SpirvISel& isel, const brass::Instruction& inst, bool store) {
-    bool storage = false, vec4_rows = false;
-    Id var = buffer_var(isel, inst, store, storage, vec4_rows);
+Id SpirvISel::Intrinsics::buffer_word(SpirvISel& isel, const brass::Instruction& inst, bool store, bool wide) {
+    bool storage = false;
+    uint32_t row_bytes = 0;
+    Id var = buffer_var(isel, inst, store, storage, row_bytes);
+    if (wide != (row_bytes == 8)) isel.fail(std::string(inst.symbol()) + ": a buffer holds 64-bit values or 32-bit words, not both");
+    const bool vec4_rows = row_bytes == 16;
     Module& m = isel.m_;
     const spv::StorageClass sc = storage ? spv::StorageClassStorageBuffer : spv::StorageClassUniform;
     Id u32 = isel.t_u32();
+    if (wide) {
+        Id index = isel.op(spv::OpShiftRightLogical, u32, {isel.as_u32(inst.operand(3), "byte offset"), m.c_u32(3)});
+        return isel.op(spv::OpAccessChain, m.t_pointer(sc, isel.t_u64()), {var, m.c_u32(0), index});
+    }
     Id ptr = m.t_pointer(sc, u32);
     int64_t const_off = 0;
     const bool is_const = isel.const_int(inst.operand(3), &const_off) && const_off >= 0;
@@ -443,21 +454,23 @@ Id SpirvISel::Intrinsics::buffer_word(SpirvISel& isel, const brass::Instruction&
 
 // spirv_buffer_length(set, binding, desc) -> i32: a storage buffer's words.
 void SpirvISel::Intrinsics::buffer_length(SpirvISel& isel, const brass::Instruction& inst) {
-    bool storage = false, vec4_rows = false;
-    Id var = buffer_var(isel, inst, false, storage, vec4_rows);
+    bool storage = false;
+    uint32_t row_bytes = 0;
+    Id var = buffer_var(isel, inst, false, storage, row_bytes);
     if (!storage) isel.fail(std::string(inst.symbol()) + ": a uniform buffer has a fixed size");
     Id r = isel.m_.new_id();
     isel.emit(Inst(spv::OpArrayLength, isel.t_u32(), r).id(var).lit(0));
-    if (vec4_rows) {
+    if (row_bytes != 4) {
         const Id u32 = isel.t_u32();
-        r = isel.op(spv::OpShiftLeftLogical, u32, {r, isel.m_.c_u32(2)});
+        r = isel.op(spv::OpShiftLeftLogical, u32, {r, isel.m_.c_u32(row_bytes == 16 ? 2 : 1)});
     }
     isel.define(inst.result(), r);
 }
 
-// The block variable a buffer call's (set, binding, description) names.
+// The block variable a buffer call's (set, binding, description) names, and
+// the bytes of one element of its array: 4, 8 or 16.
 Id SpirvISel::Intrinsics::buffer_var(SpirvISel& isel, const brass::Instruction& inst, bool store, bool& storage_out,
-                                     bool& vec4_rows_out) {
+                                     uint32_t& row_bytes_out) {
     int64_t set = 0, binding = 0, desc = 0;
     if (!isel.const_int(inst.operand(0), &set) || !isel.const_int(inst.operand(1), &binding) ||
         !isel.const_int(inst.operand(2), &desc) || set < 0 || binding < 0) {
@@ -480,18 +493,23 @@ Id SpirvISel::Intrinsics::buffer_var(SpirvISel& isel, const brass::Instruction& 
                       ") used as two different descriptors");
         }
         storage_out = storage;
-        vec4_rows_out = it->second.vec4_rows;
+        row_bytes_out = it->second.row_bytes;
         return it->second.var;
     }
     Id u32 = isel.t_u32();
     std::string key = "buffer_block." + std::to_string(db.set) + "." + std::to_string(db.binding);
     Id& block = m.cached(key);
-    Id& vec4_flag = m.cached(key + ".vec4");
+    Id& row_bytes = m.cached(key + ".row_bytes");
+    const bool wide = isel.wide_buffer_bindings_.count(bkey) != 0;
+    const bool vec4 = !storage || isel.vec4_buffer_bindings_.count(bkey) != 0;
+    if (wide && vec4) isel.fail("buffer at " + key.substr(13) + " is accessed both as 64-bit values and as vectors");
     if (!block) {
-        const bool vec4_rows = !storage || isel.vec4_buffer_bindings_.count(bkey) != 0;
-        vec4_flag = vec4_rows ? 1 : 0;
+        row_bytes = wide ? 8 : vec4 ? 16 : 4;
         Id arr = 0;
-        if (storage && !vec4_rows) {
+        if (wide) {
+            arr = m.t_runtime_array(isel.t_u64());
+            m.decorate(arr, spv::DecorationArrayStride, {8});
+        } else if (storage && !vec4) {
             arr = m.t_runtime_array(u32);
             m.decorate(arr, spv::DecorationArrayStride, {4});
         } else if (storage) {
@@ -506,16 +524,17 @@ Id SpirvISel::Intrinsics::buffer_var(SpirvISel& isel, const brass::Instruction& 
         m.member_decorate(block, 0, spv::DecorationOffset, {0});
     }
     storage_out = storage;
-    vec4_rows_out = (vec4_flag != 0);
+    row_bytes_out = row_bytes;
     Id var = isel.descriptor_var(db, block, sc);
-    isel.buffer_vars_.emplace(bkey, CachedBufferVar{var, db, vec4_rows_out});
+    isel.buffer_vars_.emplace(bkey, CachedBufferVar{var, db, row_bytes_out});
     return var;
 }
 
 void SpirvISel::Intrinsics::buffer_load(SpirvISel& isel, const brass::Instruction& inst) {
     if (inst.type() == Type::f32x4() || inst.type() == Type::i32x4()) {
-        bool storage = false, vec4_rows = false;
-        Id var = buffer_var(isel, inst, false, storage, vec4_rows);
+        bool storage = false;
+        uint32_t row_bytes = 0;
+        Id var = buffer_var(isel, inst, false, storage, row_bytes);
         Module& m = isel.m_;
         const spv::StorageClass sc = storage ? spv::StorageClassStorageBuffer : spv::StorageClassUniform;
         Id u32 = isel.t_u32();
@@ -532,21 +551,25 @@ void SpirvISel::Intrinsics::buffer_load(SpirvISel& isel, const brass::Instructio
         isel.define(inst.result(), vec);
         return;
     }
-    Id ptr = buffer_word(isel, inst, false);
-    Id word = isel.op(spv::OpLoad, isel.t_u32(), {ptr});
+    const bool wide = inst.type() == Type::i64();
+    Id ptr = buffer_word(isel, inst, false, wide);
+    Id word = isel.op(spv::OpLoad, wide ? isel.t_u64() : isel.t_u32(), {ptr});
     if (inst.type() == Type::f32()) word = isel.op(spv::OpBitcast, isel.t_f32(), {word});
-    else if (inst.type() != Type::i32()) isel.malformed(inst, "spirv_buffer_load gives an f32, i32, f32x4 or i32x4");
+    else if (!wide && inst.type() != Type::i32()) isel.malformed(inst, "spirv_buffer_load gives an f32, i32, i64, f32x4 or i32x4");
     isel.define(inst.result(), word);
 }
 
 void SpirvISel::Intrinsics::buffer_store(SpirvISel& isel, const brass::Instruction& inst) {
-    Id ptr = buffer_word(isel, inst, true);
     const Value* v = inst.operand(4);
-    if (!v || (v->type() != Type::f32() && v->type() != Type::i32())) {
-        isel.malformed(inst, "spirv_buffer_store stores an f32 or an i32");
+    if (!v || (v->type() != Type::f32() && v->type() != Type::i32() && v->type() != Type::i64())) {
+        isel.malformed(inst, "spirv_buffer_store stores an f32, an i32 or an i64");
     }
+    const bool wide = v->type() == Type::i64();
+    Id ptr = buffer_word(isel, inst, true, wide);
     Id word = 0;
-    if (v->type() == Type::f32()) {
+    if (wide) {
+        word = isel.id_of(v, "value");
+    } else if (v->type() == Type::f32()) {
         const Id u32 = isel.t_u32();
         word = isel.op(spv::OpBitcast, u32, {isel.id_of(v, "value")});
     } else {
@@ -557,24 +580,28 @@ void SpirvISel::Intrinsics::buffer_store(SpirvISel& isel, const brass::Instructi
 
 template <SpirvISel::Intrinsics::Atom A>
 void SpirvISel::Intrinsics::buffer_atomic(SpirvISel& isel, const brass::Instruction& inst) {
-    Id ptr = buffer_word(isel, inst, true);
     const Value* cmp = A == Atom::cas ? inst.operand(4) : nullptr;
     const Value* v = inst.operand(A == Atom::cas ? 5 : 4);
     if (!v || (A == Atom::cas && !cmp)) isel.malformed(inst, "missing buffer atomic argument");
+    const bool wide = inst.type() == Type::i64();
+    if (wide != (v->type() == Type::i64())) isel.malformed(inst, "a buffer atomic's value and result have one type");
     Module& m = isel.m_;
-    Id u32 = isel.t_u32();
+    if (wide) m.add_capability(spv::CapabilityInt64Atomics);
+    Id ptr = buffer_word(isel, inst, true, wide);
+    const Id t = wide ? isel.t_u64() : isel.t_u32();
+    auto bits = [&](const Value* x, const char* what) { return wide ? isel.id_of(x, what) : isel.as_u32(x, what); };
     Id scope = m.c_u32(spv::ScopeDevice);
     Id sem = m.c_u32(spv::MemorySemanticsMaskNone);
     if constexpr (A == Atom::cas) {
-        Id r = isel.op(spv::OpAtomicCompareExchange, u32,
-                       {ptr, scope, sem, sem, isel.as_u32(v, "value"), isel.as_u32(cmp, "comparator")});
+        const Id val = bits(v, "value");
+        const Id expected = bits(cmp, "comparator");
+        Id r = isel.op(spv::OpAtomicCompareExchange, t, {ptr, scope, sem, sem, val, expected});
         isel.define(inst.result(), r);
         return;
     }
     if constexpr (A == Atom::exch) {
-        Id val = v->type() == Type::f32() ? isel.op(spv::OpBitcast, u32, {isel.id_of(v, "value")})
-                                          : isel.as_u32(v, "value");
-        Id r = isel.op(spv::OpAtomicExchange, u32, {ptr, scope, sem, val});
+        Id val = v->type() == Type::f32() ? isel.op(spv::OpBitcast, t, {isel.id_of(v, "value")}) : bits(v, "value");
+        Id r = isel.op(spv::OpAtomicExchange, t, {ptr, scope, sem, val});
         if (inst.type() == Type::f32()) r = isel.op(spv::OpBitcast, isel.t_f32(), {r});
         isel.define(inst.result(), r);
         return;
@@ -587,7 +614,7 @@ void SpirvISel::Intrinsics::buffer_atomic(SpirvISel& isel, const brass::Instruct
     else if constexpr (A == Atom::and_) o = spv::OpAtomicAnd;
     else if constexpr (A == Atom::or_) o = spv::OpAtomicOr;
     else if constexpr (A == Atom::xor_) o = spv::OpAtomicXor;
-    Id r = isel.op(o, u32, {ptr, scope, sem, isel.as_u32(v, "value")});
+    Id r = isel.op(o, t, {ptr, scope, sem, bits(v, "value")});
     isel.define(inst.result(), r);
 }
 template void SpirvISel::Intrinsics::buffer_atomic<SpirvISel::Intrinsics::Atom::add>(SpirvISel&, const brass::Instruction&);

@@ -321,6 +321,16 @@ Value* KernelBuilder::atom_xor_i32(Value* ptr, Value* val)  { return b_.build_ca
 Value* KernelBuilder::atom_xor_u32(Value* ptr, Value* val)  { return b_.build_call("ptx_atom_xor_u32", Type::i32(), {ptr, val}); }
 Value* KernelBuilder::atom_cas_i32(Value* ptr, Value* cmp, Value* val) { return b_.build_call("ptx_atom_cas_i32", Type::i32(), {ptr, cmp, val}); }
 Value* KernelBuilder::atom_cas_u32(Value* ptr, Value* cmp, Value* val) { return b_.build_call("ptx_atom_cas_u32", Type::i32(), {ptr, cmp, val}); }
+Value* KernelBuilder::atom_add_i64(Value* ptr, Value* val)  { return b_.build_call("ptx_atom_add_i64", Type::i64(), {ptr, val}); }
+Value* KernelBuilder::atom_min_i64(Value* ptr, Value* val)  { return b_.build_call("ptx_atom_min_i64", Type::i64(), {ptr, val}); }
+Value* KernelBuilder::atom_min_u64(Value* ptr, Value* val)  { return b_.build_call("ptx_atom_min_u64", Type::i64(), {ptr, val}); }
+Value* KernelBuilder::atom_max_i64(Value* ptr, Value* val)  { return b_.build_call("ptx_atom_max_i64", Type::i64(), {ptr, val}); }
+Value* KernelBuilder::atom_max_u64(Value* ptr, Value* val)  { return b_.build_call("ptx_atom_max_u64", Type::i64(), {ptr, val}); }
+Value* KernelBuilder::atom_exch_i64(Value* ptr, Value* val) { return b_.build_call("ptx_atom_exch_i64", Type::i64(), {ptr, val}); }
+Value* KernelBuilder::atom_and_i64(Value* ptr, Value* val)  { return b_.build_call("ptx_atom_and_i64", Type::i64(), {ptr, val}); }
+Value* KernelBuilder::atom_or_i64(Value* ptr, Value* val)   { return b_.build_call("ptx_atom_or_i64", Type::i64(), {ptr, val}); }
+Value* KernelBuilder::atom_xor_i64(Value* ptr, Value* val)  { return b_.build_call("ptx_atom_xor_i64", Type::i64(), {ptr, val}); }
+Value* KernelBuilder::atom_cas_i64(Value* ptr, Value* cmp, Value* val) { return b_.build_call("ptx_atom_cas_i64", Type::i64(), {ptr, cmp, val}); }
 
 Value* KernelBuilder::atom_shared_add_f32(Value* ptr, Value* val)  { return b_.build_call("ptx_atom_shared_add_f32", Type::f32(), {ptr, val}); }
 Value* KernelBuilder::atom_shared_add_i32(Value* ptr, Value* val)  { return b_.build_call("ptx_atom_shared_add_i32", Type::i32(), {ptr, val}); }
@@ -528,7 +538,22 @@ BRASS_KB_BUF_ATOMIC(buffer_atomic_or_i32,   "spirv_buffer_atomic_or_i32",   Type
 BRASS_KB_BUF_ATOMIC(buffer_atomic_or_u32,   "spirv_buffer_atomic_or_u32",   Type::i32())
 BRASS_KB_BUF_ATOMIC(buffer_atomic_xor_i32,  "spirv_buffer_atomic_xor_i32",  Type::i32())
 BRASS_KB_BUF_ATOMIC(buffer_atomic_xor_u32,  "spirv_buffer_atomic_xor_u32",  Type::i32())
+BRASS_KB_BUF_ATOMIC(buffer_atomic_add_i64,  "spirv_buffer_atomic_add_i64",  Type::i64())
+BRASS_KB_BUF_ATOMIC(buffer_atomic_min_i64,  "spirv_buffer_atomic_min_i64",  Type::i64())
+BRASS_KB_BUF_ATOMIC(buffer_atomic_min_u64,  "spirv_buffer_atomic_min_u64",  Type::i64())
+BRASS_KB_BUF_ATOMIC(buffer_atomic_max_i64,  "spirv_buffer_atomic_max_i64",  Type::i64())
+BRASS_KB_BUF_ATOMIC(buffer_atomic_max_u64,  "spirv_buffer_atomic_max_u64",  Type::i64())
+BRASS_KB_BUF_ATOMIC(buffer_atomic_exch_i64, "spirv_buffer_atomic_exch_i64", Type::i64())
+BRASS_KB_BUF_ATOMIC(buffer_atomic_and_i64,  "spirv_buffer_atomic_and_i64",  Type::i64())
+BRASS_KB_BUF_ATOMIC(buffer_atomic_or_i64,   "spirv_buffer_atomic_or_i64",   Type::i64())
+BRASS_KB_BUF_ATOMIC(buffer_atomic_xor_i64,  "spirv_buffer_atomic_xor_i64",  Type::i64())
 #undef BRASS_KB_BUF_ATOMIC
+
+Value* KernelBuilder::buffer_atomic_cas_i64(uint32_t set, uint32_t binding, Value* offset, Value* cmp, Value* value) {
+    return b_.build_call("spirv_buffer_atomic_cas_i64", Type::i64(),
+                         {const_i32(static_cast<int32_t>(set)), const_i32(static_cast<int32_t>(binding)), const_i32(1),
+                          offset, cmp, value});
+}
 
 Value* KernelBuilder::buffer_atomic_cas_i32(uint32_t set, uint32_t binding, Value* offset, Value* cmp, Value* value) {
     return b_.build_call("spirv_buffer_atomic_cas_i32", Type::i32(),

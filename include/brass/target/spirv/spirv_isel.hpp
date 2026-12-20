@@ -148,7 +148,7 @@ private:
     struct CachedBufferVar {
         Id var = 0;
         target::SpirvDescriptorBinding db;
-        bool vec4_rows = false;
+        uint32_t row_bytes = 4;   // one element of the block's array: a word, a 64-bit value (8) or a uvec4 (16)
     };
 
     // ---- state -----------------------------------------------------------------
@@ -176,7 +176,8 @@ private:
     std::vector<target::SpirvDescriptorBinding> descriptors_; // descriptor bindings referenced by this kernel
     std::unordered_map<uint64_t, CachedDescriptor> desc_vars_;
     std::unordered_map<uint64_t, CachedBufferVar> buffer_vars_;
-    std::unordered_set<uint64_t> vec4_buffer_bindings_;
+    std::unordered_set<uint64_t> vec4_buffer_bindings_;      // storage buffers loaded by the vector
+    std::unordered_set<uint64_t> wide_buffer_bindings_;      // ... and those of 64-bit values
     uint32_t shared_bytes_ = 0;
 
     // ---- driver (spirv_isel.cpp) --------------------------------------------------

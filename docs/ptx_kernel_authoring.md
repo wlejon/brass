@@ -98,6 +98,8 @@ i32/i64 registers (narrowed with `cvt.u32.u64` when 64-bit). Optional
 | `ptx_atom_add_f32` | `(ptr, f32) -> f32 old` | `atom.global.add.f32` |
 | `ptx_atom_add_i32` `ptx_atom_add_u32` / `ptx_atom_add_i64` | `(ptr, i32) -> i32` / `(ptr, i64) -> i64` | `atom.global.add.u32` / `.u64` |
 | `ptx_atom_min_i32` `ptx_atom_max_i32` / `ptx_atom_exch_i32` | `(ptr, i32) -> i32` | `atom.global.min/max.s32` / `atom.global.exch.b32` |
+| `ptx_atom_{min,max}_{i64,u64}` / `ptx_atom_{exch,and,or,xor}_i64` | `(ptr, i64) -> i64` | `atom.global.min/max.s64/.u64` / `.b64` |
+| `ptx_atom_cas_i64` | `(ptr, i64 expected, i64 value) -> i64` | `atom.global.cas.b64` |
 | `ptx_atom_shared_add_f32` / `ptx_atom_shared_add_i32` | `(shared ptr, T) -> T` | `atom.shared.add.f32` / `.u32` |
 | `ptx_mul_wide_u32` / `ptx_mul_wide_s32` | `(i32, i32) -> i64` | `mul.wide.u32` / `.s32` |
 | `ptx_mul_hi_u32` | `(i32, i32) -> i32` | `mul.hi.u32` |

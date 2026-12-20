@@ -48,6 +48,7 @@ namespace {
     atom_i32,        // (ptr, i32) -> i32
     atom_i64,        // (ptr, i64) -> i64
     atom_cas_i32,    // (ptr, i32, i32) -> i32
+    atom_cas_i64,    // (ptr, i64, i64) -> i64
     atom_shared_f32, // (shared ptr, f32) -> f32
     atom_shared_i32, // (shared ptr, i32) -> i32
     atom_shared_cas_i32, // (shared ptr, i32, i32) -> i32
@@ -129,6 +130,11 @@ const std::map<std::string, Sig>& signatures() {
         {"ptx_atom_or_i32", Sig::atom_i32}, {"ptx_atom_or_u32", Sig::atom_i32},
         {"ptx_atom_xor_i32", Sig::atom_i32}, {"ptx_atom_xor_u32", Sig::atom_i32},
         {"ptx_atom_cas_i32", Sig::atom_cas_i32}, {"ptx_atom_cas_u32", Sig::atom_cas_i32},
+        {"ptx_atom_min_i64", Sig::atom_i64}, {"ptx_atom_min_u64", Sig::atom_i64},
+        {"ptx_atom_max_i64", Sig::atom_i64}, {"ptx_atom_max_u64", Sig::atom_i64},
+        {"ptx_atom_exch_i64", Sig::atom_i64}, {"ptx_atom_and_i64", Sig::atom_i64},
+        {"ptx_atom_or_i64", Sig::atom_i64}, {"ptx_atom_xor_i64", Sig::atom_i64},
+        {"ptx_atom_cas_i64", Sig::atom_cas_i64},
         {"ptx_atom_shared_add_f32", Sig::atom_shared_f32}, {"ptx_atom_shared_add_i32", Sig::atom_shared_i32},
         {"ptx_atom_shared_add_u32", Sig::atom_shared_i32},
         {"ptx_atom_shared_min_i32", Sig::atom_shared_i32}, {"ptx_atom_shared_min_u32", Sig::atom_shared_i32},
@@ -232,6 +238,7 @@ Function* build_intrinsic_kernel(Module& mod, const std::string& name, Sig sig) 
         case Sig::atom_i32: r = b.build_call(name, Type::i32(), {p, i}); break;
         case Sig::atom_i64: r = b.build_call(name, Type::i64(), {p, l}); break;
         case Sig::atom_cas_i32: r = b.build_call(name, Type::i32(), {p, i, i}); break;
+        case Sig::atom_cas_i64: r = b.build_call(name, Type::i64(), {p, l, l}); break;
         case Sig::atom_shared_f32: r = b.build_call(name, Type::f32(), {smem, x}); break;
         case Sig::atom_shared_i32: r = b.build_call(name, Type::i32(), {smem_i, i}); break;
         case Sig::atom_shared_cas_i32: r = b.build_call(name, Type::i32(), {smem_i, i, i}); break;

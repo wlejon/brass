@@ -465,6 +465,17 @@ public:
     Value* atom_xor_u32(Value* ptr, Value* val);
     Value* atom_cas_i32(Value* ptr, Value* cmp, Value* val);
     Value* atom_cas_u32(Value* ptr, Value* cmp, Value* val);
+    // ... of 64 bits (i64 values; u64 where the order is unsigned)
+    Value* atom_add_i64(Value* ptr, Value* val);
+    Value* atom_min_i64(Value* ptr, Value* val);
+    Value* atom_min_u64(Value* ptr, Value* val);
+    Value* atom_max_i64(Value* ptr, Value* val);
+    Value* atom_max_u64(Value* ptr, Value* val);
+    Value* atom_exch_i64(Value* ptr, Value* val);
+    Value* atom_and_i64(Value* ptr, Value* val);
+    Value* atom_or_i64(Value* ptr, Value* val);
+    Value* atom_xor_i64(Value* ptr, Value* val);
+    Value* atom_cas_i64(Value* ptr, Value* cmp, Value* val);
 
     // Atomics (shared memory; return the previous value)
     Value* atom_shared_add_f32(Value* ptr, Value* val);
@@ -583,6 +594,18 @@ public:
     Value* buffer_atomic_xor_u32(uint32_t set, uint32_t binding, Value* offset, Value* value);
     Value* buffer_atomic_cas_i32(uint32_t set, uint32_t binding, Value* offset, Value* cmp, Value* value);
     Value* buffer_atomic_cas_u32(uint32_t set, uint32_t binding, Value* offset, Value* cmp, Value* value);
+    // ... of 64 bits. A buffer loaded from, stored to or atomically changed by
+    // the i64 is an array of them: every access to it is of 64 bits.
+    Value* buffer_atomic_add_i64(uint32_t set, uint32_t binding, Value* offset, Value* value);
+    Value* buffer_atomic_min_i64(uint32_t set, uint32_t binding, Value* offset, Value* value);
+    Value* buffer_atomic_min_u64(uint32_t set, uint32_t binding, Value* offset, Value* value);
+    Value* buffer_atomic_max_i64(uint32_t set, uint32_t binding, Value* offset, Value* value);
+    Value* buffer_atomic_max_u64(uint32_t set, uint32_t binding, Value* offset, Value* value);
+    Value* buffer_atomic_exch_i64(uint32_t set, uint32_t binding, Value* offset, Value* value);
+    Value* buffer_atomic_and_i64(uint32_t set, uint32_t binding, Value* offset, Value* value);
+    Value* buffer_atomic_or_i64(uint32_t set, uint32_t binding, Value* offset, Value* value);
+    Value* buffer_atomic_xor_i64(uint32_t set, uint32_t binding, Value* offset, Value* value);
+    Value* buffer_atomic_cas_i64(uint32_t set, uint32_t binding, Value* offset, Value* cmp, Value* value);
 
     // ------------------------------------------------------------------
     // SPIR-V hardware ray queries (SPV_KHR_ray_query)

@@ -100,6 +100,7 @@ KernelLayout SpirvISel::lower(const brass::Function& mir_fn) {
     desc_vars_.clear();
     buffer_vars_.clear();
     vec4_buffer_bindings_.clear();
+    wide_buffer_bindings_.clear();
     shared_bytes_ = 0;
 
     StructuredCfg cfg = structurize(mir_fn);

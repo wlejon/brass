@@ -305,6 +305,61 @@ TEST_CASE("SPIR-V exec mem - atomics: global and shared, float add, old values")
     }
 }
 
+TEST_CASE("SPIR-V exec mem - 64-bit atomics order by the whole value") {
+    if (!vk_ready()) return;
+    // Keys whose high word decides and whose low word breaks ties, half of
+    // them with the top bit set (signed and unsigned order them differently):
+    // [0] u64 max, [1] u64 min, [2] i64 max, [3] i64 min, [4] xor, [5] or,
+    // [6] and, [7] exchange, [8] compare and swap (0 -> the key, once).
+    spvtest::Kernel k({Type::ptr()});
+    KernelBuilder kb(k.b);
+    Builder& b = k.b;
+    Value* gid = kb.global_tid_x();
+    auto at = [&](int32_t i) { return b.build_add(k.p(0), b.build_iconst_i64(i * 8)); };
+    Value* low = b.build_zext_i64(gid);
+    Value* high = b.build_zext_i64(b.build_mul(b.build_smod(gid, kb.const_i32(97)), kb.const_i32(0x02f00001)));
+    Value* key = b.build_add(b.build_mul(high, b.build_iconst_i64(1LL << 32)), low);
+    kb.atom_max_u64(at(0), key);
+    kb.atom_min_u64(at(1), key);
+    kb.atom_max_i64(at(2), key);
+    kb.atom_min_i64(at(3), key);
+    kb.atom_xor_i64(at(4), key);
+    kb.atom_or_i64(at(5), key);
+    kb.atom_and_i64(at(6), key);
+    kb.atom_exch_i64(at(7), key);
+    kb.atom_cas_i64(at(8), b.build_iconst_i64(0), b.build_add(key, b.build_iconst_i64(1)));
+    b.build_ret_void();
+    VulkanModule m = load(*k.fn);
+    const uint32_t block = 64, grid = 32, n = block * grid;
+    VulkanBuffer d = upload(std::vector<int64_t>{0, -1, INT64_MIN, INT64_MAX, 0, 0, -1, 0, 0});
+    launch(m, grid, block, {d});
+    const std::vector<int64_t> got = download<int64_t>(d, 9);
+    uint64_t umax = 0, umin = UINT64_MAX, x = 0, o = 0, a = UINT64_MAX;
+    int64_t imax = INT64_MIN, imin = INT64_MAX;
+    bool exchanged = false, swapped = false;
+    for (uint32_t g = 0; g < n; ++g) {
+        const uint64_t v = (static_cast<uint64_t>((g % 97u) * 0x02f00001u) << 32) + g;
+        umax = std::max(umax, v);
+        umin = std::min(umin, v);
+        imax = std::max(imax, static_cast<int64_t>(v));
+        imin = std::min(imin, static_cast<int64_t>(v));
+        x ^= v;
+        o |= v;
+        a &= v;
+        exchanged |= static_cast<uint64_t>(got[7]) == v;
+        swapped |= static_cast<uint64_t>(got[8]) == v + 1;
+    }
+    CHECK_EQ(static_cast<uint64_t>(got[0]), umax);
+    CHECK_EQ(static_cast<uint64_t>(got[1]), umin);
+    CHECK_EQ(got[2], imax);
+    CHECK_EQ(got[3], imin);
+    CHECK_EQ(static_cast<uint64_t>(got[4]), x);
+    CHECK_EQ(static_cast<uint64_t>(got[5]), o);
+    CHECK_EQ(static_cast<uint64_t>(got[6]), a);
+    CHECK(exchanged);
+    CHECK(swapped);
+}
+
 TEST_CASE("SPIR-V exec mem - f16 pack and unpack against the host conversion") {
     if (!vk_ready()) return;
     // Unpack: every one of the 65536 half bit patterns.
