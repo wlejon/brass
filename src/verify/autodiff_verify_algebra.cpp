@@ -232,6 +232,10 @@ PolyExpr extract_real_poly_under(const BVContext& ctx, BVNodeId id,
             break;
         }
         case BVOp::Var: res = PolyExpr::atom(id); break;
+        case BVOp::FpTrunc:
+        case BVOp::FpExt:
+            res = extract_real_poly_under(ctx, n.a, cmp_env, gmemo, memo, depth + 1);
+            break;
         case BVOp::FNeg:
             res = poly_mul(PolyExpr::constant(-1.0),
                            extract_real_poly_under(ctx, n.a, cmp_env, gmemo, memo, depth + 1));
@@ -301,6 +305,12 @@ SoundInterval eval_sound_fp_interval(const BVContext& ctx, BVNodeId id,
         case BVOp::Const: {
             double v = bits_to_double(n.imm, n.width);
             out = {v, v, std::isnan(v)};
+            break;
+        }
+        case BVOp::FpTrunc:
+        case BVOp::FpExt: {
+            auto a = eval_sound_fp_interval(ctx, n.a, var_boxes, cmp_env, gmemo, memo, depth + 1);
+            if (a.finite_non_nan()) out = {pad_lo(a.lo), pad_hi(a.hi), false};
             break;
         }
         case BVOp::FNeg: {
@@ -411,6 +421,7 @@ BVNodeId normalize_mem_nodes(BVContext& ctx, BVNodeId id,
         case BVOp::Const: case BVOp::Var: case BVOp::ArrayVar: break;
         case BVOp::Not: case BVOp::Neg: case BVOp::FNeg: case BVOp::FAbs:
         case BVOp::FSqrt: case BVOp::FFloor: case BVOp::FCeil: case BVOp::FRound:
+        case BVOp::FpTrunc: case BVOp::FpExt:
             res = ctx.make_unary(n.op, normalize_mem_nodes(ctx, n.a, memo, depth + 1), n.width);
             break;
         case BVOp::ZExt: res = ctx.make_zext(normalize_mem_nodes(ctx, n.a, memo, depth + 1), n.extra); break;

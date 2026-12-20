@@ -697,11 +697,40 @@ AdResult build_vjp(Module& mod, const Function& primal, const AdConfig& cfg) {
         return true;
     };
 
-    // 4. Emit reverse pass in reverse global RPO (with reverse loops for each natural loop).
+    // Build top-level contracted DAG RPO so every loop supernode precedes all of its exit blocks.
+    std::vector<const BasicBlock*> rev_dag_rpo;
+    {
+        std::vector<const BasicBlock*> post;
+        std::unordered_set<const BasicBlock*> vis;
+        auto canon = [&](const BasicBlock* bb) -> const BasicBlock* {
+            auto it = block_to_loop.find(bb);
+            return (it != block_to_loop.end()) ? loops[it->second].header : bb;
+        };
+        std::function<void(const BasicBlock*)> dfs = [&](const BasicBlock* node) {
+            node = canon(node);
+            if (!node || !all_reachable.count(node) || !vis.insert(node).second) return;
+            auto lit = block_to_loop.find(node);
+            if (lit != block_to_loop.end()) {
+                for (const BasicBlock* lbb : loops[lit->second].rpo_blocks) {
+                    for (BasicBlock* succ : lbb->successors()) {
+                        if (!loops[lit->second].blocks.count(succ)) dfs(succ);
+                    }
+                }
+            } else {
+                for (BasicBlock* succ : node->successors()) dfs(succ);
+            }
+            post.push_back(node);
+        };
+        dfs(primal_entry);
+        std::reverse(post.begin(), post.end());
+        rev_dag_rpo = std::move(post);
+    }
+
+    // 4. Emit reverse pass in reverse contracted DAG RPO (guarantees all loop exits reverse before the loop!).
     b.position_at_end(rev_entry_bb);
     std::unordered_set<size_t> reversed_loops;
 
-    for (auto rit = global_rpo.rbegin(); rit != global_rpo.rend(); ++rit) {
+    for (auto rit = rev_dag_rpo.rbegin(); rit != rev_dag_rpo.rend(); ++rit) {
         const BasicBlock* bb = *rit;
         auto lit = block_to_loop.find(bb);
         if (lit != block_to_loop.end()) {
