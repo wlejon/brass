@@ -17,6 +17,7 @@ BytecodeWarmer::BytecodeWarmer() = default;
 BytecodeWarmer::~BytecodeWarmer() { stop(); }
 
 void BytecodeWarmer::warm(const Module& mod, std::vector<std::string> names, unsigned threads) {
+    std::lock_guard<std::mutex> starting(threads_mutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (module_ || stopping_ || names.empty()) return;
@@ -120,10 +121,13 @@ void BytecodeWarmer::stop() noexcept {
         stopping_ = true;
     }
     active_.store(false, std::memory_order_release);
-    for (std::thread& t : threads_) {
-        if (t.joinable()) t.join();
+    {
+        std::lock_guard<std::mutex> lock(threads_mutex_);
+        for (std::thread& t : threads_) {
+            if (t.joinable()) t.join();
+        }
+        threads_.clear();
     }
-    threads_.clear();
     std::lock_guard<std::mutex> lock(mutex_);
     slots_.clear();
     module_ = nullptr;

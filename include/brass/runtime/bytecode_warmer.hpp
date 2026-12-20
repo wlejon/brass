@@ -97,7 +97,10 @@ private:
     size_t next_ = 0;                          // under mutex_
     bool stopping_ = false;                    // under mutex_
     std::unordered_map<const Function*, Slot> slots_; // under mutex_
-    std::vector<std::thread> threads_;
+    // Taken before mutex_, never under it: threads that run one program may
+    // stop its warmer at once, and each returns once the warming has ended.
+    std::mutex threads_mutex_;
+    std::vector<std::thread> threads_; // under threads_mutex_
     std::atomic<bool> active_{false};
     std::atomic<uint64_t> built_{0};
     std::atomic<uint64_t> hits_{0};

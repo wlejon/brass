@@ -12,11 +12,14 @@
 #include <brass/runtime/tiering.hpp>
 #include <brass/runtime/deopt.hpp>
 #include <brass/runtime/background_compiler.hpp>
+#include <brass/runtime/bytecode_warmer.hpp>
 #include <brass/gc/runtime_gc.hpp>
+#include <atomic>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace brass;
@@ -489,6 +492,33 @@ TEST_CASE("Program tiering - destroying a program drops its stack maps and backg
     FunctionHandle* fresh = prog->find("pt_bg_0");
     CHECK((fresh == nullptr || !fresh->has_native_entry()));
     prog.reset();
+}
+
+TEST_CASE("BytecodeWarmer - threads that run one program may stop its warmer at once") {
+    constexpr int kFunctions = 200;
+    std::string src = "module @pt_warm\n";
+    std::vector<std::string> names;
+    for (int i = 0; i < kFunctions; ++i) {
+        names.push_back("pt_warm_" + std::to_string(i));
+        src += "func @" + names.back() + "() -> i64 {\nentry:\n  %r = iconst.i64 " + std::to_string(i) + "\n  ret %r\n}\n";
+    }
+    auto mod = parse_or_fail(src);
+    for (int round = 0; round < 50; ++round) {
+        BytecodeWarmer warmer;
+        warmer.warm(*mod, names, 4);
+        std::atomic<bool> go{false};
+        std::vector<std::thread> stoppers;
+        for (int i = 0; i < 4; ++i) {
+            stoppers.emplace_back([&] {
+                while (!go.load()) std::this_thread::yield();
+                warmer.stop();
+            });
+        }
+        go.store(true);
+        for (std::thread& t : stoppers) t.join();
+        // Stopped, it has nothing for an interpreter, which compiles for itself.
+        CHECK(warmer.take(*mod->get_function(names[0])) == nullptr);
+    }
 }
 
 TEST_CASE("Program tiering - a program's registered data symbols reach its tier-2 code") {
