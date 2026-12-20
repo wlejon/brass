@@ -566,6 +566,12 @@ public:
     // (data, destructor) pair per object passes both by value instead of
     // allocating a record per object to point `context` at.
     void add_finalizer(uintptr_t object, void (*fn)(void* a, void* b), void* a, void* b);
+    // Calls visit(context, fn, a, b) for every two-context finalizer that has
+    // not run, of live and dead objects alike; it runs none of them. The heap
+    // ends without running what is left, so a host about to destroy it frees
+    // here what its objects own outside it. `visit` must not touch the heap.
+    void visit_finalizers(void (*visit)(void* context, void (*fn)(void* a, void* b), void* a, void* b),
+                          void* context) const;
 
     // ---- Queries -----------------------------------------------------------
     // Whether `object` is the payload address of an object this heap holds.

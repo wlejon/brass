@@ -70,6 +70,20 @@ void route_native(FunctionDispatchTable& table, const Function& fn, std::shared_
 
 } // namespace
 
+TEST_CASE("Program dispatch - a heap a program has run on may go before the program") {
+    auto mod = parse_or_fail(program_src("pd_h", "pd_f", "pd_main", 3));
+    auto table = std::make_unique<FunctionDispatchTable>();
+    for (int round = 0; round < 3; ++round) {
+        auto heap = std::make_unique<gc::Heap>(gc::Heap::default_config());
+        {
+            gc::HeapScope scope(heap.get());
+            CHECK_EQ(table->pipeline().execute(*mod, "pd_main").as_i64(), 1003);
+        }
+        table->pipeline().leave_heap(*heap);
+    }
+    table.reset();  // and its interpreter is on none of them
+}
+
 TEST_CASE("Program dispatch - same-named functions in two programs each call their own") {
     auto mod_a = parse_or_fail(program_src("pd_a", "pd_f", "pd_main", 1));
     auto mod_b = parse_or_fail(program_src("pd_b", "pd_f", "pd_main", 2));

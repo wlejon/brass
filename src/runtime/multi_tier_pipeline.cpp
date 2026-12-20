@@ -192,6 +192,32 @@ void MultiTierPipeline::release_program() {
     if (!fast_interp_busy_.load(std::memory_order_acquire)) {
         fast_interp_.reset();
         fast_interp_module_ = nullptr;
+        fast_interp_heap_ = nullptr;
+    }
+}
+
+void MultiTierPipeline::leave_heap(const gc::Heap& heap) {
+    const auto kept_here = [&] {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return fast_interp_ && fast_interp_heap_ == &heap;
+    };
+    while (kept_here()) {
+        // Another thread's execute holds it only to see that it is not on
+        // that thread's heap (execute()).
+        bool expected = false;
+        if (!fast_interp_busy_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            std::this_thread::yield();
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (fast_interp_ && fast_interp_heap_ == &heap) {
+                fast_interp_.reset();
+                fast_interp_module_ = nullptr;
+                fast_interp_heap_ = nullptr;
+            }
+        }
+        fast_interp_busy_.store(false, std::memory_order_release);
     }
 }
 
@@ -911,6 +937,7 @@ FastInterpreter& MultiTierPipeline::persistent_fast_interpreter(Module& mod) {
         auto interp = std::make_unique<FastInterpreter>();
         setup_fast_interpreter(*interp, mod);
         fast_interp_ = std::move(interp);
+        fast_interp_heap_ = &fast_interp_->heap();
         fast_interp_module_ = &mod;
         fast_interp_symbols_gen_ = symbols_gen_;
     }

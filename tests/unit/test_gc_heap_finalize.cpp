@@ -56,6 +56,34 @@ void count_one(void* a) { g_runs.at(reinterpret_cast<uintptr_t>(a)) += 1; }
 
 } // namespace
 
+TEST_CASE("gc::Heap finalize - what has not run is visited, young and old, and not run by it") {
+    Heap h(fin_config());
+    g_runs.assign(3, 0);
+    HeapRoot<Heap> old(h), young(h);
+    const auto with = [&](HeapRoot<Heap>& root, uintptr_t id) {
+        in_own_frame([&] {
+            *root.slot = h.allocate(8, kLeafNode);
+            h.add_finalizer(static_cast<uintptr_t>(*root.slot), &count_pair, reinterpret_cast<void*>(id),
+                            reinterpret_cast<void*>(uintptr_t{0xC0FFEE}));
+        });
+    };
+    with(old, 0);
+    collect_scrubbed(h, CollectionKind::Full);
+    collect_scrubbed(h, CollectionKind::Full);
+    with(young, 1);
+    in_own_frame([&] { h.add_finalizer(static_cast<uintptr_t>(*young.slot), &count_one, reinterpret_cast<void*>(uintptr_t{2})); });
+    std::vector<uintptr_t> seen;
+    h.visit_finalizers(
+        [](void* context, void (*fn)(void*, void*), void* a, void*) {
+            if (fn == &count_pair) static_cast<std::vector<uintptr_t>*>(context)->push_back(reinterpret_cast<uintptr_t>(a));
+            else static_cast<std::vector<uintptr_t>*>(context)->push_back(99);  // the one-context form is not told of
+        },
+        &seen);
+    CHECK_EQ(seen.size(), size_t{2});
+    CHECK(seen == (std::vector<uintptr_t>{0, 1}) || seen == (std::vector<uintptr_t>{1, 0}));
+    CHECK_EQ(g_runs[0] + g_runs[1] + g_runs[2], 0);
+}
+
 TEST_CASE("gc::Heap finalize - the two-context form passes both words, once") {
     Heap h(fin_config());
     g_runs.assign(2, 0);

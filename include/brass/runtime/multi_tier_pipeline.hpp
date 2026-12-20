@@ -155,6 +155,13 @@ public:
     // baseline code, stack maps and Tier-0 interpreter.
     void release_program();
 
+    // `heap` is about to be destroyed, by the thread it is bound to, which
+    // runs nothing more of this program: the Tier-0 interpreter kept on it
+    // goes, and the next execute builds one on its own heap. A host that runs
+    // one program on several threads, each with a heap, calls this as each
+    // ends.
+    void leave_heap(const gc::Heap& heap);
+
     // Synchronous Tier 1 compilation (< 5 microseconds on mutator thread).
     // Returns false, leaving the function in the interpreter, when the
     // baseline compiler rejects it (codegen::UnsupportedOperation); a rejected
@@ -454,6 +461,7 @@ private:
     std::unique_ptr<FastInterpreter> fast_interp_;
     const Module* fast_interp_module_ = nullptr;
     uint64_t fast_interp_symbols_gen_ = 0;
+    const gc::Heap* fast_interp_heap_ = nullptr; // the heap it was built on, under mutex_
     uint64_t symbols_gen_ = 1;
     // The module execute() last prepared (coroutines lowered, every function
     // given a handle) and its function count then: a later execute of the

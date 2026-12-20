@@ -792,6 +792,15 @@ void Heap::add_finalizer(uintptr_t object, void (*fn)(void* a, void* b), void* a
     list.push_back(detail::FinalizerEntry{object, fn, a, b});
 }
 
+void Heap::visit_finalizers(void (*visit)(void* context, void (*fn)(void* a, void* b), void* a, void* b),
+                            void* context) const {
+    for (const auto* list : {&s_->young_finalizers, &s_->old_finalizers, &s_->pending_finalizers}) {
+        for (const detail::FinalizerEntry& f : *list) {
+            if (f.fn != &run_one_context_finalizer) visit(context, f.fn, f.a, f.b);
+        }
+    }
+}
+
 // ---- modes and statistics ----------------------------------------------------------
 
 void Heap::set_stress(StressMode mode) noexcept {
