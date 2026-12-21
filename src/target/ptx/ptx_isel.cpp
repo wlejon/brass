@@ -52,10 +52,10 @@ Function PtxISel::lower(const brass::Function& mir_fn) {
     value_uses_.clear();
     special_cache_.clear();
     shared_ptrs_.clear();
-    local_ptrs_.clear();
     coop_.clear();
 
     find_shared_allocs(mir_fn);
+    analyze_local_provenance(mir_fn);
     analyze_uses(mir_fn);
     allocate_registers(mir_fn);
 
@@ -91,24 +91,123 @@ void PtxISel::find_shared_allocs(const brass::Function& mir_fn) {
             if (inst->opcode() == brass::Opcode::call && inst->result() && is_sh_alloc(inst->symbol())) {
                 shared_ptrs_.insert(inst->result());
             }
-            if (inst->opcode() == brass::Opcode::alloca_ && inst->result()) local_ptrs_.insert(inst->result());
         }
     }
     // (A pointer made from one of them, by an add, a phi or a select, is in the same space.)
-    for (auto* set : {&shared_ptrs_, &local_ptrs_}) {
-        bool changed = true;
-        while (changed) {
-            changed = false;
-            for (const BasicBlock* bb : mir_fn.blocks()) {
-                for (const brass::Instruction* inst : *bb) {
-                    if (!inst->result() || !inst->type().is_pointer() || set->count(inst->result())) continue;
-                    for (size_t i = 0; i < inst->operand_count(); ++i) {
-                        if (set->count(inst->operand(i))) {
-                            set->insert(inst->result());
-                            changed = true;
-                            break;
-                        }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const BasicBlock* bb : mir_fn.blocks()) {
+            for (const brass::Instruction* inst : *bb) {
+                if (!inst->result() || !inst->type().is_pointer() || shared_ptrs_.count(inst->result())) continue;
+                for (size_t i = 0; i < inst->operand_count(); ++i) {
+                    if (shared_ptrs_.count(inst->operand(i))) {
+                        shared_ptrs_.insert(inst->result());
+                        changed = true;
+                        break;
                     }
+                }
+            }
+        }
+    }
+}
+
+void PtxISel::analyze_local_provenance(const brass::Function& mir_fn) {
+    using brass::Opcode;
+    prov_.clear();
+    generic_locals_ = false;
+    bool any = false;
+    for (const BasicBlock* bb : mir_fn.blocks()) {
+        for (const brass::Instruction* inst : *bb) {
+            if (inst->opcode() == Opcode::alloca_ && inst->result()) {
+                prov_[inst->result()] = Prov::local;
+                any = true;
+            }
+        }
+    }
+    if (!any) return;
+
+    // Block parameters' incoming arguments, and the values an address can be made by.
+    std::unordered_map<const Value*, std::vector<const Value*>> incoming;
+    auto edge = [&](const brass::BranchTarget& t) {
+        if (!t.block) return;
+        const auto& params = t.block->params();
+        for (size_t i = 0; i < params.size() && i < t.args.size(); ++i) incoming[params[i]].push_back(t.args[i]);
+    };
+    std::vector<const brass::Instruction*> derived;
+    for (const BasicBlock* bb : mir_fn.blocks()) {
+        for (const brass::Instruction* inst : *bb) {
+            edge(inst->branch_target());
+            edge(inst->true_target());
+            edge(inst->false_target());
+            for (const auto& sc : inst->switch_cases()) edge(sc.target);
+            const Opcode op = inst->opcode();
+            if (inst->result() && (op == Opcode::add || op == Opcode::sub || op == Opcode::select)) {
+                derived.push_back(inst);
+                prov_[inst->result()] = Prov::unknown;
+            }
+        }
+    }
+    for (const auto& [param, _] : incoming) prov_[param] = Prov::unknown;
+
+    // `unknown` is not yet decided (a loop's parameter waits for its back edge).
+    auto meet = [](Prov a, Prov b) {
+        if (a == Prov::unknown) return b;
+        if (b == Prov::unknown || a == b) return a;
+        return Prov::mixed;
+    };
+    // An offset added to an address keeps the address's provenance.
+    auto offsetMeet = [&](Prov a, Prov b) {
+        if (a == Prov::other) return b;
+        if (b == Prov::other) return a;
+        return meet(a, b);
+    };
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        auto set = [&](const Value* v, Prov p) {
+            if (p != Prov::unknown && prov_[v] != p) {
+                prov_[v] = p;
+                changed = true;
+            }
+        };
+        for (const brass::Instruction* inst : derived) {
+            const Prov a = prov_of(inst->operand(0)), b = prov_of(inst->operand(1));
+            switch (inst->opcode()) {
+                case Opcode::select: set(inst->result(), meet(prov_of(inst->operand(1)), prov_of(inst->operand(2)))); break;
+                case Opcode::sub:
+                    // The distance between two of a thread's addresses is a plain number.
+                    set(inst->result(), a == Prov::local && b == Prov::local ? Prov::other : offsetMeet(a, b));
+                    break;
+                default: set(inst->result(), offsetMeet(a, b)); break;
+            }
+        }
+        for (const auto& [param, args] : incoming) {
+            Prov p = Prov::unknown;
+            for (const Value* arg : args) p = meet(p, prov_of(arg));
+            set(param, p);
+        }
+    }
+    for (auto& [v, p] : prov_) {
+        if (p == Prov::unknown) p = Prov::other;
+        if (p == Prov::mixed) generic_locals_ = true;
+    }
+
+    // A thread's array is reached only by the loads and stores made here: its address
+    // stored to memory or passed to a call would be read back as a .global address.
+    auto escapes = [&](const Value* v) { const Prov p = prov_of(v); return p == Prov::local || p == Prov::mixed; };
+    for (const BasicBlock* bb : mir_fn.blocks()) {
+        for (const brass::Instruction* inst : *bb) {
+            const Opcode op = inst->opcode();
+            size_t first = inst->operand_count();
+            if (op == Opcode::store) first = 1;
+            else if (op == Opcode::store_indexed) first = 2;
+            else if (op == Opcode::call) first = 0;
+            for (size_t i = first; i < inst->operand_count(); ++i) {
+                if (inst->operand(i) && escapes(inst->operand(i))) {
+                    throw std::runtime_error("PtxISel: in '" + std::string(mir_fn.name()) + "', the address of a local array (alloca) is " +
+                                             (op == Opcode::call ? "passed to a call" : "stored to memory") +
+                                             "; PTX reaches a thread's local arrays only through its own loads and stores");
                 }
             }
         }

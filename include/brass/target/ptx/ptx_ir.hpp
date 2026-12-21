@@ -118,7 +118,9 @@ enum class Opcode : uint8_t {
 std::string_view to_string(Opcode op) noexcept; // mnemonic ("and", "or", ...)
 
 enum class Rounding : uint8_t { none, rn, rz, rm, rp, rni, rzi, rmi, rpi };
-enum class StateSpace : uint8_t { none, global, shared, param, local, const_ };
+// `generic`: an ld/st with no state space, through a generic address (one that may be in any
+// window, such as a cvta.local'd array's).
+enum class StateSpace : uint8_t { none, global, shared, param, local, const_, generic };
 enum class VecWidth : uint8_t { v1 = 1, v2 = 2, v4 = 4 };
 enum class MulMode : uint8_t { none, lo, hi, wide };
 enum class CmpOp : uint8_t {

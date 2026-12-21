@@ -321,6 +321,7 @@ add_executable(brass_unit_tests
     unit/test_ptx_target.cpp
     unit/test_ptx_ir.cpp
     unit/test_ptx_isel.cpp
+    unit/test_ptx_local.cpp
     unit/test_ptx_intrinsics.cpp
     unit/test_ptx_ampere_and_gpu_opt.cpp
     unit/test_ptx_vector.cpp

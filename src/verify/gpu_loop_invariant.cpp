@@ -675,7 +675,7 @@ bool try_prepare_ptx_loop_cutset(
                 }
             }
             if ((inst.op == ptx::Opcode::ld || inst.op == ptx::Opcode::st) &&
-                inst.state_space == ptx::StateSpace::local) {
+                (inst.state_space == ptx::StateSpace::local || inst.state_space == ptx::StateSpace::generic)) {
                 return false;
             }
             if (inst.op == ptx::Opcode::cp_async) writes_shared = true;

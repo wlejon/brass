@@ -730,8 +730,9 @@ private:
     void verify_cvta() {
         const Inst& I = *inst_;
         if (!check_arity(1, 1, 1)) return;
-        if (I.state_space != StateSpace::shared && I.state_space != StateSpace::global) {
-            error("cvta requires .shared or .global state space");
+        if (I.state_space != StateSpace::shared && I.state_space != StateSpace::global &&
+            I.state_space != StateSpace::local) {
+            error("cvta requires .shared, .global or .local state space");
         }
         if (I.type != Type::u32 && I.type != Type::u64) {
             error("cvta requires .u32 or .u64 destination type");

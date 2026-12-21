@@ -238,6 +238,7 @@ std::string_view to_string(StateSpace s) noexcept {
         case StateSpace::param:  return "param";
         case StateSpace::local:  return "local";
         case StateSpace::const_: return "const";
+        case StateSpace::generic: return "";
     }
     return "?";
 }

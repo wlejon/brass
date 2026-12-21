@@ -1,7 +1,8 @@
 // PtxISel: loads and stores. MIR load/store/vload/vstore are .global, or
-// .local when their pointer is a thread's own array (an alloca, or made from
-// one: local_ptrs_). Shared memory is reached only through the explicit
-// ptx_shared_* intrinsics (ptx_isel_intrinsics_mem.cpp).
+// .local when their pointer is a thread's own array (an alloca, or made only
+// from one: prov_), or generic when it may be either (then the arrays'
+// addresses are cvta.local'd). Shared memory is reached only through the
+// explicit ptx_shared_* intrinsics (ptx_isel_intrinsics_mem.cpp).
 
 #include <brass/target/ptx/ptx_isel.hpp>
 #include <brass/mir/instruction.hpp>
@@ -21,6 +22,9 @@ void PtxISel::lower_alloca(const brass::Instruction& inst) {
     std::string name = "lmem_" + std::to_string(fn_->shared.size());
     fn_->add_shared(Type::b32, name, static_cast<uint32_t>((bytes + 3) / 4), 16).space = StateSpace::local;
     emit(Inst::make(Opcode::mov, Type::u64).dst(dst).src(Operand::symbol(name)));
+    // Where an address may be either a local array's or another, accesses are generic, so the
+    // arrays' addresses are made generic too.
+    if (generic_locals_) emit(Inst::make(Opcode::cvta, Type::u64).space(StateSpace::local).dst(dst).src(dst));
 }
 
 // ---------------------------------------------------------------------------

@@ -64,8 +64,25 @@ private:
     std::unordered_map<const Value*, uint32_t> value_uses_;        // uses other than as a br_if/select condition
     std::unordered_map<uint8_t, Reg> special_cache_;               // invariant SpecialReg -> register read in the prologue
     std::unordered_set<const Value*> shared_ptrs_;
-    std::unordered_set<const Value*> local_ptrs_;                  // an alloca's address, and what is made from it
-    StateSpace space_of(const Value* ptr) const { return local_ptrs_.count(ptr) ? StateSpace::local : StateSpace::global; }
+    // Where an address may point: into a thread's own arrays (an alloca, or an add/sub/select
+    // or block parameter made only from them), elsewhere, or either (a select or block
+    // parameter that meets both). A function with any `mixed` address reaches its arrays by
+    // generic addresses (cvta.local) and generic ld/st; otherwise they are .local.
+    enum class Prov : uint8_t { unknown, local, other, mixed };
+    std::unordered_map<const Value*, Prov> prov_;
+    bool generic_locals_ = false;
+    Prov prov_of(const Value* v) const {
+        auto it = prov_.find(v);
+        return it == prov_.end() ? Prov::other : it->second;
+    }
+    StateSpace space_of(const Value* ptr) const {
+        switch (prov_of(ptr)) {
+            case Prov::local: return generic_locals_ ? StateSpace::generic : StateSpace::local;
+            case Prov::mixed: return StateSpace::generic;
+            default:          return StateSpace::global;
+        }
+    }
+    void analyze_local_provenance(const brass::Function& mir_fn);
     void lower_alloca(const brass::Instruction& inst);
     std::unordered_map<const Value*, CoopSlot> coop_;
 
