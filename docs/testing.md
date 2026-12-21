@@ -40,7 +40,7 @@ wsl -e env FUZZ_SEEDS=4000 bash scripts/linux-tests.sh fuzz-a64
 
 ## GPU Kernel Validation
 
-Brass has no link-time CUDA or Vulkan dependency — GPU tests validate and execute kernels dynamically when tools/drivers are present and skip cleanly otherwise:
+Brass has no link-time CUDA or Vulkan dependency. GPU tests validate and execute kernels dynamically when tools/drivers are present and skip cleanly otherwise:
 
 - **PTX / CUDA:** validates every emitted kernel with `ptxas` and executes against host references on a real GPU when a CUDA driver is loaded.
 - **SPIR-V / Vulkan:** validates every emitted module with `spirv-val` when installed and runs ISel tests and fused `MlFusionCompiler::compile_spirv` kernels on a Vulkan 1.2+ device when present (`BRASS_VULKAN_DEVICE=<index>` selects the device).

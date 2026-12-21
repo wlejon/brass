@@ -1,6 +1,6 @@
 # Brass MIR Reference Specification
 
-Brass Machine Intermediate Representation (MIR) is a typed SSA intermediate representation designed specifically for machine-level code generation with first-class support for precise moving garbage collection, speculation, inline caching, vectorization, coroutines, and zero-cost exception handling.
+Brass Machine Intermediate Representation (MIR) is a typed SSA intermediate representation for machine-level code generation with native support for precise moving garbage collection, speculation, inline caching, vectorization, coroutines, and zero-cost exception handling.
 
 ---
 

@@ -326,5 +326,4 @@ beyond the grid are untouched; thread 0 of each GEMV block writes `y[row]`.
    and shared-memory usage), `cuobjdump --dump-sass k.cubin` (count `FFMA`
    and `LDG` per loop body to see whether ptxas unrolled). The `unroll`
    parameter of the loop helpers is the lever when a runtime-stride loop
-   stays rolled; the numbers for Q8_0/Q4_K are in the design document's
-   History section.
+   stays rolled.

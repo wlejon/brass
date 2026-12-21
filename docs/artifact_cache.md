@@ -49,7 +49,7 @@ A cache is a directory. Each key has one file, `<id as 32 hex digits>.bac`:
 | 8 | 16 | key `id` (lo, hi) |
 | 24 | 16 | key `check` (lo, hi) |
 | 40 | 8 | payload bytes (everything after the 80-byte header) |
-| 48 | 16 | checksum: Murmur3-128 of header bytes 0–48 and 64–80, then the payload |
+| 48 | 16 | checksum: Murmur3-128 of header bytes 0..48 and 64..80, then the payload |
 | 64 | 4 | blob count |
 | 68 | 12 | zero |
 | 80 | | the blobs |

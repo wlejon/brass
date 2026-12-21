@@ -25,7 +25,7 @@ build_vs/tests/Release/brass_benchmarks.exe --update-ratchet   # record this mac
 
 - Each key's measurement (median over repetitions) may regress past its golden by at most that key's margin: **10%** by default, unless `RatchetPolicy` in `tests/benchmarks/bench_ratchet.hpp` or the host's goldens file widens it for a noisier key.
 - There are no separate aspiration targets: design claims such as `gc_model_speedup` (stack-map GC beating a shadow stack, higher is better) and `compile_speed` are gated by their goldens like every other key.
-- `interp_*` keys measure the fast interpreter's time divided by the baseline JIT's time on the same MIR, with the interpreter running on its own program so nothing tiers up. (Using native C++ as the denominator shifted 10–13% when relinking changed alignment; re-baseline `interp_*` whenever baseline JIT codegen changes.)
+- `interp_*` keys measure the fast interpreter's time divided by the baseline JIT's time on the same MIR, with the interpreter running on its own program so nothing tiers up. (Using native C++ as the denominator shifted 10-13% when relinking changed alignment; re-baseline `interp_*` whenever baseline JIT codegen changes.)
 
 ## Load Guard & Core Pinning
 
@@ -40,5 +40,5 @@ build_vs/tests/Release/brass_benchmarks.exe --update-ratchet   # record this mac
 
 - Runs the suite `--runs` times (default `5`), each run in its own process so bimodal keys sample their per-process mode, and writes each key's median to this host's file without touching other hosts.
 - Refuses to write if the load guard detected a busy machine (`--force` overrides).
-- When a key's runs spread past half its margin on a host, `--update-ratchet` also writes `"margin.<key>"` equal to the worst run's excursion plus the base margin. For example, `fib` on `halo` (Strix Halo) and `interp_prime_sieve_100k` on Windows and macOS pick one of two per-process speeds 20–35% apart, so those keys carry wider margins on those hosts. (On `halo`, scalar `f64` matmul baselines can also be bimodal under load, though the alternate mode only lowers the ratio.)
+- When a key's runs spread past half its margin on a host, `--update-ratchet` also writes `"margin.<key>"` equal to the worst run's excursion plus the base margin. For example, `fib` on `halo` (Strix Halo) and `interp_prime_sieve_100k` on Windows and macOS pick one of two per-process speeds 20-35% apart, so those keys carry wider margins on those hosts. (On `halo`, scalar `f64` matmul baselines can also be bimodal under load, though the alternate mode only lowers the ratio.)
 - Always re-baseline on a quiet machine, and use more runs (`--runs=8`, or `12` on `halo`) so minority modes are observed.

@@ -7,7 +7,7 @@ Dynamic language runtimes rely on runtime code modification for Inline Caches (I
 ## 1. Cache-Line Alignment Safety Rules
 
 ### 1.1. Hardware Hazard of Split-Line Writes
-On modern x86-64 and AArch64 processors, memory writes that cross a 64-byte hardware cache line boundary are split into multiple micro-architectural memory transactions. Such split-cache-line writes **cannot be executed atomically** by the processor memory bus.
+On x86-64 and AArch64 processors, memory writes that cross a 64-byte hardware cache line boundary are split into multiple micro-architectural memory transactions. Such split-cache-line writes **cannot be executed atomically** by the processor memory bus.
 
 If a mutator thread executes code across a cache-line boundary while another thread modifies it, the executing core can fetch a torn instruction (half old displacement, half new displacement). This results in invalid opcode faults (`#UD` / `SIGILL`) or branching to unmapped memory.
 
