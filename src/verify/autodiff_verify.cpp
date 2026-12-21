@@ -82,15 +82,21 @@ bool find_concrete_duality_counterexample(
 
 bool find_concrete_nan_counterexample(
     const BVContext& ctx, const std::vector<BVNodeId>& grad_nodes, uint32_t fp_w,
-    const std::vector<BVNodeId>& x_vars, BVNodeId u_var,
+    const std::vector<BVNodeId>& x_vars, BVNodeId u_var, const AdVerifyOptions& opts,
     AdCounterexample& out_cex) {
     std::vector<uint64_t> env(ctx.vars().size(), 0);
     auto set_var = [&](BVNodeId nid, double val) {
         const BVNode& n = ctx.nodes()[nid];
         if (n.op == BVOp::Var) env[n.imm] = fp_const_bits(val, n.width);
     };
-    const double probes[] = {0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1e-6, -1e-6, 2.0};
+    // Singular points, then points spread across the input box out to its edges.
+    std::vector<double> probes = {0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1e-6, -1e-6, 2.0, -2.0};
+    for (double t : {0.25, 0.5, 0.75, 0.9, 1.0}) {
+        probes.push_back(opts.input_lo + t * (opts.input_hi - opts.input_lo));
+        probes.push_back(opts.input_hi - t * (opts.input_hi - opts.input_lo));
+    }
     for (double p : probes) {
+        if (p < opts.input_lo || p > opts.input_hi) continue;
         for (double uv : {0.0, 1.0, -1.0}) {
             std::vector<double> xv;
             for (BVNodeId xv_id : x_vars) { xv.push_back(p); set_var(xv_id, p); }
@@ -115,109 +121,6 @@ bool find_concrete_nan_counterexample(
 
 } // namespace
 
-AdCheckStatus verify_gpu_shared_race_freedom(const Function& fn, std::string* out_diagnostic) {
-    if (!fn.has_body() || !fn.entry_block()) {
-        if (out_diagnostic) *out_diagnostic = "function has no body";
-        return AdCheckStatus::Skipped;
-    }
-
-    constexpr uint8_t kRead = 1u;
-    constexpr uint8_t kWrite = 2u;
-    constexpr uint8_t kAtomic = 4u;
-
-    using EpochState = std::unordered_map<const Value*, uint8_t>;
-    std::unordered_map<const BasicBlock*, EpochState> in_state;
-    std::queue<const BasicBlock*> worklist;
-    std::unordered_set<const BasicBlock*> in_queue;
-
-    in_state[fn.entry_block()] = {};
-    worklist.push(fn.entry_block());
-    in_queue.insert(fn.entry_block());
-
-    size_t shared_ops_seen = 0;
-    size_t barriers_seen = 0;
-
-    while (!worklist.empty()) {
-        const BasicBlock* bb = worklist.front();
-        worklist.pop();
-        in_queue.erase(bb);
-
-        EpochState st = in_state[bb];
-        for (const Instruction* inst : *bb) {
-            if (inst->opcode() != Opcode::call) continue;
-            const std::string_view sym = inst->symbol();
-            const std::string_view canon = target::canonical_gpu_intrinsic(sym);
-
-            if (ad_detail::is_gpu_barrier(sym)) {
-                ++barriers_seen;
-                st.clear();
-                continue;
-            }
-            if (ad_detail::is_gpu_shared_load(sym)) {
-                ++shared_ops_seen;
-                uint8_t& flags = st[ad_detail::root_pointer(inst->operand(0))];
-                if (flags & kAtomic) {
-                    if (out_diagnostic) {
-                        *out_diagnostic = "RAW/WAR hazard: shared load after shared atomic in block '" +
-                                          std::string(bb->name()) + "' without intervening barrier";
-                    }
-                    return AdCheckStatus::Counterexample;
-                }
-                flags |= kRead;
-                continue;
-            }
-            if (ad_detail::is_gpu_shared_store(sym)) {
-                ++shared_ops_seen;
-                uint8_t& flags = st[ad_detail::root_pointer(inst->operand(0))];
-                if (flags & kAtomic) {
-                    if (out_diagnostic) {
-                        *out_diagnostic = "WAW hazard: non-atomic shared store after shared atomic in block '" +
-                                          std::string(bb->name()) + "' without intervening barrier";
-                    }
-                    return AdCheckStatus::Counterexample;
-                }
-                flags |= kWrite;
-                continue;
-            }
-            if (canon == "ptx_atom_shared_add_f32" || canon.find("atom_shared") != std::string_view::npos) {
-                ++shared_ops_seen;
-                uint8_t& flags = st[ad_detail::root_pointer(inst->operand(0))];
-                if (flags & (kRead | kWrite)) {
-                    if (out_diagnostic) {
-                        *out_diagnostic = "RAW/WAW hazard: shared atomic mixed with non-atomic shared access in block '" +
-                                          std::string(bb->name()) + "' without intervening barrier";
-                    }
-                    return AdCheckStatus::Counterexample;
-                }
-                flags |= kAtomic;
-                continue;
-            }
-        }
-
-        for (const BasicBlock* succ : bb->successors()) {
-            EpochState& dst = in_state[succ];
-            bool changed = (in_state.count(succ) == 0);
-            for (const auto& [ptr, fl] : st) {
-                uint8_t& df = dst[ptr];
-                if ((df | fl) != df) { df |= fl; changed = true; }
-            }
-            if (changed && in_queue.insert(succ).second) worklist.push(succ);
-        }
-    }
-
-    if (out_diagnostic) {
-        if (shared_ops_seen == 0) {
-            *out_diagnostic = "no shared-memory operations (trivially race-free)";
-        } else {
-            std::ostringstream oss;
-            oss << "verified " << shared_ops_seen << " shared-memory ops across "
-                << barriers_seen << " barrier(s) with zero intra-epoch hazards";
-            *out_diagnostic = oss.str();
-        }
-    }
-    return AdCheckStatus::Proven;
-}
-
 AdVerificationCertificate verify_autodiff(
     const Function& primal, const Function* jvp_fn, const Function* vjp_fn,
     const AdConfig& cfg, const AdVerifyOptions& opts) {
@@ -234,11 +137,23 @@ AdVerificationCertificate verify_autodiff(
         }
     }
 
-    if (!primal.has_body() || !primal.entry_block()) return cert;
+    // A property whose function was given starts Unknown, with the reason it was not
+    // decided; only a proof or a counterexample replaces that. Skipped means the
+    // function it needs was not given.
+    if (vjp_fn) { cert.nan_safe = AdCheckStatus::Unknown; cert.nan_method = "not checked"; }
+    if (jvp_fn) { cert.duality = AdCheckStatus::Unknown; cert.duality_method = "not checked"; }
+    auto undecided = [&](const std::string& why) -> AdVerificationCertificate& {
+        if (cert.nan_safe == AdCheckStatus::Unknown) cert.nan_method = "not checked: " + why;
+        if (cert.duality == AdCheckStatus::Unknown) cert.duality_method = "not checked: " + why;
+        return cert;
+    };
+
+    if (!primal.has_body() || !primal.entry_block()) return undecided("the primal has no body");
 
     ActivityReport act = analyze_activity(primal, cfg);
     const Type ret_type = primal.return_type();
-    if (ret_type.is_void() || !ad_detail::is_fp_scalar(ret_type)) return cert;
+    if (ret_type.is_void() || !ad_detail::is_fp_scalar(ret_type))
+        return undecided("only functions returning one floating-point scalar are modelled");
 
     std::vector<size_t> active_fp_params;
     for (size_t idx : act.resolved_active_params) {
@@ -246,7 +161,7 @@ AdVerificationCertificate verify_autodiff(
             active_fp_params.push_back(idx);
         }
     }
-    if (active_fp_params.empty()) return cert;
+    if (active_fp_params.empty()) return undecided("no active floating-point scalar parameters");
 
     const uint32_t fp_w = type_bv_width(ret_type);
     EquivOptions eq_opts;
@@ -288,6 +203,12 @@ AdVerificationCertificate verify_autodiff(
         }
         if (vjp_args.size() == vjp_fn->param_count()) {
             SymExecOutput vout = symbolically_execute_mir(ctx, *vjp_fn, vjp_args, init_mem, eq_opts);
+            if (vout.hit_truncation) {
+                undecided("the VJP has a loop longer than the unroll bound (" +
+                          std::to_string(opts.loop_unroll_bound) + ")");
+            } else if (!vout.supported || vout.has_type_error) {
+                undecided("the VJP uses an instruction symbolic execution does not model");
+            }
             if (vout.supported && !vout.has_type_error && !vout.hit_truncation) {
                 vjp_sym_ok = true;
                 std::unordered_map<BVNodeId, BVNodeId> norm_memo;
@@ -300,12 +221,14 @@ AdVerificationCertificate verify_autodiff(
                     }
                 }
             }
+        } else {
+            undecided("the VJP's signature does not match the primal's");
         }
     }
 
     if (vjp_sym_ok && !vjp_grad_nodes.empty()) {
         AdCounterexample nan_cex;
-        if (find_concrete_nan_counterexample(ctx, vjp_grad_nodes, fp_w, active_x_vars, u_var, nan_cex)) {
+        if (find_concrete_nan_counterexample(ctx, vjp_grad_nodes, fp_w, active_x_vars, u_var, opts, nan_cex)) {
             cert.nan_safe = AdCheckStatus::Counterexample;
             cert.nan_method = "concrete-singular-probe";
             cert.counterexamples.push_back(std::move(nan_cex));
@@ -351,6 +274,11 @@ AdVerificationCertificate verify_autodiff(
         }
         if (jvp_args.size() == jvp_fn->param_count()) {
             SymExecOutput jout = symbolically_execute_mir(ctx, *jvp_fn, jvp_args, init_mem, eq_opts);
+            if (jout.hit_truncation) {
+                cert.duality_method = "not checked: the JVP has a loop longer than the unroll bound";
+            } else if (!jout.supported || jout.has_type_error) {
+                cert.duality_method = "not checked: the JVP uses an instruction symbolic execution does not model";
+            }
             if (jout.supported && !jout.has_type_error && !jout.hit_truncation) {
                 std::unordered_map<BVNodeId, BVNodeId> norm_memo;
                 BVNodeId jret = normalize_mem_nodes(ctx, jout.ret_val, norm_memo);

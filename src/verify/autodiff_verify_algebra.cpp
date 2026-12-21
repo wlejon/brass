@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <unordered_set>
 
@@ -24,6 +25,10 @@ double bits_to_double(uint64_t bits, uint32_t w) noexcept {
 }
 
 namespace {
+
+// The interval and algebra provers try every outcome of the comparisons they find:
+// 2^n passes. Past this many they decline, rather than run for minutes.
+constexpr size_t kMaxCaseSplitCmps = 12;
 
 void flatten_concat(const BVContext& ctx, BVNodeId id, std::vector<BVNodeId>& chunks) {
     const BVNode& n = ctx.nodes()[id];
@@ -298,8 +303,33 @@ SoundInterval eval_sound_fp_interval(const BVContext& ctx, BVNodeId id,
     auto join = [](const SoundInterval& a, const SoundInterval& b) -> SoundInterval {
         return {std::min(a.lo, b.lo), std::max(a.hi, b.hi), a.may_be_nan || b.may_be_nan};
     };
+    // Bounds are computed in double and widened by one double ulp, which covers one
+    // double rounding. `fit` then rounds them outward to the node's own precision, so an
+    // f32 result covers f32 rounding, and a bound past that precision's largest finite
+    // value becomes infinite (the operation may overflow). Other widths are not modelled.
     auto pad_lo = [](double v) { return std::isfinite(v) ? std::nextafter(v, -INFINITY) : v; };
     auto pad_hi = [](double v) { return std::isfinite(v) ? std::nextafter(v, +INFINITY) : v; };
+    auto fit = [&](SoundInterval iv) -> SoundInterval {
+        if (!iv.finite_non_nan()) return iv;
+        if (n.width == 64) return iv;
+        if (n.width != 32) return {};
+        constexpr double kMax = static_cast<double>(std::numeric_limits<float>::max());
+        auto down = [&](double v) -> double {
+            if (v < -kMax) return -INFINITY;
+            if (v > kMax) return kMax;
+            float f = static_cast<float>(v);
+            if (static_cast<double>(f) > v) f = std::nextafter(f, -std::numeric_limits<float>::infinity());
+            return std::isfinite(f) ? static_cast<double>(f) : -INFINITY;
+        };
+        auto up = [&](double v) -> double {
+            if (v > kMax) return +INFINITY;
+            if (v < -kMax) return -kMax;
+            float f = static_cast<float>(v);
+            if (static_cast<double>(f) < v) f = std::nextafter(f, std::numeric_limits<float>::infinity());
+            return std::isfinite(f) ? static_cast<double>(f) : +INFINITY;
+        };
+        return {down(iv.lo), up(iv.hi), false};
+    };
 
     switch (n.op) {
         case BVOp::Const: {
@@ -355,8 +385,11 @@ SoundInterval eval_sound_fp_interval(const BVContext& ctx, BVNodeId id,
             auto b = eval_sound_fp_interval(ctx, n.b, var_boxes, cmp_env, gmemo, memo, depth + 1);
             auto c = eval_sound_fp_interval(ctx, n.c, var_boxes, cmp_env, gmemo, memo, depth + 1);
             if (a.finite_non_nan() && b.finite_non_nan() && c.finite_non_nan()) {
+                // The product is widened before the sum: when the sum cancels most of it,
+                // the product's rounding is larger than one ulp of the sum.
                 double p1 = a.lo * b.lo, p2 = a.lo * b.hi, p3 = a.hi * b.lo, p4 = a.hi * b.hi;
-                out = {pad_lo(std::min({p1, p2, p3, p4}) + c.lo), pad_hi(std::max({p1, p2, p3, p4}) + c.hi), false};
+                out = {pad_lo(pad_lo(std::min({p1, p2, p3, p4})) + c.lo),
+                       pad_hi(pad_hi(std::max({p1, p2, p3, p4})) + c.hi), false};
             }
             break;
         }
@@ -396,6 +429,14 @@ SoundInterval eval_sound_fp_interval(const BVContext& ctx, BVNodeId id,
                             eval_sound_fp_interval(ctx, n.c, var_boxes, cmp_env, gmemo, memo, depth + 1));
             break;
         }
+        default:
+            break;
+    }
+    switch (n.op) {
+        case BVOp::FpTrunc: case BVOp::FpExt: case BVOp::FAdd: case BVOp::FSub:
+        case BVOp::FMul: case BVOp::FFma: case BVOp::FDiv: case BVOp::FSqrt:
+            out = fit(out);
+            break;
         default:
             break;
     }
@@ -475,7 +516,8 @@ bool prove_real_algebra_equal(const BVContext& ctx, BVNodeId lhs, BVNodeId rhs) 
     std::vector<BVNodeId> cmps;
     collect_fp_cmps(ctx, lhs, visited, cmps);
     collect_fp_cmps(ctx, rhs, visited, cmps);
-    const size_t n_cases = 1ULL << cmps.size();
+    if (cmps.size() > kMaxCaseSplitCmps) return false;  // not proven here; the SMT check decides
+    const size_t n_cases = size_t{1} << cmps.size();
     for (size_t mask = 0; mask < n_cases; ++mask) {
         std::unordered_map<BVNodeId, bool> cmp_env;
         for (size_t i = 0; i < cmps.size(); ++i) cmp_env[cmps[i]] = ((mask >> i) & 1ULL) != 0;
@@ -504,7 +546,8 @@ bool prove_all_grads_interval_non_nan(const BVContext& ctx,
     std::vector<BVNodeId> cmps;
     for (BVNodeId gn : grad_nodes) collect_fp_cmps(ctx, gn, visited, cmps);
 
-    const size_t n_cases = 1ULL << cmps.size();
+    if (cmps.size() > kMaxCaseSplitCmps) return false;  // not proven here; the SMT check decides
+    const size_t n_cases = size_t{1} << cmps.size();
     for (size_t mask = 0; mask < n_cases; ++mask) {
         std::unordered_map<BVNodeId, bool> cmp_env;
         for (size_t i = 0; i < cmps.size(); ++i) cmp_env[cmps[i]] = ((mask >> i) & 1ULL) != 0;

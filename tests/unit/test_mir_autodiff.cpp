@@ -696,3 +696,81 @@ TEST_CASE("MIR AD: build_hvp helper produces exact second-order derivatives") {
     }).as_f64();
     CHECK(approx(got, (12.0 * xv * xv + 4.0) * vv, 1e-9));
 }
+
+TEST_CASE("MIR AD: loop body values used after the loop, both branch orders") {
+    // do { t = acc * x; acc = t + 0.1; i++ } while (i < n);
+    // then a diamond on t: r = (t > 1) ? t * t + acc * x : acc * x - t
+    // `t` and `acc'` are defined in the loop body and used after it, so the reverse pass
+    // needs their values from the final iteration, and must reverse the post-loop
+    // blocks before the loop.
+    for (bool exit_first : {false, true}) {
+        Module mod("ad_loop_escape");
+        Function* fn = mod.create_function("escape", Type::f64(), {Type::f64(), Type::i32()});
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* body = b.append_block("body");
+        BasicBlock* exit_bb = b.append_block("exit");
+        BasicBlock* big = b.append_block("big");
+        BasicBlock* small = b.append_block("small");
+        BasicBlock* merge = b.append_block("merge");
+        Value* x = b.add_block_param(entry, Type::f64());
+        Value* n = b.add_block_param(entry, Type::i32());
+        Value* i_phi = b.add_block_param(body, Type::i32());
+        Value* acc_phi = b.add_block_param(body, Type::f64());
+        Value* r = b.add_block_param(merge, Type::f64());
+
+        b.position_at_end(entry);
+        b.build_br(body, {b.build_iconst_i32(0), x});
+
+        b.position_at_end(body);
+        Value* t = b.build_mul(acc_phi, x);
+        Value* acc_next = b.build_add(t, b.build_fconst_f64(0.1));
+        Value* i_next = b.build_add(i_phi, b.build_iconst_i32(1));
+        if (exit_first) {
+            b.build_br_if(b.build_sge(i_next, n), exit_bb, {}, body, {i_next, acc_next});
+        } else {
+            b.build_br_if(b.build_slt(i_next, n), body, {i_next, acc_next}, exit_bb, {});
+        }
+
+        b.position_at_end(exit_bb);
+        b.build_br_if(b.build_sgt(t, b.build_fconst_f64(1.0)), big, small);
+
+        b.position_at_end(big);
+        b.build_br(merge, {b.build_add(b.build_mul(t, t), b.build_mul(acc_next, x))});
+
+        b.position_at_end(small);
+        b.build_br(merge, {b.build_sub(b.build_mul(acc_next, x), t)});
+
+        b.position_at_end(merge);
+        b.build_ret(r);
+        fn->rebuild_cfg_predecessors();
+
+        AdConfig cfg;
+        cfg.active_params = {0};
+        cfg.max_loop_tape_iters = 64;
+        AdResult jvp = build_jvp(mod, *fn, cfg);
+        AdResult vjp = build_vjp(mod, *fn, cfg);
+        if (!vjp.ok) std::cerr << "escape VJP diag: " << vjp.diagnostic << "\n";
+        REQUIRE(jvp.ok);
+        REQUIRE(vjp.ok);
+
+        Interpreter interp;
+        interp.set_module(&mod);
+        const double h = 1e-6;
+        for (double xv : {0.8, 1.3}) {
+            for (int32_t iters : {1, 2, 5}) {
+                double g = 0.0;
+                interp.run(*vjp.diff_fn, {RuntimeValue::from_f64(xv), RuntimeValue::from_i32(iters),
+                                          RuntimeValue::from_f64(1.0), RuntimeValue::from_ptr(&g)});
+                const double j = interp.run(*jvp.diff_fn, {RuntimeValue::from_f64(xv), RuntimeValue::from_i32(iters),
+                                                           RuntimeValue::from_f64(1.0)}).as_f64();
+                const double fp = interp.run(*fn, {RuntimeValue::from_f64(xv + h), RuntimeValue::from_i32(iters)}).as_f64();
+                const double fm = interp.run(*fn, {RuntimeValue::from_f64(xv - h), RuntimeValue::from_i32(iters)}).as_f64();
+                const double fd = (fp - fm) / (2.0 * h);
+                CHECK(approx(j, fd, 1e-5));
+                CHECK(approx(g, fd, 1e-5));
+            }
+        }
+    }
+}

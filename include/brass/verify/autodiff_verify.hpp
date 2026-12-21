@@ -12,7 +12,11 @@ namespace brass::verify {
 enum class AdCheckStatus : uint8_t {
     Proven,
     Counterexample,
+    /// Applicable but not decided: outside what the checker models (see the method
+    /// string for why), or past its budget.
     Unknown,
+    /// Not applicable: the function the check needs was not given, or (race freedom)
+    /// the function has no shared-memory operations.
     Skipped,
 };
 
@@ -20,8 +24,6 @@ struct AdVerifyOptions {
     /// Finite domain box [input_lo, input_hi] for primal & tangent/cotangent inputs.
     double input_lo = -4.0;
     double input_hi = 4.0;
-    /// Allow exact 0.0 and negative inputs in the NaN-safety domain.
-    bool include_singular_zero = true;
     /// Relative tolerance for IEEE-754 duality check |<Jv,u> - <v,J^Tu>| <= tol*(1+|lhs|+|rhs|).
     double duality_rel_tol = 1e-4;
     /// SMT solver conflict budget per query.
@@ -54,6 +56,7 @@ struct AdVerificationCertificate {
     std::vector<AdCounterexample> counterexamples;
     uint32_t queries_proven = 0;
 
+    /// Every applicable check was proven, and at least one was.
     bool all_proven() const noexcept {
         auto ok = [](AdCheckStatus s) { return s == AdCheckStatus::Proven || s == AdCheckStatus::Skipped; };
         return ok(duality) && ok(nan_safe) && ok(race_free) && queries_proven > 0;
@@ -65,10 +68,16 @@ struct AdVerificationCertificate {
     }
 };
 
-/// Formally verifies synthesized JVP and/or VJP MIR functions against:
-///   1. Adjoint duality: <J(x)v, u> == <v, J^T(x)u> (symbolic real algebra + SMT BV/FP solver),
-///   2. NaN/domain safety: finite inputs (including singular 0.0) never produce NaN adjoints,
-///   3. GPU shared-memory & barrier race freedom across barrier epochs.
+/// Checks synthesized JVP and/or VJP MIR functions for:
+///   1. Adjoint duality: <J(x)v, u> == <v, J^T(x)u> (symbolic real algebra, then the SMT
+///      BV/FP solver within `duality_rel_tol`). This shows the JVP and the VJP are
+///      transposes of each other; it does not compare either with the primal, so an
+///      error both share passes. Needs both functions.
+///   2. NaN/domain safety: inputs in [input_lo, input_hi] never give a NaN or infinite
+///      gradient (concrete probes, then a precision-aware interval bound, then SMT).
+///   3. GPU shared-memory race freedom (see verify_gpu_shared_race_freedom).
+/// Duality and NaN safety model functions returning one floating-point scalar, without
+/// loops longer than `loop_unroll_bound`; anything else leaves them Unknown.
 /// Either `jvp_fn` or `vjp_fn` may be nullptr (the applicable checks will run).
 AdVerificationCertificate verify_autodiff(
     const Function& primal,
@@ -77,7 +86,11 @@ AdVerificationCertificate verify_autodiff(
     const AdConfig& cfg = {},
     const AdVerifyOptions& opts = {});
 
-/// Standalone GPU shared-memory barrier-epoch race verifier for any MIR kernel.
+/// Shared-memory race check for any MIR kernel, epoch by epoch between workgroup
+/// barriers. Proven when, in every epoch, each shared buffer is read-only,
+/// atomic-only, or reached through one index injective in tid.x (assuming a
+/// one-dimensional workgroup); Counterexample when atomics and plain accesses mix;
+/// Unknown for any other store; Skipped when there are no shared-memory operations.
 AdCheckStatus verify_gpu_shared_race_freedom(
     const Function& fn,
     std::string* out_diagnostic = nullptr);
