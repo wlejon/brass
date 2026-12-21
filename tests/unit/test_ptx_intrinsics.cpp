@@ -88,6 +88,7 @@ const std::map<std::string, Sig>& signatures() {
         {"rsqrtf", Sig::f32_f32}, {"rsqrt", Sig::f32_f32}, {"ptx_rsqrt", Sig::f32_f32},
         {"sqrtf", Sig::f32_f32}, {"sqrt", Sig::f32_f32}, {"ptx_sqrt", Sig::f32_f32},
         {"sinf", Sig::f32_f32}, {"sin", Sig::f32_f32}, {"ptx_sin", Sig::f32_f32},
+        {"tanf", Sig::f32_f32}, {"tan", Sig::f32_f32}, {"ptx_tan", Sig::f32_f32},
         {"cosf", Sig::f32_f32}, {"cos", Sig::f32_f32}, {"ptx_cos", Sig::f32_f32},
         {"tanhf", Sig::f32_f32}, {"ptx_tanh", Sig::f32_f32},
         {"ex2f", Sig::f32_f32}, {"ex2", Sig::f32_f32}, {"ptx_ex2", Sig::f32_f32},
@@ -508,6 +509,8 @@ TEST_CASE("PTX intrinsics - approximate and exact f32 math on device") {
         {"fmin",        [](KernelBuilder& kb, Value* x, Value* y) { return kb.fmin(x, y); },           [](float x, float y) { return std::min(x, y); }, 0.0f},
         {"fmax",        [](KernelBuilder& kb, Value* x, Value* y) { return kb.fmax(x, y); },           [](float x, float y) { return std::max(x, y); }, 0.0f},
         {"sin",         [](KernelBuilder& kb, Value* x, Value*)   { return kb.builder().build_call("ptx_sin", Type::f32(), {x}); }, [](float x, float) { return std::sin(x); }, 2e-3f},
+        // (Of 1/y, which keeps clear of tan's poles.)
+        {"tan",         [](KernelBuilder& kb, Value*, Value* y)   { return kb.builder().build_call("ptx_tan", Type::f32(), {kb.rcp_approx(y)}); }, [](float, float y) { return std::tan(1.0f / y); }, 1e-4f},
         {"fma_rn",      [](KernelBuilder& kb, Value* x, Value* y) { return kb.fma(x, y, x); },         [](float x, float y) { return std::fma(x, y, x); }, 1e-6f},
     };
     for (const Case& c : cases) {

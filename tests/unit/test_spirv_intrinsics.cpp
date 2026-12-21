@@ -159,7 +159,7 @@ const std::map<std::string, Sig>& signatures() {
         {"ptx_ldg_f32", Sig::ldg_f32}, {"ptx_ldg_i32", Sig::ldg_i32}, {"ptx_ldg_i64", Sig::ldg_i64},
         {"ptx_ldg_f32x4", Sig::ldg_f32x4}, {"ptx_ldg_i32x4", Sig::ldg_i32x4},
 
-        {"tanf", Sig::f32_f32}, {"asinf", Sig::f32_f32}, {"acosf", Sig::f32_f32}, {"atanf", Sig::f32_f32},
+        {"tanf", Sig::f32_f32}, {"tan", Sig::f32_f32}, {"ptx_tan", Sig::f32_f32}, {"asinf", Sig::f32_f32}, {"acosf", Sig::f32_f32}, {"atanf", Sig::f32_f32},
         {"sinhf", Sig::f32_f32}, {"coshf", Sig::f32_f32}, {"atan2f", Sig::f32f32_f32}, {"powf", Sig::f32f32_f32},
 
         {"spirv_tex_sample", Sig::tex_sample},

@@ -75,6 +75,17 @@ void PtxISel::Intrinsics::exp_f32(PtxISel& isel, const brass::Instruction& inst)
     isel.emit(Inst::make(Opcode::ex2, Type::f32).approx().dst(isel.result_reg(inst)).src(scaled));
 }
 
+// tan(x) = sin(x) / cos(x): PTX has no tan, and a call to tanf has nothing to
+// link against.
+void PtxISel::Intrinsics::tan_f32(PtxISel& isel, const brass::Instruction& inst) {
+    Reg x = isel.reg_of(inst.operand(0), "argument 0");
+    Reg s = isel.fn_->new_f32();
+    Reg c = isel.fn_->new_f32();
+    isel.emit(Inst::make(Opcode::sin, Type::f32).approx().dst(s).src(x));
+    isel.emit(Inst::make(Opcode::cos, Type::f32).approx().dst(c).src(x));
+    isel.emit(Inst::make(Opcode::div, Type::f32).approx().dst(isel.result_reg(inst)).src(s).src(c));
+}
+
 // ln(x) = log2(x) * ln(2); ln(2) = 0.69314718f.
 void PtxISel::Intrinsics::log_f32(PtxISel& isel, const brass::Instruction& inst) {
     Reg lg = isel.fn_->new_f32();
@@ -241,6 +252,9 @@ const PtxISel::Intrinsics::Table& PtxISel::Intrinsics::table() {
         { "cosf",             &approx_f32<Opcode::cos> },
         { "cos",              &approx_f32<Opcode::cos> },
         { "ptx_cos",          &approx_f32<Opcode::cos> },
+        { "tanf",             &tan_f32 },
+        { "tan",              &tan_f32 },
+        { "ptx_tan",          &tan_f32 },
         { "tanhf",            &approx_f32<Opcode::tanh> },
         { "ptx_tanh",         &approx_f32<Opcode::tanh> },
         { "ex2f",             &approx_f32<Opcode::ex2> },

@@ -267,6 +267,8 @@ const SpirvISel::Intrinsics::Table& SpirvISel::Intrinsics::table() {
         { "fmax",           &glsl_binary<GLSLstd450NMax> },
         { "ptx_fmax",       &glsl_binary<GLSLstd450NMax> },
         { "tanf",           &glsl_unary<GLSLstd450Tan> },
+        { "tan",            &glsl_unary<GLSLstd450Tan> },
+        { "ptx_tan",        &glsl_unary<GLSLstd450Tan> },
         { "asinf",          &glsl_unary<GLSLstd450Asin> },
         { "acosf",          &glsl_unary<GLSLstd450Acos> },
         { "atanf",          &glsl_unary<GLSLstd450Atan> },

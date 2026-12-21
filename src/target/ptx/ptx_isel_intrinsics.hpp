@@ -49,6 +49,7 @@ struct PtxISel::Intrinsics {
     static void clamp_float(PtxISel& isel, const brass::Instruction& inst);  // clamp(x, lo, hi) -> min(max(x, lo), hi)
     static void global_tid_x(PtxISel& isel, const brass::Instruction& inst);
     static void exp_f32(PtxISel& isel, const brass::Instruction& inst);
+    static void tan_f32(PtxISel& isel, const brass::Instruction& inst);
     static void log_f32(PtxISel& isel, const brass::Instruction& inst);
     static void sqrt_rn(PtxISel& isel, const brass::Instruction& inst);
     static void abs_float(PtxISel& isel, const brass::Instruction& inst);
