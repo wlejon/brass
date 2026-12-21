@@ -13,6 +13,8 @@ struct SmtGuardElimStats {
     size_t comparisons_proven_false = 0;
     size_t branches_folded = 0;
     size_t queries_solved = 0;
+    // Queries the solver gave up on: each spent its whole conflict budget and proved nothing.
+    size_t queries_exhausted = 0;
 
     void reset() noexcept {
         guards_proven_eliminated = 0;
@@ -20,6 +22,7 @@ struct SmtGuardElimStats {
         comparisons_proven_false = 0;
         branches_folded = 0;
         queries_solved = 0;
+        queries_exhausted = 0;
     }
 };
 
@@ -29,6 +32,10 @@ struct SmtGuardElimOptions {
     // 0 means unlimited (matches prior behavior for direct/O3 callers).
     size_t max_function_insts = 0;
     uint32_t max_total_queries = 0;
+    // The pass stops once `stats->queries_exhausted` reaches this. A count, not a time, so
+    // the code it makes is the same on every machine. One `stats` passed for several
+    // functions makes it one budget for them all.
+    uint32_t max_exhausted_queries = 0;
     bool fold_implied_comparisons = true;
     bool fold_branches = true;
     SmtGuardElimStats* stats = nullptr;

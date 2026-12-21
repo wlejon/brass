@@ -21,6 +21,33 @@ size_t count_guards(const Function& fn) {
 
 } // namespace
 
+TEST_CASE("SMT Guard Elim - A spent budget of exhausted queries, shared through stats, stops the pass") {
+    Module mod("smt_budget");
+    Builder b(mod);
+    // guard(x < n); guard(x < n) again: the second is implied by the first.
+    Function* fn = mod.create_function("twice", Type::i32(), {Type::i32(), Type::i32()});
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    Value* x = b.add_block_param(entry, Type::i32());
+    Value* n = b.add_block_param(entry, Type::i32());
+    b.position_at_end(entry);
+    b.build_guard(b.build_slt(x, n), "deopt");
+    b.build_guard(b.build_slt(x, n), "deopt");
+    b.build_ret(x);
+
+    SmtGuardElimStats stats;
+    SmtGuardElimOptions opts;
+    opts.stats = &stats;
+    opts.max_exhausted_queries = 4;
+    stats.queries_exhausted = 4;  // spent on an earlier function
+    CHECK_FALSE(run_smt_guard_elimination(*fn, mod, opts));
+    CHECK_EQ(count_guards(*fn), size_t{2});
+
+    stats.reset();
+    CHECK(run_smt_guard_elimination(*fn, mod, opts));
+    CHECK_EQ(count_guards(*fn), size_t{1});
+}
+
 TEST_CASE("SMT Guard Elim - Discharges 2D Strided Indexing Bounds (i + stride * j < len) (#70)") {
     Module mod("smt_2d_stride");
     Builder b(mod);

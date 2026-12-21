@@ -228,6 +228,7 @@ bool is_proven_true(BVContext& ctx, BVNodeId path_cond, BVNodeId implication_bit
         verify::debug_verify_unsat_samples(ctx, violated);
         return true;
     }
+    if (stats && res.status == SolveOutcome::Unknown) stats->queries_exhausted++;
     return false;
 }
 
@@ -527,9 +528,16 @@ void collect_loop_iv_assumptions(
 bool run_smt_guard_elimination(
     Function& fn,
     Module& mod,
-    const SmtGuardElimOptions& opts) {
+    const SmtGuardElimOptions& caller_opts) {
 
-    if (fn.blocks().empty() || !fn.entry_block()) return false;
+    SmtGuardElimStats own_stats;
+    SmtGuardElimOptions opts = caller_opts;
+    if (!opts.stats) opts.stats = &own_stats;
+    auto out_of_budget = [&] {
+        return opts.max_exhausted_queries > 0 && opts.stats->queries_exhausted >= opts.max_exhausted_queries;
+    };
+
+    if (fn.blocks().empty() || !fn.entry_block() || out_of_budget()) return false;
     if (opts.max_function_insts > 0) {
         size_t total_insts = 0;
         for (const BasicBlock* b : fn.blocks()) {
@@ -601,6 +609,7 @@ bool run_smt_guard_elimination(
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
         if (opts.max_total_queries > 0 && total_queries >= opts.max_total_queries) break;
+        if (out_of_budget()) break;
 
         // A block with nothing to prove asks nothing of the solver.
         bool any = false;
@@ -703,7 +712,7 @@ bool run_smt_guard_elimination(
         Instruction* cur = bb->head();
         uint32_t block_queries = 0;
         constexpr uint32_t kMaxBlockQueries = 24;
-        while (cur && block_queries < kMaxBlockQueries &&
+        while (cur && block_queries < kMaxBlockQueries && !out_of_budget() &&
                (opts.max_total_queries == 0 || total_queries < opts.max_total_queries)) {
             Instruction* next = cur->next();
 

@@ -324,10 +324,15 @@ void KernelJit::run_kernel_optimizations(Module& mod) const {
             for (Function* fn : mod.functions()) {
                 if (fn) fns.push_back(fn);
             }
+            SmtGuardElimStats smt_stats;
             for (Function* fn : fns) {
                 if (options_.enable_smt_guard_elim) {
                     SmtGuardElimOptions smt_opts;
+                    smt_opts.stats = &smt_stats;
                     if (options_.opt_level < 3) {
+                        // For the module: where the solver runs out it keeps running out. An audio
+                        // loss kernel spent 7 s on 83 such queries to fold 6 comparisons.
+                        smt_opts.max_exhausted_queries = 4;
                         smt_opts.max_function_insts = 4000;
                         smt_opts.max_total_queries = 96;
                         smt_opts.max_sat_conflicts = 1000;
