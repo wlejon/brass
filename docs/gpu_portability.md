@@ -33,6 +33,7 @@ Portable kernels assume a **32-lane logical subgroup**:
   - `gpu_laneid` / `gpu_lane_id` masks `BuiltInSubgroupLocalInvocationId & 31` so lane indices remain in `0..31` on wave64.
   - Subgroup shuffles (`ptx_shfl_*` / `gpu_shfl_*`) operate within aligned 32-lane segments (`(id & ~31) | ((id + delta) & 31)` or `OpGroupNonUniformShuffleXor`), preserving reduction tree equivalence on both wave32 and wave64.
   - **Rule for kernel authors:** always allocate shared reduction scratch using `KernelBuilder::warp_id()` (`tid_x >> 5`, up to `wg / 32` slots) for cross-warp reductions rather than assuming physical hardware `subgroup_id` matches `/ 32`, and keep barriers (`gpu_sync` / `gpu_subgroup_barrier`) control-flow uniform across all threads in the workgroup/subgroup.
+- **Whole-subgroup operations** (`spirv_subgroup_{add,min,max,broadcast_first}_{f32,i32}`, `spirv_subgroup_{all,any,size,local_id}`) span the full physical subgroup, unmasked: SPIR-V `OpGroupNonUniform*`, and in MSL `simd_sum` / `simd_min` / `simd_max` / `simd_broadcast_first` / `simd_all` / `simd_any` with `[[thread_index_in_simdgroup]]` and `[[threads_per_simdgroup]]`.
 
 ---
 
@@ -41,6 +42,7 @@ Portable kernels assume a **32-lane logical subgroup**:
 - Shared memory pointers created by `gpu_shared_alloc_*` carry static address-space provenance (`threadgroup` in MSL, `Workgroup` array in SPIR-V, `.shared` in PTX).
 - Only offset a shared pointer with `add` (or pass it directly to `gpu_shared_*` / `gpu_coop_*` / `gpu_atom_shared_*`) — never `select` between a global pointer and a shared pointer or escape a shared pointer through memory.
 - Keep `gpu_shared_load_*` / `gpu_shared_store_*` element types aligned with the `gpu_shared_alloc_*` element type (`SpirvISel` enforces matching array element width).
+- Function-local memory (MIR `alloca`) becomes a `Function`-storage array in SPIR-V and a function-scope `thread` array in MSL (16-byte aligned `uint4` storage, byte-addressed). Offset an alloca pointer only with `add` and use it with `load`/`store`/`load_indexed`/`store_indexed`/`vload`/`vstore`; never merge it with a device or shared pointer.
 
 ---
 
