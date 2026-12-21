@@ -313,6 +313,84 @@ TEST_CASE("64-Bit Bitvector Boundaries & Signed/Unsigned Optimization") {
     }
 }
 
+// Random f32 formulas over a box: where solve_fp_icp says no point of the box meets the
+// goal (a NaN, or a result past a threshold), no sampled point does. Under BRASS_Z3_ORACLE
+// each refutation also goes to Z3, which is where most of the oracle's "icp" queries are from.
+TEST_CASE("Float ICP - Random formulas: a refutation holds at every sampled point") {
+    uint64_t state = 0x1CB0C5ULL;
+    auto next = [&] {
+        state += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    auto unit = [&] { return static_cast<float>(next() >> 40) / 16777216.0f; };
+    auto f32 = [](float v) {
+        uint32_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        return static_cast<uint64_t>(b);
+    };
+
+    int unsat = 0;
+    int sat = 0;
+    for (int round = 0; round < 300; ++round) {
+        BVContext ctx;
+        const BVNodeId v[2] = {ctx.make_var("x", 32, true), ctx.make_var("y", 32, true)};
+        float lo[2];
+        float hi[2];
+        BVNodeId box = ctx.make_const(1, 1);
+        for (int i = 0; i < 2; ++i) {
+            lo[i] = unit() * 6.0f - 4.0f;
+            hi[i] = lo[i] + unit() * 3.0f;
+            box = ctx.make_binary(BVOp::And, box, ctx.make_binary(BVOp::FGe, v[i], ctx.make_const(f32(lo[i]), 32), 1), 1);
+            box = ctx.make_binary(BVOp::And, box, ctx.make_binary(BVOp::FLe, v[i], ctx.make_const(f32(hi[i]), 32), 1), 1);
+        }
+        BVNodeId e = v[next() % 2];
+        for (int step = 0; step < 3; ++step) {
+            const BVNodeId o = (next() % 3) ? v[next() % 2] : ctx.make_const(f32(unit() * 4.0f - 2.0f), 32);
+            switch (next() % 8) {
+                case 0: e = ctx.make_binary(BVOp::FAdd, e, o, 32); break;
+                case 1: e = ctx.make_binary(BVOp::FSub, o, e, 32); break;
+                case 2: e = ctx.make_binary(BVOp::FMul, e, o, 32); break;
+                case 3: e = ctx.make_binary(BVOp::FDiv, e, o, 32); break;
+                case 4: e = ctx.make_unary(BVOp::FSqrt, e, 32); break;
+                case 5: e = ctx.make_binary(BVOp::FMin, e, o, 32); break;
+                case 6: e = ctx.make_binary(BVOp::FMax, e, o, 32); break;
+                default: e = ctx.make_unary(BVOp::FAbs, e, 32); break;
+            }
+        }
+        const BVNodeId goal = (round % 2)
+            ? ctx.make_binary(BVOp::FNe, e, e, 1)
+            : ctx.make_binary(BVOp::FGt, e, ctx.make_const(f32(unit() * 12.0f - 2.0f), 32), 1);
+        const BVNodeId cond = ctx.make_binary(BVOp::And, box, goal, 1);
+
+        FloatIcpOptions opts;
+        opts.max_boxes = 256;
+        const SolveOutcome r = solve_fp_icp(ctx, cond, opts);
+        if (r.status == SolveOutcome::Sat) {
+            ++sat;
+            CHECK_EQ(ctx.eval_concrete(cond, r.model), 1ULL);
+        }
+        if (r.status != SolveOutcome::Unsat) continue;
+        ++unsat;
+        for (int s = 0; s < 200; ++s) {
+            std::vector<uint64_t> m(ctx.vars().size(), 0);
+            for (size_t i = 0; i < 2; ++i) {
+                const uint64_t pick = next() % 8;
+                float p = lo[i] + unit() * (hi[i] - lo[i]);
+                if (pick == 0 || p < lo[i]) p = lo[i];
+                if (pick == 1 || p > hi[i]) p = hi[i];
+                if (pick == 2 && lo[i] <= 0.0f && hi[i] >= 0.0f) p = 0.0f;
+                m[i] = f32(p);
+            }
+            CHECK_EQ(ctx.eval_concrete(cond, m), 0ULL);
+        }
+    }
+    CHECK(unsat >= 50);
+    CHECK(sat >= 50);
+}
+
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif

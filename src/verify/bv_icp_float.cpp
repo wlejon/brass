@@ -1,4 +1,5 @@
 #include "bv_icp_float_internal.hpp"
+#include "bv_solver.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -377,6 +378,16 @@ std::vector<FpRange> enclose_fp(
 }
 
 SolveOutcome solve_fp_icp(
+    const BVContext& ctx,
+    BVNodeId bad_cond,
+    const FloatIcpOptions& opts
+) {
+    SolveOutcome out = solve_fp_icp_unchecked(ctx, bad_cond, opts);
+    z3_oracle_check_icp(ctx, bad_cond, opts, out);
+    return out;
+}
+
+SolveOutcome solve_fp_icp_unchecked(
     const BVContext& ctx,
     BVNodeId bad_cond,
     const FloatIcpOptions& opts

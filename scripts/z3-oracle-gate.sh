@@ -75,7 +75,14 @@ for c in UNSOUND EXPORT_MISMATCH BAD_SAT_MODEL SAT_VS_UNSAT; do
     fi
 done
 agree=$(count "$log" agree)
-unknown=$(( $(count "$log" z3_unknown) + $(count "$log" inconclusive) ))
+# The float ICP's refutations are counted apart: Z3 times out on many (f32
+# products and quotients), and what it does answer must reach a floor.
+icp=$(awk -F'\t' '$4 == "agree" && $5 == "icp" { n++ } END { print n + 0 }' "$log")
+unknown=$(awk -F'\t' '($4 == "z3_unknown" || $4 == "inconclusive") && $5 != "icp" { n++ } END { print n + 0 }' "$log")
+if (( icp < 50 )); then
+    echo "FAIL: $icp float ICP refutations agreed, under the floor of 50" >&2
+    fail=1
+fi
 if (( agree < min_agree )); then
     echo "FAIL: $agree queries agreed, under the floor of $min_agree" >&2
     fail=1

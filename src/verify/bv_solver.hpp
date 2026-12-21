@@ -1,5 +1,6 @@
 #pragma once
 
+#include <brass/verify/bv_icp_float.hpp>
 #include <brass/verify/bv_solver.hpp>
 #include <cstdint>
 #include <vector>
@@ -31,7 +32,16 @@ std::string smt2_var_symbol(const BVContext& ctx, uint32_t vi);
 
 // The Z3 differential check (bv_z3_oracle.cpp): a no-op unless
 // BRASS_Z3_ORACLE names a log file.
-void z3_oracle_check(const BVContext& ctx, BVNodeId bad_cond, const SolveOutcome& out);
+// `theory` names the log's theory column; null: from the query's ops.
+void z3_oracle_check(const BVContext& ctx, BVNodeId bad_cond, const SolveOutcome& out,
+                     const char* theory = nullptr);
+// The same for a solve_fp_icp refutation, with the integer bounds it assumed
+// put in the query. Theory "icp".
+void z3_oracle_check_icp(const BVContext& ctx, BVNodeId bad_cond, const FloatIcpOptions& opts,
+                         const SolveOutcome& out);
+
+// solve_fp_icp without the oracle, for solve_nonzero, whose own answer is checked.
+SolveOutcome solve_fp_icp_unchecked(const BVContext& ctx, BVNodeId bad_cond, const FloatIcpOptions& opts);
 
 void debug_verify_unsat_samples(
     const BVContext& ctx,

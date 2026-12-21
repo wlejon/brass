@@ -7,8 +7,10 @@
 //   id  brass  z3  class  theory  cone_nodes  z3_ms
 //
 // brass and z3 are sat / unsat (z3 also unknown or error). theory is bv
-// (exported exactly) or fp/uf/array (floating-point ops and uninterpreted
-// functions are exported as free values, so z3 sees an over-approximation).
+// (exported exactly), fp (in SMT-LIB's FP theory, a NaN's payload z3's
+// choice), uf/array (what has no export is a free value, so z3 sees an
+// over-approximation), or icp: a refutation by solve_fp_icp called directly,
+// as mir_value_prover and bronze's solver do.
 // class is the verdict:
 //
 //   agree             both said the same thing
@@ -167,7 +169,29 @@ std::string run_z3(const OracleConfig& cfg, const std::filesystem::path& file, d
 
 } // namespace
 
-void z3_oracle_check(const BVContext& ctx, BVNodeId bad_cond, const SolveOutcome& real) {
+void z3_oracle_check_icp(const BVContext& ctx, BVNodeId bad_cond, const FloatIcpOptions& opts,
+                         const SolveOutcome& out) {
+    // A Sat is a model eval_concrete has already checked.
+    if (!config().enabled || out.status != SolveOutcome::Unsat) return;
+    BVContext c = ctx;
+    BVNodeId q = bad_cond;
+    std::vector<BVNodeId> cone;
+    std::vector<uint32_t> cone_vars;
+    ctx.compute_cone(bad_cond, cone, cone_vars);
+    for (uint32_t vi : cone_vars) {
+        auto it = opts.int_var_bounds.find(vi);
+        if (it == opts.int_var_bounds.end()) continue;
+        const uint32_t w = c.vars()[vi].width;
+        const BVNodeId v = c.vars()[vi].node_id;
+        const BVNodeId lo = c.make_const(static_cast<uint64_t>(it->second.first) & width_mask(w), w);
+        const BVNodeId hi = c.make_const(static_cast<uint64_t>(it->second.second) & width_mask(w), w);
+        q = c.make_binary(BVOp::And, q, c.make_binary(BVOp::Sge, v, lo, 1), 1);
+        q = c.make_binary(BVOp::And, q, c.make_binary(BVOp::Sle, v, hi, 1), 1);
+    }
+    z3_oracle_check(c, q, out, "icp");
+}
+
+void z3_oracle_check(const BVContext& ctx, BVNodeId bad_cond, const SolveOutcome& real, const char* label) {
     const OracleConfig& cfg = config();
     if (!cfg.enabled || real.status == SolveOutcome::Unknown) return;
 
@@ -183,7 +207,7 @@ void z3_oracle_check(const BVContext& ctx, BVNodeId bad_cond, const SolveOutcome
     std::vector<BVNodeId> cone;
     std::vector<uint32_t> cone_vars;
     ctx.compute_cone(bad_cond, cone, cone_vars);
-    const char* theory = theory_of(ctx, cone);
+    const char* theory = label ? label : theory_of(ctx, cone);
     const bool exact = std::string_view(theory) == "bv";
 
     const uint64_t id = g_next_id.fetch_add(1, std::memory_order_relaxed);
@@ -218,7 +242,12 @@ void z3_oracle_check(const BVContext& ctx, BVNodeId bad_cond, const SolveOutcome
     if (z3s != "sat" && z3s != "unsat") {
         cls = "z3_unknown";
     } else if (brass == SolveOutcome::Sat) {
-        const bool model_ok = mutated || ctx.eval_concrete(bad_cond, real.model) != 0;
+        // A model holds the variables, not the arrays' contents, so a query that
+        // reads an array has only the two answers to compare.
+        const bool reads_array = std::any_of(cone.begin(), cone.end(), [&](BVNodeId id) {
+            return ctx.nodes()[id].op == BVOp::ArrayVar;
+        });
+        const bool model_ok = mutated || reads_array || ctx.eval_concrete(bad_cond, real.model) != 0;
         if (z3s == "sat") {
             cls = model_ok ? "agree" : "BAD_SAT_MODEL";
         } else {

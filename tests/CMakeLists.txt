@@ -361,7 +361,13 @@ add_executable(brass_unit_tests
     unit/test_ptx_schedule.cpp
     unit/test_fp_loop_equiv.cpp
     unit/test_tv_corpus.cpp
+    unit/test_bv_fp_icp.cpp
+    unit/test_bv_solver_upgrade.cpp
+    unit/test_bv_theories_egraph_simplex.cpp
 )
+
+# Its cases reach the CDCL core's own header.
+set_source_files_properties(unit/test_bv_solver_upgrade.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/src")
 
 add_executable(test_egraph_superopt unit/test_egraph_superopt.cpp)
 target_compile_definitions(test_egraph_superopt PRIVATE BRASS_STANDALONE_TEST)

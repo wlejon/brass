@@ -941,7 +941,7 @@ SolveOutcome solve_nonzero_impl(
         if (blaster.has_unsupported_op) {
             FloatIcpOptions fopts;
             fopts.allow_special_values = true;
-            SolveOutcome fp_out = solve_fp_icp(ctx, bad_cond, fopts);
+            SolveOutcome fp_out = solve_fp_icp_unchecked(ctx, bad_cond, fopts);
             if (fp_out.status != SolveOutcome::Unknown) return fp_out;
         }
         out.status = SolveOutcome::Unknown;
@@ -951,7 +951,7 @@ SolveOutcome solve_nonzero_impl(
     if (blaster.has_unsupported_op) {
         FloatIcpOptions fopts;
         fopts.allow_special_values = true;
-        SolveOutcome fp_out = solve_fp_icp(ctx, bad_cond, fopts);
+        SolveOutcome fp_out = solve_fp_icp_unchecked(ctx, bad_cond, fopts);
         if (fp_out.status != SolveOutcome::Unknown) return fp_out;
     }
     out.status = SolveOutcome::Unknown;
