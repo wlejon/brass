@@ -74,7 +74,8 @@ bool inst_is_hard_fence(const Inst& inst) noexcept {
 uint32_t inst_latency(const Inst& inst) noexcept {
     switch (inst.op) {
         case Opcode::ld:
-            if (inst.state_space == StateSpace::global || inst.state_space == StateSpace::none) return 24u;
+            if (inst.state_space == StateSpace::global || inst.state_space == StateSpace::generic ||
+                inst.state_space == StateSpace::none) return 24u;
             if (inst.state_space == StateSpace::shared) return 8u;
             return 6u;
         case Opcode::ldmatrix: return 8u;
@@ -280,6 +281,7 @@ uint32_t schedule_region(std::vector<Inst>& region,
                     const StateSpace si = region[i].state_space;
                     const StateSpace sj = region[j].state_space;
                     if (si == sj || si == StateSpace::none || sj == StateSpace::none ||
+                        si == StateSpace::generic || sj == StateSpace::generic ||
                         si == StateSpace::global || sj == StateSpace::global) {
                         dep = true;
                     }

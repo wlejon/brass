@@ -101,6 +101,51 @@ TEST_CASE("PtxSchedule - Remat and MinRegPressure Reduce Peak Live Registers") {
     CHECK(st.peak_live_after < peak_before);
 }
 
+TEST_CASE("PtxSchedule - Generic Memory Accesses Do Not Reorder Past Local or Shared") {
+    for (ptx::StateSpace otherSpace : {ptx::StateSpace::local, ptx::StateSpace::shared}) {
+        ptx::Function fn("generic_alias_order");
+        ptx::Block* blk = fn.add_block("$L0");
+
+        ptx::Reg p_gen = fn.new_b64();
+        ptx::Reg p_other = fn.new_b64();
+        ptx::Reg v_store = fn.new_b32();
+        ptx::Reg v_load = fn.new_b32();
+        blk->append(ptx::Inst::make(ptx::Opcode::mov, ptx::Type::u64).dst(p_gen).src(ptx::Operand::imm(0x1000)));
+        blk->append(ptx::Inst::make(ptx::Opcode::mov, ptx::Type::u64).dst(p_other).src(ptx::Operand::imm(0x1000)));
+        blk->append(ptx::Inst::make(ptx::Opcode::mov, ptx::Type::b32).dst(v_store).src(ptx::Operand::imm(42)));
+        // Generic store followed by a .local / .shared load that has higher latency priority:
+        // scheduler must keep st(generic) strictly before ld(otherSpace).
+        blk->append(ptx::Inst::make(ptx::Opcode::st, ptx::Type::b32)
+                        .space(ptx::StateSpace::generic)
+                        .src(ptx::Operand::addr(p_gen))
+                        .src(v_store));
+        blk->append(ptx::Inst::make(ptx::Opcode::ld, ptx::Type::b32)
+                        .space(otherSpace)
+                        .dst(v_load)
+                        .src(ptx::Operand::addr(p_other)));
+        blk->append(ptx::Inst::make(ptx::Opcode::st, ptx::Type::b32)
+                        .space(ptx::StateSpace::global)
+                        .src(ptx::Operand::addr(p_gen))
+                        .src(v_load));
+        blk->append(ptx::Inst::make(ptx::Opcode::ret));
+        CHECK(ptx::verify(fn).empty());
+
+        ptx::PtxScheduleOptions sopts;
+        sopts.mode = ptx::PtxSchedMode::LatencyHide;
+        ptx::schedule_and_remat(fn, sopts);
+        CHECK(ptx::verify(fn).empty());
+
+        int stIdx = -1, ldIdx = -1;
+        for (size_t i = 0; i < blk->insts.size(); ++i) {
+            if (blk->insts[i].op == ptx::Opcode::st && blk->insts[i].state_space == ptx::StateSpace::generic) stIdx = static_cast<int>(i);
+            if (blk->insts[i].op == ptx::Opcode::ld && blk->insts[i].state_space == otherSpace) ldIdx = static_cast<int>(i);
+        }
+        CHECK(stIdx >= 0);
+        CHECK(ldIdx >= 0);
+        CHECK(stIdx < ldIdx);
+    }
+}
+
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif
