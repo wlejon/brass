@@ -270,22 +270,26 @@ void forward_eval(
                 if (fiv[n.a].real_empty()) fiv[id] = {1.0, -1.0, fiv[n.a].may_be_nan};
                 else fiv[id] = {std::round(fiv[n.a].lo), std::round(fiv[n.a].hi), fiv[n.a].may_be_nan};
                 break;
-            case BVOp::FMin: {
-                const auto& a = fiv[n.a];
-                const auto& b = fiv[n.b];
-                if (a.real_empty() && b.real_empty()) fiv[id] = {1.0, -1.0, a.may_be_nan || b.may_be_nan};
-                else if (a.real_empty()) fiv[id] = b;
-                else if (b.real_empty()) fiv[id] = a;
-                else fiv[id] = {std::min(a.lo, b.lo), std::min(a.hi, b.hi), a.may_be_nan && b.may_be_nan};
-                break;
-            }
+            case BVOp::FMin:
             case BVOp::FMax: {
                 const auto& a = fiv[n.a];
                 const auto& b = fiv[n.b];
-                if (a.real_empty() && b.real_empty()) fiv[id] = {1.0, -1.0, a.may_be_nan || b.may_be_nan};
-                else if (a.real_empty()) fiv[id] = b;
-                else if (b.real_empty()) fiv[id] = a;
-                else fiv[id] = {std::max(a.lo, b.lo), std::max(a.hi, b.hi), a.may_be_nan && b.may_be_nan};
+                if (a.empty() || b.empty()) {
+                    fiv[id] = iv_empty();
+                } else {
+                    FInterval r = iv_empty();
+                    if (!a.real_empty() && !b.real_empty()) {
+                        r = (n.op == BVOp::FMin)
+                            ? FInterval{std::min(a.lo, b.lo), std::min(a.hi, b.hi), false}
+                            : FInterval{std::max(a.lo, b.lo), std::max(a.hi, b.hi), false};
+                    }
+                    // IEEE-754 minNum/maxNum: if either operand may be NaN, the other
+                    // operand's real values are reachable results (e.g. fmax(sqrt(x), -2.0) = -2.0).
+                    if (a.may_be_nan && !b.real_empty()) r = iv_join(r, {b.lo, b.hi, false});
+                    if (b.may_be_nan && !a.real_empty()) r = iv_join(r, {a.lo, a.hi, false});
+                    r.may_be_nan = a.may_be_nan && b.may_be_nan;
+                    fiv[id] = r;
+                }
                 break;
             }
             case BVOp::FFma: {
@@ -597,29 +601,35 @@ bool backward_contract(
         const FInterval& z = fiv[id];
         switch (n.op) {
             case BVOp::FAdd:
-                fiv[n.a] = iv_intersect(fiv[n.a], iv_sub(z, fiv[n.b], w));
-                fiv[n.b] = iv_intersect(fiv[n.b], iv_sub(z, fiv[n.a], w));
-                if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
+                // When z may be NaN, an absorbing NaN operand (e.g. a + NaN = NaN) leaves
+                // the other operand unconstrained; inverting a = z - b is only sound when !z.may_be_nan.
+                if (!z.may_be_nan) {
+                    fiv[n.a] = iv_intersect(fiv[n.a], iv_sub(z, fiv[n.b], w));
+                    fiv[n.b] = iv_intersect(fiv[n.b], iv_sub(z, fiv[n.a], w));
+                    if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
+                }
                 break;
             case BVOp::FSub:
-                fiv[n.a] = iv_intersect(fiv[n.a], iv_add(z, fiv[n.b], w));
-                fiv[n.b] = iv_intersect(fiv[n.b], iv_sub(fiv[n.a], z, w));
-                if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
+                if (!z.may_be_nan) {
+                    fiv[n.a] = iv_intersect(fiv[n.a], iv_add(z, fiv[n.b], w));
+                    fiv[n.b] = iv_intersect(fiv[n.b], iv_sub(fiv[n.a], z, w));
+                    if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
+                }
                 break;
             case BVOp::FMul:
                 if (n.a == n.b) {
                     if (!z.may_be_nan && z.hi < 0.0) return false;
-                    if (!z.real_empty() && z.hi >= 0.0) {
+                    if (!z.may_be_nan && !z.real_empty() && z.hi >= 0.0) {
                         double r_hi = std::isinf(z.hi) ? +INFINITY : round_up(std::sqrt(z.hi), w);
                         double r_lo = (z.lo <= 0.0) ? 0.0 : round_down(std::sqrt(z.lo), w);
-                        fiv[n.a] = iv_intersect(fiv[n.a], {-r_hi, r_hi, z.may_be_nan});
+                        fiv[n.a] = iv_intersect(fiv[n.a], {-r_hi, r_hi, false});
                         if (!fiv[n.a].real_empty()) {
                             if (fiv[n.a].lo > -r_lo) fiv[n.a].lo = std::max(fiv[n.a].lo, r_lo);
                             if (fiv[n.a].hi < r_lo) fiv[n.a].hi = std::min(fiv[n.a].hi, -r_lo);
                         }
                         if (fiv[n.a].empty()) return false;
                     }
-                } else {
+                } else if (!z.may_be_nan) {
                     if (fiv[n.b].lo > 0.0 || fiv[n.b].hi < 0.0) {
                         fiv[n.a] = iv_intersect(fiv[n.a], iv_div(z, fiv[n.b], w));
                     }
@@ -630,15 +640,17 @@ bool backward_contract(
                 }
                 break;
             case BVOp::FDiv:
-                if (!fiv[n.b].may_be_nan && (fiv[n.b].lo > 0.0 || fiv[n.b].hi < 0.0) &&
-                    std::isfinite(fiv[n.b].lo) && std::isfinite(fiv[n.b].hi)) {
-                    fiv[n.a] = iv_intersect(fiv[n.a], iv_mul(z, fiv[n.b], w));
+                if (!z.may_be_nan) {
+                    if (!fiv[n.b].may_be_nan && (fiv[n.b].lo > 0.0 || fiv[n.b].hi < 0.0) &&
+                        std::isfinite(fiv[n.b].lo) && std::isfinite(fiv[n.b].hi)) {
+                        fiv[n.a] = iv_intersect(fiv[n.a], iv_mul(z, fiv[n.b], w));
+                    }
+                    if ((z.lo > 0.0 || z.hi < 0.0) &&
+                        !fiv[n.a].may_be_nan && std::isfinite(fiv[n.a].lo) && std::isfinite(fiv[n.a].hi)) {
+                        fiv[n.b] = iv_intersect(fiv[n.b], iv_div(fiv[n.a], z, w));
+                    }
+                    if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
                 }
-                if (!z.may_be_nan && (z.lo > 0.0 || z.hi < 0.0) &&
-                    !fiv[n.a].may_be_nan && std::isfinite(fiv[n.a].lo) && std::isfinite(fiv[n.a].hi)) {
-                    fiv[n.b] = iv_intersect(fiv[n.b], iv_div(fiv[n.a], z, w));
-                }
-                if (fiv[n.a].empty() || fiv[n.b].empty()) return false;
                 break;
             case BVOp::FSqrt:
                 if (!z.may_be_nan && !z.real_empty() && z.lo >= 0.0) {

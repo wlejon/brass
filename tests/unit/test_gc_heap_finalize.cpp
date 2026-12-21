@@ -250,11 +250,15 @@ TEST_CASE("gc::Heap finalize - a minor collection decides weak slots naming youn
     const std::vector<uint64_t> old_before(roots.slots.begin(), roots.slots.begin() + 64);
     const auto id = h.add_root_source(&visit_weak_roots, &roots);
     collect_scrubbed(h, CollectionKind::Minor);
-    for (size_t i = 0; i < 64; ++i) CHECK_EQ(roots.slots[i], old_before[i]);  // old: undecided, untouched
-    for (size_t i = 0; i < 64; ++i) {
-        if (i % 2 == 0) CHECK_EQ(roots.slots[64 + i], young_strong[i]);       // moved with its target
-        else CHECK_EQ(roots.slots[64 + i], kCleared);                         // died young
-    }
+    // Check in a child frame so no odd (dead) old pointer lingers in this frame's
+    // registers/spills when the subsequent Full GC scans the stack conservatively.
+    in_own_frame([&] {
+        for (size_t i = 0; i < 64; ++i) CHECK_EQ(roots.slots[i], old_before[i]);  // old: undecided, untouched
+        for (size_t i = 0; i < 64; ++i) {
+            if (i % 2 == 0) CHECK_EQ(roots.slots[64 + i], young_strong[i]);       // moved with its target
+            else CHECK_EQ(roots.slots[64 + i], kCleared);                         // died young
+        }
+    });
     collect_scrubbed(h, CollectionKind::Full);
     for (size_t i = 0; i < 64; ++i) CHECK_EQ(roots.slots[i], i % 2 == 0 ? strong[i] : kCleared);
     h.remove_root_source(id);

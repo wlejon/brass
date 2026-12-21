@@ -260,6 +260,48 @@ TEST_CASE("64-Bit Bitvector Boundaries & Signed/Unsigned Optimization") {
         BVNodeId bw = ctx.make_binary(BVOp::And, ctx.make_binary(BVOp::FGe, w, lo, 1), ctx.make_binary(BVOp::FLe, w, hi, 1), 1);
         CHECK_EQ(solve_fp_icp(ctx, ctx.make_binary(BVOp::And, bad, ctx.make_binary(BVOp::And, bx, bw, 1), 1)).status, SolveOutcome::Unsat);
     }
+
+    // 5. Soundness regression: finite + always-NaN sub-expression must NEVER collapse
+    //    to unreachable during ICP backward contraction (NaN is absorbing for FAdd/FMul/FSub/FDiv).
+    {
+        BVContext ctx;
+        BVNodeId x = ctx.make_var("x", 32, true);
+        BVNodeId y = ctx.make_var("y", 32, true);
+        BVNodeId loX = ctx.make_const(0xBFC00000ULL, 32); // -1.5f
+        BVNodeId hiX = ctx.make_const(0xBE4CCCCDULL, 32); // -0.2f
+        BVNodeId loY = ctx.make_const(0xBF800000ULL, 32); // -1.0f
+        BVNodeId hiY = ctx.make_const(0x3F800000ULL, 32); //  1.0f
+        BVNodeId zero = ctx.make_const(0x00000000ULL, 32);
+        BVNodeId qnan = ctx.make_const(0x7FC00000ULL, 32);
+        BVNodeId dom = ctx.make_binary(
+            BVOp::And,
+            ctx.make_binary(BVOp::And, ctx.make_binary(BVOp::FGe, x, loX, 1), ctx.make_binary(BVOp::FLe, x, hiX, 1), 1),
+            ctx.make_binary(BVOp::And, ctx.make_binary(BVOp::FGe, y, loY, 1), ctx.make_binary(BVOp::FLe, y, hiY, 1), 1),
+            1);
+        // Simulate log(x) over strictly negative x: ite(x < 0, NaN, x) + y
+        BVNodeId logNeg = ctx.make_ite(ctx.make_binary(BVOp::FLt, x, zero, 1), qnan, x);
+        BVNodeId sum = ctx.make_binary(BVOp::FAdd, y, logNeg, 32);
+        FpRange fr = enclose_fp(ctx, sum, dom);
+        CHECK(fr.reachable);
+        CHECK(fr.may_be_nan);
+
+        // 6. Soundness regression: fmax(sqrt(x), -2.0) / fmin(-sqrt(x), 2.0) over strictly
+        //    negative x must stay reachable across ICP sweeps (sweep 0 has sqrt(x) in [0,+inf]U{NaN};
+        //    fmax(NaN, -2.0) = -2.0 must be included so sweep 1's [-2,-2] doesn't intersect to empty).
+        BVNodeId neg2 = ctx.make_const(0xC0000000ULL, 32); // -2.0f
+        BVNodeId pos2 = ctx.make_const(0x40000000ULL, 32); //  2.0f
+        BVNodeId sq = ctx.make_unary(BVOp::FSqrt, x, 32);
+        BVNodeId clamped = ctx.make_binary(BVOp::FMin, ctx.make_binary(BVOp::FMax, sq, neg2, 32), pos2, 32);
+        BVNodeId comb = ctx.make_binary(BVOp::FAdd, y, clamped, 32);
+        auto ranges = enclose_fp(ctx, std::vector<BVNodeId>{sq, clamped, comb}, dom);
+        CHECK(ranges[0].reachable);
+        CHECK(ranges[0].may_be_nan);
+        CHECK(ranges[1].reachable);
+        CHECK(!ranges[1].may_be_nan);
+        CHECK(ranges[1].lo <= -2.0 && ranges[1].hi >= -2.0);
+        CHECK(ranges[2].reachable);
+        CHECK(ranges[2].lo <= -3.0 && ranges[2].hi >= -1.0);
+    }
 }
 
 #ifdef BRASS_STANDALONE_TEST

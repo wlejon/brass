@@ -178,7 +178,13 @@ bool MirValueProver::model_call(const Instruction* call, const std::vector<BVNod
                 land(ctx_.make_binary(BVOp::FEq, x, zero, 1), ctx_.make_binary(BVOp::FLe, args[1], zero, 1)), 1);
             out = ctx_.make_ite(bad, nan, out);
         }
-        scalar = out;
+        // IEEE-754 / GLSL math functions propagate NaN operands; without this guard,
+        // ordered comparisons like `x < 0` are false for NaN and fall through to finite `out`.
+        BVNodeId any_nan = is_nan(x);
+        for (uint32_t i = 1; i < m->arity; ++i) {
+            any_nan = ctx_.make_binary(BVOp::Or, any_nan, is_nan(args[i]), 1);
+        }
+        scalar = ctx_.make_ite(any_nan, nan, out);
         return true;
     }
 
@@ -465,6 +471,14 @@ void MirValueProver::observe(SymInstEvent& ev) {
                 lanes.push_back(new_float(std::move(r), load_domain(p), type_bv_width(t.element_type())));
             }
             vecs[inst->result()] = std::move(lanes);
+            break;
+        }
+        case Opcode::fconst_f64: {
+            // Constant-folded domain errors (e.g. `sqrt(-0.5)` -> `fconst NaN`) must still be
+            // checked as reachable NaN/Inf sites so they cannot silently slip past the prover.
+            if (inst->result() && !std::isfinite(inst->imm_f64())) {
+                arith(CheckKind::Arith, {});
+            }
             break;
         }
         case Opcode::add:
