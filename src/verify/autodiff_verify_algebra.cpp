@@ -313,7 +313,8 @@ SoundInterval eval_sound_fp_interval(const BVContext& ctx, BVNodeId id,
         if (!iv.finite_non_nan()) return iv;
         if (n.width == 64) return iv;
         if (n.width != 32) return {};
-        constexpr double kMax = static_cast<double>(std::numeric_limits<float>::max());
+        // (static: read only inside the lambdas below, a plain constexpr local is never captured, and MSVC calls it unused.)
+        static constexpr double kMax = static_cast<double>(std::numeric_limits<float>::max());
         auto down = [&](double v) -> double {
             if (v < -kMax) return -INFINITY;
             if (v > kMax) return kMax;
