@@ -33,6 +33,11 @@ target_link_libraries(brass-fuzz
         brass
 )
 
+# MSVC deprecates sscanf (C4996), an error under /WX.
+if(MSVC)
+    target_compile_definitions(brass-fuzz PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
 add_executable(brass-superopt
     brass-superopt/main.cpp
 )
