@@ -64,6 +64,9 @@ private:
     std::unordered_map<const Value*, uint32_t> value_uses_;        // uses other than as a br_if/select condition
     std::unordered_map<uint8_t, Reg> special_cache_;               // invariant SpecialReg -> register read in the prologue
     std::unordered_set<const Value*> shared_ptrs_;
+    std::unordered_set<const Value*> local_ptrs_;                  // an alloca's address, and what is made from it
+    StateSpace space_of(const Value* ptr) const { return local_ptrs_.count(ptr) ? StateSpace::local : StateSpace::global; }
+    void lower_alloca(const brass::Instruction& inst);
     std::unordered_map<const Value*, CoopSlot> coop_;
 
     // ---- setup (ptx_isel.cpp) ---------------------------------------------

@@ -52,6 +52,7 @@ Function PtxISel::lower(const brass::Function& mir_fn) {
     value_uses_.clear();
     special_cache_.clear();
     shared_ptrs_.clear();
+    local_ptrs_.clear();
     coop_.clear();
 
     find_shared_allocs(mir_fn);
@@ -90,19 +91,23 @@ void PtxISel::find_shared_allocs(const brass::Function& mir_fn) {
             if (inst->opcode() == brass::Opcode::call && inst->result() && is_sh_alloc(inst->symbol())) {
                 shared_ptrs_.insert(inst->result());
             }
+            if (inst->opcode() == brass::Opcode::alloca_ && inst->result()) local_ptrs_.insert(inst->result());
         }
     }
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (const BasicBlock* bb : mir_fn.blocks()) {
-            for (const brass::Instruction* inst : *bb) {
-                if (!inst->result() || !inst->type().is_pointer() || shared_ptrs_.count(inst->result())) continue;
-                for (size_t i = 0; i < inst->operand_count(); ++i) {
-                    if (shared_ptrs_.count(inst->operand(i))) {
-                        shared_ptrs_.insert(inst->result());
-                        changed = true;
-                        break;
+    // (A pointer made from one of them, by an add, a phi or a select, is in the same space.)
+    for (auto* set : {&shared_ptrs_, &local_ptrs_}) {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const BasicBlock* bb : mir_fn.blocks()) {
+                for (const brass::Instruction* inst : *bb) {
+                    if (!inst->result() || !inst->type().is_pointer() || set->count(inst->result())) continue;
+                    for (size_t i = 0; i < inst->operand_count(); ++i) {
+                        if (set->count(inst->operand(i))) {
+                            set->insert(inst->result());
+                            changed = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -330,6 +335,7 @@ void PtxISel::lower_instruction(const brass::Instruction& inst) {
         case Opcode::bitcast_f32_i32: lower_bitcast(inst); break;
 
         // Memory
+        case Opcode::alloca_:       lower_alloca(inst); break;
         case Opcode::load:          lower_load(inst); break;
         case Opcode::store:         lower_store(inst); break;
         case Opcode::vload:         lower_vload(inst); break;

@@ -347,11 +347,14 @@ struct Param {
     std::string name;
 };
 
+// A function-scope array: `.shared` (a workgroup's) or `.local` (a thread's
+// own, what an alloca becomes).
 struct SharedDecl {
     Type type = Type::none;
     std::string name;
     uint32_t count = 0;
     uint32_t align = 4;
+    StateSpace space = StateSpace::shared;
 };
 
 class Function {

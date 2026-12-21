@@ -422,7 +422,7 @@ std::string print_body(const Function& fn, bool native_tanh, bool native_bf16) {
         ss << "    .reg " << reg_decl_type(rc) << " " << reg_prefix(rc) << "<" << n << ">;\n";
     }
     for (const auto& sh : fn.shared) {
-        ss << "    .shared .align " << sh.align << " ." << to_string(sh.type) << " "
+        ss << "    ." << to_string(sh.space) << " .align " << sh.align << " ." << to_string(sh.type) << " "
            << sh.name << "[" << sh.count << "];\n";
     }
     ss << "\n";

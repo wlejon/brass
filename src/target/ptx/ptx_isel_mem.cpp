@@ -1,13 +1,27 @@
-// PtxISel: loads and stores. MIR load/store/vload/vstore are always .global;
-// shared memory is reached only through the explicit ptx_shared_* intrinsics
-// (ptx_isel_intrinsics_mem.cpp), never by pointer provenance.
+// PtxISel: loads and stores. MIR load/store/vload/vstore are .global, or
+// .local when their pointer is a thread's own array (an alloca, or made from
+// one: local_ptrs_). Shared memory is reached only through the explicit
+// ptx_shared_* intrinsics (ptx_isel_intrinsics_mem.cpp).
 
 #include <brass/target/ptx/ptx_isel.hpp>
 #include <brass/mir/instruction.hpp>
 
 #include <cstddef>
+#include <string>
 
 namespace brass::ptx {
+
+// alloca <bytes> -> ptr:   .local .align 16 .b32 lmem_<n>[words]; mov.u64 %rd, lmem_<n>
+// (The address is in the local window: every access made from it is .local.)
+void PtxISel::lower_alloca(const brass::Instruction& inst) {
+    const int64_t bytes = inst.imm_i32();
+    if (bytes <= 0) malformed(inst, "alloca requires a positive byte size");
+    Reg dst = result_reg(inst);
+    if (dst.cls != RegClass::B64) malformed(inst, "alloca address must be a ptr/i64 result");
+    std::string name = "lmem_" + std::to_string(fn_->shared.size());
+    fn_->add_shared(Type::b32, name, static_cast<uint32_t>((bytes + 3) / 4), 16).space = StateSpace::local;
+    emit(Inst::make(Opcode::mov, Type::u64).dst(dst).src(Operand::symbol(name)));
+}
 
 // ---------------------------------------------------------------------------
 // Scalar
@@ -15,7 +29,7 @@ namespace brass::ptx {
 
 void PtxISel::lower_load(const brass::Instruction& inst) {
     if (!inst.operand(0)) malformed(inst, "missing pointer");
-    emit(Inst::make(Opcode::ld, type_for(inst.type())).space(StateSpace::global)
+    emit(Inst::make(Opcode::ld, type_for(inst.type())).space(space_of(inst.operand(0)))
              .dst(result_reg(inst))
              .src(Operand::addr(reg_of(inst.operand(0), "pointer"), inst.offset())));
 }
@@ -25,7 +39,7 @@ void PtxISel::lower_store(const brass::Instruction& inst) {
     if (!inst.operand(0) || !inst.operand(1)) malformed(inst, "missing operand");
     const Value* value = inst.operand(1);
     Type t = type_for(value->type());
-    emit(Inst::make(Opcode::st, t).space(StateSpace::global)
+    emit(Inst::make(Opcode::st, t).space(space_of(inst.operand(0)))
              .src(Operand::addr(reg_of(inst.operand(0), "pointer"), inst.offset()))
              .src(operand_of(value, Opcode::st, 1, t, "value")));
 }
@@ -56,7 +70,7 @@ void PtxISel::emit_vector_access(Opcode op, StateSpace space, brass::Type vt, Re
 void PtxISel::lower_vload(const brass::Instruction& inst) {
     if (!inst.operand(0)) malformed(inst, "missing pointer");
     if (!inst.type().is_vector()) malformed(inst, "vector load of a non-vector type");
-    emit_vector_access(Opcode::ld, StateSpace::global, inst.type(),
+    emit_vector_access(Opcode::ld, space_of(inst.operand(0)), inst.type(),
                        reg_of(inst.operand(0), "pointer"), inst.offset(), result_regs(inst));
 }
 
@@ -64,7 +78,7 @@ void PtxISel::lower_vstore(const brass::Instruction& inst) {
     if (!inst.operand(0) || !inst.operand(1)) malformed(inst, "missing operand");
     const Value* value = inst.operand(1);
     if (!value->type().is_vector()) malformed(inst, "vector store of a non-vector value");
-    emit_vector_access(Opcode::st, StateSpace::global, value->type(),
+    emit_vector_access(Opcode::st, space_of(inst.operand(0)), value->type(),
                        reg_of(inst.operand(0), "pointer"), inst.offset(), regs_of(value, "value"));
 }
 
@@ -105,7 +119,7 @@ Reg PtxISel::indexed_address(const brass::Instruction& inst, const Value* base, 
 
 void PtxISel::lower_load_indexed(const brass::Instruction& inst) {
     Reg addr = indexed_address(inst, inst.operand(0), inst.operand(1));
-    emit(Inst::make(Opcode::ld, type_for(inst.type())).space(StateSpace::global)
+    emit(Inst::make(Opcode::ld, type_for(inst.type())).space(space_of(inst.operand(0)))
              .dst(result_reg(inst))
              .src(Operand::addr(addr, inst.offset())));
 }
@@ -115,7 +129,7 @@ void PtxISel::lower_store_indexed(const brass::Instruction& inst) {
     if (!value) malformed(inst, "missing value");
     Reg addr = indexed_address(inst, inst.operand(0), inst.operand(1));
     Type t = type_for(value->type());
-    emit(Inst::make(Opcode::st, t).space(StateSpace::global)
+    emit(Inst::make(Opcode::st, t).space(space_of(inst.operand(0)))
              .src(Operand::addr(addr, inst.offset()))
              .src(operand_of(value, Opcode::st, 1, t, "value")));
 }
