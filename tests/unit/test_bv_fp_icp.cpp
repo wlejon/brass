@@ -301,6 +301,15 @@ TEST_CASE("64-Bit Bitvector Boundaries & Signed/Unsigned Optimization") {
         CHECK(ranges[1].lo <= -2.0 && ranges[1].hi >= -2.0);
         CHECK(ranges[2].reachable);
         CHECK(ranges[2].lo <= -3.0 && ranges[2].hi >= -1.0);
+
+        // 7. Regression: FNe(x, x) (is_nan) on a finite non-point interval must evaluate
+        //    to definitively false so safe math calls (sin/exp/log) don't spuriously may_be_nan.
+        BVNodeId nan_y = ctx.make_binary(BVOp::FNe, y, y, 1);
+        BVNodeId safe_ite = ctx.make_ite(nan_y, qnan, y);
+        FpRange fr_safe = enclose_fp(ctx, safe_ite, dom);
+        CHECK(fr_safe.reachable);
+        CHECK(!fr_safe.may_be_nan);
+        CHECK(fr_safe.lo >= -1.01 && fr_safe.hi <= 1.01);
     }
 }
 

@@ -313,6 +313,11 @@ void forward_eval(
             }
             case BVOp::FLt: {
                 const auto& a = fiv[n.a];
+                if (n.a == n.b) {
+                    bdom[id].can_true = false;
+                    bdom[id].can_false = true;
+                    break;
+                }
                 const auto& b = fiv[n.b];
                 bdom[id].can_true = !a.real_empty() && !b.real_empty() && (a.lo < b.hi);
                 bdom[id].can_false = a.may_be_nan || b.may_be_nan || a.real_empty() || b.real_empty() || (a.hi >= b.lo);
@@ -320,6 +325,11 @@ void forward_eval(
             }
             case BVOp::FLe: {
                 const auto& a = fiv[n.a];
+                if (n.a == n.b) {
+                    bdom[id].can_true = !a.real_empty();
+                    bdom[id].can_false = a.may_be_nan;
+                    break;
+                }
                 const auto& b = fiv[n.b];
                 bdom[id].can_true = !a.real_empty() && !b.real_empty() && (a.lo <= b.hi);
                 bdom[id].can_false = a.may_be_nan || b.may_be_nan || a.real_empty() || b.real_empty() || (a.hi > b.lo);
@@ -327,6 +337,11 @@ void forward_eval(
             }
             case BVOp::FGt: {
                 const auto& a = fiv[n.a];
+                if (n.a == n.b) {
+                    bdom[id].can_true = false;
+                    bdom[id].can_false = true;
+                    break;
+                }
                 const auto& b = fiv[n.b];
                 bdom[id].can_true = !a.real_empty() && !b.real_empty() && (a.hi > b.lo);
                 bdom[id].can_false = a.may_be_nan || b.may_be_nan || a.real_empty() || b.real_empty() || (a.lo <= b.hi);
@@ -334,6 +349,11 @@ void forward_eval(
             }
             case BVOp::FGe: {
                 const auto& a = fiv[n.a];
+                if (n.a == n.b) {
+                    bdom[id].can_true = !a.real_empty();
+                    bdom[id].can_false = a.may_be_nan;
+                    break;
+                }
                 const auto& b = fiv[n.b];
                 bdom[id].can_true = !a.real_empty() && !b.real_empty() && (a.hi >= b.lo);
                 bdom[id].can_false = a.may_be_nan || b.may_be_nan || a.real_empty() || b.real_empty() || (a.lo < b.hi);
@@ -341,6 +361,11 @@ void forward_eval(
             }
             case BVOp::FEq: {
                 const auto& a = fiv[n.a];
+                if (n.a == n.b) {
+                    bdom[id].can_true = !a.real_empty();
+                    bdom[id].can_false = a.may_be_nan;
+                    break;
+                }
                 const auto& b = fiv[n.b];
                 bool overlap = !a.real_empty() && !b.real_empty() && std::max(a.lo, b.lo) <= std::min(a.hi, b.hi);
                 bdom[id].can_true = overlap;
@@ -349,6 +374,11 @@ void forward_eval(
             }
             case BVOp::FNe: {
                 const auto& a = fiv[n.a];
+                if (n.a == n.b) {
+                    bdom[id].can_true = a.may_be_nan;
+                    bdom[id].can_false = !a.real_empty();
+                    break;
+                }
                 const auto& b = fiv[n.b];
                 bool overlap = !a.real_empty() && !b.real_empty() && std::max(a.lo, b.lo) <= std::min(a.hi, b.hi);
                 bdom[id].can_false = overlap;

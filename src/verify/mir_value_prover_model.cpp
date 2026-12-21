@@ -165,14 +165,76 @@ bool MirValueProver::model_call(const Instruction* call, const std::vector<BVNod
             BVNodeId both0 = land(ctx_.make_binary(BVOp::FEq, x, zero, 1), ctx_.make_binary(BVOp::FEq, args[1], zero, 1));
             out = ctx_.make_ite(both0, nan, out);
         } else if (math == "exp" || math == "exp2") {
-            const double lim = math == "exp" ? 88.72283935546875 : 128.0;
-            out = ctx_.make_ite(ctx_.make_binary(BVOp::FGt, x, fconst(lim, w), 1), pinf, out);
+            // IEEE-754 overflow boundary: expf(88.72283935546875f) == +Inf, exp2f(128.0f) == +Inf
+            // (and exp(709.782712893384) == +Inf, exp2(1024.0) == +Inf for f64).
+            const double lim = (w == 32)
+                ? (math == "exp" ? 88.72283935546875 : 128.0)
+                : (math == "exp" ? 709.782712893384 : 1024.0);
+            out = ctx_.make_ite(ctx_.make_binary(BVOp::FGe, x, fconst(lim, w), 1), pinf, out);
         } else if (math == "log" || math == "log2") {
             out = ctx_.make_ite(ctx_.make_binary(BVOp::FLt, x, zero, 1), nan,
                                 ctx_.make_ite(ctx_.make_binary(BVOp::FEq, x, zero, 1), fconst(-INFINITY, w), out));
         } else if (math == "pow") {
-            // GLSL: undefined for x < 0, and for x == 0 with y <= 0. Overflow
-            // is not modelled: the result is any finite non-negative float.
+            // GLSL: undefined for x < 0, and for x == 0 with y <= 0.
+            // Also model overflow to +Inf soundly so pow(x, y) never falsely certifies +Inf / (Inf - Inf).
+            const double max_fin = (w == 32) ? 3.4028234663852886e38 : 1.7976931348623157e308;
+            FloatIcpOptions eo;
+            eo.max_boxes = 8;
+            eo.timeout_ms = std::min<uint64_t>(opts_.query_timeout_ms, 20);
+            eo.int_var_bounds = int_bounds_;
+            const FpRange rx = enclose_fp(ctx_, x, domain_for(x), eo);
+            const FpRange ry = enclose_fp(ctx_, args[1], domain_for(args[1]), eo);
+            bool always_ovf = false;
+            bool may_ovf = true;
+            if (rx.reachable && ry.reachable && std::isfinite(rx.lo) && std::isfinite(rx.hi) &&
+                std::isfinite(ry.lo) && std::isfinite(ry.hi)) {
+                const double pos_lo = rx.lo > 0.0 ? rx.lo : 1e-38;
+                if (rx.lo > 1.0 && ry.lo > 0.0 && !(std::pow(rx.lo, ry.lo) < max_fin)) always_ovf = true;
+                if (rx.lo > 0.0 && rx.hi < 1.0 && ry.hi < 0.0 && !(std::pow(rx.hi, ry.hi) < max_fin)) always_ovf = true;
+                if (always_ovf) {
+                    may_ovf = true;
+                } else if (rx.hi <= 0.0) {
+                    may_ovf = false;
+                } else if (rx.lo <= 0.0 && ry.lo < 0.0) {
+                    may_ovf = true;
+                } else {
+                    const double c[4] = {
+                        std::pow(pos_lo, ry.lo), std::pow(pos_lo, ry.hi),
+                        std::pow(rx.hi, ry.lo),  std::pow(rx.hi, ry.hi)
+                    };
+                    may_ovf = false;
+                    for (double cv : c) {
+                        if (!std::isfinite(cv) || cv >= max_fin * 0.999) { may_ovf = true; break; }
+                    }
+                }
+            }
+            if (always_ovf) {
+                out = pinf;
+            } else if (may_ovf) {
+                auto down_f = [w](double v) {
+                    if (w == 32 && std::isfinite(v)) return static_cast<double>(std::nextafterf(static_cast<float>(v), 0.0f));
+                    return v;
+                };
+                auto up_f = [w](double v) {
+                    if (w == 32 && std::isfinite(v)) return static_cast<double>(std::nextafterf(static_cast<float>(v), +INFINITY));
+                    return v;
+                };
+                if (ry.reachable && std::isfinite(ry.lo) && ry.lo == ry.hi && ry.lo > 0.0) {
+                    const double xlim = down_f(std::pow(max_fin, 1.0 / ry.lo));
+                    out = ctx_.make_ite(ctx_.make_binary(BVOp::FGe, x, fconst(xlim, w), 1), pinf, out);
+                } else if (ry.reachable && std::isfinite(ry.lo) && ry.lo == ry.hi && ry.lo < 0.0) {
+                    const double xlim = up_f(std::pow(max_fin, 1.0 / ry.lo));
+                    BVNodeId ovf_c = land(ctx_.make_binary(BVOp::FGt, x, zero, 1),
+                                          ctx_.make_binary(BVOp::FLe, x, fconst(xlim, w), 1));
+                    out = ctx_.make_ite(ovf_c, pinf, out);
+                } else if (rx.reachable && std::isfinite(rx.lo) && rx.lo == rx.hi && rx.lo > 1.0) {
+                    const double ylim = down_f(std::log(max_fin) / std::log(rx.lo));
+                    out = ctx_.make_ite(ctx_.make_binary(BVOp::FGe, args[1], fconst(ylim, w), 1), pinf, out);
+                } else {
+                    BVNodeId ovf_flag = ctx_.make_var("pow_ovf", 1, false);
+                    out = ctx_.make_ite(ovf_flag, pinf, out);
+                }
+            }
             BVNodeId bad = ctx_.make_binary(
                 BVOp::Or, ctx_.make_binary(BVOp::FLt, x, zero, 1),
                 land(ctx_.make_binary(BVOp::FEq, x, zero, 1), ctx_.make_binary(BVOp::FLe, args[1], zero, 1)), 1);
