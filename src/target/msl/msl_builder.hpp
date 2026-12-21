@@ -36,11 +36,13 @@ private:
     std::ostringstream body_;
     std::unordered_map<const Value*, std::string> val_names_;
     std::unordered_set<const Value*> shared_ptrs_;
+    std::unordered_set<const Value*> local_ptrs_; // thread-local arrays from `alloca`
     std::unordered_set<const Value*> inlined_consts_;
     std::unordered_set<const Value*> local_vals_;
     std::unordered_map<const Value*, std::pair<std::string, int>> coop_vars_; // name, use (0=A,1=B,2=Acc)
     uint32_t shared_count_ = 0;
     uint32_t coop_count_ = 0;
+    uint32_t local_count_ = 0;
     uint32_t tmp_seq_ = 0;
     bool need_tid_ = false;
     bool need_ntid_ = false;
@@ -48,6 +50,7 @@ private:
     bool need_nctaid_ = false;
     bool need_lane_ = false;
     bool need_sg_ = false;
+    bool need_sg_size_ = false;
 
     void indent_line(int d) {
         for (int i = 0; i < d; ++i) body_ << "    ";
@@ -88,7 +91,8 @@ private:
     }
 
     uint32_t const_i32_arg(const Value* v, const Instruction& inst) const;
-    void find_shared_allocs();
+    void find_pointer_spaces();
+    void declare_local_alloca(const Instruction& inst, std::ostream& decls);
     std::string phi_name(size_t node_idx, size_t param_idx) const {
         return "_phi_" + std::to_string(node_idx) + "_" + std::to_string(param_idx);
     }
@@ -100,7 +104,7 @@ private:
     std::string zero_init(Type t, const Value* v) const;
     std::string val_expr(const Value* v) const;
     std::string ptr_space(const Value* ptr) const {
-        return shared_ptrs_.count(ptr) ? "threadgroup" : "device";
+        return shared_ptrs_.count(ptr) ? "threadgroup" : local_ptrs_.count(ptr) ? "thread" : "device";
     }
     void emit_edge_args(size_t edge_idx, int d);
     void emit_node(size_t n, size_t stop_node, size_t loop_merge, size_t loop_cont, int d);

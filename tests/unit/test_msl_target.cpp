@@ -354,6 +354,94 @@ TEST_CASE("MSL Target - Narrow & Shared Byte Offsets and Threadgroup Phi Propaga
     CHECK(has(k.source, "threadgroup uint8_t* _phi_"));
 }
 
+TEST_CASE("MSL Target - Alloca Lowers to Thread-Local Arrays with Indexed and Loop-Carried Access") {
+    Module mod("msl_alloca");
+    Function* fn = mod.create_function("alloca_kernel", Type::void_type(), {Type::ptr(), Type::i32()});
+    Builder b(mod);
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    b.position_at_end(entry);
+    Value* out_buf = b.add_block_param(entry, Type::ptr());
+    Value* idx = b.add_block_param(entry, Type::i32());
+
+    KernelBuilder kb(b);
+    Value* arr = b.build_alloca(40, 4);   // f32[10]
+    Value* vec = b.build_alloca(32, 16);  // f32x4[2]
+    b.build_store(Type::f32(), arr, 0, kb.const_f32(2.0f));
+    b.build_store_indexed(Type::f32(), arr, idx, 4, 4, kb.const_f32(3.0f));
+    Value* a0 = b.build_load_indexed(Type::f32(), arr, idx, 4);
+    b.build_store(Type::f32x4(), vec, 16, b.build_vbroadcast(Type::f32x4(), a0));
+    Value* v1 = b.build_vload(Type::f32x4(), vec, 16);
+
+    // A loop-carried pointer into the local array walks its elements.
+    auto res = kb.for_range_reduce_n(
+        kb.const_i32(0), kb.const_i32(10), kb.const_i32(1),
+        {arr, kb.const_f32(0.0f)},
+        [&](Value*, const std::vector<Value*>& st) -> std::vector<Value*> {
+            Value* v = b.build_load(Type::f32(), st[0], 0);
+            return {kb.add(st[0], kb.const_i64(4)), b.build_add(st[1], v)};
+        });
+    kb.store_f32(out_buf, res[1], 0);
+    b.build_vstore(Type::f32x4(), out_buf, 16, v1);
+    b.build_ret_void();
+    fn->rebuild_cfg_predecessors();
+
+    MslKernel k = MslTarget::compile(*fn);
+    CHECK(has(k.source, "uint4 _loc_0[3];"));
+    CHECK(has(k.source, "uint4 _loc_1[2];"));
+    CHECK(has(k.source, "((thread uint8_t*)_loc_0)"));
+    CHECK(has(k.source, "reinterpret_cast<thread float*>"));
+    CHECK(has(k.source, "reinterpret_cast<const thread float*>"));
+    CHECK(has(k.source, "reinterpret_cast<const thread float4*>"));
+    CHECK(has(k.source, "thread uint8_t* _phi_"));
+    CHECK(!has(k.source, "threadgroup"));
+    CHECK(!k.uses_shared_memory);
+}
+
+TEST_CASE("MSL Target - SPIR-V Subgroup Intrinsics Lower to SIMD-Group Functions") {
+    Module mod("msl_subgroup");
+    Function* fn = mod.create_function("subgroup_kernel", Type::void_type(), {Type::ptr(), Type::f32(), Type::i32()});
+    Builder b(mod);
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    b.position_at_end(entry);
+    Value* out_buf = b.add_block_param(entry, Type::ptr());
+    Value* x = b.add_block_param(entry, Type::f32());
+    Value* n = b.add_block_param(entry, Type::i32());
+
+    KernelBuilder kb(b);
+    Value* lane = b.build_call("spirv_subgroup_local_id", Type::i32());
+    Value* size = b.build_call("spirv_subgroup_size", Type::i32());
+    Value* first = b.build_call("spirv_subgroup_broadcast_first_i32", Type::i32(), {lane});
+    Value* firstf = b.build_call("spirv_subgroup_broadcast_first_f32", Type::f32(), {x});
+    Value* sumf = b.build_call("spirv_subgroup_add_f32", Type::f32(), {x});
+    Value* sumi = b.build_call("spirv_subgroup_add_i32", Type::i32(), {n});
+    Value* minf = b.build_call("spirv_subgroup_min_f32", Type::f32(), {x});
+    Value* mini = b.build_call("spirv_subgroup_min_i32", Type::i32(), {n});
+    Value* maxf = b.build_call("spirv_subgroup_max_f32", Type::f32(), {x});
+    Value* maxi = b.build_call("spirv_subgroup_max_i32", Type::i32(), {n});
+    Value* all = b.build_call("spirv_subgroup_all", Type::i32(), {n});
+    Value* any = b.build_call("spirv_subgroup_any", Type::i32(), {n});
+    kb.store_i32(out_buf, b.build_add(b.build_add(lane, size), first), 0);
+    kb.store_f32(out_buf, b.build_add(b.build_add(firstf, sumf), b.build_add(minf, maxf)), 4);
+    kb.store_i32(out_buf, b.build_add(b.build_add(sumi, mini), b.build_add(maxi, b.build_add(all, any))), 8);
+    b.build_ret_void();
+    fn->rebuild_cfg_predecessors();
+
+    MslKernel k = MslTarget::compile(*fn);
+    CHECK(has(k.source, "uint _lane [[thread_index_in_simdgroup]]"));
+    CHECK(has(k.source, "uint _sgsize [[threads_per_simdgroup]]"));
+    CHECK(has(k.source, "static_cast<int32_t>(_lane)"));
+    CHECK(has(k.source, "static_cast<int32_t>(_sgsize)"));
+    CHECK_EQ(count_of(k.source, "simd_broadcast_first("), 2u);
+    CHECK_EQ(count_of(k.source, "simd_sum("), 2u);
+    CHECK_EQ(count_of(k.source, "simd_min("), 2u);
+    CHECK_EQ(count_of(k.source, "simd_max("), 2u);
+    CHECK(has(k.source, "simd_all("));
+    CHECK(has(k.source, "simd_any("));
+    CHECK(!has(k.source, "spirv_"));
+}
+
 TEST_CASE("MSL Target - Exhaustive Intrinsic Parity (Math, Sync Shuffle, Shared I64, Atomics)") {
     Module mod("msl_parity");
     Function* fn = mod.create_function("parity_kernel", Type::void_type(),

@@ -52,6 +52,40 @@ void MslFnBuilder::lower_call(const Instruction& inst, int d) {
         return;
     }
 
+    // Whole-subgroup operations (the SPIR-V GroupNonUniform set brokernel
+    // emits for subgroup_* builtins), on the Metal SIMD-group.
+    if (sym == "spirv_subgroup_local_id") {
+        need_lane_ = true;
+        emit_assign(inst, "static_cast<int32_t>(_lane)", d);
+        return;
+    }
+    if (sym == "spirv_subgroup_size") {
+        need_sg_size_ = true;
+        emit_assign(inst, "static_cast<int32_t>(_sgsize)", d);
+        return;
+    }
+    if (sym == "spirv_subgroup_add_f32" || sym == "spirv_subgroup_add_i32") {
+        emit_assign(inst, "simd_sum(" + arg(0) + ")", d);
+        return;
+    }
+    if (sym == "spirv_subgroup_min_f32" || sym == "spirv_subgroup_min_i32") {
+        emit_assign(inst, "simd_min(" + arg(0) + ")", d);
+        return;
+    }
+    if (sym == "spirv_subgroup_max_f32" || sym == "spirv_subgroup_max_i32") {
+        emit_assign(inst, "simd_max(" + arg(0) + ")", d);
+        return;
+    }
+    if (sym == "spirv_subgroup_broadcast_first_f32" || sym == "spirv_subgroup_broadcast_first_i32") {
+        emit_assign(inst, "simd_broadcast_first(" + arg(0) + ")", d);
+        return;
+    }
+    if (sym == "spirv_subgroup_all" || sym == "spirv_subgroup_any") {
+        const char* fn = (sym == "spirv_subgroup_all") ? "simd_all" : "simd_any";
+        emit_assign(inst, std::string("(") + fn + "(" + arg(0) + " != 0) ? 1 : 0)", d);
+        return;
+    }
+
     if (sym == "bar.sync" || sym == "ptx_sync" || sym == "ptx_bar_sync" || sym == "ptx_bar_sync_count") {
         indent_line(d);
         body_ << "threadgroup_barrier(mem_flags::mem_threadgroup);\n";

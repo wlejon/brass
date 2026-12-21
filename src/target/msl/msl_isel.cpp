@@ -67,7 +67,7 @@ MslEmitter::KernelResult MslFnBuilder::run() {
             fail_msl(fn_, "function has no entry block");
         }
 
-        find_shared_allocs();
+        find_pointer_spaces();
         StructuredCfg cfg = brass::gpu::structurize(fn_, "MslISel");
         cfg_ = &cfg;
 
@@ -177,6 +177,8 @@ MslEmitter::KernelResult MslFnBuilder::run() {
                     shared_ptrs_.insert(inst->result());
                     res_.uses_shared_memory = true;
                     res_.shared_memory_bytes += count * static_cast<uint32_t>(et.size_in_bytes());
+                } else if (inst->opcode() == Opcode::alloca_ && inst->result()) {
+                    declare_local_alloca(*inst, decls);
                 } else if (inst->opcode() == Opcode::call && inst->result() && is_coop_alloc(inst->symbol())) {
                     int use = coop_use_kind(inst->symbol());
                     std::string cname = "_cm_" + std::to_string(coop_count_++);
@@ -231,7 +233,7 @@ MslEmitter::KernelResult MslFnBuilder::run() {
         for (size_t i = 0; i < param_decls.size(); ++i) {
             fn_ss << "    " << param_decls[i];
             if (i + 1 < param_decls.size() || need_tid_ || need_ntid_ || need_ctaid_ ||
-                need_nctaid_ || need_lane_ || need_sg_) {
+                need_nctaid_ || need_lane_ || need_sg_ || need_sg_size_) {
                 fn_ss << ",";
             }
             fn_ss << "\n";
@@ -243,6 +245,7 @@ MslEmitter::KernelResult MslFnBuilder::run() {
         if (need_nctaid_) builtins.push_back("uint3 _nctaid [[threadgroups_per_grid]]");
         if (need_lane_)   builtins.push_back("uint _lane [[thread_index_in_simdgroup]]");
         if (need_sg_)     builtins.push_back("uint _sg [[simdgroup_index_in_threadgroup]]");
+        if (need_sg_size_) builtins.push_back("uint _sgsize [[threads_per_simdgroup]]");
         for (size_t i = 0; i < builtins.size(); ++i) {
             fn_ss << "    " << builtins[i] << (i + 1 < builtins.size() ? "," : "") << "\n";
         }
@@ -258,57 +261,6 @@ uint32_t MslFnBuilder::const_i32_arg(const Value* v, const Instruction& inst) co
         fail_msl(fn_, "shared alloc count must be positive constant in " + std::string(inst.symbol()));
     }
     return static_cast<uint32_t>(ci->imm_i32());
-}
-
-void MslFnBuilder::find_shared_allocs() {
-    for (const auto* bb : fn_.blocks()) {
-        for (const auto* inst : *bb) {
-            if (inst->opcode() == Opcode::call && inst->result() && is_shared_alloc(inst->symbol())) {
-                shared_ptrs_.insert(inst->result());
-            }
-        }
-    }
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (const auto* bb : fn_.blocks()) {
-            for (const auto* inst : *bb) {
-                if (!inst->result() || !inst->type().is_pointer() || shared_ptrs_.count(inst->result())) continue;
-                for (size_t i = 0; i < inst->operand_count(); ++i) {
-                    if (shared_ptrs_.count(inst->operand(i))) {
-                        shared_ptrs_.insert(inst->result());
-                        changed = true;
-                        break;
-                    }
-                }
-            }
-            if (const Instruction* term = bb->terminator()) {
-                auto prop = [&](const BranchTarget& tgt) {
-                    if (!tgt.block) return;
-                    const size_t n = std::min(tgt.args.size(), tgt.block->param_count());
-                    for (size_t k = 0; k < n; ++k) {
-                        const Value* pv = tgt.block->param(k);
-                        if (pv->type().is_pointer() && shared_ptrs_.count(tgt.args[k]) && !shared_ptrs_.count(pv)) {
-                            shared_ptrs_.insert(pv);
-                            changed = true;
-                        }
-                    }
-                };
-                switch (term->opcode()) {
-                    case Opcode::br: prop(term->branch_target()); break;
-                    case Opcode::br_if:
-                        prop(term->true_target());
-                        prop(term->false_target());
-                        break;
-                    case Opcode::switch_:
-                        for (const auto& sc : term->switch_cases()) prop(sc.target);
-                        prop(term->default_target());
-                        break;
-                    default: break;
-                }
-            }
-        }
-    }
 }
 
 std::string MslFnBuilder::msl_type(Type t) const {
@@ -367,7 +319,7 @@ uint32_t MslFnBuilder::scalar_param_size(Type t) const {
 }
 
 std::string MslFnBuilder::msl_val_type(Type t, const Value* v) const {
-    if (t.is_pointer()) return shared_ptrs_.count(v) ? "threadgroup uint8_t*" : "device uint8_t*";
+    if (t.is_pointer()) return std::string(ptr_space(v)) + " uint8_t*";
     return msl_type(t);
 }
 
@@ -769,6 +721,9 @@ void MslFnBuilder::lower_inst(const Instruction& inst, int d) {
             case Opcode::vor:   emit_assign(inst, "(" + arg(0) + " | " + arg(1) + ")", d); return;
             case Opcode::vxor:  emit_assign(inst, "(" + arg(0) + " ^ " + arg(1) + ")", d); return;
             case Opcode::vnot:  emit_assign(inst, "(~" + arg(0) + ")", d); return;
+
+        case Opcode::alloca_:
+            return; // declared at function scope by declare_local_alloca
 
         case Opcode::call:
             lower_call(inst, d);
