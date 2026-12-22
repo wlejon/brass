@@ -110,6 +110,17 @@ int invoke_lrat_checker(const std::filesystem::path& cnf, const std::filesystem:
 #endif
 }
 
+int invoke_lrat_bundle_checker(const std::filesystem::path& bundle_dir, bool require_lrat) {
+    std::string inner = shell_quote(BRASS_LRAT_CHECK_PATH) + " --bundle " +
+                        (require_lrat ? "--require-lrat " : "") +
+                        shell_quote(bundle_dir.string()) + null_redirect();
+#if defined(_WIN32)
+    return run_process_exit_code("\"" + inner + "\"");
+#else
+    return run_process_exit_code(inner);
+#endif
+}
+
 void write_file_str(const std::filesystem::path& p, const std::string& s) {
     std::ofstream f(p, std::ios::out | std::ios::binary | std::ios::trunc);
     REQUIRE(f.is_open());
@@ -261,6 +272,188 @@ bb3(%v: i64):
     CHECK(per_stage_lrat["arm64_emit"] >= 1);
     CHECK(per_stage_lrat["bytecode_emit"] >= 1);
 
+    // 4a) Single-shot pure-C11 TCB `--bundle --require-lrat` verification of the 4-tier bundle
+    // (checks manifest.json schema, FIPS 180-4 SHA-256 of every .cnf, proof step/hint counts, and LRAT proofs)
+    CHECK_EQ(invoke_lrat_bundle_checker(tmp.path, false), 0);
+    CHECK_EQ(invoke_lrat_bundle_checker(tmp.path, true), 0);
+
+    // Adversarial tampering against `--bundle` mode (every tamper must exit 1):
+    {
+        const std::string orig_manifest = read_file_str(tmp.path / "manifest.json");
+        const auto copy_bundle_to = [&](const std::string& tag) -> ScopedTempDir {
+            ScopedTempDir d(tag);
+            for (const auto& e : std::filesystem::directory_iterator(tmp.path)) {
+                if (e.is_regular_file()) {
+                    const auto ext = e.path().extension();
+                    if (ext == ".cnf" || ext == ".lrat" || e.path().filename() == "manifest.json") {
+                        std::filesystem::copy_file(e.path(), d.path / e.path().filename());
+                    }
+                }
+            }
+            return d;
+        };
+
+        // (a) Flip 1 hex nibble in cnf_sha256 -> SHA-256 mismatch
+        {
+            auto d = copy_bundle_to("bt_sha");
+            std::string m = orig_manifest;
+            auto pos = m.find("\"cnf_sha256\": \"");
+            REQUIRE(pos != std::string::npos);
+            size_t idx = pos + std::strlen("\"cnf_sha256\": \"");
+            m[idx] = (m[idx] == 'a') ? 'b' : 'a';
+            write_file_str(d.path / "manifest.json", m);
+            CHECK_EQ(invoke_lrat_bundle_checker(d.path, true), 1);
+        }
+
+        // (b) Append a harmless DIMACS comment to .cnf (still LRAT-valid, but breaks cnf_sha256!)
+        {
+            auto d = copy_bundle_to("bt_cnf_comment");
+            auto target_cnf = d.path / sample_cnf.filename();
+            std::string c = read_file_str(target_cnf);
+            write_file_str(target_cnf, "c tampered comment\n" + c);
+            CHECK_EQ(invoke_lrat_bundle_checker(d.path, true), 1);
+        }
+
+        // (c) Tamper proof_steps and proof_hints counts in manifest.json
+        for (const char* field : {"\"proof_steps\": ", "\"proof_hints\": "}) {
+            auto d = copy_bundle_to("bt_cnt");
+            std::string m = orig_manifest;
+            auto pos = m.find(field);
+            REQUIRE(pos != std::string::npos);
+            m.insert(pos + std::strlen(field), "99");
+            write_file_str(d.path / "manifest.json", m);
+            CHECK_EQ(invoke_lrat_bundle_checker(d.path, true), 1);
+        }
+
+        // (d) Tamper cert_kind to HeuristicUnchecked
+        {
+            auto d = copy_bundle_to("bt_kind");
+            std::string m = orig_manifest;
+            auto pos = m.find("\"LratSatProof\"");
+            REQUIRE(pos != std::string::npos);
+            m.replace(pos, std::strlen("\"LratSatProof\""), "\"HeuristicUnchecked\"");
+            write_file_str(d.path / "manifest.json", m);
+            CHECK_EQ(invoke_lrat_bundle_checker(d.path, false), 1);
+        }
+
+        // (e) Path traversal & forbidden filename variants (../, \, :, leading ., \u002f, CON.cnf)
+        for (const char* bad_prefix : {"../", "sub\\\\", "C:", ".", "a\\u002f"}) {
+            auto d = copy_bundle_to("bt_trav");
+            std::string m = orig_manifest;
+            auto pos = m.find("\"cnf_file\": \"");
+            REQUIRE(pos != std::string::npos);
+            m.insert(pos + std::strlen("\"cnf_file\": \""), bad_prefix);
+            write_file_str(d.path / "manifest.json", m);
+            CHECK_EQ(invoke_lrat_bundle_checker(d.path, true), 1);
+        }
+        {
+            auto d = copy_bundle_to("bt_dos");
+            std::string m = orig_manifest;
+            auto pos = m.find("\"cnf_file\": \"");
+            auto endq = m.find('"', pos + std::strlen("\"cnf_file\": \""));
+            REQUIRE(pos != std::string::npos && endq != std::string::npos);
+            m.replace(pos + std::strlen("\"cnf_file\": \""), endq - (pos + std::strlen("\"cnf_file\": \"")), "CON.cnf");
+            write_file_str(d.path / "manifest.json", m);
+            CHECK_EQ(invoke_lrat_bundle_checker(d.path, true), 1);
+        }
+
+        // (f) Schema & JSON attacks: empty entries, wrong format, trailing garbage, dup/unknown/missing keys, bad ints & hashes
+        {
+            const std::string zero64(64, '0');
+            const std::string good_sha = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+            const std::string upper_sha = "1234567890ABCDEF1234567890abcdef1234567890abcdef1234567890abcdef";
+            auto check_bad_manifest = [&](const std::string& json) {
+                ScopedTempDir dm("bt_m");
+                write_file_str(dm.path / "manifest.json", json);
+                CHECK_EQ(invoke_lrat_bundle_checker(dm.path, false), 1);
+            };
+            check_bad_manifest("{\"format\":\"brass-proof-bundle-v1\",\"entries\":[]}\n");
+            check_bad_manifest("{\"format\":\"brass-proof-bundle-v2\",\"entries\":[]}\n");
+            check_bad_manifest("{\"format\":\"brass-proof-bundle-v1\",\"format\":\"brass-proof-bundle-v1\",\"entries\":[]}\n");
+            check_bad_manifest("{\"format\":\"brass-proof-bundle-v1\",\"extra\":1,\"entries\":[]}\n");
+            // Duplicate key inside entry, unknown key, missing required key, negative/float/leading-zero ints
+            const std::string base_cf =
+                "\"stage\":\"s\",\"function\":\"f\",\"vc\":\"v\",\"cert_kind\":\"ConstantFalse\","
+                "\"cnf_file\":\"\",\"lrat_file\":\"\",\"vc_smt2_sha256\":\"" + good_sha + "\","
+                "\"cnf_sha256\":\"" + zero64 + "\",\"proof_steps\":0,\"proof_hints\":0";
+            check_bad_manifest("{\"format\":\"brass-proof-bundle-v1\",\"entries\":[{" + base_cf + ",\"stage\":\"s\"}]}\n");
+            check_bad_manifest("{\"format\":\"brass-proof-bundle-v1\",\"entries\":[{" + base_cf + ",\"rogue\":\"x\"}]}\n");
+            check_bad_manifest("{\"format\":\"brass-proof-bundle-v1\",\"entries\":[{\"stage\":\"s\"}]}\n");
+            for (const char* bad_num : {"-1", "1.5", "01"}) {
+                std::string m = "{\"format\":\"brass-proof-bundle-v1\",\"entries\":[{" + base_cf + "}]}\n";
+                auto p = m.find("\"proof_steps\":0");
+                m.replace(p + std::strlen("\"proof_steps\":"), 1, bad_num);
+                check_bad_manifest(m);
+            }
+            // All-zero / short / uppercase vc_smt2_sha256 & dirty ConstantFalse (non-empty cnf_file or non-zero cnf_sha256)
+            for (const std::string& bad_vc : {zero64, std::string("abcd"), upper_sha}) {
+                std::string m = "{\"format\":\"brass-proof-bundle-v1\",\"entries\":[{" + base_cf + "}]}\n";
+                m.replace(m.find(good_sha), good_sha.size(), bad_vc);
+                check_bad_manifest(m);
+            }
+            {
+                std::string dirty_cf = "{\"format\":\"brass-proof-bundle-v1\",\"entries\":[{" + base_cf + "}]}\n";
+                dirty_cf.replace(dirty_cf.find(zero64), zero64.size(), good_sha);
+                check_bad_manifest(dirty_cf);
+            }
+            {
+                auto d2 = copy_bundle_to("bt_trail");
+                write_file_str(d2.path / "manifest.json", orig_manifest + " extra\n");
+                CHECK_EQ(invoke_lrat_bundle_checker(d2.path, true), 1);
+            }
+        }
+
+        // (g) Mixed bundle (valid LratSatProof + clean ConstantFalse): passes `--bundle`, REJECTED by `--require-lrat`!
+        {
+            auto dm = copy_bundle_to("bt_mixed");
+            std::vector<ProofBundleEntry> mixed_entries = entries;
+            ProofBundleEntry cf_e;
+            cf_e.stage = "cf_downgrade"; cf_e.function_name = "f"; cf_e.vc_name = "v";
+            cf_e.cert_kind = ProofCertificateKind::ConstantFalse;
+            cf_e.vc_smt2_sha256 = sha256_string("(assert false)");
+            mixed_entries.push_back(cf_e);
+            REQUIRE(write_proof_bundle_manifest(dm.path.string(), mixed_entries, &err));
+            CHECK_EQ(invoke_lrat_bundle_checker(dm.path, false), 0);
+            CHECK_EQ(invoke_lrat_bundle_checker(dm.path, true), 1);
+        }
+
+        // (h) FIPS 180-4 SHA-256 padding boundary sizes (55, 56, 63, 64, 119, 120 bytes) via `--bundle --require-lrat`
+        for (size_t target_len : {size_t{55}, size_t{56}, size_t{63}, size_t{64}, size_t{119}, size_t{120}}) {
+            ScopedTempDir ds("bt_sha_pad");
+            const std::string body = "p cnf 2 3\n1 2 0\n-1 0\n-2 0\n";
+            REQUIRE(target_len >= body.size() + 3);
+            std::string pad_line = "c " + std::string(target_len - body.size() - 3, 'x') + "\n";
+            std::string cnf_txt = pad_line + body;
+            REQUIRE_EQ(cnf_txt.size(), target_len);
+            write_file_str(ds.path / "b.cnf", cnf_txt);
+            write_file_str(ds.path / "b.lrat", "4 2 0 2 1 0\n5 0 3 4 0\n");
+            ProofBundleEntry pe;
+            pe.stage = "sha_pad"; pe.function_name = "f"; pe.vc_name = "v";
+            pe.cert_kind = ProofCertificateKind::LratSatProof;
+            pe.cnf_file = "b.cnf"; pe.lrat_file = "b.lrat";
+            pe.vc_smt2_sha256 = sha256_string("vc");
+            pe.cnf_sha256 = sha256_string(cnf_txt);
+            pe.proof_steps = 2; pe.proof_hints = 4;
+            REQUIRE(write_proof_bundle_manifest(ds.path.string(), {pe}, &err));
+            CHECK_EQ(invoke_lrat_bundle_checker(ds.path, true), 0);
+        }
+
+        // (i) CLI argument parsing (exit 2 on bad options/counts; reversed `--require-lrat --bundle` works)
+        auto run_raw_tcb = [&](const std::string& args) -> int {
+            std::string inner = shell_quote(BRASS_LRAT_CHECK_PATH) + " " + args + null_redirect();
+#if defined(_WIN32)
+            return run_process_exit_code("\"" + inner + "\"");
+#else
+            return run_process_exit_code(inner);
+#endif
+        };
+        CHECK_EQ(run_raw_tcb("--bundle --require-lrat"), 2);
+        CHECK_EQ(run_raw_tcb("--bundle --unknown"), 2);
+        CHECK_EQ(run_raw_tcb("--bundle --bundle " + shell_quote(tmp.path.string())), 2);
+        CHECK_EQ(run_raw_tcb("--require-lrat a b"), 2);
+        CHECK_EQ(run_raw_tcb("--require-lrat --bundle " + shell_quote(tmp.path.string())), 0);
+    }
+
     // 4b) Verify `ConstantFalse` export hygiene and negative rejections in `export_certified_equiv_bundle`!
     {
         ScopedTempDir cf_dir("cf_and_reject");
@@ -281,6 +474,11 @@ bb3(%v: i64):
         CHECK(cf_entries[0].lrat_file.empty());
         CHECK(cf_entries[0].cnf_sha256.is_zero());
         CHECK_EQ(cf_entries[0].proof_steps, uint64_t{0});
+
+        // ConstantFalse-only bundle passes `--bundle`, fails `--bundle --require-lrat`!
+        REQUIRE(write_proof_bundle_manifest(cf_dir.path.string(), cf_entries, &err));
+        CHECK_EQ(invoke_lrat_bundle_checker(cf_dir.path, false), 0);
+        CHECK_EQ(invoke_lrat_bundle_checker(cf_dir.path, true), 1);
 
         // Negative bundle exporter checks:
         std::vector<ProofBundleEntry> rej_entries;
@@ -337,17 +535,7 @@ bb0:
 #endif
         CHECK_EQ(run_process_exit_code(cmd), 0);
         CHECK(std::filesystem::exists(cli_bundle / "manifest.json"));
-        size_t cli_checked = 0;
-        for (const auto& entry : std::filesystem::directory_iterator(cli_bundle)) {
-            if (entry.path().extension() == ".cnf") {
-                std::filesystem::path lp = entry.path();
-                lp.replace_extension(".lrat");
-                REQUIRE(std::filesystem::exists(lp));
-                CHECK_EQ(invoke_lrat_checker(entry.path(), lp), 0);
-                ++cli_checked;
-            }
-        }
-        CHECK(cli_checked >= 1);
+        CHECK_EQ(invoke_lrat_bundle_checker(cli_bundle, true), 0);
 
         // Empty `--emit-proof-bundle=` must fail cleanly with non-zero exit
         std::string bad_cli = shell_quote(BRASS_OPT_PATH) + " --emit-proof-bundle= " +

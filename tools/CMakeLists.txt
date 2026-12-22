@@ -54,6 +54,7 @@ target_link_libraries(brass-superopt
 
 add_executable(brass-lrat-check
     brass-lrat-check/main.c
+    brass-lrat-check/bundle.c
 )
 set_target_properties(brass-lrat-check PROPERTIES
     C_STANDARD 11

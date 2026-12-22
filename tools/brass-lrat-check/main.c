@@ -1,10 +1,14 @@
 /*
- * brass-lrat-check: Minimal standalone pure-C11 LRAT UNSAT proof checker (TCB).
+ * brass-lrat-check: Minimal standalone pure-C11 LRAT UNSAT & proof-bundle checker (TCB).
  * Zero dependency on libbrass, C++, or third-party libraries.
  *
- * Usage: brass-lrat-check <formula.cnf> <proof.lrat>
- * Exits 0 iff <proof.lrat> is a sound RUP/LRAT refutation of <formula.cnf>.
+ * Usage:
+ *   brass-lrat-check <formula.cnf> <proof.lrat>
+ *   brass-lrat-check --bundle [--require-lrat] <bundle_dir>
+ * Exits 0 iff all checked LRAT refutations (and bundle SHA-256 digests) are sound.
  */
+
+#include "lrat_check.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -31,9 +35,13 @@ typedef struct {
     size_t arena_cap;
 } ClauseDb;
 
-static void die(const char* msg) {
+void lrat_die(const char* msg) {
     fprintf(stderr, "brass-lrat-check: %s\n", msg);
     exit(1);
+}
+
+static void die(const char* msg) {
+    lrat_die(msg);
 }
 
 static size_t checked_mul_size(size_t count, size_t elem_sz) {
@@ -41,11 +49,15 @@ static size_t checked_mul_size(size_t count, size_t elem_sz) {
     return count * elem_sz;
 }
 
-static void* xmalloc_array(size_t count, size_t elem_sz) {
+void* lrat_xmalloc_array(size_t count, size_t elem_sz) {
     size_t bytes = checked_mul_size(count, elem_sz);
     void* p = malloc(bytes ? bytes : 1);
     if (!p) die("out of memory");
     return p;
+}
+
+static void* xmalloc_array(size_t count, size_t elem_sz) {
+    return lrat_xmalloc_array(count, elem_sz);
 }
 
 static void* xcalloc_array(size_t count, size_t elem_sz) {
@@ -55,11 +67,15 @@ static void* xcalloc_array(size_t count, size_t elem_sz) {
     return p;
 }
 
-static void* xrealloc_array(void* ptr, size_t count, size_t elem_sz) {
+void* lrat_xrealloc_array(void* ptr, size_t count, size_t elem_sz) {
     size_t bytes = checked_mul_size(count, elem_sz);
     void* p = realloc(ptr, bytes ? bytes : 1);
     if (!p) die("out of memory");
     return p;
+}
+
+static void* xrealloc_array(void* ptr, size_t count, size_t elem_sz) {
+    return lrat_xrealloc_array(ptr, count, elem_sz);
 }
 
 static size_t grow_cap_checked(size_t cur_cap, size_t min_needed, size_t elem_sz) {
@@ -162,7 +178,7 @@ static bool db_insert(ClauseDb* db, uint64_t id, const int32_t* lits, size_t len
     return true;
 }
 
-static char* read_entire_file(const char* path, size_t* out_len) {
+char* lrat_read_file_text(const char* path, size_t* out_len) {
     FILE* f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "brass-lrat-check: cannot open '%s'\n", path);
@@ -196,6 +212,10 @@ static char* read_entire_file(const char* path, size_t* out_len) {
     buf[len] = '\0';
     *out_len = len;
     return buf;
+}
+
+static char* read_entire_file(const char* path, size_t* out_len) {
+    return lrat_read_file_text(path, out_len);
 }
 
 typedef struct {
@@ -305,9 +325,14 @@ static void rollback(int8_t* assigns, const uint32_t* touched, size_t n_touched)
     for (size_t i = 0; i < n_touched; ++i) assigns[touched[i]] = 0;
 }
 
-static void parse_dimacs_cnf(const char* path, ClauseDb* db, uint32_t* out_num_vars, uint64_t* out_num_clauses) {
+static void parse_dimacs_cnf(const char* path, ClauseDb* db,
+                             uint32_t* out_num_vars, uint64_t* out_num_clauses,
+                             uint8_t out_sha256[32]) {
     size_t len = 0;
     char* text = read_entire_file(path, &len);
+    if (out_sha256 != NULL) {
+        lrat_sha256((const uint8_t*)text, len, out_sha256);
+    }
     Scanner sc = {text, text + len, true};
     skip_ws_and_comments(&sc);
 
@@ -526,19 +551,88 @@ static void verify_lrat_file(const char* path, ClauseDb* db, uint32_t num_vars, 
     *out_hints = total_hints;
 }
 
-int main(int argc, char** argv) {
-    if (argc != 3) {
-        fprintf(stderr, "Usage: %s <formula.cnf> <proof.lrat>\n", argv[0]);
-        return 2;
-    }
+void lrat_verify_pair(const char* cnf_path,
+                      const char* lrat_path,
+                      uint32_t* out_vars,
+                      uint64_t* out_clauses,
+                      uint64_t* out_steps,
+                      uint64_t* out_hints,
+                      uint8_t out_cnf_sha256[32]) {
     ClauseDb db;
     uint32_t num_vars = 0;
     uint64_t num_clauses = 0;
-    parse_dimacs_cnf(argv[1], &db, &num_vars, &num_clauses);
+    parse_dimacs_cnf(cnf_path, &db, &num_vars, &num_clauses, out_cnf_sha256);
 
     uint64_t steps = 0, hints = 0;
-    verify_lrat_file(argv[2], &db, num_vars, num_clauses, &steps, &hints);
+    verify_lrat_file(lrat_path, &db, num_vars, num_clauses, &steps, &hints);
     db_free(&db);
+
+    if (out_vars) *out_vars = num_vars;
+    if (out_clauses) *out_clauses = num_clauses;
+    if (out_steps) *out_steps = steps;
+    if (out_hints) *out_hints = hints;
+}
+
+static void print_usage(const char* prog) {
+    const char* name = (prog && prog[0] != '\0') ? prog : "brass-lrat-check";
+    fprintf(stderr,
+            "Usage:\n"
+            "  %s [--] <formula.cnf> <proof.lrat>\n"
+            "  %s --bundle [--require-lrat] [--] <bundle_dir>\n",
+            name, name);
+}
+
+int main(int argc, char** argv) {
+    const char* prog = (argc > 0 && argv[0] != NULL) ? argv[0] : "brass-lrat-check";
+    bool bundle_mode = false;
+    bool require_lrat = false;
+    bool end_of_opts = false;
+    const char* pos[2] = {NULL, NULL};
+    int npos = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        const char* arg = argv[i];
+        if (!end_of_opts && strcmp(arg, "--") == 0) {
+            end_of_opts = true;
+            continue;
+        }
+        if (!end_of_opts && arg[0] == '-') {
+            if (strcmp(arg, "--bundle") == 0) {
+                if (bundle_mode) { print_usage(prog); return 2; }
+                bundle_mode = true;
+                continue;
+            }
+            if (strcmp(arg, "--require-lrat") == 0) {
+                if (require_lrat) { print_usage(prog); return 2; }
+                require_lrat = true;
+                continue;
+            }
+            print_usage(prog);
+            return 2;
+        }
+        if (npos >= 2) {
+            print_usage(prog);
+            return 2;
+        }
+        pos[npos++] = arg;
+    }
+
+    if (bundle_mode) {
+        if (npos != 1) {
+            print_usage(prog);
+            return 2;
+        }
+        return lrat_verify_bundle_dir(pos[0], require_lrat);
+    }
+
+    if (require_lrat || npos != 2) {
+        print_usage(prog);
+        return 2;
+    }
+
+    uint32_t num_vars = 0;
+    uint64_t num_clauses = 0, steps = 0, hints = 0;
+    lrat_verify_pair(pos[0], pos[1], &num_vars, &num_clauses, &steps, &hints, NULL);
 
     printf("VERIFIED UNSAT (vars=%" PRIu32 ", clauses=%" PRIu64 ", steps=%" PRIu64 ", hints=%" PRIu64 ")\n",
            num_vars, num_clauses, steps, hints);
