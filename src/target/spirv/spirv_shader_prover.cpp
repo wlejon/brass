@@ -454,7 +454,8 @@ ComputeShaderAuditReport audit_compute_shader(const Module& mod) {
                                 }
                                 verify::BVNodeId oob_cond = ctx.make_binary(
                                     verify::BVOp::And, pc,
-                                    ctx.make_binary(verify::BVOp::Uge, idx_bv, ctx.make_const(arr_len, 32), 1), 1);
+                                    ctx.make_binary(verify::BVOp::Uge, idx_bv,
+                                                    ctx.make_const(arr_len, ctx.width(idx_bv)), 1), 1);
                                 auto res = verify::solve_nonzero(ctx, oob_cond, 4000);
 
                                 std::vector<verify::BVNodeId> c_nodes;

@@ -431,6 +431,42 @@ TEST_CASE("GpuSandboxHarden - Data-Dependent Shared Memory Indices Are Clamped")
 #endif
 }
 
+TEST_CASE("GpuSandboxHarden - A Shared Index Guard Counts Only At Its Own Width") {
+    // atomic_add(&s[j], 2) on shared s: [i32; 8], behind `j * 4 <= 28`. In 64
+    // bits that bounds j; in 32 the product wraps (j = 0x40000000 passes), and
+    // the access must not be taken as in bounds.
+    for (const bool wide : {true, false}) {
+        Module mod("shared_guard");
+        Function* fn = mod.create_function("guarded", Type::void_type(), {Type::ptr()});
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* work = b.append_block("work");
+        BasicBlock* done = b.append_block("done");
+        b.position_at_end(entry);
+        Value* idx_buf = b.add_block_param(entry, Type::ptr());
+        Value* smem = b.build_call("ptx_shared_alloc_i32", Type::ptr(), {b.build_iconst_i32(8)});
+        Value* j = b.build_load_indexed(Type::i32(), idx_buf, b.build_call("gpu_global_tid_x", Type::i32()), 4);
+        Value* off = b.build_mul(b.build_sext_i64(j), b.build_iconst_i64(4));
+        Value* ok = wide ? b.build_ule(off, b.build_iconst_i64(28))
+                         : b.build_ule(b.build_mul(j, b.build_iconst_i32(4)), b.build_iconst_i32(28));
+        b.build_br_if(ok, work, {}, done, {});
+        b.position_at_end(work);
+        b.build_call("ptx_atom_shared_add_u32", Type::i32(), {b.build_add(smem, off), b.build_iconst_i32(2)});
+        b.build_br(done);
+        b.position_at_end(done);
+        b.build_ret_void();
+        fn->rebuild_cfg_predecessors();
+
+#if BRASS_WITH_SPIRV
+        GpuSandboxOptions sopts;
+        sopts.verify_spirv = true;
+        sopts.run_smt_prover = false;
+        CHECK(verify_gpu_kernel_sandbox(*fn, sopts).passed() == wide);
+#endif
+    }
+}
+
 TEST_CASE("GpuSandboxHarden - Untraceable SPIR-V Leaves Global Accesses Unproven") {
     // atan2 lowers to GLSL.std.450 Atan2, which the SPIR-V tracer does not
     // model, so the SMT run cannot check the data-dependent global accesses.

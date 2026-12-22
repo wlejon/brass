@@ -355,6 +355,19 @@ FunctionCFG build_cfg(const Function& fn) {
     return cfg;
 }
 
+namespace {
+
+// The bits a value of this type has: its own for a scalar (a 64-bit offset
+// must not wrap at 32), 32 for anything that is only ever an unknown here.
+uint32_t bits_of(const TypeInfo* ti) {
+    if (!ti) return 32u;
+    if (ti->op == spv::OpTypeBool) return 1u;
+    if ((ti->op == spv::OpTypeInt || ti->op == spv::OpTypeFloat) && ti->width >= 1 && ti->width <= 64) return ti->width;
+    return 32u;
+}
+
+} // namespace
+
 verify::BVNodeId SymbolicBuilder::build(Id val_id, int depth) {
     auto cit = cache.find(val_id);
     if (cit != cache.end()) return cit->second;
@@ -366,27 +379,24 @@ verify::BVNodeId SymbolicBuilder::build(Id val_id, int depth) {
 
     auto ic = mc.int_consts.find(val_id);
     if (ic != mc.int_consts.end()) {
-        const TypeInfo* ti = mod.type_info(mod.type_of_value(val_id));
-        uint32_t w = (ti && ti->op == spv::OpTypeBool) ? 1u : 32u;
+        const uint32_t w = bits_of(mod.type_info(mod.type_of_value(val_id)));
         return cache[val_id] = ctx.make_const(ic->second & verify::width_mask(w), w);
     }
 
     if (depth >= 12) {
-        const TypeInfo* ti = mod.type_info(mod.type_of_value(val_id));
-        uint32_t w = (ti && ti->op == spv::OpTypeBool) ? 1u : 32u;
+        const uint32_t w = bits_of(mod.type_info(mod.type_of_value(val_id)));
         return cache[val_id] = ctx.make_var("v_" + std::to_string(val_id), w);
     }
 
     auto dit = def_inst.find(val_id);
     if (dit == def_inst.end() || !dit->second) {
-        const TypeInfo* ti = mod.type_info(mod.type_of_value(val_id));
-        uint32_t w = (ti && ti->op == spv::OpTypeBool) ? 1u : 32u;
+        const uint32_t w = bits_of(mod.type_info(mod.type_of_value(val_id)));
         return cache[val_id] = ctx.make_var("v_" + std::to_string(val_id), w);
     }
 
     const Inst& inst = *dit->second;
     const TypeInfo* rti = inst.type ? mod.type_info(inst.type) : nullptr;
-    uint32_t rw = (rti && rti->op == spv::OpTypeBool) ? 1u : 32u;
+    const uint32_t rw = bits_of(rti);
 
     if (inst.op == spv::OpPhi) {
         verify::BVNodeId sym = ctx.make_var("v_" + std::to_string(val_id), rw);
@@ -432,7 +442,7 @@ verify::BVNodeId SymbolicBuilder::build(Id val_id, int depth) {
                     !oit->second->operands.empty() && oit->second->operands[0].value == val_id) {
                     extra_constraints.push_back(
                         ctx.make_binary(verify::BVOp::Ule, sym,
-                                        ctx.make_const(init_it->second & 0xFFFFFFFFu, 32), 1));
+                                        ctx.make_const(init_it->second & verify::width_mask(rw), rw), 1));
                 }
             }
         }
@@ -468,11 +478,13 @@ verify::BVNodeId SymbolicBuilder::build(Id val_id, int depth) {
     auto arg = [&](size_t idx) -> verify::BVNodeId {
         return build(inst.operands[idx].value, depth + 1);
     };
-    auto to32 = [&](verify::BVNodeId n) -> verify::BVNodeId {
-        uint32_t w = ctx.width(n);
-        if (w == 32) return n;
-        if (w < 32) return ctx.make_zext(n, 32 - w);
-        return ctx.make_extract(n, 31, 0);
+    // `n` cut or widened to `to` bits (SPIR-V widens only where it says so:
+    // a conversion, or a shift count narrower than what it shifts).
+    auto fit = [&](verify::BVNodeId n, uint32_t to, bool sign = false) -> verify::BVNodeId {
+        const uint32_t w = ctx.width(n);
+        if (w == to) return n;
+        if (w < to) return sign ? ctx.make_sext(n, to - w) : ctx.make_zext(n, to - w);
+        return ctx.make_extract(n, to - 1, 0);
     };
     auto to1 = [&](verify::BVNodeId n) -> verify::BVNodeId {
         uint32_t w = ctx.width(n);
@@ -480,57 +492,68 @@ verify::BVNodeId SymbolicBuilder::build(Id val_id, int depth) {
         return ctx.make_binary(verify::BVOp::Ne, n, ctx.make_const(0, w), 1);
     };
 
-    auto bin32 = [&](verify::BVOp bop, uint32_t w = 32) {
-        return cache[val_id] = ctx.make_binary(bop, to32(arg(0)), to32(arg(1)), w);
+    auto arith = [&](verify::BVOp bop) {
+        return cache[val_id] = ctx.make_binary(bop, fit(arg(0), rw), fit(arg(1), rw), rw);
+    };
+    auto compare = [&](verify::BVOp bop) {
+        const verify::BVNodeId a = arg(0), b = arg(1);
+        const uint32_t w = std::max(ctx.width(a), ctx.width(b));
+        return cache[val_id] = ctx.make_binary(bop, fit(a, w), fit(b, w), 1);
     };
     switch (inst.op) {
-        case spv::OpIAdd: return bin32(verify::BVOp::Add);
-        case spv::OpISub: return bin32(verify::BVOp::Sub);
-        case spv::OpIMul: return bin32(verify::BVOp::Mul);
-        case spv::OpUDiv: return bin32(verify::BVOp::UDiv);
-        case spv::OpSDiv: return bin32(verify::BVOp::SDiv);
-        case spv::OpUMod: return bin32(verify::BVOp::URem);
+        case spv::OpIAdd: return arith(verify::BVOp::Add);
+        case spv::OpISub: return arith(verify::BVOp::Sub);
+        case spv::OpIMul: return arith(verify::BVOp::Mul);
+        case spv::OpUDiv: return arith(verify::BVOp::UDiv);
+        case spv::OpSDiv: return arith(verify::BVOp::SDiv);
+        case spv::OpUMod: return arith(verify::BVOp::URem);
         case spv::OpSRem:
-        case spv::OpSMod: return bin32(verify::BVOp::SRem);
-        case spv::OpShiftLeftLogical: return bin32(verify::BVOp::Shl);
-        case spv::OpShiftRightLogical: return bin32(verify::BVOp::LShr);
-        case spv::OpShiftRightArithmetic: return bin32(verify::BVOp::AShr);
-        case spv::OpBitwiseAnd: return bin32(verify::BVOp::And);
-        case spv::OpBitwiseOr: return bin32(verify::BVOp::Or);
-        case spv::OpBitwiseXor: return bin32(verify::BVOp::Xor);
-        case spv::OpNot: return cache[val_id] = ctx.make_unary(verify::BVOp::Not, to32(arg(0)), 32);
-        case spv::OpSNegate: return cache[val_id] = ctx.make_unary(verify::BVOp::Neg, to32(arg(0)), 32);
+        case spv::OpSMod: return arith(verify::BVOp::SRem);
+        case spv::OpShiftLeftLogical: return arith(verify::BVOp::Shl);
+        case spv::OpShiftRightLogical: return arith(verify::BVOp::LShr);
+        case spv::OpShiftRightArithmetic: return arith(verify::BVOp::AShr);
+        case spv::OpBitwiseAnd: return arith(verify::BVOp::And);
+        case spv::OpBitwiseOr: return arith(verify::BVOp::Or);
+        case spv::OpBitwiseXor: return arith(verify::BVOp::Xor);
+        case spv::OpNot: return cache[val_id] = ctx.make_unary(verify::BVOp::Not, fit(arg(0), rw), rw);
+        case spv::OpSNegate: return cache[val_id] = ctx.make_unary(verify::BVOp::Neg, fit(arg(0), rw), rw);
         case spv::OpLogicalAnd: return cache[val_id] = ctx.make_binary(verify::BVOp::And, to1(arg(0)), to1(arg(1)), 1);
         case spv::OpLogicalOr: return cache[val_id] = ctx.make_binary(verify::BVOp::Or, to1(arg(0)), to1(arg(1)), 1);
         case spv::OpLogicalNot: return cache[val_id] = ctx.make_unary(verify::BVOp::Not, to1(arg(0)), 1);
         case spv::OpIEqual:
-        case spv::OpLogicalEqual: return bin32(verify::BVOp::Eq, 1);
+        case spv::OpLogicalEqual: return compare(verify::BVOp::Eq);
         case spv::OpINotEqual:
-        case spv::OpLogicalNotEqual: return bin32(verify::BVOp::Ne, 1);
-        case spv::OpULessThan: return bin32(verify::BVOp::Ult, 1);
-        case spv::OpULessThanEqual: return bin32(verify::BVOp::Ule, 1);
-        case spv::OpUGreaterThan: return bin32(verify::BVOp::Ugt, 1);
-        case spv::OpUGreaterThanEqual: return bin32(verify::BVOp::Uge, 1);
-        case spv::OpSLessThan: return bin32(verify::BVOp::Slt, 1);
-        case spv::OpSLessThanEqual: return bin32(verify::BVOp::Sle, 1);
-        case spv::OpSGreaterThan: return bin32(verify::BVOp::Sgt, 1);
-        case spv::OpSGreaterThanEqual: return bin32(verify::BVOp::Sge, 1);
+        case spv::OpLogicalNotEqual: return compare(verify::BVOp::Ne);
+        case spv::OpULessThan: return compare(verify::BVOp::Ult);
+        case spv::OpULessThanEqual: return compare(verify::BVOp::Ule);
+        case spv::OpUGreaterThan: return compare(verify::BVOp::Ugt);
+        case spv::OpUGreaterThanEqual: return compare(verify::BVOp::Uge);
+        case spv::OpSLessThan: return compare(verify::BVOp::Slt);
+        case spv::OpSLessThanEqual: return compare(verify::BVOp::Sle);
+        case spv::OpSGreaterThan: return compare(verify::BVOp::Sgt);
+        case spv::OpSGreaterThanEqual: return compare(verify::BVOp::Sge);
         case spv::OpSelect:
             if (inst.operands.size() >= 3) {
                 return cache[val_id] = (rw == 1)
                     ? ctx.make_ite(to1(arg(0)), to1(arg(1)), to1(arg(2)))
-                    : ctx.make_ite(to1(arg(0)), to32(arg(1)), to32(arg(2)));
+                    : ctx.make_ite(to1(arg(0)), fit(arg(1), rw), fit(arg(2), rw));
             }
             break;
         case spv::OpSConvert:
         case spv::OpUConvert:
-        case spv::OpBitcast:
-            if (!inst.operands.empty()) return cache[val_id] = to32(arg(0));
+            if (!inst.operands.empty()) return cache[val_id] = fit(arg(0), rw, inst.op == spv::OpSConvert);
             break;
+        case spv::OpBitcast: {
+            // (Between a vector and a scalar the bits are not known here.)
+            if (inst.operands.empty()) break;
+            const verify::BVNodeId from = arg(0);
+            if (ctx.width(from) == rw) return cache[val_id] = from;
+            break;
+        }
         case spv::OpExtInst:
             if (inst.operands.size() >= 4) {
                 uint32_t eop = inst.operands[1].value;
-                verify::BVNodeId a = to32(arg(2)), b = to32(arg(3));
+                verify::BVNodeId a = fit(arg(2), rw), b = fit(arg(3), rw);
                 if (eop == GLSLstd450UMin) return cache[val_id] = ctx.make_ite(ctx.make_binary(verify::BVOp::Ult, a, b, 1), a, b);
                 if (eop == GLSLstd450SMin) return cache[val_id] = ctx.make_ite(ctx.make_binary(verify::BVOp::Slt, a, b, 1), a, b);
                 if (eop == GLSLstd450UMax) return cache[val_id] = ctx.make_ite(ctx.make_binary(verify::BVOp::Ugt, a, b, 1), a, b);
