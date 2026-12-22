@@ -227,6 +227,178 @@ bool export_certified_equiv_bundle(
     return true;
 }
 
+bool export_gpu_certified_bundle(
+    const std::string& bundle_dir,
+    const std::string& function_name,
+    const GpuCertifiedBundle& bundle,
+    std::vector<ProofBundleEntry>& out_entries,
+    bool require_spirv_equiv,
+    bool require_lrat,
+    std::string* err_out) {
+
+    if (bundle_dir.empty()) {
+        if (err_out) *err_out = "proof bundle directory must not be empty";
+        return false;
+    }
+    if (function_name.empty()) {
+        if (err_out) *err_out = "GPU proof bundle function name must not be empty";
+        return false;
+    }
+    if (!bundle.proven) {
+        if (err_out) *err_out = "cannot export unverified GpuCertifiedBundle";
+        return false;
+    }
+    if (bundle.spirv_sha256.is_zero() || bundle.contract_sha256.is_zero() ||
+        bundle.prover_opts_sha256.is_zero()) {
+        if (err_out) *err_out = "GpuCertifiedBundle is missing required spirv/contract/prover_opts SHA-256 digest";
+        return false;
+    }
+    if (!bundle.receipt.is_pure_proven()) {
+        if (err_out) *err_out = "GpuCertifiedBundle receipt is not pure SMT proven";
+        return false;
+    }
+    if (bundle.vc_bundle_sha256 != sha256_gpu_vc_records(bundle.vc_records)) {
+        if (err_out) *err_out = "GpuCertifiedBundle vc_bundle_sha256 mismatch";
+        return false;
+    }
+    if (bundle.spirv_equiv_proven != !bundle.spirv_equiv_records.empty()) {
+        if (err_out) *err_out = "GpuCertifiedBundle has inconsistent spirv_equiv_proven flag and spirv_equiv_records";
+        return false;
+    }
+    if (require_spirv_equiv && !bundle.spirv_equiv_proven) {
+        if (err_out) *err_out = "GpuCertifiedBundle does not carry verified MIR<->SPIR-V equivalence VCs";
+        return false;
+    }
+    if (!bundle.spirv_equiv_records.empty()) {
+        if (bundle.spirv_equiv_bundle_sha256.is_zero() ||
+            bundle.spirv_equiv_bundle_sha256 != sha256_gpu_vc_records(bundle.spirv_equiv_records)) {
+            if (err_out) *err_out = "GpuCertifiedBundle spirv_equiv_bundle_sha256 mismatch";
+            return false;
+        }
+    }
+    if (bundle.vc_records.empty() && bundle.spirv_equiv_records.empty()) {
+        if (err_out) *err_out = "GpuCertifiedBundle contains zero verification conditions";
+        return false;
+    }
+
+    uint32_t vc_lrat_count = 0;
+    for (const auto& rec : bundle.vc_records) {
+        if (rec.cert_kind == ProofCertificateKind::LratSatProof) ++vc_lrat_count;
+    }
+    if (bundle.receipt.proof_count != vc_lrat_count) {
+        if (err_out) *err_out = "GpuCertifiedBundle receipt proof_count does not match MIR safety LRAT records";
+        return false;
+    }
+
+    std::vector<StagedVc> staged;
+    auto stage_records = [&](const std::string& stage,
+                             const std::vector<GpuVcProofRecord>& records) -> bool {
+        for (const auto& rec : records) {
+            if (rec.vc_name.empty()) {
+                if (err_out) *err_out = "GPU VC record has empty vc_name";
+                return false;
+            }
+            if (rec.vc_smt2_sha256.is_zero()) {
+                if (err_out) *err_out = "GPU VC '" + rec.vc_name + "' is missing vc_smt2_sha256";
+                return false;
+            }
+            StagedVc item;
+            item.entry.stage = stage;
+            item.entry.function_name = function_name;
+            item.entry.vc_name = rec.vc_name;
+            item.entry.cert_kind = rec.cert_kind;
+            item.entry.vc_smt2_sha256 = rec.vc_smt2_sha256;
+            item.entry.cnf_sha256 = rec.cnf_sha256;
+
+            if (rec.cert_kind == ProofCertificateKind::LratSatProof) {
+                if (!rec.sat_proof.assumption_clauses.empty()) {
+                    if (err_out) *err_out = "GPU VC '" + rec.vc_name + "' must not carry assumption clauses";
+                    return false;
+                }
+                if (rec.sat_proof.original_clauses.empty() || rec.sat_proof.steps.empty()) {
+                    if (err_out) *err_out = "GPU VC '" + rec.vc_name + "' missing retained SAT proof payload";
+                    return false;
+                }
+                if (rec.cnf_sha256.is_zero()) {
+                    if (err_out) *err_out = "GPU VC '" + rec.vc_name + "' LRAT record missing cnf_sha256";
+                    return false;
+                }
+                const SatProof canon = canonicalize_sat_proof(rec.sat_proof);
+                const SatProofCheckResult lrat_check = verify_lrat_proof(canon);
+                if (!lrat_check.valid) {
+                    if (err_out) *err_out = "GPU VC '" + rec.vc_name + "' LRAT check failed: " + lrat_check.diagnostic;
+                    return false;
+                }
+                item.cnf_text = export_dimacs_cnf(canon);
+                item.lrat_text = export_lrat(canon);
+                if (sha256_string(item.cnf_text) != rec.cnf_sha256) {
+                    if (err_out) *err_out = "GPU VC '" + rec.vc_name + "' exported CNF SHA-256 mismatch";
+                    return false;
+                }
+                item.entry.proof_steps = lrat_check.steps_checked;
+                item.entry.proof_hints = lrat_check.hints_checked;
+                const size_t idx = out_entries.size() + staged.size();
+                const std::string stem = std::to_string(idx) + "_" + sanitize_filename(stage) + "_" +
+                                         sanitize_filename(function_name) + "_" + sanitize_filename(rec.vc_name);
+                item.entry.cnf_file = stem + ".cnf";
+                item.entry.lrat_file = stem + ".lrat";
+            } else if (rec.cert_kind == ProofCertificateKind::ConstantFalse) {
+                if (require_lrat) {
+                    if (err_out) *err_out = "GPU VC '" + rec.vc_name + "' is ConstantFalse (rejected by require_lrat)";
+                    return false;
+                }
+                if (!rec.cnf_sha256.is_zero() || !rec.sat_proof.original_clauses.empty() ||
+                    !rec.sat_proof.assumption_clauses.empty() || !rec.sat_proof.steps.empty()) {
+                    if (err_out) *err_out = "GPU VC '" + rec.vc_name + "' ConstantFalse carries unexpected payload";
+                    return false;
+                }
+                item.entry.proof_steps = 0;
+                item.entry.proof_hints = 0;
+            } else {
+                if (err_out) {
+                    *err_out = "GPU VC '" + rec.vc_name + "' has non-exportable certificate kind " +
+                               std::string(cert_kind_name(rec.cert_kind));
+                }
+                return false;
+            }
+            staged.push_back(std::move(item));
+        }
+        return true;
+    };
+
+    if (!stage_records("gpu_mir_safety", bundle.vc_records)) return false;
+    if (bundle.spirv_equiv_proven && !bundle.spirv_equiv_records.empty()) {
+        if (!stage_records("gpu_mir_to_spirv", bundle.spirv_equiv_records)) return false;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path dir(bundle_dir);
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed to create proof bundle directory '" + bundle_dir + "': " + ec.message();
+        return false;
+    }
+
+    std::vector<std::filesystem::path> written;
+    auto rollback = [&]() {
+        std::error_code rm_ec;
+        for (const auto& p : written) std::filesystem::remove(p, rm_ec);
+    };
+
+    for (const auto& item : staged) {
+        if (item.entry.cert_kind == ProofCertificateKind::LratSatProof) {
+            const auto cp = dir / item.entry.cnf_file;
+            const auto lp = dir / item.entry.lrat_file;
+            written.push_back(cp);
+            if (!write_text_file(cp, item.cnf_text, err_out)) { rollback(); return false; }
+            written.push_back(lp);
+            if (!write_text_file(lp, item.lrat_text, err_out)) { rollback(); return false; }
+        }
+    }
+    for (auto& item : staged) out_entries.push_back(std::move(item.entry));
+    return true;
+}
+
 bool write_proof_bundle_manifest(
     const std::string& bundle_dir,
     const std::vector<ProofBundleEntry>& entries,

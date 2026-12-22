@@ -1,6 +1,7 @@
 #pragma once
 
 #include <brass/mir/module.hpp>
+#include <brass/verify/gpu_proof_receipt.hpp>
 #include <brass/verify/smt_equiv.hpp>
 
 #include <cstddef>
@@ -62,6 +63,23 @@ bool export_certified_equiv_bundle(
     const std::string& function_name,
     const CertifiedMirEquivResult& cert,
     std::vector<ProofBundleEntry>& out_entries,
+    std::string* err_out = nullptr
+);
+
+/// Export all verified GPU MIR safety/barrier VCs (`gpu_mir_safety`) and
+/// MIR <-> SPIR-V binary equivalence VCs (`gpu_mir_to_spirv`) from a
+/// `GpuCertifiedBundle` into canonical DIMACS `.cnf` and ASCII `.lrat` files
+/// inside `bundle_dir`, appending `ProofBundleEntry` records to `out_entries`.
+/// Fails if `!bundle.proven`, if `require_spirv_equiv && !bundle.spirv_equiv_proven`,
+/// if any SHA-256 digest or LRAT self-check fails, or if `require_lrat` is true
+/// and any VC is not `LratSatProof`. Cleans up any files it created on write failure.
+bool export_gpu_certified_bundle(
+    const std::string& bundle_dir,
+    const std::string& function_name,
+    const GpuCertifiedBundle& bundle,
+    std::vector<ProofBundleEntry>& out_entries,
+    bool require_spirv_equiv = true,
+    bool require_lrat = false,
     std::string* err_out = nullptr
 );
 
