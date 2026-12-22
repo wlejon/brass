@@ -22,6 +22,19 @@ bash scripts/linux-tests.sh
 bash scripts/z3-oracle-gate.sh
 ```
 
+## Formal Verification Gates (Agent Inner Loop)
+
+All formal tests run in ~3 s total with zero external solver dependencies; always export `BRASS_VERIFY_SAT_PROOFS=1` so every LRAT/Farkas certificate is independently re-checked. See [docs/formalization.md](docs/formalization.md).
+
+| If you touched... | Run immediately |
+|---|---|
+| `src/verify/` (CDCL, bitblaster, theories, FP, proofs, GPU receipt) | `(export BRASS_VERIFY_SAT_PROOFS=1; ./build/tests/test_formal_proof_core && ./build/tests/test_formal_vc_and_raw_bv && ./build/tests/test_formal_mir_and_bitblast && ./build/tests/test_formal_lowering_soundness)` |
+| `src/mir/` optimization passes (`gvn`, `sccp`, `cfg_simplify`, `scalar_opt`, loops, `autodiff`) | `BRASS_VERIFY_SAT_PROOFS=1 ./build/tests/test_formal_pipeline_tv` or `BRASS_VERIFY_SAT_PROOFS=1 ./build/tools/brass-opt <in.mir> --gvn --sccp --cfg-simplify --verify-passes --tv --tv-strict -o /dev/null` |
+| `src/target/x64/`, `src/target/aarch64/` ISel or x64 peephole | `(export BRASS_VERIFY_SAT_PROOFS=1; ./build/tests/test_formal_backend_and_lrat_text && ./build/tests/test_formal_pipeline_tv)` or `BRASS_VERIFY_SAT_PROOFS=1 ./build/tools/brass-opt <in.mir> --verify-isel --tv-strict -o /dev/null` |
+| `src/codegen/linear_scan*`, `live_range*`, `emit_*`, `src/gc/`, `src/runtime/*deopt*` | `(export BRASS_VERIFY_SAT_PROOFS=1; ./build/tests/test_formal_regalloc_stackmap_deopt && ./build/tests/test_gc_protocol_model)` |
+| Any public header under `include/brass/` | `cmake --build build --target brass_public_headers_check brass_c_headers_check -j4` |
+| Ecosystem-wide fast gate (brass + bronze + bro) | `../bro/scripts/verify-formal.sh --repo brass` (or `--repo all`) |
+
 ## CMake Options & Targets
 
 - **Options:** `BRASS_BUILD_DOMAIN_BUILDERS` (ON), `BRASS_BUILD_FUZZ` (ON at top-level), `BRASS_BUILD_SHARED` (ON at top-level), `BRASS_BUILD_TOOLS` (ON at top-level), `BRASS_BUILD_TESTS` (ON at top-level), `BRASS_INSTALL` (ON at top-level), `BRASS_SPIRV_HEADERS_DIR` (defaults to `third_party/spirv-headers/include`), `BRASS_VULKAN_INCLUDE_DIR` (auto-detected via `VULKAN_SDK`).
