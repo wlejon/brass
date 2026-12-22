@@ -142,7 +142,7 @@ void blast_scale_two(CDCLSolver& sat, const std::vector<Lit>& bx, uint32_t w, st
 }
 
 constexpr bool is_const_pos_zero(const BVNode& n) noexcept {
-    return n.op == BVOp::Const && n.imm == 0;
+    return n.op == BVOp::Const && (n.width == 32 || n.width == 64) && n.imm == 0;
 }
 
 constexpr bool is_const_neg_zero(const BVNode& n) noexcept {
@@ -185,6 +185,7 @@ bool blast_fp_node(
         case BVOp::FAbs: {
             if (w != 32 && w != 64) return false;
             const auto& ba = bits[n.a];
+            if (ba.size() != w) return false;
             for (uint32_t i = 0; i + 1 < w; ++i) out[i] = ba[i];
             out[w - 1] = sat.false_lit();
             return true;
@@ -193,6 +194,7 @@ bool blast_fp_node(
         case BVOp::FNeg: {
             if (w != 32 && w != 64) return false;
             const auto& ba = bits[n.a];
+            if (ba.size() != w) return false;
             for (uint32_t i = 0; i + 1 < w; ++i) out[i] = ba[i];
             out[w - 1] = CDCLSolver::neg(ba[w - 1]);
             return true;
@@ -316,6 +318,7 @@ bool blast_fp_node(
 
         case BVOp::FAdd: {
             if (w != 32 && w != 64) return false;
+            if (bits[n.a].size() != w || bits[n.b].size() != w) return false;
             const BVNode& na = nodes[n.a];
             const BVNode& nb = nodes[n.b];
             if (n.a == n.b) {
@@ -341,6 +344,7 @@ bool blast_fp_node(
 
         case BVOp::FSub: {
             if (w != 32 && w != 64) return false;
+            if (bits[n.a].size() != w || bits[n.b].size() != w) return false;
             const BVNode& na = nodes[n.a];
             const BVNode& nb = nodes[n.b];
             if (is_const_pos_zero(nb)) {
@@ -378,6 +382,7 @@ bool blast_fp_node(
 
         case BVOp::FMul: {
             if (w != 32 && w != 64) return false;
+            if (bits[n.a].size() != w || bits[n.b].size() != w) return false;
             const BVNode& na = nodes[n.a];
             const BVNode& nb = nodes[n.b];
             if (is_const_pos_one(nb) || is_const_pos_one(na)) {

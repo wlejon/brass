@@ -388,7 +388,13 @@ void BitBlaster::blast_node(size_t id) {
         }
 
         case BVOp::Neg: {
-            blast_cond_neg(bits[n.a], sat.true_lit(), out);
+            if (bits[n.a].size() == w) {
+                blast_cond_neg(bits[n.a], sat.true_lit(), out);
+            } else {
+                std::vector<Lit> pa(w, sat.false_lit());
+                for (uint32_t i = 0; i < w && i < bits[n.a].size(); ++i) pa[i] = bits[n.a][i];
+                blast_cond_neg(pa, sat.true_lit(), out);
+            }
             break;
         }
 
@@ -408,19 +414,39 @@ void BitBlaster::blast_node(size_t id) {
         }
 
         case BVOp::Add: {
-            add_adder(bits[n.a], bits[n.b], sat.false_lit(), out);
+            if (bits[n.a].size() == w && bits[n.b].size() == w) {
+                add_adder(bits[n.a], bits[n.b], sat.false_lit(), out);
+            } else {
+                std::vector<Lit> pa(w, sat.false_lit()), pb(w, sat.false_lit());
+                for (uint32_t i = 0; i < w && i < bits[n.a].size(); ++i) pa[i] = bits[n.a][i];
+                for (uint32_t i = 0; i < w && i < bits[n.b].size(); ++i) pb[i] = bits[n.b][i];
+                add_adder(pa, pb, sat.false_lit(), out);
+            }
             break;
         }
 
         case BVOp::Sub: {
             std::vector<Lit> nb(w);
             for (uint32_t i = 0; i < w; ++i) nb[i] = CDCLSolver::neg(bit_at(bits[n.b], i));
-            add_adder(bits[n.a], nb, sat.true_lit(), out);
+            if (bits[n.a].size() == w) {
+                add_adder(bits[n.a], nb, sat.true_lit(), out);
+            } else {
+                std::vector<Lit> pa(w, sat.false_lit());
+                for (uint32_t i = 0; i < w && i < bits[n.a].size(); ++i) pa[i] = bits[n.a][i];
+                add_adder(pa, nb, sat.true_lit(), out);
+            }
             break;
         }
 
         case BVOp::Mul: {
-            blast_umul(bits[n.a], bits[n.b], out);
+            if (bits[n.a].size() == w && bits[n.b].size() == w) {
+                blast_umul(bits[n.a], bits[n.b], out);
+            } else {
+                std::vector<Lit> pa(w, sat.false_lit()), pb(w, sat.false_lit());
+                for (uint32_t i = 0; i < w && i < bits[n.a].size(); ++i) pa[i] = bits[n.a][i];
+                for (uint32_t i = 0; i < w && i < bits[n.b].size(); ++i) pb[i] = bits[n.b][i];
+                blast_umul(pa, pb, out);
+            }
             break;
         }
 

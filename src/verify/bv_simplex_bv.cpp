@@ -106,6 +106,7 @@ SolveOutcome solve_linear_bv_simplex_impl(
             return true;
         }
         if (n.op == BVOp::SExt) {
+            if (n.a >= nodes.size() || n.width < nodes[n.a].width) return false;
             if (!self(self, n.a, out_af)) return false;
             if (nodes[n.a].op == BVOp::Var) {
                 var_signed[static_cast<size_t>(nodes[n.a].imm)] = true;
@@ -114,9 +115,16 @@ SolveOutcome solve_linear_bv_simplex_impl(
             return true;
         }
         if (n.op == BVOp::ZExt) {
+            if (n.a >= nodes.size()) return false;
             if (nodes[n.a].op == BVOp::Var) {
                 uint32_t vi = static_cast<uint32_t>(nodes[n.a].imm);
-                if (nodes[n.a].width == 0 || nodes[n.a].width > 61) return false;
+                // Strictly widen by >= 1 bit so the zero-extended unsigned range
+                // [0, 2^a_width - 1] fits inside signed n.width-bit arithmetic
+                // [-2^(n.width - 1), 2^(n.width - 1) - 1] without sign wraparound!
+                if (nodes[n.a].width == 0 || nodes[n.a].width > 61 ||
+                    n.width <= nodes[n.a].width) {
+                    return false;
+                }
                 var_seen[vi] = true;
                 var_unsigned[vi] = true;
                 var_width[vi] = nodes[n.a].width;
@@ -128,16 +136,27 @@ SolveOutcome solve_linear_bv_simplex_impl(
             return false;
         }
         if (n.op == BVOp::Neg) {
+            if (n.a >= nodes.size() || nodes[n.a].width != n.width) return false;
             AffineExpr a;
             if (!self(self, n.a, a)) return false;
-            i128 wlo = -(static_cast<i128>(1) << (std::min<uint32_t>(n.width, 63) - 1));
-            if (a.smin <= wlo) return false;
             AffineExpr zero{0, {}, 0, 0};
             if (!add_affine(zero, a, true, out_af)) return false;
+            if (n.width >= 64) {
+                i128 lim = static_cast<i128>(1) << 62;
+                if (out_af.smin < -lim || out_af.smax > lim) return false;
+            } else {
+                i128 wlo = -(static_cast<i128>(1) << (n.width - 1));
+                i128 whi = (static_cast<i128>(1) << (n.width - 1)) - 1;
+                if (out_af.smin < wlo || out_af.smax > whi) return false;
+            }
             memo.emplace(id, out_af);
             return true;
         }
         if (n.op == BVOp::Add || n.op == BVOp::Sub) {
+            if (n.a >= nodes.size() || n.b >= nodes.size() ||
+                nodes[n.a].width != n.width || nodes[n.b].width != n.width) {
+                return false;
+            }
             AffineExpr a, b;
             if (!self(self, n.a, a) || !self(self, n.b, b)) return false;
             if (!add_affine(a, b, n.op == BVOp::Sub, out_af)) return false;
@@ -153,6 +172,10 @@ SolveOutcome solve_linear_bv_simplex_impl(
             return true;
         }
         if (n.op == BVOp::Mul) {
+            if (n.a >= nodes.size() || n.b >= nodes.size() ||
+                nodes[n.a].width != n.width || nodes[n.b].width != n.width) {
+                return false;
+            }
             AffineExpr a, b;
             if (!self(self, n.a, a) || !self(self, n.b, b)) return false;
             if (!a.coeffs.empty() && !b.coeffs.empty()) return false;
@@ -161,10 +184,12 @@ SolveOutcome solve_linear_bv_simplex_impl(
             i128 k = cst.constant;
             out_af.constant = lin.constant * k;
             if (!in_mag_bound(out_af.constant, kMaxRatMag / 8)) return false;
-            for (auto [v, c] : lin.coeffs) {
-                i128 nc = c * k;
-                if (!in_mag_bound(nc, kMaxRatMag / 8)) return false;
-                out_af.coeffs.push_back({v, nc});
+            if (k != 0) {
+                for (auto [v, c] : lin.coeffs) {
+                    i128 nc = c * k;
+                    if (!in_mag_bound(nc, kMaxRatMag / 8)) return false;
+                    out_af.coeffs.push_back({v, nc});
+                }
             }
             if (k >= 0) {
                 out_af.smin = lin.smin * k;
@@ -184,7 +209,8 @@ SolveOutcome solve_linear_bv_simplex_impl(
             memo.emplace(id, out_af);
             return true;
         }
-        if (n.op == BVOp::Shl && nodes[n.b].op == BVOp::Const) {
+        if (n.op == BVOp::Shl && n.a < nodes.size() && n.b < nodes.size() &&
+            nodes[n.a].width == n.width && nodes[n.b].op == BVOp::Const) {
             uint64_t sh = nodes[n.b].imm;
             if (sh < 32 && sh < n.width) {
                 AffineExpr a;
@@ -228,6 +254,10 @@ SolveOutcome solve_linear_bv_simplex_impl(
         stk.pop_back();
         const BVNode& n = nodes[u];
         if (n.op == BVOp::And && n.width == 1) {
+            if (n.a >= nodes.size() || n.b >= nodes.size() ||
+                nodes[n.a].width != 1 || nodes[n.b].width != 1) {
+                return out;
+            }
             stk.push_back(n.a);
             stk.push_back(n.b);
             continue;
@@ -236,7 +266,7 @@ SolveOutcome solve_linear_bv_simplex_impl(
         BVOp cmp_op = n.op;
         BVNodeId lhs_id = n.a, rhs_id = n.b;
         bool negated = false;
-        if (n.op == BVOp::Not && nodes[n.a].width == 1) {
+        if (n.op == BVOp::Not && n.width == 1 && n.a < nodes.size() && nodes[n.a].width == 1) {
             const BVNode& inner = nodes[n.a];
             if (inner.op == BVOp::Eq || inner.op == BVOp::Ne ||
                 inner.op == BVOp::Slt || inner.op == BVOp::Sle ||
@@ -262,6 +292,11 @@ SolveOutcome solve_linear_bv_simplex_impl(
 
         if (cmp_op != BVOp::Eq && cmp_op != BVOp::Slt && cmp_op != BVOp::Sle &&
             cmp_op != BVOp::Sgt && cmp_op != BVOp::Sge) {
+            return out;
+        }
+
+        if (lhs_id >= nodes.size() || rhs_id >= nodes.size() ||
+            nodes[lhs_id].width != nodes[rhs_id].width) {
             return out;
         }
 

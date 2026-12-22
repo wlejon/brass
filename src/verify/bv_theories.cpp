@@ -107,7 +107,8 @@ bool eliminate_arrays_and_uf(
             if (n.op == BVOp::And && n.width == 1) {
                 stk.push_back(n.a);
                 stk.push_back(n.b);
-            } else if (n.op == BVOp::Eq) {
+            } else if (n.op == BVOp::Eq && n.a < in_nodes.size() && n.b < in_nodes.size() &&
+                       in_nodes[n.a].width == in_nodes[n.b].width) {
                 uf_merge(n.a, n.b);
             }
         }
@@ -181,6 +182,7 @@ bool eliminate_arrays_and_uf(
         BVNodeId res = UINT32_MAX;
 
         auto lower_select = [&](auto& lself, BVNodeId in_arr, BVNodeId out_idx) -> BVNodeId {
+            if (in_arr >= in_nodes.size()) return UINT32_MAX;
             uint64_t key = (static_cast<uint64_t>(in_arr) << 32) | static_cast<uint64_t>(out_idx);
             auto mit = select_memo.find(key);
             if (mit != select_memo.end()) return mit->second;
@@ -190,19 +192,26 @@ bool eliminate_arrays_and_uf(
             if (an.op == BVOp::Store) {
                 BVNodeId st_idx = self(self, an.b);
                 BVNodeId st_val = self(self, an.c);
+                if (st_idx == UINT32_MAX || st_val == UINT32_MAX) return UINT32_MAX;
+                if (out_ctx.width(st_idx) != out_ctx.width(out_idx)) return UINT32_MAX;
+                if (out_ctx.width(st_val) != an.width) return UINT32_MAX;
+                BVNodeId rest = lself(lself, an.a, out_idx);
+                if (rest == UINT32_MAX || out_ctx.width(rest) != out_ctx.width(st_val)) return UINT32_MAX;
                 if (st_idx == out_idx) {
                     ans = st_val;
                 } else {
                     BVNodeId eq = out_ctx.make_binary(BVOp::Eq, st_idx, out_idx, 1);
-                    BVNodeId rest = lself(lself, an.a, out_idx);
                     ans = out_ctx.make_ite(eq, st_val, rest);
                 }
             } else if (an.op == BVOp::Ite) {
                 BVNodeId cond = self(self, an.a);
                 BVNodeId vt = lself(lself, an.b, out_idx);
                 BVNodeId vf = lself(lself, an.c, out_idx);
+                if (cond == UINT32_MAX || vt == UINT32_MAX || vf == UINT32_MAX) return UINT32_MAX;
+                if (out_ctx.width(vt) != out_ctx.width(vf)) return UINT32_MAX;
                 ans = out_ctx.make_ite(cond, vt, vf);
             } else if (an.op == BVOp::ArrayVar) {
+                if (out_ctx.width(out_idx) != an.extra) return UINT32_MAX;
                 uint32_t arr_id = static_cast<uint32_t>(an.imm);
                 auto& reads = arr_reads[arr_id];
                 for (const auto& rec : reads) {
@@ -231,18 +240,31 @@ bool eliminate_arrays_and_uf(
             case BVOp::Var:
                 res = out_ctx.vars()[orig_to_out_var[static_cast<size_t>(n.imm)]].node_id;
                 break;
-            case BVOp::Extract:
-                res = out_ctx.make_extract(self(self, n.a), static_cast<uint32_t>(n.imm), n.extra);
+            case BVOp::Extract: {
+                BVNodeId oa = self(self, n.a);
+                if (oa == UINT32_MAX) return UINT32_MAX;
+                res = out_ctx.make_extract(oa, static_cast<uint32_t>(n.imm), n.extra);
                 break;
-            case BVOp::Concat:
-                res = out_ctx.make_concat(self(self, n.a), self(self, n.b));
+            }
+            case BVOp::Concat: {
+                BVNodeId oa = self(self, n.a);
+                BVNodeId ob = self(self, n.b);
+                if (oa == UINT32_MAX || ob == UINT32_MAX) return UINT32_MAX;
+                res = out_ctx.make_concat(oa, ob);
                 break;
-            case BVOp::ZExt:
-                res = out_ctx.make_zext(self(self, n.a), n.extra);
+            }
+            case BVOp::ZExt: {
+                BVNodeId oa = self(self, n.a);
+                if (oa == UINT32_MAX) return UINT32_MAX;
+                res = out_ctx.make_zext(oa, n.extra);
                 break;
-            case BVOp::SExt:
-                res = out_ctx.make_sext(self(self, n.a), n.extra);
+            }
+            case BVOp::SExt: {
+                BVNodeId oa = self(self, n.a);
+                if (oa == UINT32_MAX) return UINT32_MAX;
+                res = out_ctx.make_sext(oa, n.extra);
                 break;
+            }
             case BVOp::Not:
             case BVOp::Neg:
             case BVOp::Clz:
@@ -259,15 +281,28 @@ bool eliminate_arrays_and_uf(
             case BVOp::FpExt:
             case BVOp::FpTrunc:
             case BVOp::FTrunc:
-            case BVOp::FNearbyInt:
-                res = out_ctx.make_unary(n.op, self(self, n.a), n.width);
+            case BVOp::FNearbyInt: {
+                BVNodeId oa = self(self, n.a);
+                if (oa == UINT32_MAX) return UINT32_MAX;
+                res = out_ctx.make_unary(n.op, oa, n.width);
                 break;
-            case BVOp::Ite:
-                res = out_ctx.make_ite(self(self, n.a), self(self, n.b), self(self, n.c));
+            }
+            case BVOp::Ite: {
+                BVNodeId oa = self(self, n.a);
+                BVNodeId ob = self(self, n.b);
+                BVNodeId oc = self(self, n.c);
+                if (oa == UINT32_MAX || ob == UINT32_MAX || oc == UINT32_MAX) return UINT32_MAX;
+                res = out_ctx.make_ite(oa, ob, oc);
                 break;
-            case BVOp::FFma:
-                res = out_ctx.make_ternary(n.op, self(self, n.a), self(self, n.b), self(self, n.c), n.width);
+            }
+            case BVOp::FFma: {
+                BVNodeId oa = self(self, n.a);
+                BVNodeId ob = self(self, n.b);
+                BVNodeId oc = self(self, n.c);
+                if (oa == UINT32_MAX || ob == UINT32_MAX || oc == UINT32_MAX) return UINT32_MAX;
+                res = out_ctx.make_ternary(n.op, oa, ob, oc, n.width);
                 break;
+            }
             case BVOp::ArrayVar:
             case BVOp::Store:
                 return UINT32_MAX;
@@ -301,9 +336,13 @@ bool eliminate_arrays_and_uf(
                 }
                 break;
             }
-            default:
-                res = out_ctx.make_binary(n.op, self(self, n.a), self(self, n.b), n.width);
+            default: {
+                BVNodeId oa = self(self, n.a);
+                BVNodeId ob = self(self, n.b);
+                if (oa == UINT32_MAX || ob == UINT32_MAX) return UINT32_MAX;
+                res = out_ctx.make_binary(n.op, oa, ob, n.width);
                 break;
+            }
         }
         in_to_out[id] = res;
         return res;
@@ -323,6 +362,9 @@ bool eliminate_arrays_and_uf(
         (void)arr_id;
         for (size_t i = 0; i < reads.size(); ++i) {
             for (size_t j = i + 1; j < reads.size(); ++j) {
+                if (out_ctx.width(reads[i].out_idx) != out_ctx.width(reads[j].out_idx)) {
+                    return false;
+                }
                 if (++pairs > max_ackermann_pairs) return false;
                 BVNodeId idx_eq = out_ctx.make_binary(BVOp::Eq, reads[i].out_idx, reads[j].out_idx, 1);
                 BVNodeId val_eq = out_ctx.make_binary(BVOp::Eq, reads[i].bv_var, reads[j].bv_var, 1);
@@ -338,8 +380,16 @@ bool eliminate_arrays_and_uf(
             for (size_t j = i + 1; j < calls.size(); ++j) {
                 if (calls[i].width != calls[j].width ||
                     calls[i].out_args.size() != calls[j].out_args.size()) {
-                    continue;
+                    return false;
                 }
+                bool widths_match = true;
+                for (size_t k = 0; k < calls[i].out_args.size(); ++k) {
+                    if (out_ctx.width(calls[i].out_args[k]) != out_ctx.width(calls[j].out_args[k])) {
+                        widths_match = false;
+                        break;
+                    }
+                }
+                if (!widths_match) return false;
                 if (++pairs > max_ackermann_pairs) return false;
                 BVNodeId args_eq = out_ctx.make_const(1, 1);
                 for (size_t k = 0; k < calls[i].out_args.size(); ++k) {
