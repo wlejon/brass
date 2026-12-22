@@ -17,7 +17,10 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  -p, --print           Parse, verify, and print canonical MIR\n"
        << "  --check-roundtrip     Assert byte-identical parse(print(x)) roundtrip\n"
        << "  --print-pipeline      Print the optimization steps the other flags select, then exit\n"
-       << "  --tv, --translation-validation Run symbolic bitvector equivalence verification\n"
+       << "  --tv, --translation-validation Run certified MIR translation validation (end-to-end)\n"
+       << "  --verify-passes       Run certified translation validation after every pass (also BRASS_VERIFY_TV=1)\n"
+       << "  --verify-isel         Run certified x64 + ARM64 ISel and x64 peephole verification\n"
+       << "  --tv-strict           Fail --tv / --verify-passes / --verify-isel on Unknown or Unsupported\n"
        << "  --emit-smt2[=<file>]  Emit SMT-LIB2 QF_BV equivalence queries to <file> (or stdout)\n"
        << "  --smt-guard-elim      Run SMT-backed path-sensitive guard & bounds elimination\n"
        << "  --superopt            Run solver-guided peephole superoptimizer\n"
@@ -115,6 +118,9 @@ bool apply_flag(std::string_view arg, OptCli& cli) {
         {{"--check-roundtrip"}, {&OptCli::check_roundtrip}},
         {{"--print-pipeline"}, {&OptCli::print_pipeline}},
         {{"--tv", "--translation-validation"}, {&OptCli::tv}},
+        {{"--verify-passes"}, {&OptCli::verify_passes}},
+        {{"--verify-isel"}, {&OptCli::verify_isel}},
+        {{"--tv-strict"}, {&OptCli::tv_strict}},
         {{"--gc-stress"}, {&OptCli::gc_stress}},
         {{"--inline"}, {&OptCli::enable_inlining}},
         {{"--speculative-inlining", "--enable-speculative-inlining"}, {&OptCli::enable_speculative_inlining}},

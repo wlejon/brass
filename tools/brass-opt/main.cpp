@@ -1,6 +1,7 @@
 #include <brass/brass.hpp>
 #include <brass/mir/coro_transform.hpp>
 #include <brass/runtime/type_feedback.hpp>
+#include <brass/verify/pipeline_tv.hpp>
 #include <brass/verify/smt_equiv.hpp>
 #include "opt_actions.hpp"
 #include "opt_cli.hpp"
@@ -196,23 +197,53 @@ int main(int argc, char** argv) {
     }
     if (cli.run_alias_analysis) brass::opt::report_alias_analysis(*mod, std::cout);
 
+    const bool verify_per_pass = cli.verify_passes || brass::verify::env_verify_tv_enabled();
+
     std::unique_ptr<brass::Module> unopt_mod;
     if (cli.tv || !cli.emit_smt2_file.empty()) {
         unopt_mod = brass::clone_module(*mod);
     }
 
+    brass::verify::PipelineTvOptions tv_opts;
+    tv_opts.strict_require_proven = cli.tv_strict;
+    brass::verify::PipelineTvReport tv_report;
+
     brass::PassPipelineHooks hooks;
     hooks.after_pass = [&mod](std::string_view step) { return verified(*mod, std::string(step).c_str()); };
-    if (!brass::run_pipeline(*mod, pipeline, hooks).completed) return 1;
+    if (verify_per_pass) {
+        tv_report = brass::verify::run_pipeline_with_certified_tv(*mod, pipeline, tv_opts, hooks);
+        if (!tv_report.ok) {
+            std::cerr << tv_report.format_summary() << "\n";
+            return 1;
+        }
+    } else {
+        if (!brass::run_pipeline(*mod, pipeline, hooks).completed) return 1;
+    }
     if (cli.enable_smt_guard_elim) {
+        auto snap = verify_per_pass ? brass::clone_module(*mod) : nullptr;
         brass::run_smt_guard_elimination(*mod);
         if (!verified(*mod, "smt_guard_elim")) return 1;
+        if (snap && !brass::verify::verify_mir_module_equivalence_certified(
+                        *snap, *mod, "smt_guard_elim", tv_opts, tv_report)) {
+            std::cerr << tv_report.format_summary() << "\n";
+            return 1;
+        }
     }
     if (cli.enable_superopt) {
+        auto snap = verify_per_pass ? brass::clone_module(*mod) : nullptr;
         brass::run_mir_superopt(*mod);
         if (!verified(*mod, "superopt")) return 1;
+        if (snap && !brass::verify::verify_mir_module_equivalence_certified(
+                        *snap, *mod, "superopt", tv_opts, tv_report)) {
+            std::cerr << tv_report.format_summary() << "\n";
+            return 1;
+        }
+    }
+    if (verify_per_pass) {
+        std::cerr << tv_report.format_summary() << "\n";
     }
 
+    const bool smt2_to_stdout = !cli.emit_smt2_file.empty() && cli.emit_smt2_file == "-";
     if (!cli.emit_smt2_file.empty() && unopt_mod) {
         std::ostringstream smt2_out;
         for (const brass::Function* fb : unopt_mod->functions()) {
@@ -225,16 +256,25 @@ int main(int argc, char** argv) {
             std::cerr << "Error: Could not write SMT2 file '" << cli.emit_smt2_file << "'\n";
             return 1;
         }
-        if (cli.emit_smt2_file == "-" && !cli.tv) return 0;
+        if (smt2_to_stdout && !cli.tv && !cli.verify_isel) return 0;
     }
 
     if (cli.tv && unopt_mod) {
-        brass::verify::EquivResult eq = brass::verify::verify_mir_module_equivalence(*unopt_mod, *mod);
-        if (eq.status == brass::verify::EquivStatus::Counterexample) {
-            std::cerr << "Translation validation failed: " << eq.diagnostic << "\n";
-            return 1;
-        }
+        brass::verify::PipelineTvReport e2e_report;
+        const bool ok = brass::verify::verify_mir_module_equivalence_certified(
+            *unopt_mod, *mod, "end_to_end", tv_opts, e2e_report);
+        std::cerr << e2e_report.format_summary() << "\n";
+        if (!ok) return 1;
     }
+
+    if (cli.verify_isel) {
+        brass::verify::PipelineTvReport isel_report =
+            brass::verify::verify_module_isel_certified(*mod, true, true, cli.x64_avx, tv_opts);
+        std::cerr << isel_report.format_summary() << "\n";
+        if (!isel_report.ok) return 1;
+    }
+
+    if (smt2_to_stdout) return 0;
 
     brass::opt::dump_stats(cli, stats, std::cout);
     return emit(cli, *mod);

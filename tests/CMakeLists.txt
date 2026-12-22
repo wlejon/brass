@@ -369,6 +369,7 @@ add_executable(brass_unit_tests
     unit/test_formal_mir_and_bitblast.cpp
     unit/test_formal_backend_and_lrat_text.cpp
     unit/test_formal_lowering_soundness.cpp
+    unit/test_formal_pipeline_tv.cpp
     unit/test_gc_protocol_model.cpp
 )
 
@@ -426,6 +427,11 @@ add_executable(test_formal_lowering_soundness unit/test_formal_lowering_soundnes
 target_compile_definitions(test_formal_lowering_soundness PRIVATE BRASS_STANDALONE_TEST)
 target_link_libraries(test_formal_lowering_soundness PRIVATE brass)
 target_include_directories(test_formal_lowering_soundness PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
+
+add_executable(test_formal_pipeline_tv unit/test_formal_pipeline_tv.cpp)
+target_compile_definitions(test_formal_pipeline_tv PRIVATE BRASS_STANDALONE_TEST)
+target_link_libraries(test_formal_pipeline_tv PRIVATE brass)
+target_include_directories(test_formal_pipeline_tv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
 
 add_executable(test_gc_protocol_model unit/test_gc_protocol_model.cpp)
 target_compile_definitions(test_gc_protocol_model PRIVATE BRASS_STANDALONE_TEST)

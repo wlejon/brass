@@ -259,6 +259,16 @@ CertifiedLirEquivResult verify_x64_lir_function_equivalence_certified(
     const CertifiedMirEquivOptions& opts = {}
 );
 
+/// Independently verify a `CertifiedLirEquivResult` across all blocks of two
+/// x64 LIR functions with ZERO SAT search.
+bool verify_x64_lir_function_certificate(
+    const codegen::LirFunction& before,
+    const codegen::LirFunction& after,
+    const CertifiedLirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
+);
+
 /// Clone an x64 LIR function, run PeepholeOptimizer on the clone, and verify equivalence.
 LirEquivResult verify_x64_peephole(
     const codegen::LirFunction& fn
@@ -268,6 +278,15 @@ LirEquivResult verify_x64_peephole(
 CertifiedLirEquivResult verify_x64_peephole_certified(
     const codegen::LirFunction& fn,
     const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedLirEquivResult` produced by
+/// `verify_x64_peephole_certified` with ZERO SAT search.
+bool verify_x64_peephole_certificate(
+    const codegen::LirFunction& fn,
+    const CertifiedLirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
 );
 
 /// Prove symbolic equivalence between a MIR function and its lowered x64 LIR
@@ -379,9 +398,11 @@ using verify::verify_mir_module_equivalence;
 using verify::verify_x64_lir_block_certificate;
 using verify::verify_x64_lir_block_equivalence;
 using verify::verify_x64_lir_block_equivalence_certified;
+using verify::verify_x64_lir_function_certificate;
 using verify::verify_x64_lir_function_equivalence;
 using verify::verify_x64_lir_function_equivalence_certified;
 using verify::verify_x64_peephole;
+using verify::verify_x64_peephole_certificate;
 using verify::verify_x64_peephole_certified;
 using verify::verify_x64_isel_certificate;
 using verify::verify_x64_isel_equivalence;

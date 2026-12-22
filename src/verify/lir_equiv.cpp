@@ -451,6 +451,86 @@ CertifiedLirEquivResult verify_x64_lir_function_equivalence_certified(
     return out;
 }
 
+bool verify_x64_lir_function_certificate(
+    const codegen::LirFunction& before,
+    const codegen::LirFunction& after,
+    const CertifiedLirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts,
+    std::string* err_out) {
+
+    using namespace certified_vc_detail;
+    if (cert.equiv.status != EquivStatus::ProvenEquivalent || !cert.independently_verified) {
+        return fail_cert(err_out, "certificate does not claim a verified ProvenEquivalent verdict");
+    }
+    if (cert.constructed_without_rewrites != opts.raw_no_rewrite) {
+        return fail_cert(err_out, "certificate raw_no_rewrite flag mismatch");
+    }
+    if (before.blocks.size() != after.blocks.size()) {
+        return fail_cert(err_out, "x64 LIR function block count mismatch");
+    }
+    if (before.blocks.empty()) {
+        if (!cert.vcs.empty() || cert.cert_kind != ProofCertificateKind::ConstantFalse) {
+            return fail_cert(err_out, "empty x64 LIR function certificate mismatch");
+        }
+        return true;
+    }
+    if (cert.vcs.size() != before.blocks.size()) {
+        return fail_cert(err_out, "x64 LIR function certificate VC count mismatch");
+    }
+
+    Sha256 fn_q_hash;
+    fn_q_hash.update("BRASS-X64-LIR-FN-CERT-V1");
+    fn_q_hash.update_u64_le(before.blocks.size());
+
+    uint64_t total_steps = 0;
+    uint64_t total_hints = 0;
+    bool expected_theory = false;
+
+    for (size_t i = 0; i < before.blocks.size(); ++i) {
+        if (before.blocks[i]->id != after.blocks[i]->id) {
+            return fail_cert(err_out, "x64 LIR function block ID mismatch at block " + std::to_string(i));
+        }
+        const std::string expected_name = "block_" + std::to_string(i) + ".lir_block_mismatch";
+        if (cert.vcs[i].vc_name != expected_name) {
+            return fail_cert(err_out, "x64 LIR function VC name mismatch: expected " + expected_name +
+                                      ", got " + cert.vcs[i].vc_name);
+        }
+        const uint32_t fallthrough_id =
+            (i + 1 < before.blocks.size()) ? before.blocks[i + 1]->id : UINT32_MAX;
+        const bool check_flags =
+            are_x64_flags_live_out_of_block(before, i) || are_x64_flags_live_out_of_block(after, i);
+        BuiltLirBlockQuery q = build_x64_lir_block_query(
+            *before.blocks[i], *after.blocks[i], 0xFFFF, 0xFFFF, check_flags, fallthrough_id,
+            opts.raw_no_rewrite);
+        if (q.early_status != EquivStatus::ProvenEquivalent) {
+            return fail_cert(err_out, "re-derived x64 LIR block query failed at block " +
+                                      std::to_string(i) + ": " + q.early_diag);
+        }
+        const Sha256Digest blk_q = sha256_string(
+            q.ctx.export_smt2(q.total_diff, "x64 LIR block certified equivalence query"));
+        fn_q_hash.update(blk_q.bytes);
+
+        if (!verify_vc_record_zero_sat(q.ctx, expected_name, q.total_diff, cert.vcs[i],
+                                       total_steps, total_hints, expected_theory, err_out)) {
+            return false;
+        }
+    }
+
+    if (cert.query_smt2_sha256 != fn_q_hash.finish()) {
+        return fail_cert(err_out, "x64 LIR function query_smt2_sha256 mismatch");
+    }
+    if (cert.cert_kind != aggregate_vc_cert_kind(cert.vcs)) {
+        return fail_cert(err_out, "x64 LIR function aggregate cert_kind mismatch");
+    }
+    if (cert.used_theory_lowering != expected_theory) {
+        return fail_cert(err_out, "x64 LIR function used_theory_lowering mismatch");
+    }
+    if (cert.proof_steps_checked != total_steps || cert.proof_hints_checked != total_hints) {
+        return fail_cert(err_out, "x64 LIR function proof step/hint count mismatch");
+    }
+    return true;
+}
+
 LirEquivResult verify_x64_peephole(const codegen::LirFunction& fn) {
     LirFunction copy = clone_and_peephole_x64(fn);
     return verify_x64_lir_function_equivalence(fn, copy);
@@ -461,6 +541,15 @@ CertifiedLirEquivResult verify_x64_peephole_certified(
     const CertifiedMirEquivOptions& opts) {
     LirFunction copy = clone_and_peephole_x64(fn);
     return verify_x64_lir_function_equivalence_certified(fn, copy, opts);
+}
+
+bool verify_x64_peephole_certificate(
+    const codegen::LirFunction& fn,
+    const CertifiedLirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts,
+    std::string* err_out) {
+    LirFunction copy = clone_and_peephole_x64(fn);
+    return verify_x64_lir_function_certificate(fn, copy, cert, opts, err_out);
 }
 
 } // namespace brass::verify

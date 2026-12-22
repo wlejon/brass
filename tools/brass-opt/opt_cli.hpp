@@ -23,6 +23,9 @@ struct OptCli {
     bool check_roundtrip = false;
     bool print_pipeline = false;
     bool tv = false;
+    bool verify_passes = false;
+    bool verify_isel = false;
+    bool tv_strict = false;
     std::string emit_smt2_file;
     bool compile_object = false;
     bool emit_shared = false;
