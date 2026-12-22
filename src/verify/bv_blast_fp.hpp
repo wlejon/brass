@@ -47,6 +47,16 @@ void blast_fp_sign_mag_to_fp(
     std::vector<CDCLSolver::Lit>& out
 );
 
+/// Exact IEEE-754 floor (`is_ceil=false`) or ceil (`is_ceil=true`), preserving
+/// signed zeros (-0.0), NaNs (quieted), infinities, and exact integer boundaries.
+void blast_fp_floor_ceil(
+    CDCLSolver& sat,
+    const std::vector<CDCLSolver::Lit>& ba,
+    FpSpec spec,
+    bool is_ceil,
+    std::vector<CDCLSolver::Lit>& out
+);
+
 /// Exact IEEE-754 ordered strict less-than (`a < b`, false if either is NaN or both are ±0).
 CDCLSolver::Lit blast_fp_compare_lt(
     CDCLSolver& sat,

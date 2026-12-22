@@ -309,6 +309,98 @@ void blast_fp_sign_mag_to_fp(
     }
 }
 
+void blast_fp_floor_ceil(
+    CDCLSolver& sat,
+    const std::vector<Lit>& ba,
+    FpSpec spec,
+    bool is_ceil,
+    std::vector<Lit>& out
+) {
+    const uint32_t w = spec.width;
+    const uint32_t m = spec.mant_bits;
+    const uint32_t exp_bits = w - 1u - m;
+    const uint32_t bias = spec.exp_bias;
+    out.resize(w);
+
+    auto exp_ult_const = [&](uint32_t c) -> Lit {
+        // Unsigned compare: exp < c iff (exp + ~c + 1) produces carry_out == 0.
+        Lit carry = sat.true_lit();
+        for (uint32_t j = 0; j < exp_bits; ++j) {
+            Lit ai = ba[m + j];
+            Lit nci = (((c >> j) & 1u) != 0u) ? sat.false_lit() : sat.true_lit();
+            Lit axb = sat.mk_xor(ai, nci);
+            Lit ab = sat.mk_and(ai, nci);
+            carry = sat.mk_or(ab, sat.mk_and(carry, axb));
+        }
+        return CDCLSolver::neg(carry);
+    };
+    auto exp_eq_const = [&](uint32_t c) -> Lit {
+        Lit acc = sat.true_lit();
+        for (uint32_t j = 0; j < exp_bits; ++j) {
+            Lit ai = ba[m + j];
+            Lit match = (((c >> j) & 1u) != 0u) ? ai : CDCLSolver::neg(ai);
+            acc = sat.mk_and(acc, match);
+        }
+        return acc;
+    };
+
+    const Lit sign = ba[w - 1u];
+    const Lit nan_a = is_nan(sat, ba, spec);
+    const Lit zero_a = is_zero(sat, ba, spec);
+    const Lit exp_lt_bias = exp_ult_const(bias);
+    const Lit exp_ge_int = CDCLSolver::neg(exp_ult_const(bias + m));
+    const Lit passthrough = sat.mk_or(zero_a, exp_ge_int);
+
+    // 1. Mid-range (bias <= exp < bias + m): clear fractional bits and conditionally
+    //    increment at the integer LSB position k = (bias + m) - exp.
+    Lit any_frac = sat.false_lit();
+    std::vector<Lit> trunc_m(m);
+    std::vector<Lit> exp_eq_thresh(m);
+    for (uint32_t i = 0; i < m; ++i) {
+        const uint32_t thresh = bias + m - i;
+        Lit is_frac = exp_ult_const(thresh);
+        any_frac = sat.mk_or(any_frac, sat.mk_and(is_frac, ba[i]));
+        trunc_m[i] = sat.mk_and(CDCLSolver::neg(is_frac), ba[i]);
+        exp_eq_thresh[i] = exp_eq_const(thresh);
+    }
+    const Lit dir_round = is_ceil ? CDCLSolver::neg(sign) : sign;
+    const Lit inc = sat.mk_and(any_frac, dir_round);
+
+    std::vector<Lit> mid(w);
+    Lit carry = sat.false_lit();
+    for (uint32_t i = 0; i < m; ++i) {
+        Lit add_bit = sat.mk_and(inc, exp_eq_thresh[i]);
+        Lit axb = sat.mk_xor(trunc_m[i], add_bit);
+        mid[i] = sat.mk_xor(axb, carry);
+        carry = sat.mk_or(sat.mk_and(trunc_m[i], add_bit), sat.mk_and(carry, axb));
+    }
+    const Lit exp_eq_bias = exp_eq_const(bias);
+    for (uint32_t j = 0; j < exp_bits; ++j) {
+        Lit ai = ba[m + j];
+        Lit add_bit = (j == 0u) ? sat.mk_and(inc, exp_eq_bias) : sat.false_lit();
+        Lit axb = sat.mk_xor(ai, add_bit);
+        mid[m + j] = sat.mk_xor(axb, carry);
+        carry = sat.mk_or(sat.mk_and(ai, add_bit), sat.mk_and(carry, axb));
+    }
+    mid[w - 1u] = sign;
+
+    // 2. Sub-unit (0 < |x| < 1): floor -> sign ? -1.0 : +0.0; ceil -> sign ? -0.0 : +1.0.
+    //    In all 4 cases sign is preserved, mantissa is 0, and exp = dir_round ? bias : 0.
+    const uint32_t qbit = m - 1u;
+    for (uint32_t i = 0; i < w; ++i) {
+        Lit sub_i = sat.false_lit();
+        if (i == w - 1u) {
+            sub_i = sign;
+        } else if (i >= m) {
+            const uint32_t j = i - m;
+            sub_i = (((bias >> j) & 1u) != 0u) ? dir_round : sat.false_lit();
+        }
+        Lit non_nan = sat.mk_ite(passthrough, ba[i], sat.mk_ite(exp_lt_bias, sub_i, mid[i]));
+        Lit qnan_i = (i == qbit) ? sat.true_lit() : ba[i];
+        out[i] = sat.mk_ite(nan_a, qnan_i, non_nan);
+    }
+}
+
 Lit blast_fp_compare_lt(
     CDCLSolver& sat,
     const std::vector<Lit>& a,
@@ -346,6 +438,15 @@ bool blast_fp_node(
             if (ba.size() != w) return false;
             for (uint32_t i = 0; i + 1 < w; ++i) out[i] = ba[i];
             out[w - 1] = CDCLSolver::neg(ba[w - 1]);
+            return true;
+        }
+
+        case BVOp::FFloor:
+        case BVOp::FCeil: {
+            if (w != 32 && w != 64) return false;
+            const auto& ba = bits[n.a];
+            if (ba.size() != w) return false;
+            blast_fp_floor_ceil(sat, ba, spec_for_width(w), n.op == BVOp::FCeil, out);
             return true;
         }
 

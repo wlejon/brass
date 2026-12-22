@@ -592,6 +592,77 @@ TEST_CASE("FormalFpBitblast: Exact Bounded-Integer FMul (<=26-bit & i32*const) A
         BVNodeId false_claim = ctx.make_binary(BVOp::Ne, sum_oob, c_oob, 1);
         CHECK(solve_nonzero_certified(ctx, false_claim, copts).status != SolveOutcome::Unsat);
     }
+
+    // 7. Exhaustive all-65,536 f16 IEEE-754 verification of blast_fp_floor_ceil (floor & ceil)
+    //    plus symbolic f32/f64 LRAT identities (`floor(-x) == -ceil(x)`, `-0.0` preservation,
+    //    integral fixed-point, NaN/Inf, and negative counterexample check).
+    {
+        auto encode_f16_exact_double = [](double d, bool orig_sign) -> uint16_t {
+            if (d == 0.0) return orig_sign ? 0x8000u : 0x0000u;
+            const bool neg = std::signbit(d);
+            const double ad = std::fabs(d);
+            if (std::isinf(ad)) return static_cast<uint16_t>((neg ? 0x8000u : 0x0000u) | 0x7C00u);
+            int e = 0;
+            const double m = std::frexp(ad, &e);  // ad = m * 2^e, m in [0.5, 1.0)
+            const uint32_t exp_biased = static_cast<uint32_t>(e - 1 + 15);
+            const uint32_t mant = static_cast<uint32_t>(std::llround((m * 2.0 - 1.0) * 1024.0)) & 0x3FFu;
+            return static_cast<uint16_t>((neg ? 0x8000u : 0x0000u) | (exp_biased << 10) | mant);
+        };
+        for (bool is_ceil : {false, true}) {
+            CDCLSolver sat;
+            std::vector<Lit> x_fc(16), out_fc;
+            for (uint32_t i = 0; i < 16; ++i) x_fc[i] = sat.mk_lit(sat.new_var());
+            blast_fp_floor_ceil(sat, x_fc, kFp16Spec, is_ceil, out_fc);
+            REQUIRE_EQ(out_fc.size(), size_t{16});
+
+            uint32_t mismatches = 0;
+            for (uint32_t raw = 0; raw < 65536u; ++raw) {
+                const uint16_t h = static_cast<uint16_t>(raw);
+                const uint16_t exp = static_cast<uint16_t>((h >> 10) & 0x1Fu);
+                const uint16_t mant = static_cast<uint16_t>(h & 0x3FFu);
+                uint16_t expected = 0;
+                if (exp == 0x1Fu && mant != 0) {
+                    expected = static_cast<uint16_t>(h | 0x0200u);
+                } else {
+                    const double dv = f16_bits_to_double(h);
+                    const double rv = is_ceil ? std::ceil(dv) : std::floor(dv);
+                    expected = encode_f16_exact_double(rv, ((h >> 15) & 1u) != 0);
+                }
+                const uint16_t got = eval_sat_u16(sat, x_fc, out_fc, h);
+                if (got != expected) ++mismatches;
+            }
+            CHECK(mismatches == 0u);
+        }
+
+        // Symbolic f32 and f64 LRAT identities: floor(-x) == -ceil(x) (exact bit-for-bit incl. -0.0 & NaNs!).
+        for (uint32_t fw : {32u, 64u}) {
+            BVContext ctx;
+            BVNodeId x = ctx.make_var("x_fc", fw, false);
+            BVNodeId lhs = ctx.make_unary(BVOp::FFloor, ctx.make_unary(BVOp::FNeg, x, fw), fw);
+            BVNodeId rhs = ctx.make_unary(BVOp::FNeg, ctx.make_unary(BVOp::FCeil, x, fw), fw);
+            BVNodeId bad = ctx.make_binary(BVOp::Ne, lhs, rhs, 1);
+            auto r = solve_nonzero_certified(ctx, bad, copts);
+            CHECK(r.status == SolveOutcome::Unsat);
+            CHECK(r.independently_verified);
+
+            // Idempotence: floor(floor(x)) == floor(x) and ceil(ceil(x)) == ceil(x) (exact bits for non-NaN).
+            BVNodeId not_nan = ctx.make_binary(BVOp::FEq, x, x, 1);
+            BVNodeId fl = ctx.make_unary(BVOp::FFloor, x, fw);
+            BVNodeId cl = ctx.make_unary(BVOp::FCeil, x, fw);
+            BVNodeId bad_idem = ctx.make_binary(
+                BVOp::And, not_nan,
+                ctx.make_binary(BVOp::Or,
+                    ctx.make_binary(BVOp::Ne, ctx.make_unary(BVOp::FFloor, fl, fw), fl, 1),
+                    ctx.make_binary(BVOp::Ne, ctx.make_unary(BVOp::FCeil, cl, fw), cl, 1), 1), 1);
+            auto r2 = solve_nonzero_certified(ctx, bad_idem, copts);
+            CHECK(r2.status == SolveOutcome::Unsat);
+            CHECK(r2.independently_verified);
+
+            // Negative check: floor(x) != ceil(x) is SAT (e.g. fractional x = 0.5).
+            BVNodeId diff_fc = ctx.make_binary(BVOp::And, not_nan, ctx.make_binary(BVOp::Ne, fl, cl, 1), 1);
+            CHECK(solve_nonzero_certified(ctx, diff_fc, copts).status == SolveOutcome::Sat);
+        }
+    }
 }
 
 #ifdef BRASS_STANDALONE_TEST
