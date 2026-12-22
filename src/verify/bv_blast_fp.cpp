@@ -1,61 +1,65 @@
 #include "bv_blast_fp.hpp"
+#include "bv_blast_fp_int.hpp"
 #include <algorithm>
-#include <cmath>
-#include <cstring>
 
 namespace brass::verify {
 
 namespace {
 
 using Lit = CDCLSolver::Lit;
+using namespace fp_blast_detail;
 
-uint32_t fp_mant_bits(uint32_t w) noexcept {
-    return (w == 32) ? 23u : 52u;
+FpSpec spec_for_width(uint32_t w) noexcept {
+    return (w == 32) ? kFp32Spec : kFp64Spec;
 }
 
-Lit is_exp_all_ones(CDCLSolver& sat, const std::vector<Lit>& b, uint32_t w) {
-    uint32_t mb = fp_mant_bits(w);
+Lit is_exp_all_ones(CDCLSolver& sat, const std::vector<Lit>& b, FpSpec spec) {
     Lit acc = sat.true_lit();
-    for (uint32_t i = mb; i + 1 < w; ++i) {
+    for (uint32_t i = spec.mant_bits; i + 1 < spec.width; ++i) {
         acc = sat.mk_and(acc, b[i]);
     }
     return acc;
 }
 
-Lit is_exp_all_zeros(CDCLSolver& sat, const std::vector<Lit>& b, uint32_t w) {
-    uint32_t mb = fp_mant_bits(w);
+Lit is_exp_all_zeros(CDCLSolver& sat, const std::vector<Lit>& b, FpSpec spec) {
     Lit acc = sat.true_lit();
-    for (uint32_t i = mb; i + 1 < w; ++i) {
+    for (uint32_t i = spec.mant_bits; i + 1 < spec.width; ++i) {
         acc = sat.mk_and(acc, CDCLSolver::neg(b[i]));
     }
     return acc;
 }
 
-Lit is_exp_max_minus_one(CDCLSolver& sat, const std::vector<Lit>& b, uint32_t w) {
-    uint32_t mb = fp_mant_bits(w);
-    Lit acc = CDCLSolver::neg(b[mb]);
-    for (uint32_t i = mb + 1; i + 1 < w; ++i) {
+Lit is_exp_one(CDCLSolver& sat, const std::vector<Lit>& b, FpSpec spec) {
+    Lit acc = b[spec.mant_bits];
+    for (uint32_t i = spec.mant_bits + 1; i + 1 < spec.width; ++i) {
+        acc = sat.mk_and(acc, CDCLSolver::neg(b[i]));
+    }
+    return acc;
+}
+
+Lit is_exp_max_minus_one(CDCLSolver& sat, const std::vector<Lit>& b, FpSpec spec) {
+    Lit acc = CDCLSolver::neg(b[spec.mant_bits]);
+    for (uint32_t i = spec.mant_bits + 1; i + 1 < spec.width; ++i) {
         acc = sat.mk_and(acc, b[i]);
     }
     return acc;
 }
 
-Lit is_mant_nonzero(CDCLSolver& sat, const std::vector<Lit>& b, uint32_t w) {
-    uint32_t mb = fp_mant_bits(w);
+Lit is_mant_nonzero(CDCLSolver& sat, const std::vector<Lit>& b, FpSpec spec) {
     Lit acc = sat.false_lit();
-    for (uint32_t i = 0; i < mb; ++i) {
+    for (uint32_t i = 0; i < spec.mant_bits; ++i) {
         acc = sat.mk_or(acc, b[i]);
     }
     return acc;
 }
 
-Lit is_nan(CDCLSolver& sat, const std::vector<Lit>& b, uint32_t w) {
-    return sat.mk_and(is_exp_all_ones(sat, b, w), is_mant_nonzero(sat, b, w));
+Lit is_nan(CDCLSolver& sat, const std::vector<Lit>& b, FpSpec spec) {
+    return sat.mk_and(is_exp_all_ones(sat, b, spec), is_mant_nonzero(sat, b, spec));
 }
 
-Lit is_zero(CDCLSolver& sat, const std::vector<Lit>& b, uint32_t w) {
+Lit is_zero(CDCLSolver& sat, const std::vector<Lit>& b, FpSpec spec) {
     Lit acc = sat.true_lit();
-    for (uint32_t i = 0; i + 1 < w; ++i) {
+    for (uint32_t i = 0; i + 1 < spec.width; ++i) {
         acc = sat.mk_and(acc, CDCLSolver::neg(b[i]));
     }
     return acc;
@@ -83,8 +87,8 @@ Lit blast_mag_ult(CDCLSolver& sat, const std::vector<Lit>& a, const std::vector<
     return CDCLSolver::neg(carry);
 }
 
-Lit blast_fp_lt(CDCLSolver& sat, const std::vector<Lit>& a, const std::vector<Lit>& b,
-                uint32_t w, Lit any_nan, Lit both_zero) {
+Lit blast_fp_lt_impl(CDCLSolver& sat, const std::vector<Lit>& a, const std::vector<Lit>& b,
+                     uint32_t w, Lit any_nan, Lit both_zero) {
     Lit sign_a = a[w - 1];
     Lit sign_b = b[w - 1];
     Lit mag_lt_ab = blast_mag_ult(sat, a, b, w);
@@ -99,48 +103,12 @@ Lit blast_fp_lt(CDCLSolver& sat, const std::vector<Lit>& a, const std::vector<Li
                       sat.mk_and(CDCLSolver::neg(both_zero), raw_lt));
 }
 
-void blast_quiet_copy(CDCLSolver& sat, const std::vector<Lit>& bx, uint32_t w, Lit nan_x, std::vector<Lit>& out) {
-    uint32_t qbit = fp_mant_bits(w) - 1;
-    for (uint32_t i = 0; i < w; ++i) {
+void blast_quiet_copy(CDCLSolver& sat, const std::vector<Lit>& bx, FpSpec spec, Lit nan_x, std::vector<Lit>& out) {
+    const uint32_t qbit = spec.mant_bits - 1;
+    out.resize(spec.width);
+    for (uint32_t i = 0; i < spec.width; ++i) {
         out[i] = (i == qbit) ? sat.mk_or(bx[i], nan_x) : bx[i];
     }
-}
-
-void blast_scale_two(CDCLSolver& sat, const std::vector<Lit>& bx, uint32_t w, std::vector<Lit>& out) {
-    uint32_t mb = fp_mant_bits(w);
-    Lit exp_ones = is_exp_all_ones(sat, bx, w);
-    Lit exp_zeros = is_exp_all_zeros(sat, bx, w);
-    Lit exp_ovf = is_exp_max_minus_one(sat, bx, w);
-    Lit nan_x = is_nan(sat, bx, w);
-
-    std::vector<Lit> norm_bits(w, sat.false_lit());
-    for (uint32_t i = 0; i < mb; ++i) norm_bits[i] = bx[i];
-    Lit carry = sat.true_lit();
-    for (uint32_t i = mb; i + 1 < w; ++i) {
-        norm_bits[i] = sat.mk_xor(bx[i], carry);
-        carry = sat.mk_and(bx[i], carry);
-    }
-
-    std::vector<Lit> sub_bits(w, sat.false_lit());
-    for (uint32_t i = 1; i + 1 < w; ++i) {
-        sub_bits[i] = bx[i - 1];
-    }
-
-    std::vector<Lit> inf_nan_bits(w, sat.false_lit());
-    for (uint32_t i = 0; i < mb; ++i) {
-        Lit m_bit = (i == mb - 1) ? sat.mk_or(bx[i], nan_x) : bx[i];
-        inf_nan_bits[i] = sat.mk_and(exp_ones, m_bit);
-    }
-    for (uint32_t i = mb; i + 1 < w; ++i) {
-        inf_nan_bits[i] = sat.true_lit();
-    }
-
-    Lit use_inf_nan = sat.mk_or(exp_ones, exp_ovf);
-    for (uint32_t i = 0; i + 1 < w; ++i) {
-        out[i] = sat.mk_ite(use_inf_nan, inf_nan_bits[i],
-                            sat.mk_ite(exp_zeros, sub_bits[i], norm_bits[i]));
-    }
-    out[w - 1] = bx[w - 1];
 }
 
 constexpr bool is_const_pos_zero(const BVNode& n) noexcept {
@@ -171,56 +139,150 @@ constexpr bool is_const_pos_two(const BVNode& n) noexcept {
             (n.width == 64 && n.imm == 0x4000000000000000ULL));
 }
 
-void blast_twos_neg(CDCLSolver& sat, const std::vector<Lit>& a, std::vector<Lit>& out) {
-    const size_t n = a.size();
-    out.resize(n);
+constexpr bool is_const_neg_two(const BVNode& n) noexcept {
+    return n.op == BVOp::Const &&
+           ((n.width == 32 && n.imm == 0xC0000000ULL) ||
+            (n.width == 64 && n.imm == 0xC000000000000000ULL));
+}
+
+constexpr bool is_const_pos_half(const BVNode& n) noexcept {
+    return n.op == BVOp::Const &&
+           ((n.width == 32 && n.imm == 0x3F000000ULL) ||
+            (n.width == 64 && n.imm == 0x3FE0000000000000ULL));
+}
+
+constexpr bool is_const_neg_half(const BVNode& n) noexcept {
+    return n.op == BVOp::Const &&
+           ((n.width == 32 && n.imm == 0xBF000000ULL) ||
+            (n.width == 64 && n.imm == 0xBFE0000000000000ULL));
+}
+
+} // namespace
+
+void blast_fp_scale_two(
+    CDCLSolver& sat,
+    const std::vector<Lit>& bx,
+    FpSpec spec,
+    bool negate_sign,
+    std::vector<Lit>& out
+) {
+    const uint32_t w = spec.width;
+    const uint32_t mb = spec.mant_bits;
+    out.resize(w);
+
+    Lit exp_ones = is_exp_all_ones(sat, bx, spec);
+    Lit exp_zeros = is_exp_all_zeros(sat, bx, spec);
+    Lit exp_ovf = is_exp_max_minus_one(sat, bx, spec);
+    Lit nan_x = is_nan(sat, bx, spec);
+
+    std::vector<Lit> norm_bits(w, sat.false_lit());
+    for (uint32_t i = 0; i < mb; ++i) norm_bits[i] = bx[i];
     Lit carry = sat.true_lit();
-    for (size_t i = 0; i < n; ++i) {
-        Lit inv = CDCLSolver::neg(a[i]);
-        out[i] = sat.mk_xor(inv, carry);
-        carry = sat.mk_and(inv, carry);
+    for (uint32_t i = mb; i + 1 < w; ++i) {
+        norm_bits[i] = sat.mk_xor(bx[i], carry);
+        carry = sat.mk_and(bx[i], carry);
     }
+
+    std::vector<Lit> sub_bits(w, sat.false_lit());
+    for (uint32_t i = 1; i + 1 < w; ++i) {
+        sub_bits[i] = bx[i - 1];
+    }
+
+    std::vector<Lit> inf_nan_bits(w, sat.false_lit());
+    for (uint32_t i = 0; i < mb; ++i) {
+        Lit m_bit = (i == mb - 1) ? sat.mk_or(bx[i], nan_x) : bx[i];
+        inf_nan_bits[i] = sat.mk_and(exp_ones, m_bit);
+    }
+    for (uint32_t i = mb; i + 1 < w; ++i) {
+        inf_nan_bits[i] = sat.true_lit();
+    }
+
+    Lit use_inf_nan = sat.mk_or(exp_ones, exp_ovf);
+    for (uint32_t i = 0; i + 1 < w; ++i) {
+        out[i] = sat.mk_ite(use_inf_nan, inf_nan_bits[i],
+                            sat.mk_ite(exp_zeros, sub_bits[i], norm_bits[i]));
+    }
+    out[w - 1] = negate_sign ? sat.mk_ite(nan_x, bx[w - 1], CDCLSolver::neg(bx[w - 1])) : bx[w - 1];
 }
 
-Lit blast_eq_const_bits(CDCLSolver& sat, const std::vector<Lit>& b, size_t lo, size_t len, uint64_t val) {
-    Lit acc = sat.true_lit();
-    for (size_t i = 0; i < len; ++i) {
-        Lit bit = b[lo + i];
-        acc = sat.mk_and(acc, ((val >> i) & 1ULL) ? bit : CDCLSolver::neg(bit));
+void blast_fp_scale_half(
+    CDCLSolver& sat,
+    const std::vector<Lit>& bx,
+    FpSpec spec,
+    bool negate_sign,
+    std::vector<Lit>& out
+) {
+    const uint32_t w = spec.width;
+    const uint32_t mb = spec.mant_bits;
+    out.resize(w);
+
+    Lit exp_ones = is_exp_all_ones(sat, bx, spec);
+    Lit exp_zeros = is_exp_all_zeros(sat, bx, spec);
+    Lit exp_one = is_exp_one(sat, bx, spec);
+    Lit nan_x = is_nan(sat, bx, spec);
+
+    // Case 1: Inf or NaN -> quiet copy.
+    std::vector<Lit> inf_nan_bits(w, sat.false_lit());
+    for (uint32_t i = 0; i < mb; ++i) {
+        inf_nan_bits[i] = (i == mb - 1) ? sat.mk_or(bx[i], nan_x) : bx[i];
     }
-    return acc;
+    for (uint32_t i = mb; i + 1 < w; ++i) inf_nan_bits[i] = sat.true_lit();
+
+    // Case 2: Normal with exp >= 2 -> decrement exponent by 1, exact mantissa.
+    std::vector<Lit> norm_bits(w, sat.false_lit());
+    for (uint32_t i = 0; i < mb; ++i) norm_bits[i] = bx[i];
+    Lit borrow = sat.true_lit();
+    for (uint32_t i = mb; i + 1 < w; ++i) {
+        norm_bits[i] = sat.mk_xor(bx[i], borrow);
+        borrow = sat.mk_and(CDCLSolver::neg(bx[i]), borrow);
+    }
+
+    // Round-to-nearest-even carry when shifting right by 1 bit: tie (bx[0]==1, sticky==0)
+    // rounds up iff the new LSB (bx[1]) is 1.
+    Lit round_up = sat.mk_and(bx[0], bx[1]);
+
+    // Case 3: Smallest normal (exp == 1) -> subnormal 0.1(m>>1) + round_up (may carry into exp[0]).
+    std::vector<Lit> exp1_bits(w, sat.false_lit());
+    {
+        Lit carry = round_up;
+        for (uint32_t i = 0; i < mb; ++i) {
+            Lit shifted = (i + 1 < mb) ? bx[i + 1] : sat.true_lit();
+            exp1_bits[i] = sat.mk_xor(shifted, carry);
+            carry = sat.mk_and(shifted, carry);
+        }
+        exp1_bits[mb] = carry; // If mantissa was all-ones, rounds back up to exp=1, mant=0.
+    }
+
+    // Case 4: Subnormal or zero (exp == 0) -> (m >> 1) + round_up (never overflows mantissa).
+    std::vector<Lit> sub_bits(w, sat.false_lit());
+    {
+        Lit carry = round_up;
+        for (uint32_t i = 0; i < mb; ++i) {
+            Lit shifted = (i + 1 < mb) ? bx[i + 1] : sat.false_lit();
+            sub_bits[i] = sat.mk_xor(shifted, carry);
+            carry = sat.mk_and(shifted, carry);
+        }
+    }
+
+    for (uint32_t i = 0; i + 1 < w; ++i) {
+        out[i] = sat.mk_ite(exp_ones, inf_nan_bits[i],
+                            sat.mk_ite(exp_zeros, sub_bits[i],
+                                       sat.mk_ite(exp_one, exp1_bits[i], norm_bits[i])));
+    }
+    out[w - 1] = negate_sign ? sat.mk_ite(nan_x, bx[w - 1], CDCLSolver::neg(bx[w - 1])) : bx[w - 1];
 }
 
-Lit blast_ult_const_bits(CDCLSolver& sat, const std::vector<Lit>& b, size_t lo, size_t len, uint64_t c) {
-    // Unsigned b[lo..lo+len-1] < c: compute borrow out of (b - c).
-    Lit carry = sat.true_lit();
-    for (size_t i = 0; i < len; ++i) {
-        Lit ai = b[lo + i];
-        Lit nbi = ((c >> i) & 1ULL) ? sat.false_lit() : sat.true_lit();
-        Lit axb = sat.mk_xor(ai, nbi);
-        Lit ab = sat.mk_and(ai, nbi);
-        Lit c_axb = sat.mk_and(carry, axb);
-        carry = sat.mk_or(ab, c_axb);
-    }
-    return CDCLSolver::neg(carry);
-}
+void blast_fp_sign_mag_to_fp(
+    CDCLSolver& sat,
+    Lit sign,
+    const std::vector<Lit>& mag,
+    FpSpec spec,
+    std::vector<Lit>& out
+) {
+    const uint32_t nw = static_cast<uint32_t>(mag.size());
+    const uint32_t mb = spec.mant_bits;
+    const uint32_t eb = spec.width - 1u - mb;
 
-// Exact IEEE-754 double conversion from a <=52-bit signed two's-complement integer.
-// Every <=52-bit signed integer has magnitude <= 2^51, which fits in f64's 52-bit
-// mantissa with zero rounding and exact +0.0 for zero.
-void blast_sitofp_signed_to_f64(CDCLSolver& sat, const std::vector<Lit>& ba, uint32_t eff_w, std::vector<Lit>& out) {
-    const uint32_t nw = eff_w;
-    std::vector<Lit> x(nw);
-    for (uint32_t i = 0; i < nw; ++i) x[i] = ba[i];
-    Lit sign = x[nw - 1];
-    std::vector<Lit> neg_x;
-    blast_twos_neg(sat, x, neg_x);
-    std::vector<Lit> mag(nw);
-    for (uint32_t i = 0; i < nw; ++i) {
-        mag[i] = sat.mk_ite(sign, neg_x[i], x[i]);
-    }
-
-    // Mutually exclusive MSB one-hot indicators `is_msb[k]` for k = nw-1 down to 0.
     std::vector<Lit> is_msb(nw, sat.false_lit());
     Lit higher_any = sat.false_lit();
     for (int k = static_cast<int>(nw) - 1; k >= 0; --k) {
@@ -229,182 +291,34 @@ void blast_sitofp_signed_to_f64(CDCLSolver& sat, const std::vector<Lit>& ba, uin
         higher_any = sat.mk_or(higher_any, mag[ku]);
     }
 
-    out.assign(64, sat.false_lit());
-    out[63] = sign; // For mag == 0, x == 0 so sign == 0 (+0.0).
+    out.assign(spec.width, sat.false_lit());
+    out[spec.width - 1] = sign;
     for (uint32_t k = 0; k < nw; ++k) {
-        const uint32_t exp_val = 1023u + k;
+        const uint32_t exp_val = spec.exp_bias + k;
         Lit mk = is_msb[k];
-        for (uint32_t eb = 0; eb < 11; ++eb) {
-            if ((exp_val >> eb) & 1u) {
-                out[52u + eb] = sat.mk_or(out[52u + eb], mk);
+        for (uint32_t i = 0; i < eb; ++i) {
+            if ((exp_val >> i) & 1u) {
+                out[mb + i] = sat.mk_or(out[mb + i], mk);
             }
         }
-        // Place mag[k-1 .. 0] into out[51 .. 52-k] (valid for all k <= 51).
+        // Place mag[k-1 .. 0] into out[mb-1 .. mb-k] (requires nw <= mb + 1, so k <= mb).
         for (uint32_t b = 0; b < k; ++b) {
-            const uint32_t dst = 52u - k + b;
+            const uint32_t dst = mb - k + b;
             out[dst] = sat.mk_or(out[dst], sat.mk_and(mk, mag[b]));
         }
     }
 }
 
-void blast_ripple_add_sub(CDCLSolver& sat, const std::vector<Lit>& a, const std::vector<Lit>& b,
-                          bool is_sub, std::vector<Lit>& out) {
-    const size_t n = a.size();
-    out.resize(n);
-    Lit carry = is_sub ? sat.true_lit() : sat.false_lit();
-    for (size_t i = 0; i < n; ++i) {
-        Lit bi = is_sub ? CDCLSolver::neg(b[i]) : b[i];
-        Lit axb = sat.mk_xor(a[i], bi);
-        out[i] = sat.mk_xor(axb, carry);
-        carry = sat.mk_or(sat.mk_and(a[i], bi), sat.mk_and(carry, axb));
-    }
-}
-
-// Extract an exact signed integer bit-vector (width <= 51) from an f64 BVNode
-// when it is guaranteed to represent an exact integer in [-2^50, 2^50] (never NaN,
-// never -0.0). Also peels NaN-canonicalization ITEs `ite(f != f, qNaN, x)` and
-// `ite(f == f, x, qNaN)` because exact finite integers are never NaN.
-bool try_extract_exact_int_from_f64(
+Lit blast_fp_compare_lt(
     CDCLSolver& sat,
-    const std::vector<BVNode>& nodes,
-    const std::vector<std::vector<Lit>>& bits,
-    BVNodeId id,
-    std::vector<Lit>& out_bits,
-    int depth = 10,
-    bool allow_neg_zero = false
+    const std::vector<Lit>& a,
+    const std::vector<Lit>& b,
+    FpSpec spec
 ) {
-    if (depth < 0 || id >= nodes.size()) return false;
-    const BVNode& n = nodes[id];
-    if (n.width != 64) return false;
-    auto sext_to = [](const std::vector<Lit>& src, size_t w) {
-        std::vector<Lit> r(w);
-        for (size_t i = 0; i < w; ++i) r[i] = (i < src.size()) ? src[i] : src.back();
-        return r;
-    };
-    if (n.op == BVOp::Ite && n.a < nodes.size() && !bits[n.a].empty()) {
-        // Peel box_f64_bits: ite(FNe(x, x), _, x) or ite(FEq(x, x), x, _).
-        const BVNode& cn = nodes[n.a];
-        if (cn.op == BVOp::FNe && cn.a == cn.b && cn.a == n.c) {
-            return try_extract_exact_int_from_f64(sat, nodes, bits, n.c, out_bits, depth - 1, allow_neg_zero);
-        }
-        if (cn.op == BVOp::FEq && cn.a == cn.b && cn.a == n.b) {
-            return try_extract_exact_int_from_f64(sat, nodes, bits, n.b, out_bits, depth - 1, allow_neg_zero);
-        }
-        std::vector<Lit> tb, tc;
-        if (try_extract_exact_int_from_f64(sat, nodes, bits, n.b, tb, depth - 1, allow_neg_zero) &&
-            try_extract_exact_int_from_f64(sat, nodes, bits, n.c, tc, depth - 1, allow_neg_zero)) {
-            const size_t mw = std::max(tb.size(), tc.size());
-            tb = sext_to(tb, mw);
-            tc = sext_to(tc, mw);
-            Lit cond = sat.false_lit();
-            for (Lit l : bits[n.a]) cond = sat.mk_or(cond, l);
-            out_bits.resize(mw);
-            for (size_t i = 0; i < mw; ++i) out_bits[i] = sat.mk_ite(cond, tb[i], tc[i]);
-            return true;
-        }
-        return false;
-    }
-    if (n.op == BVOp::Const) {
-        if (n.imm == 0x8000000000000000ULL) return false; // Exclude -0.0!
-        double d = 0.0;
-        std::memcpy(&d, &n.imm, sizeof(double));
-        if (!std::isfinite(d) || std::trunc(d) != d || d < -2147483648.0 || d > 2147483647.0) {
-            return false;
-        }
-        const uint32_t u = static_cast<uint32_t>(static_cast<int32_t>(d));
-        out_bits.resize(32);
-        for (uint32_t i = 0; i < 32; ++i) {
-            out_bits[i] = ((u >> i) & 1u) ? sat.true_lit() : sat.false_lit();
-        }
-        return true;
-    }
-    if (n.op == BVOp::SiToFp && n.a < nodes.size()) {
-        const auto& ba = bits[n.a];
-        if (!ba.empty() && ba.size() <= 50) {
-            out_bits = ba;
-            return true;
-        }
-        const BVNode& ch = nodes[n.a];
-        if (ba.size() == 64 && ch.op == BVOp::SExt &&
-            ch.a < nodes.size() && nodes[ch.a].width > 0 && nodes[ch.a].width <= 50) {
-            out_bits.assign(ba.begin(), ba.begin() + nodes[ch.a].width);
-            return true;
-        }
-        if (ba.size() == 64 && ch.op == BVOp::ZExt &&
-            ch.a < nodes.size() && nodes[ch.a].width > 0 && nodes[ch.a].width <= 49) {
-            out_bits.assign(ba.begin(), ba.begin() + nodes[ch.a].width);
-            out_bits.push_back(sat.false_lit());
-            return true;
-        }
-        return false;
-    }
-    if (allow_neg_zero && n.op == BVOp::FNeg && n.a < nodes.size()) {
-        std::vector<Lit> ta;
-        if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ta, depth - 1, true) && ta.size() <= 50) {
-            ta = sext_to(ta, ta.size() + 1);
-            std::vector<Lit> zero(ta.size(), sat.false_lit());
-            blast_ripple_add_sub(sat, zero, ta, /*is_sub=*/true, out_bits);
-            return true;
-        }
-        return false;
-    }
-    if (n.op == BVOp::FAdd || n.op == BVOp::FSub) {
-        std::vector<Lit> ta, tb;
-        if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ta, depth - 1, allow_neg_zero) &&
-            try_extract_exact_int_from_f64(sat, nodes, bits, n.b, tb, depth - 1, allow_neg_zero)) {
-            const size_t rw = std::max(ta.size(), tb.size()) + 1;
-            if (rw <= 51) {
-                ta = sext_to(ta, rw);
-                tb = sext_to(tb, rw);
-                blast_ripple_add_sub(sat, ta, tb, n.op == BVOp::FSub, out_bits);
-                return true;
-            }
-        }
-    }
-    return false;
+    Lit any_nan = sat.mk_or(is_nan(sat, a, spec), is_nan(sat, b, spec));
+    Lit both_zero = sat.mk_and(is_zero(sat, a, spec), is_zero(sat, b, spec));
+    return blast_fp_lt_impl(sat, a, b, spec.width, any_nan, both_zero);
 }
-
-// Exact IEEE-754 f64 -> signed i32/i64 truncation matching BVContext::eval_concrete:
-// NaN/Inf -> 0; |d| < 1.0 -> 0; d <= INT_MIN -> INT_MIN; d >= INT_MAX -> INT_MAX.
-void blast_fptosi_f64(CDCLSolver& sat, const std::vector<Lit>& ba, uint32_t w, std::vector<Lit>& out) {
-    Lit sign = ba[63];
-    Lit exp_all_ones = is_exp_all_ones(sat, ba, 64);
-    const uint32_t max_exp = (w == 32) ? 1054u : 1086u;
-    Lit exp_ge_max = CDCLSolver::neg(blast_ult_const_bits(sat, ba, 52, 11, max_exp));
-
-    std::vector<Lit> sig(53);
-    for (uint32_t i = 0; i < 52; ++i) sig[i] = ba[i];
-    sig[52] = sat.true_lit();
-
-    std::vector<Lit> mag(w, sat.false_lit());
-    for (uint32_t e = 1023u; e < max_exp; ++e) {
-        Lit is_e = blast_eq_const_bits(sat, ba, 52, 11, e);
-        if (e <= 1075u) {
-            const uint32_t rsh = 1075u - e;
-            for (uint32_t j = 0; j < w && (j + rsh) < 53u; ++j) {
-                mag[j] = sat.mk_or(mag[j], sat.mk_and(is_e, sig[j + rsh]));
-            }
-        } else {
-            const uint32_t lsh = e - 1075u;
-            for (uint32_t j = lsh; j < w && (j - lsh) < 53u; ++j) {
-                mag[j] = sat.mk_or(mag[j], sat.mk_and(is_e, sig[j - lsh]));
-            }
-        }
-    }
-
-    std::vector<Lit> neg_mag;
-    blast_twos_neg(sat, mag, neg_mag);
-
-    out.resize(w);
-    for (uint32_t j = 0; j < w; ++j) {
-        Lit signed_j = sat.mk_ite(sign, neg_mag[j], mag[j]);
-        Lit sat_j = (j + 1 == w) ? sign : CDCLSolver::neg(sign);
-        Lit finite_j = sat.mk_ite(exp_ge_max, sat_j, signed_j);
-        out[j] = sat.mk_and(CDCLSolver::neg(exp_all_ones), finite_j);
-    }
-}
-
-} // namespace
 
 bool blast_fp_node(
     CDCLSolver& sat,
@@ -445,11 +359,12 @@ bool blast_fp_node(
             const auto& bb = bits[n.b];
             const uint32_t aw = static_cast<uint32_t>(ba.size());
             if ((aw != 32 && aw != 64) || bb.size() != aw) return false;
+            const FpSpec spec = spec_for_width(aw);
 
-            Lit nan_a = is_nan(sat, ba, aw);
-            Lit nan_b = is_nan(sat, bb, aw);
+            Lit nan_a = is_nan(sat, ba, spec);
+            Lit nan_b = is_nan(sat, bb, spec);
             Lit any_nan = sat.mk_or(nan_a, nan_b);
-            Lit both_zero = sat.mk_and(is_zero(sat, ba, aw), is_zero(sat, bb, aw));
+            Lit both_zero = sat.mk_and(is_zero(sat, ba, spec), is_zero(sat, bb, spec));
             Lit same_sign = CDCLSolver::neg(sat.mk_xor(ba[aw - 1], bb[aw - 1]));
             Lit mag_eq = blast_mag_eq(sat, ba, bb, aw);
             Lit full_eq = sat.mk_or(both_zero, sat.mk_and(same_sign, mag_eq));
@@ -459,14 +374,14 @@ bool blast_fp_node(
             } else if (n.op == BVOp::FNe) {
                 out[0] = sat.mk_or(any_nan, CDCLSolver::neg(full_eq));
             } else if (n.op == BVOp::FLt) {
-                out[0] = blast_fp_lt(sat, ba, bb, aw, any_nan, both_zero);
+                out[0] = blast_fp_lt_impl(sat, ba, bb, aw, any_nan, both_zero);
             } else if (n.op == BVOp::FLe) {
-                Lit lt = blast_fp_lt(sat, ba, bb, aw, any_nan, both_zero);
+                Lit lt = blast_fp_lt_impl(sat, ba, bb, aw, any_nan, both_zero);
                 out[0] = sat.mk_and(CDCLSolver::neg(any_nan), sat.mk_or(lt, full_eq));
             } else if (n.op == BVOp::FGt) {
-                out[0] = blast_fp_lt(sat, bb, ba, aw, any_nan, both_zero);
+                out[0] = blast_fp_lt_impl(sat, bb, ba, aw, any_nan, both_zero);
             } else {
-                Lit gt = blast_fp_lt(sat, bb, ba, aw, any_nan, both_zero);
+                Lit gt = blast_fp_lt_impl(sat, bb, ba, aw, any_nan, both_zero);
                 out[0] = sat.mk_and(CDCLSolver::neg(any_nan), sat.mk_or(gt, full_eq));
             }
             return true;
@@ -478,17 +393,18 @@ bool blast_fp_node(
             const auto& ba = bits[n.a];
             const auto& bb = bits[n.b];
             if (ba.size() != w || bb.size() != w) return false;
+            const FpSpec spec = spec_for_width(w);
 
-            Lit nan_a = is_nan(sat, ba, w);
-            Lit nan_b = is_nan(sat, bb, w);
+            Lit nan_a = is_nan(sat, ba, spec);
+            Lit nan_b = is_nan(sat, bb, spec);
             Lit any_nan = sat.mk_or(nan_a, nan_b);
             Lit both_nan = sat.mk_and(nan_a, nan_b);
-            Lit both_zero = sat.mk_and(is_zero(sat, ba, w), is_zero(sat, bb, w));
+            Lit both_zero = sat.mk_and(is_zero(sat, ba, spec), is_zero(sat, bb, spec));
             Lit pick_a = (n.op == BVOp::FMin)
-                ? blast_fp_lt(sat, ba, bb, w, any_nan, both_zero)
-                : blast_fp_lt(sat, bb, ba, w, any_nan, both_zero);
+                ? blast_fp_lt_impl(sat, ba, bb, w, any_nan, both_zero)
+                : blast_fp_lt_impl(sat, bb, ba, w, any_nan, both_zero);
 
-            uint32_t qbit = fp_mant_bits(w) - 1;
+            const uint32_t qbit = spec.mant_bits - 1;
             for (uint32_t i = 0; i < w; ++i) {
                 Lit ord_i = sat.mk_ite(pick_a, ba[i], bb[i]);
                 Lit zero_i = sat.false_lit();
@@ -509,9 +425,9 @@ bool blast_fp_node(
         case BVOp::FpExt: {
             const auto& ba = bits[n.a];
             if (ba.size() != 32 || w != 64) return false;
-            Lit exp_ones = is_exp_all_ones(sat, ba, 32);
-            Lit exp_zeros = is_exp_all_zeros(sat, ba, 32);
-            Lit nan_a = is_nan(sat, ba, 32);
+            Lit exp_ones = is_exp_all_ones(sat, ba, kFp32Spec);
+            Lit exp_zeros = is_exp_all_zeros(sat, ba, kFp32Spec);
+            Lit nan_a = is_nan(sat, ba, kFp32Spec);
 
             std::vector<Lit> norm_bits(64, sat.false_lit());
             for (uint32_t i = 0; i < 23; ++i) norm_bits[29 + i] = ba[i];
@@ -551,97 +467,87 @@ bool blast_fp_node(
             return true;
         }
 
-        case BVOp::FAdd: {
-            if (w != 32 && w != 64) return false;
-            if (bits[n.a].size() != w || bits[n.b].size() != w) return false;
-            const BVNode& na = nodes[n.a];
-            const BVNode& nb = nodes[n.b];
-            if (n.a == n.b) {
-                blast_scale_two(sat, bits[n.a], w, out);
-                return true;
-            }
-            if (is_const_pos_zero(nb) || is_const_pos_zero(na)) {
-                const auto& bx = is_const_pos_zero(nb) ? bits[n.a] : bits[n.b];
-                Lit nan_x = is_nan(sat, bx, w);
-                Lit zero_x = is_zero(sat, bx, w);
-                blast_quiet_copy(sat, bx, w, nan_x, out);
-                out[w - 1] = sat.mk_and(CDCLSolver::neg(zero_x), bx[w - 1]);
-                return true;
-            }
-            if (is_const_neg_zero(nb) || is_const_neg_zero(na)) {
-                const auto& bx = is_const_neg_zero(nb) ? bits[n.a] : bits[n.b];
-                Lit nan_x = is_nan(sat, bx, w);
-                blast_quiet_copy(sat, bx, w, nan_x, out);
-                return true;
-            }
-            if (w == 64) {
-                std::vector<Lit> ia, ib;
-                if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ia) &&
-                    try_extract_exact_int_from_f64(sat, nodes, bits, n.b, ib)) {
-                    const size_t rw = std::max(ia.size(), ib.size()) + 1;
-                    if (rw <= 52) {
-                        std::vector<Lit> a_ext(rw), b_ext(rw), sum_w;
-                        for (size_t i = 0; i < rw; ++i) {
-                            a_ext[i] = (i < ia.size()) ? ia[i] : ia.back();
-                            b_ext[i] = (i < ib.size()) ? ib[i] : ib.back();
-                        }
-                        blast_ripple_add_sub(sat, a_ext, b_ext, /*is_sub=*/false, sum_w);
-                        blast_sitofp_signed_to_f64(sat, sum_w, static_cast<uint32_t>(rw), out);
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
+        case BVOp::FAdd:
         case BVOp::FSub: {
             if (w != 32 && w != 64) return false;
             if (bits[n.a].size() != w || bits[n.b].size() != w) return false;
+            const FpSpec spec = spec_for_width(w);
             const BVNode& na = nodes[n.a];
             const BVNode& nb = nodes[n.b];
-            if (is_const_pos_zero(nb)) {
-                const auto& bx = bits[n.a];
-                Lit nan_x = is_nan(sat, bx, w);
-                blast_quiet_copy(sat, bx, w, nan_x, out);
-                return true;
+
+            if (n.op == BVOp::FAdd) {
+                if (n.a == n.b) {
+                    blast_fp_scale_two(sat, bits[n.a], spec, /*negate_sign=*/false, out);
+                    return true;
+                }
+                if (is_const_pos_zero(nb) || is_const_pos_zero(na)) {
+                    const auto& bx = is_const_pos_zero(nb) ? bits[n.a] : bits[n.b];
+                    Lit nan_x = is_nan(sat, bx, spec);
+                    Lit zero_x = is_zero(sat, bx, spec);
+                    blast_quiet_copy(sat, bx, spec, nan_x, out);
+                    out[w - 1] = sat.mk_and(CDCLSolver::neg(zero_x), bx[w - 1]);
+                    return true;
+                }
+                if (is_const_neg_zero(nb) || is_const_neg_zero(na)) {
+                    const auto& bx = is_const_neg_zero(nb) ? bits[n.a] : bits[n.b];
+                    Lit nan_x = is_nan(sat, bx, spec);
+                    blast_quiet_copy(sat, bx, spec, nan_x, out);
+                    return true;
+                }
+            } else {
+                if (is_const_pos_zero(nb)) {
+                    const auto& bx = bits[n.a];
+                    Lit nan_x = is_nan(sat, bx, spec);
+                    blast_quiet_copy(sat, bx, spec, nan_x, out);
+                    return true;
+                }
+                if (is_const_neg_zero(nb)) {
+                    const auto& bx = bits[n.a];
+                    Lit nan_x = is_nan(sat, bx, spec);
+                    Lit zero_x = is_zero(sat, bx, spec);
+                    blast_quiet_copy(sat, bx, spec, nan_x, out);
+                    out[w - 1] = sat.mk_and(CDCLSolver::neg(zero_x), bx[w - 1]);
+                    return true;
+                }
+                if (is_const_neg_zero(na)) {
+                    const auto& bx = bits[n.b];
+                    Lit nan_x = is_nan(sat, bx, spec);
+                    blast_quiet_copy(sat, bx, spec, nan_x, out);
+                    out[w - 1] = sat.mk_ite(nan_x, bx[w - 1], CDCLSolver::neg(bx[w - 1]));
+                    return true;
+                }
+                if (is_const_pos_zero(na)) {
+                    const auto& bx = bits[n.b];
+                    Lit nan_x = is_nan(sat, bx, spec);
+                    Lit zero_x = is_zero(sat, bx, spec);
+                    blast_quiet_copy(sat, bx, spec, nan_x, out);
+                    out[w - 1] = sat.mk_ite(nan_x, bx[w - 1],
+                                            sat.mk_and(CDCLSolver::neg(zero_x), CDCLSolver::neg(bx[w - 1])));
+                    return true;
+                }
             }
-            if (is_const_neg_zero(nb)) {
-                const auto& bx = bits[n.a];
-                Lit nan_x = is_nan(sat, bx, w);
-                Lit zero_x = is_zero(sat, bx, w);
-                blast_quiet_copy(sat, bx, w, nan_x, out);
-                out[w - 1] = sat.mk_and(CDCLSolver::neg(zero_x), bx[w - 1]);
-                return true;
-            }
-            if (is_const_neg_zero(na)) {
-                const auto& bx = bits[n.b];
-                Lit nan_x = is_nan(sat, bx, w);
-                blast_quiet_copy(sat, bx, w, nan_x, out);
-                out[w - 1] = sat.mk_ite(nan_x, bx[w - 1], CDCLSolver::neg(bx[w - 1]));
-                return true;
-            }
-            if (is_const_pos_zero(na)) {
-                const auto& bx = bits[n.b];
-                Lit nan_x = is_nan(sat, bx, w);
-                Lit zero_x = is_zero(sat, bx, w);
-                blast_quiet_copy(sat, bx, w, nan_x, out);
-                out[w - 1] = sat.mk_ite(nan_x, bx[w - 1],
-                                        sat.mk_and(CDCLSolver::neg(zero_x), CDCLSolver::neg(bx[w - 1])));
-                return true;
-            }
+
             if (w == 64) {
-                std::vector<Lit> ia, ib;
-                if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ia) &&
-                    try_extract_exact_int_from_f64(sat, nodes, bits, n.b, ib)) {
-                    const size_t rw = std::max(ia.size(), ib.size()) + 1;
-                    if (rw <= 52) {
-                        std::vector<Lit> a_ext(rw), b_ext(rw), diff_w;
+                ExtractedExactInt ea, eb;
+                if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ea) &&
+                    try_extract_exact_int_from_f64(sat, nodes, bits, n.b, eb)) {
+                    const size_t rw = std::max(ea.bits.size(), eb.bits.size()) + 1;
+                    if (rw <= 53) {
+                        std::vector<Lit> ax(rw), bx(rw), res, neg_res;
                         for (size_t i = 0; i < rw; ++i) {
-                            a_ext[i] = (i < ia.size()) ? ia[i] : ia.back();
-                            b_ext[i] = (i < ib.size()) ? ib[i] : ib.back();
+                            ax[i] = (i < ea.bits.size()) ? ea.bits[i] : ea.bits.back();
+                            bx[i] = (i < eb.bits.size()) ? eb.bits[i] : eb.bits.back();
                         }
-                        blast_ripple_add_sub(sat, a_ext, b_ext, /*is_sub=*/true, diff_w);
-                        blast_sitofp_signed_to_f64(sat, diff_w, static_cast<uint32_t>(rw), out);
+                        blast_ripple_add_sub(sat, ax, bx, n.op == BVOp::FSub, res);
+                        blast_twos_neg(sat, res, neg_res);
+                        std::vector<Lit> mag(rw);
+                        for (size_t i = 0; i < rw; ++i) mag[i] = sat.mk_ite(res.back(), neg_res[i], res[i]);
+                        Lit az = is_all_zero_lits(sat, ea.bits);
+                        Lit bz = is_all_zero_lits(sat, eb.bits);
+                        Lit b_eff_sign = (n.op == BVOp::FSub) ? CDCLSolver::neg(eb.sign) : eb.sign;
+                        Lit neg_zero = sat.mk_and(sat.mk_and(az, ea.sign), sat.mk_and(bz, b_eff_sign));
+                        Lit out_sign = sat.mk_or(res.back(), neg_zero);
+                        blast_fp_sign_mag_to_fp(sat, out_sign, mag, kFp64Spec, out);
                         return true;
                     }
                 }
@@ -652,48 +558,77 @@ bool blast_fp_node(
         case BVOp::FMul: {
             if (w != 32 && w != 64) return false;
             if (bits[n.a].size() != w || bits[n.b].size() != w) return false;
+            const FpSpec spec = spec_for_width(w);
             const BVNode& na = nodes[n.a];
             const BVNode& nb = nodes[n.b];
             if (is_const_pos_one(nb) || is_const_pos_one(na)) {
                 const auto& bx = is_const_pos_one(nb) ? bits[n.a] : bits[n.b];
-                Lit nan_x = is_nan(sat, bx, w);
-                blast_quiet_copy(sat, bx, w, nan_x, out);
+                Lit nan_x = is_nan(sat, bx, spec);
+                blast_quiet_copy(sat, bx, spec, nan_x, out);
                 return true;
             }
             if (is_const_neg_one(nb) || is_const_neg_one(na)) {
                 const auto& bx = is_const_neg_one(nb) ? bits[n.a] : bits[n.b];
-                Lit nan_x = is_nan(sat, bx, w);
-                blast_quiet_copy(sat, bx, w, nan_x, out);
+                Lit nan_x = is_nan(sat, bx, spec);
+                blast_quiet_copy(sat, bx, spec, nan_x, out);
                 out[w - 1] = sat.mk_ite(nan_x, bx[w - 1], CDCLSolver::neg(bx[w - 1]));
                 return true;
             }
             if (is_const_pos_two(nb) || is_const_pos_two(na)) {
                 const auto& bx = is_const_pos_two(nb) ? bits[n.a] : bits[n.b];
-                blast_scale_two(sat, bx, w, out);
+                blast_fp_scale_two(sat, bx, spec, /*negate_sign=*/false, out);
                 return true;
+            }
+            if (is_const_neg_two(nb) || is_const_neg_two(na)) {
+                const auto& bx = is_const_neg_two(nb) ? bits[n.a] : bits[n.b];
+                blast_fp_scale_two(sat, bx, spec, /*negate_sign=*/true, out);
+                return true;
+            }
+            if (is_const_pos_half(nb) || is_const_pos_half(na)) {
+                const auto& bx = is_const_pos_half(nb) ? bits[n.a] : bits[n.b];
+                blast_fp_scale_half(sat, bx, spec, /*negate_sign=*/false, out);
+                return true;
+            }
+            if (is_const_neg_half(nb) || is_const_neg_half(na)) {
+                const auto& bx = is_const_neg_half(nb) ? bits[n.a] : bits[n.b];
+                blast_fp_scale_half(sat, bx, spec, /*negate_sign=*/true, out);
+                return true;
+            }
+            // Exact IEEE-754 bounded-integer multiplication into f64:
+            // For signed operands of width wa, wb with wa + wb <= 54, |a * b| <= 2^52 < 2^53,
+            // so the product fits in f64 with zero rounding and exact sign `ea.sign XOR eb.sign`.
+            if (w == 64) {
+                ExtractedExactInt ea, eb;
+                if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ea) &&
+                    try_extract_exact_int_from_f64(sat, nodes, bits, n.b, eb)) {
+                    const size_t wa = ea.bits.size();
+                    const size_t wb = eb.bits.size();
+                    if (wa + wb <= 54) {
+                        std::vector<Lit> neg_a, neg_b;
+                        blast_twos_neg(sat, ea.bits, neg_a);
+                        blast_twos_neg(sat, eb.bits, neg_b);
+                        std::vector<Lit> mag_a(wa), mag_b(wb);
+                        for (size_t i = 0; i < wa; ++i) mag_a[i] = sat.mk_ite(ea.bits.back(), neg_a[i], ea.bits[i]);
+                        for (size_t i = 0; i < wb; ++i) mag_b[i] = sat.mk_ite(eb.bits.back(), neg_b[i], eb.bits[i]);
+                        std::vector<Lit> mag_prod;
+                        blast_umul_wallace(sat, mag_a, mag_b, wa + wb - 1, mag_prod);
+                        Lit prod_sign = sat.mk_xor(ea.sign, eb.sign);
+                        blast_fp_sign_mag_to_fp(sat, prod_sign, mag_prod, kFp64Spec, out);
+                        return true;
+                    }
+                }
             }
             return false;
         }
 
         case BVOp::SiToFp: {
-            if (w != 64) return false;
+            if (w != 32 && w != 64) return false;
             const auto& ba = bits[n.a];
             if (ba.empty()) return false;
-            if (ba.size() <= 52) {
-                blast_sitofp_signed_to_f64(sat, ba, static_cast<uint32_t>(ba.size()), out);
-                return true;
-            }
-            const BVNode& child = nodes[n.a];
-            if (ba.size() == 64 && child.op == BVOp::SExt &&
-                child.a < nodes.size() && nodes[child.a].width > 0 && nodes[child.a].width <= 52) {
-                blast_sitofp_signed_to_f64(sat, ba, nodes[child.a].width, out);
-                return true;
-            }
-            if (ba.size() == 64 && child.op == BVOp::ZExt &&
-                child.a < nodes.size() && nodes[child.a].width > 0 && nodes[child.a].width <= 51) {
-                std::vector<Lit> zbits(ba.begin(), ba.begin() + nodes[child.a].width);
-                zbits.push_back(sat.false_lit());
-                blast_sitofp_signed_to_f64(sat, zbits, nodes[child.a].width + 1u, out);
+            const FpSpec spec = spec_for_width(w);
+            auto nar = narrow_signed_lits(ba);
+            if (nar.size() <= spec.mant_bits + 1u) {
+                blast_sitofp_signed_to_fp(sat, nar, static_cast<uint32_t>(nar.size()), spec, out);
                 return true;
             }
             return false;
@@ -703,10 +638,9 @@ bool blast_fp_node(
             if (w != 32 && w != 64) return false;
             const auto& ba = bits[n.a];
             if (ba.size() != 64) return false;
-            // Exact fast-path: FpToSi of any exact signed integer f64 (width <= 51)
-            // fits cleanly in i64 (or clamps to [INT32_MIN, INT32_MAX] when w == 32).
-            std::vector<Lit> iv;
-            if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, iv, 12, /*allow_neg_zero=*/true)) {
+            ExtractedExactInt ei;
+            if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ei, 12)) {
+                const auto& iv = ei.bits;
                 out.resize(w);
                 if (w == 64 || iv.size() <= 32) {
                     for (uint32_t i = 0; i < w; ++i) {

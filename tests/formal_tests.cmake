@@ -14,6 +14,12 @@ target_include_directories(test_bv_solver_upgrade PRIVATE "${CMAKE_SOURCE_DIR}/s
 
 brass_add_formal_test(test_formal_proof_core unit/test_formal_proof_core.cpp)
 brass_add_formal_test(test_formal_vc_and_raw_bv unit/test_formal_vc_and_raw_bv.cpp)
+brass_add_formal_test(test_formal_fp_bitblast unit/test_formal_fp_bitblast.cpp)
+target_include_directories(test_formal_fp_bitblast PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_sources(brass_unit_tests PRIVATE unit/test_formal_fp_bitblast.cpp)
+set_source_files_properties(unit/test_formal_fp_bitblast.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/src"
+)
 brass_add_formal_test(test_formal_mir_and_bitblast unit/test_formal_mir_and_bitblast.cpp)
 brass_add_formal_test(test_formal_backend_and_lrat_text unit/test_formal_backend_and_lrat_text.cpp)
 brass_add_formal_test(test_formal_lowering_soundness unit/test_formal_lowering_soundness.cpp)

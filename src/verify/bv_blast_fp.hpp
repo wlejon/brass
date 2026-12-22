@@ -2,9 +2,58 @@
 
 #include "bv_cdcl_solver.hpp"
 #include <brass/verify/bv_solver.hpp>
+#include <cstdint>
 #include <vector>
 
 namespace brass::verify {
+
+/// IEEE-754 binary floating-point layout parameters (f16, f32, f64).
+struct FpSpec {
+    uint32_t width;     ///< Total bit width (16, 32, 64)
+    uint32_t mant_bits; ///< Explicit significand bits (10, 23, 52)
+    uint32_t exp_bias;  ///< Exponent bias (15, 127, 1023)
+};
+
+constexpr FpSpec kFp16Spec{16u, 10u, 15u};
+constexpr FpSpec kFp32Spec{32u, 23u, 127u};
+constexpr FpSpec kFp64Spec{64u, 52u, 1023u};
+
+/// Exact IEEE-754 multiply by +2.0 (negate_sign=false) or -2.0 (negate_sign=true).
+void blast_fp_scale_two(
+    CDCLSolver& sat,
+    const std::vector<CDCLSolver::Lit>& bx,
+    FpSpec spec,
+    bool negate_sign,
+    std::vector<CDCLSolver::Lit>& out
+);
+
+/// Exact IEEE-754 multiply by +0.5 (negate_sign=false) or -0.5 (negate_sign=true),
+/// including normal->subnormal and subnormal->subnormal round-to-nearest-even.
+void blast_fp_scale_half(
+    CDCLSolver& sat,
+    const std::vector<CDCLSolver::Lit>& bx,
+    FpSpec spec,
+    bool negate_sign,
+    std::vector<CDCLSolver::Lit>& out
+);
+
+/// Exact IEEE-754 encoding of `(sign, mag)` into `spec` for `mag.size() <= spec.mant_bits + 1`.
+/// Preserves exact IEEE-754 sign bit including `-0.0` when `mag == 0` and `sign == true`.
+void blast_fp_sign_mag_to_fp(
+    CDCLSolver& sat,
+    CDCLSolver::Lit sign,
+    const std::vector<CDCLSolver::Lit>& mag,
+    FpSpec spec,
+    std::vector<CDCLSolver::Lit>& out
+);
+
+/// Exact IEEE-754 ordered strict less-than (`a < b`, false if either is NaN or both are ±0).
+CDCLSolver::Lit blast_fp_compare_lt(
+    CDCLSolver& sat,
+    const std::vector<CDCLSolver::Lit>& a,
+    const std::vector<CDCLSolver::Lit>& b,
+    FpSpec spec
+);
 
 /// Attempt exact IEEE-754 bit-blasting of a floating-point BVNode into `sat`.
 /// Returns true if `n` was bit-blasted with 100% bit-accurate semantics into `out`,

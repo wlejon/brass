@@ -139,6 +139,22 @@ BVInterval BVContext::compute_interval(const BVNode& n) const noexcept {
         iv.known_ones = a.known_ones & b.known_ones;
         iv.umax = std::min({a.umax, b.umax, m & ~iv.known_zeros});
         iv.umin = iv.known_ones;
+        // Sign-bit clearing (`f & 0x7FFFFFFFFFFFFFFF`) of a known exact f64 integer
+        // produces a non-negative f64 with magnitude <= 2^53 (bits <= 0x4340000000000000).
+        if (w == 64 && nodes_[n.a].width == 64 && nodes_[n.b].width == 64) {
+            constexpr uint64_t kF64AbsMask = 0x7FFFFFFFFFFFFFFFULL;
+            constexpr uint64_t kF64TwoPow53 = 0x4340000000000000ULL;
+            const BVInterval* fp_iv = nullptr;
+            if (nodes_[n.b].op == BVOp::Const && nodes_[n.b].imm == kF64AbsMask) fp_iv = &a;
+            else if (nodes_[n.a].op == BVOp::Const && nodes_[n.a].imm == kF64AbsMask) fp_iv = &b;
+            if (fp_iv && fp_iv->fp_non_nan && fp_iv->fp_non_inf && fp_iv->fp_exact_int) {
+                iv.umax = std::min(iv.umax, kF64TwoPow53);
+                iv.fp_non_nan = true;
+                iv.fp_non_inf = true;
+                iv.fp_non_neg_zero = true;
+                iv.fp_exact_int = true;
+            }
+        }
         uint64_t sign_bit = (w >= 64) ? (1ULL << 63) : (1ULL << (w - 1));
         if (iv.known_zeros & sign_bit) {
             iv.smin = static_cast<int64_t>(iv.umin);

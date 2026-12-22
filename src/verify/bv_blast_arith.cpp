@@ -98,12 +98,14 @@ void BitBlaster::blast_umul(const std::vector<Lit>& ba, const std::vector<Lit>& 
     }
 
     // Wallace carry-save tree reduction down to <= 2 rows per column.
+    // Canonicalize each column by literal ID so `a * b` and `b * a` (and exact
+    // FP bounded-integer multiplication) share identical Tseitin sub-circuits.
     while (true) {
         bool any_gt2 = false;
         for (size_t c = 0; c < w; ++c) {
+            std::sort(cols[c].begin(), cols[c].end());
             if (cols[c].size() > 2) {
                 any_gt2 = true;
-                break;
             }
         }
         if (!any_gt2) break;

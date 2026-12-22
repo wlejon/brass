@@ -22,6 +22,12 @@ constexpr bool is_fp_one(const BVNode& n) noexcept {
             (n.width == 64 && n.imm == 0x3FF0000000000000ULL));
 }
 
+constexpr bool is_fp_neg_one(const BVNode& n) noexcept {
+    return n.op == BVOp::Const &&
+           ((n.width == 32 && n.imm == 0xBF800000ULL) ||
+            (n.width == 64 && n.imm == 0xBFF0000000000000ULL));
+}
+
 constexpr bool is_fp_two(const BVNode& n) noexcept {
     return n.op == BVOp::Const &&
            ((n.width == 32 && n.imm == 0x40000000ULL) ||
@@ -94,15 +100,73 @@ void BVContext::compute_fp_interval(const BVNode& n, BVInterval& iv) const noexc
                 if (aw <= 32 || (ia.smin >= -(1LL << 53) && ia.smax <= (1LL << 53))) {
                     iv.fp_exact_int = true;
                 }
+                // Every finite f64 bit pattern is <= -DBL_MAX (0xFFEFFFFFFFFFFFFF).
+                iv.umax = std::min<uint64_t>(iv.umax, 0xFFEFFFFFFFFFFFFFULL);
             } else {
                 if (aw <= 24 || (ia.smin >= -(1LL << 24) && ia.smax <= (1LL << 24))) {
                     iv.fp_exact_int = true;
                 }
+                iv.umax = std::min<uint64_t>(iv.umax, 0xFF7FFFFFULL);
             }
             if (ia.smin >= 0) {
                 uint64_t sign_bit = 1ULL << (w - 1);
                 iv.known_zeros |= sign_bit;
-                iv.umax = width_mask(w) & ~iv.known_zeros;
+                iv.umax = std::min<uint64_t>(iv.umax, width_mask(w) & ~iv.known_zeros);
+                if (w == 64 && iv.fp_exact_int) {
+                    iv.umax = std::min<uint64_t>(iv.umax, 0x4340000000000000ULL);
+                }
+            }
+            break;
+        }
+
+        case BVOp::FAdd:
+        case BVOp::FSub:
+        case BVOp::FMul: {
+            if (w != 64) break;
+            auto exact_int_max_abs = [&](auto& self, BVNodeId id, int depth) -> uint64_t {
+                constexpr uint64_t kUnknown = UINT64_MAX;
+                if (depth < 0 || id >= nodes_.size()) return kUnknown;
+                const BVNode& nd = nodes_[id];
+                if (nd.width != 64) return kUnknown;
+                if (nd.op == BVOp::Const) {
+                    double d = 0.0;
+                    std::memcpy(&d, &nd.imm, sizeof(double));
+                    if (!std::isfinite(d) || std::trunc(d) != d || std::fabs(d) > 9007199254740992.0) return kUnknown;
+                    return static_cast<uint64_t>(std::fabs(d));
+                }
+                if (nd.op == BVOp::SiToFp) {
+                    const auto& ia = intervals_[nd.a];
+                    auto abs_i64 = [](int64_t v) -> uint64_t {
+                        return (v == INT64_MIN) ? (1ULL << 63) : static_cast<uint64_t>(v < 0 ? -v : v);
+                    };
+                    uint64_t ma = std::max(abs_i64(ia.smin), abs_i64(ia.smax));
+                    return (ma <= (1ULL << 53)) ? ma : kUnknown;
+                }
+                if (nd.op == BVOp::FNeg || nd.op == BVOp::FAbs) {
+                    return self(self, nd.a, depth - 1);
+                }
+                if (nd.op == BVOp::Ite) {
+                    const BVNode& cn = nodes_[nd.a];
+                    if (cn.op == BVOp::FNe && cn.a == cn.b && cn.a == nd.c) return self(self, nd.c, depth - 1);
+                    if (cn.op == BVOp::FEq && cn.a == cn.b && cn.a == nd.b) return self(self, nd.b, depth - 1);
+                    uint64_t mb = self(self, nd.b, depth - 1);
+                    uint64_t mc = self(self, nd.c, depth - 1);
+                    return (mb != kUnknown && mc != kUnknown) ? std::max(mb, mc) : kUnknown;
+                }
+                return kUnknown;
+            };
+            const uint64_t ma = exact_int_max_abs(exact_int_max_abs, n.a, 4);
+            const uint64_t mb = exact_int_max_abs(exact_int_max_abs, n.b, 4);
+            if (ma <= (1ULL << 53) && mb <= (1ULL << 53)) {
+                const bool exact_ok = (n.op == BVOp::FMul)
+                    ? (mb == 0 || ma <= (1ULL << 53) / mb)
+                    : (ma + mb <= (1ULL << 53));
+                if (exact_ok) {
+                    iv.fp_non_nan = true;
+                    iv.fp_non_inf = true;
+                    iv.fp_exact_int = true;
+                    iv.umax = std::min<uint64_t>(iv.umax, 0xFFEFFFFFFFFFFFFFULL);
+                }
             }
             break;
         }
@@ -271,6 +335,8 @@ BVNodeId BVContext::simplify_fp_binary(BVOp op, BVNodeId a, BVNodeId b, uint32_t
         case BVOp::FMul:
             if (is_fp_one(cb) && ia.fp_non_nan) return a;
             if (is_fp_one(ca) && ib.fp_non_nan) return b;
+            if (is_fp_neg_one(cb) && ia.fp_non_nan) return make_unary(BVOp::FNeg, a, w);
+            if (is_fp_neg_one(ca) && ib.fp_non_nan) return make_unary(BVOp::FNeg, b, w);
             if ((w == 32 || w == 64) && is_fp_two(cb)) return make_binary(BVOp::FAdd, a, a, w);
             if ((w == 32 || w == 64) && is_fp_two(ca)) return make_binary(BVOp::FAdd, b, b, w);
             break;
