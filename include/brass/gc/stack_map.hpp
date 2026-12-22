@@ -110,6 +110,10 @@ struct FunctionStackMap {
     const StackMapRecord* find_record_by_ip(uintptr_t return_ip) const noexcept;
 
     void add_record(StackMapRecord rec) {
+        if (records_sorted && !records.empty() &&
+            rec.instruction_offset < records.back().instruction_offset) {
+            records_sorted = false;
+        }
         records.push_back(std::move(rec));
     }
 };

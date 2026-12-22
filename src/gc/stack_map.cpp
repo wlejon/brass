@@ -197,8 +197,11 @@ const StackMapRecord* FunctionStackMap::find_record_by_offset(uint32_t call_offs
 const StackMapRecord* FunctionStackMap::find_record_by_ip(uintptr_t return_ip) const noexcept {
     if (function_address == 0) return nullptr;
     if (return_ip < function_address) return nullptr;
-    uint32_t offset = static_cast<uint32_t>(return_ip - function_address);
-    return find_record_by_offset(offset);
+    const uintptr_t delta = return_ip - function_address;
+    if (delta > static_cast<uintptr_t>(std::numeric_limits<uint32_t>::max())) return nullptr;
+    // A call at the very end of a function can have return_ip == function_address + code_size.
+    if (code_size > 0 && delta > static_cast<uintptr_t>(code_size)) return nullptr;
+    return find_record_by_offset(static_cast<uint32_t>(delta));
 }
 
 void ModuleStackMap::add_function(FunctionStackMap fn_map) {
@@ -222,19 +225,18 @@ const FunctionStackMap* ModuleStackMap::find_function_by_name(std::string_view n
 
 const FunctionStackMap* ModuleStackMap::find_function_by_ip(uintptr_t ip) const noexcept {
     for (const auto& fn : functions_) {
-        if (fn.function_address != 0) {
+        if (fn.function_address != 0 && ip >= fn.function_address) {
+            const uintptr_t delta = ip - fn.function_address;
             if (fn.code_size > 0) {
-                if (ip >= fn.function_address && ip < fn.function_address + fn.code_size) {
+                if (delta < static_cast<uintptr_t>(fn.code_size) ||
+                    (delta == static_cast<uintptr_t>(fn.code_size) &&
+                     fn.find_record_by_offset(fn.code_size) != nullptr)) {
                     return &fn;
                 }
-            } else {
-                // If code size is 0, check if any record matches
-                if (ip >= fn.function_address) {
-                    for (const auto& r : fn.records) {
-                        if (fn.function_address + r.instruction_offset == ip) {
-                            return &fn;
-                        }
-                    }
+            } else if (delta <= static_cast<uintptr_t>(std::numeric_limits<uint32_t>::max())) {
+                // If code size is 0, check if any record matches.
+                if (fn.find_record_by_offset(static_cast<uint32_t>(delta)) != nullptr) {
+                    return &fn;
                 }
             }
         }
@@ -244,14 +246,8 @@ const FunctionStackMap* ModuleStackMap::find_function_by_ip(uintptr_t ip) const 
 
 const StackMapRecord* ModuleStackMap::find_record(uintptr_t return_ip) const noexcept {
     for (const auto& fn : functions_) {
-        if (fn.function_address != 0) {
-            if (return_ip >= fn.function_address) {
-                uint32_t offset = static_cast<uint32_t>(return_ip - fn.function_address);
-                const auto* rec = fn.find_record_by_offset(offset);
-                if (rec != nullptr) {
-                    return rec;
-                }
-            }
+        if (const auto* rec = fn.find_record_by_ip(return_ip)) {
+            return rec;
         }
     }
     return nullptr;

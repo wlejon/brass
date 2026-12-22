@@ -44,12 +44,18 @@ const Function* exit_stub_of(const Function& fn, const Instruction& guard) {
 }
 
 // Raw slot bits as the value the interpreter holds for a value of type `t`.
+// Narrow integer/float types are zero-extended to match FastInterpreter and
+// OsrCoordinator::register_bits.
 RuntimeValue materialize(Type t, uint64_t bits) {
     switch (t.kind()) {
         case TypeKind::I8:
+            bits &= 0xFFull;
+            break;
         case TypeKind::I16:
         case TypeKind::F16:
         case TypeKind::BF16:
+            bits &= 0xFFFFull;
+            break;
         case TypeKind::I32:
         case TypeKind::F32:
             bits &= 0xFFFFFFFFull;
@@ -105,7 +111,10 @@ bool deopt_targets_valid(const Function& optimized, const Function* tier0, std::
             for (size_t i = 0; i < g->state_map().size(); ++i) {
                 const Value* ov = inst->state_map()[i];
                 const Value* tv = g->state_map()[i];
-                if (!ov || !tv) continue;
+                if (!ov || !tv) {
+                    why = site + " state value " + std::to_string(i) + " is null";
+                    return false;
+                }
                 if (ov->type() != tv->type()) {
                     why = site + " state value " + std::to_string(i) + " is " + std::string(ov->type().name()) +
                           " but the Tier-0 guard's is " + std::string(tv->type().name());
