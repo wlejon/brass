@@ -64,7 +64,8 @@ struct GpuExecTrace {
     BVNodeId completed = 0;
     BVNodeId trapped = 0;
     BVNodeId returned = 0;
-    BVNodeId domain_assumption = 0;
+    BVNodeId domain_assumption = 0; // Inductive loop-exit assumptions (exit_dom)
+    BVNodeId div_zero_safe = 0;     // Proof obligation: every reachable int div/rem has divisor != 0
     std::vector<GpuSharedAllocInfo> shared_allocs;
     std::vector<GpuSymStore> global_stores;
     std::vector<GpuSymStore> shared_stores;

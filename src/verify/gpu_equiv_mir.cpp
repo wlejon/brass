@@ -21,6 +21,7 @@ GpuExecTrace execute_gpu_mir(
     trace.trapped = bv_false(ctx);
     trace.returned = bv_false(ctx);
     trace.domain_assumption = bv_true(ctx);
+    trace.div_zero_safe = bv_true(ctx);
 
     if (fn.blocks().empty()) return trace;
 
@@ -247,8 +248,8 @@ GpuExecTrace execute_gpu_mir(
                 } else {
                     BVNodeId b_nz = bv_bin(ctx, BVOp::Ne, 1, b, bv_const(ctx, rw, 0));
                     BVNodeId not_reach = bv_un(ctx, BVOp::Not, 1, cur.cond);
-                    trace.domain_assumption = bv_bin(
-                        ctx, BVOp::And, 1, trace.domain_assumption,
+                    trace.div_zero_safe = bv_bin(
+                        ctx, BVOp::And, 1, trace.div_zero_safe,
                         bv_bin(ctx, BVOp::Or, 1, not_reach, b_nz));
                     BVOp bv_op = (op == Opcode::sdiv) ? BVOp::SDiv
                                : (op == Opcode::udiv) ? BVOp::UDiv
@@ -532,7 +533,11 @@ GpuExecTrace execute_gpu_mir(
                     BVNodeId ptr = gpu_coerce_width(ctx, get_v(inst->operand(0)), 64);
                     uint32_t arr_idx = 0;
                     BVNodeId base_byte_off = 0, base_elem_idx = 0;
-                    resolve_shared_address(ctx, ptr, trace.shared_allocs, arr_idx, base_byte_off, base_elem_idx);
+                    if (!resolve_shared_address(ctx, ptr, trace.shared_allocs, arr_idx, base_byte_off, base_elem_idx)) {
+                        trace.supported = false;
+                        trace.error_msg = "Unresolved shared memory pointer in GPU MIR load";
+                        return trace;
+                    }
                     BVNodeId byte_off = base_byte_off;
                     BVNodeId elem_idx = base_elem_idx;
                     if (inst->operand_count() > 1 && inst->operand(1)) {
@@ -560,7 +565,11 @@ GpuExecTrace execute_gpu_mir(
                     const Value* ex_op = indexed ? inst->operand(1) : (inst->operand_count() > 2 ? inst->operand(2) : nullptr);
                     uint32_t arr_idx = 0;
                     BVNodeId base_byte_off = 0, base_elem_idx = 0;
-                    resolve_shared_address(ctx, ptr, trace.shared_allocs, arr_idx, base_byte_off, base_elem_idx);
+                    if (!resolve_shared_address(ctx, ptr, trace.shared_allocs, arr_idx, base_byte_off, base_elem_idx)) {
+                        trace.supported = false;
+                        trace.error_msg = "Unresolved shared memory pointer in GPU MIR store";
+                        return trace;
+                    }
                     BVNodeId byte_off = base_byte_off;
                     BVNodeId elem_idx = base_elem_idx;
                     if (ex_op) {
@@ -622,7 +631,11 @@ GpuExecTrace execute_gpu_mir(
                     if (is_sh) {
                         uint32_t arr_idx = 0;
                         BVNodeId boff = 0, eidx = 0;
-                        resolve_shared_address(ctx, ptr, trace.shared_allocs, arr_idx, boff, eidx);
+                        if (!resolve_shared_address(ctx, ptr, trace.shared_allocs, arr_idx, boff, eidx)) {
+                            trace.supported = false;
+                            trace.error_msg = "Unresolved shared memory pointer in GPU MIR atomic";
+                            return trace;
+                        }
                         record_shared_access(ctx, trace, cur.cond, false, arr_idx, eidx, nb, boff, inst);
                         record_shared_access(ctx, trace, cur.cond, true, arr_idx, eidx, nb, boff, inst);
                         caddr = make_shared_canonical_addr(ctx, arr_idx, eidx, nb);

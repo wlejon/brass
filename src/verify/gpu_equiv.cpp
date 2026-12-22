@@ -504,10 +504,16 @@ EquivResult compare_gpu_traces(
         return EquivResult{EquivStatus::Unsupported, {}, msg};
     }
 
+    // H2: Conjoin only trace_a's (reference spec) div_zero_safe into the
+    // equivalence domain; if trace_b introduces a reachable div-by-zero where
+    // trace_a is well-defined, div_ub_introduced flags it as a counterexample.
+    BVNodeId well_defined = bv_bin(ctx, BVOp::And, 1,
+        bv_bin(ctx, BVOp::And, 1, trace_a.domain_assumption, trace_b.domain_assumption),
+        trace_a.div_zero_safe);
     BVNodeId domain = bv_bin(ctx, BVOp::And, 1, env.coord_bounds,
         bv_bin(ctx, BVOp::And, 1,
             bv_bin(ctx, BVOp::And, 1, trace_a.completed, trace_b.completed),
-            bv_bin(ctx, BVOp::And, 1, trace_a.domain_assumption, trace_b.domain_assumption)));
+            well_defined));
 
     BVNodeId trap_diff = bv_bin(ctx, BVOp::Xor, 1, trace_a.trapped, trace_b.trapped);
     BVNodeId no_trap = bv_un(ctx, BVOp::Not, 1,
@@ -557,11 +563,13 @@ EquivResult compare_gpu_traces(
         smem_diff = bv_bin(ctx, BVOp::Ne, 1, sa, sb);
     }
 
+    BVNodeId div_ub_introduced = bv_un(ctx, BVOp::Not, 1, trace_b.div_zero_safe);
     BVNodeId post_trap_diff = bv_bin(ctx, BVOp::And, 1, no_trap,
         bv_bin(ctx, BVOp::Or, 1, bar_diff,
             bv_bin(ctx, BVOp::Or, 1, gmem_diff, smem_diff)));
     BVNodeId any_diff = bv_bin(ctx, BVOp::And, 1, domain,
-        bv_bin(ctx, BVOp::Or, 1, trap_diff, post_trap_diff));
+        bv_bin(ctx, BVOp::Or, 1, div_ub_introduced,
+            bv_bin(ctx, BVOp::Or, 1, trap_diff, post_trap_diff)));
 
     SolveOutcome out = solve_nonzero(ctx, any_diff, opts.max_sat_conflicts);
     if (out.status == SolveOutcome::Unsat) {
@@ -570,8 +578,7 @@ EquivResult compare_gpu_traces(
         if (!always_done) {
             BVNodeId trunc = bv_bin(
                 ctx, BVOp::And, 1, env.coord_bounds,
-                bv_bin(ctx, BVOp::And, 1,
-                       bv_bin(ctx, BVOp::And, 1, trace_a.domain_assumption, trace_b.domain_assumption),
+                bv_bin(ctx, BVOp::And, 1, well_defined,
                        bv_un(ctx, BVOp::Not, 1, both_done)));
             if (solve_nonzero(ctx, trunc, opts.max_sat_conflicts).status != SolveOutcome::Unsat) {
                 std::string msg = "GPU equivalence truncated at loop_unroll_bound comparing " +

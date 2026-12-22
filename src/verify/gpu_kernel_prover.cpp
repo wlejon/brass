@@ -147,17 +147,64 @@ BarrierUniformityResult check_traces_barrier_uniformity(
         return res;
     }
 
+    BVNodeId base_domain = bv_bin(ctx, BVOp::And, 1, env_a.coord_bounds, env_b.coord_bounds);
+    for (const auto& c : opts.param_constraints) {
+        if (c.param_index >= env_a.param_vars.size()) continue;
+        BVNodeId lhs64 = gpu_coerce_width(ctx, env_a.param_vars[c.param_index], 64, false);
+        if (c.min_val > 0) {
+            base_domain = bv_bin(ctx, BVOp::And, 1, base_domain,
+                bv_bin(ctx, BVOp::Uge, 1, lhs64, bv_const(ctx, 64, c.min_val)));
+        }
+        if (c.max_val > 0) {
+            base_domain = bv_bin(ctx, BVOp::And, 1, base_domain,
+                bv_bin(ctx, BVOp::Ule, 1, lhs64, bv_const(ctx, 64, c.max_val)));
+        }
+        if (c.rhs_param_index != UINT32_MAX && c.rhs_param_index < env_a.param_vars.size()) {
+            BVNodeId rhs64 = gpu_coerce_width(ctx, env_a.param_vars[c.rhs_param_index], 64, false);
+            base_domain = bv_bin(ctx, BVOp::And, 1, base_domain, bv_bin(ctx, BVOp::Ule, 1, lhs64, rhs64));
+        }
+        if (c.divisor_param != UINT32_MAX && c.divisor_param < env_a.param_vars.size()) {
+            BVNodeId rhs64 = gpu_coerce_width(ctx, env_a.param_vars[c.divisor_param], 64, false);
+            base_domain = bv_bin(ctx, BVOp::And, 1, base_domain, bv_bin(ctx, BVOp::Ne, 1, rhs64, bv_const(ctx, 64, 0)));
+            base_domain = bv_bin(ctx, BVOp::And, 1, base_domain,
+                bv_bin(ctx, BVOp::Eq, 1, bv_bin(ctx, BVOp::URem, 64, lhs64, rhs64), bv_const(ctx, 64, 0)));
+        }
+        if (c.divisor_const > 1) {
+            if (std::has_single_bit(c.divisor_const)) {
+                base_domain = bv_bin(ctx, BVOp::And, 1, base_domain,
+                    bv_bin(ctx, BVOp::Eq, 1,
+                           bv_bin(ctx, BVOp::And, 64, lhs64, bv_const(ctx, 64, c.divisor_const - 1)),
+                           bv_const(ctx, 64, 0)));
+            } else {
+                base_domain = bv_bin(ctx, BVOp::And, 1, base_domain,
+                    bv_bin(ctx, BVOp::Eq, 1,
+                           bv_bin(ctx, BVOp::URem, 64, lhs64, bv_const(ctx, 64, c.divisor_const)),
+                           bv_const(ctx, 64, 0)));
+            }
+        }
+    }
+    BVNodeId both_done = bv_bin(ctx, BVOp::And, 1, trace_a.completed, trace_b.completed);
+    BVNodeId loop_dom = bv_bin(ctx, BVOp::And, 1, trace_a.domain_assumption, trace_b.domain_assumption);
+    // loop_dom holds inductive loop-exit relations only; div_zero_safe is checked explicitly below.
     BVNodeId domain = bv_bin(ctx, BVOp::And, 1,
-        bv_bin(ctx, BVOp::And, 1, env_a.coord_bounds, env_b.coord_bounds),
-        bv_bin(ctx, BVOp::And, 1,
-            bv_bin(ctx, BVOp::And, 1, trace_a.completed, trace_b.completed),
-            bv_bin(ctx, BVOp::And, 1, trace_a.domain_assumption, trace_b.domain_assumption)));
+        bv_bin(ctx, BVOp::And, 1, base_domain, loop_dom), both_done);
 
-    size_t n = std::min(trace_a.barriers.size(), trace_b.barriers.size());
+    if (trace_a.barriers.size() != trace_b.barriers.size()) {
+        res.status = EquivStatus::Unknown;
+        res.diagnostic = "Barrier trace length mismatch between threads";
+        return res;
+    }
+
+    size_t n = trace_a.barriers.size();
     std::unordered_map<BVNodeId, SolveOutcome::Status> seen_bad;
     for (size_t i = 0; i < n; ++i) {
         const auto& ba = trace_a.barriers[i];
         const auto& bb = trace_b.barriers[i];
+        if (ba.is_subgroup_collective != bb.is_subgroup_collective) {
+            res.status = EquivStatus::Unknown;
+            res.diagnostic = "Barrier kind mismatch between threads at barrier #" + std::to_string(i);
+            return res;
+        }
         if (ba.reach_cond == bb.reach_cond &&
             (!compare_barrier_id || ba.is_subgroup_collective || ba.barrier_id == bb.barrier_id)) {
             if (ba.is_subgroup_collective) ++res.collectives_proven;
@@ -224,13 +271,27 @@ BarrierUniformityResult check_traces_barrier_uniformity(
     }
 
     if (has_static_barriers && res.status == EquivStatus::ProvenEquivalent) {
-        BVNodeId both_done = bv_bin(ctx, BVOp::And, 1, trace_a.completed, trace_b.completed);
+        BVNodeId both_div_safe = bv_bin(ctx, BVOp::And, 1, trace_a.div_zero_safe, trace_b.div_zero_safe);
+        if (!(bv_node(ctx, both_div_safe).op == BVOp::Const && bv_node(ctx, both_div_safe).imm == 1)) {
+            BVNodeId bad_div = bv_bin(ctx, BVOp::And, 1,
+                bv_bin(ctx, BVOp::And, 1, base_domain, loop_dom),
+                bv_un(ctx, BVOp::Not, 1, both_div_safe));
+            SolveOutcome div_out = solve_nonzero(ctx, bad_div, opts.max_sat_conflicts);
+            if (div_out.status == SolveOutcome::Sat) {
+                res.status = EquivStatus::Counterexample;
+                res.diagnostic = "Reachable integer division or modulo by zero in barrier kernel";
+            } else if (div_out.status != SolveOutcome::Unsat) {
+                res.status = EquivStatus::Unknown;
+                res.diagnostic = "Division-by-zero safety could not be proven in barrier kernel";
+            }
+        }
+    }
+
+    if (has_static_barriers && res.status == EquivStatus::ProvenEquivalent) {
         if (!(bv_node(ctx, both_done).op == BVOp::Const && bv_node(ctx, both_done).imm == 1)) {
             BVNodeId trunc = bv_bin(ctx, BVOp::And, 1,
-                bv_bin(ctx, BVOp::And, 1, env_a.coord_bounds, env_b.coord_bounds),
-                bv_bin(ctx, BVOp::And, 1,
-                       bv_bin(ctx, BVOp::And, 1, trace_a.domain_assumption, trace_b.domain_assumption),
-                       bv_un(ctx, BVOp::Not, 1, both_done)));
+                bv_bin(ctx, BVOp::And, 1, base_domain, loop_dom),
+                bv_un(ctx, BVOp::Not, 1, both_done));
             if (solve_nonzero(ctx, trunc, opts.max_sat_conflicts).status != SolveOutcome::Unsat) {
                 res.status = EquivStatus::Unknown;
                 res.diagnostic = "Barrier uniformity proof truncated at loop_unroll_bound";

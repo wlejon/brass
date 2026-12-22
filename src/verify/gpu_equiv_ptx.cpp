@@ -60,6 +60,7 @@ GpuExecTrace execute_gpu_ptx(
     trace.trapped = bv_false(ctx);
     trace.returned = bv_false(ctx);
     trace.domain_assumption = bv_true(ctx);
+    trace.div_zero_safe = bv_true(ctx);
 
     if (fn.blocks.empty()) return trace;
 
@@ -376,7 +377,7 @@ GpuExecTrace execute_gpu_ptx(
                 if (inst.has_guard) {
                     // Guarded trap emitted by PtxISel::lower_int_div_rem on divisor == 0
                     BVNodeId not_eff = bv_un(ctx, BVOp::Not, 1, eff_cond);
-                    trace.domain_assumption = bv_bin(ctx, BVOp::And, 1, trace.domain_assumption, not_eff);
+                    trace.div_zero_safe = bv_bin(ctx, BVOp::And, 1, trace.div_zero_safe, not_eff);
                     cur.cond = bv_bin(ctx, BVOp::And, 1, cur.cond, bv_un(ctx, BVOp::Not, 1, guard_v));
                 } else {
                     trace.trapped = bv_bin(ctx, BVOp::Or, 1, trace.trapped, eff_cond);
@@ -551,7 +552,7 @@ GpuExecTrace execute_gpu_ptx(
                     res = env.eval_uf(ctx, inst.op == ptx::Opcode::div ? "fp_div" : "fp_rem", {a, b}, dw, true);
                 } else {
                     BVNodeId b_nz = bv_bin(ctx, BVOp::Ne, 1, b, bv_const(ctx, dw, 0));
-                    trace.domain_assumption = bv_bin(ctx, BVOp::And, 1, trace.domain_assumption,
+                    trace.div_zero_safe = bv_bin(ctx, BVOp::And, 1, trace.div_zero_safe,
                         bv_bin(ctx, BVOp::Or, 1, bv_un(ctx, BVOp::Not, 1, eff_cond), b_nz));
                     bool is_u = ptx::is_unsigned(inst.type) || ptx::is_bits(inst.type);
                     BVOp bop = (inst.op == ptx::Opcode::div)

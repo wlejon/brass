@@ -286,6 +286,7 @@ TEST_CASE("Formal Core - VC-Bound SHA-256 GPU Proof Bundle Prevents Forgery, Div
     target::SpirvOptions spv_opts;
     spv_opts.stage = target::SpirvStage::Compute;
     spv_opts.local_size_x = 64;
+    spv_opts.local_size_spec_constants = false; // Certified SPIR-V binaries disallow pipeline SpecId overrides
     target::SpirvKernel spv = target::SpirvTarget::compile(*safe_fn, spv_opts);
     REQUIRE(!spv.words.empty());
     const std::vector<uint32_t>& spv_words = spv.words;
@@ -402,6 +403,105 @@ TEST_CASE("Formal Core - VC-Bound SHA-256 GPU Proof Bundle Prevents Forgery, Div
         CHECK(verify_gpu_mir_proof_bundle(*bar_ok_fn, bbundle, bspv.words, bcontract, bopts, &err));
 
         CHECK(!issue_gpu_mir_proof_bundle(*bar_bad_fn, bspv.words, bcontract, bopts).proven);
+    }
+
+    // 9. Legacy verify_gpu_memory_safety also rejects reachable div-by-zero (no domain_assumption bypass)
+    {
+        GpuMemorySafetyResult div_res = verify_gpu_memory_safety(*div0_fn, opts);
+        CHECK(!div_res.is_safe());
+        CHECK(div_res.is_counterexample());
+    }
+
+    // 10. End-to-end MIR + SPIR-V binary certified proof bundle (zero SAT search verification)
+    {
+        GpuCertifiedBundle e2e = issue_gpu_mir_spirv_proof_bundle(*safe_fn, spv_words, contract, opts);
+        REQUIRE(e2e.proven);
+        REQUIRE(e2e.spirv_equiv_proven);
+        REQUIRE(!e2e.spirv_equiv_records.empty());
+        CHECK(verify_gpu_mir_spirv_proof_bundle(*safe_fn, e2e, spv_words, contract, opts, &err));
+
+        // Compiling a DIFFERENT kernel's SPIR-V binary fails end-to-end issuance against safe_fn!
+        target::SpirvKernel wrong_spv = target::SpirvTarget::compile(*unsafe_fn, spv_opts);
+        REQUIRE(!wrong_spv.words.empty());
+        GpuCertifiedBundle mismatched = issue_gpu_mir_spirv_proof_bundle(*safe_fn, wrong_spv.words, contract, opts);
+        CHECK(!mismatched.proven);
+
+        // Tampering with spirv_equiv_records is rejected even after recomputing spirv_equiv_bundle_sha256
+        GpuCertifiedBundle forged_eq = e2e;
+        forged_eq.spirv_equiv_records[0].vc_name = "tampered";
+        forged_eq.spirv_equiv_bundle_sha256 = sha256_gpu_vc_records(forged_eq.spirv_equiv_records);
+        CHECK(!verify_gpu_mir_spirv_proof_bundle(*safe_fn, forged_eq, spv_words, contract, opts, &err));
+
+        // C2: Secondary OpEntryPoint smuggled in SPIR-V binary MUST be rejected
+        {
+            spirv::Module dup_mod;
+            std::string perr;
+            REQUIRE(spirv::parse_binary(spv_words, dup_mod, &perr));
+            REQUIRE(dup_mod.entry_points.size() == 1);
+            auto ep2 = dup_mod.entry_points[0];
+            ep2.name = "evil_main";
+            dup_mod.entry_points.push_back(ep2);
+            std::vector<uint32_t> dup_words = spirv::write(dup_mod);
+            CHECK(!issue_gpu_mir_spirv_proof_bundle(*safe_fn, dup_words, contract, opts).proven);
+        }
+
+        // C3: Specialization constants (both BuiltInWorkgroupSize SpecId 0..2 and OpSpecConstantFalse) MUST be rejected
+        {
+            target::SpirvOptions spec_wg_opts = spv_opts;
+            spec_wg_opts.local_size_spec_constants = true;
+            target::SpirvKernel spec_wg_spv = target::SpirvTarget::compile(*safe_fn, spec_wg_opts);
+            REQUIRE(!spec_wg_spv.words.empty());
+            CHECK(!issue_gpu_mir_spirv_proof_bundle(*safe_fn, spec_wg_spv.words, contract, opts).proven);
+
+            spirv::Module spec_mod;
+            std::string perr;
+            REQUIRE(spirv::parse_binary(spv_words, spec_mod, &perr));
+            spirv::Id tb = spec_mod.t_bool();
+            spirv::Id sc_id = spec_mod.new_id();
+            spec_mod.globals.push_back(spirv::Inst(spv::OpSpecConstantFalse, tb, sc_id));
+            std::vector<uint32_t> spec_words = spirv::write(spec_mod);
+            CHECK(!issue_gpu_mir_spirv_proof_bundle(*safe_fn, spec_words, contract, opts).proven);
+        }
+
+        // C4: Replacing OpControlBarrier with OpMemoryBarrier in a barrier kernel MUST be rejected
+        {
+            Module bar_mod("bar_c4");
+            Function* bar_fn = build_uniform_barrier_kernel(bar_mod);
+            GpuKernelContract bc;
+            bc.local_size_x = 64;
+            bc.buffers.push_back(GpuBufferSpec{0, 0, 1, 4, 16});
+            bc.param_constraints.push_back(GpuParamConstraint{1, UINT32_MAX, 1, 1024, UINT32_MAX, 0});
+            GpuProverOptions bo = bc.to_prover_options(2, 50000);
+            bo.grid_size_x = 1;
+            target::SpirvKernel bspv = target::SpirvTarget::compile(*bar_fn, spv_opts);
+            REQUIRE(!bspv.words.empty());
+            // Clean barrier binary certifies end-to-end
+            GpuCertifiedBundle bar_e2e = issue_gpu_mir_spirv_proof_bundle(*bar_fn, bspv.words, bc, bo);
+            CHECK(bar_e2e.proven);
+            CHECK(bar_e2e.spirv_equiv_proven);
+            CHECK(verify_gpu_mir_spirv_proof_bundle(*bar_fn, bar_e2e, bspv.words, bc, bo, &err));
+
+            // Weakened OpControlBarrier -> OpMemoryBarrier MUST fail!
+            spirv::Module weak_mod;
+            std::string perr;
+            REQUIRE(spirv::parse_binary(bspv.words, weak_mod, &perr));
+            bool replaced = false;
+            for (auto& fn : weak_mod.functions) {
+                for (auto& blk : fn.blocks) {
+                    for (auto& inst : blk.insts) {
+                        if (inst.op == spv::OpControlBarrier && inst.operands.size() >= 3) {
+                            spirv::Id mem_scope = inst.operands[1].value;
+                            spirv::Id mem_sem = inst.operands[2].value;
+                            inst = spirv::Inst(spv::OpMemoryBarrier).id(mem_scope).id(mem_sem);
+                            replaced = true;
+                        }
+                    }
+                }
+            }
+            REQUIRE(replaced);
+            std::vector<uint32_t> weak_words = spirv::write(weak_mod);
+            CHECK(!issue_gpu_mir_spirv_proof_bundle(*bar_fn, weak_words, bc, bo).proven);
+        }
     }
 }
 

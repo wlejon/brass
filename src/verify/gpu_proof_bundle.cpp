@@ -1,4 +1,5 @@
 #include <brass/verify/gpu_proof_receipt.hpp>
+#include "gpu_proof_bundle_internal.hpp"
 #include "gpu_mem_safety_internal.hpp"
 #include <brass/mir/block.hpp>
 #include <brass/mir/instruction.hpp>
@@ -176,11 +177,11 @@ bool extract_gpu_mir_memory_vcs(
 
     const BVNodeId domain = build_gpu_domain_constraints(ctx, env, eff);
 
-    // Do NOT conjoin trace.domain_assumption into safety VCs: a reachable div-by-zero
+    // Do NOT conjoin trace.div_zero_safe into safety VCs: a reachable div-by-zero
     // must be rejected as a proof obligation rather than silently assuming it away.
-    if (!is_const_one(ctx, trace.domain_assumption)) {
+    if (!is_const_one(ctx, trace.div_zero_safe)) {
         BVNodeId bad_div = bv_bin(ctx, BVOp::And, 1, domain,
-            bv_un(ctx, BVOp::Not, 1, trace.domain_assumption));
+            bv_un(ctx, BVOp::Not, 1, trace.div_zero_safe));
         out_vcs.push_back(ExtractedVc{"domain.no_div_zero", bad_div, ExtractedVcKind::DomainGuard});
     }
 
@@ -367,9 +368,9 @@ bool extract_gpu_mir_barrier_vcs(
     const BVNodeId base_domain = bv_bin(ctx, BVOp::And, 1,
         build_gpu_domain_constraints(ctx, env_a, eff), env_b.coord_bounds);
 
-    BVNodeId both_dom = bv_bin(ctx, BVOp::And, 1, trace_a.domain_assumption, trace_b.domain_assumption);
-    if (!is_const_one(ctx, both_dom)) {
-        BVNodeId bad_div = bv_bin(ctx, BVOp::And, 1, base_domain, bv_un(ctx, BVOp::Not, 1, both_dom));
+    BVNodeId both_div_safe = bv_bin(ctx, BVOp::And, 1, trace_a.div_zero_safe, trace_b.div_zero_safe);
+    if (!is_const_one(ctx, both_div_safe)) {
+        BVNodeId bad_div = bv_bin(ctx, BVOp::And, 1, base_domain, bv_un(ctx, BVOp::Not, 1, both_div_safe));
         out_vcs.push_back(ExtractedVc{"barrier.no_div_zero", bad_div, ExtractedVcKind::DomainGuard});
     }
 
@@ -704,43 +705,11 @@ bool verify_gpu_mir_proof_bundle(
     auto check_vcs = [&](const BVContext& ctx, const std::vector<ExtractedVc>& vcs) -> bool {
         for (const auto& vc : vcs) {
             const GpuVcProofRecord& rec = bundle.vc_records[rec_idx++];
-            if (rec.vc_name != vc.name) {
-                return fail_bundle(err_out, "VC name mismatch: expected '" + vc.name +
-                                            "', got '" + rec.vc_name + "'");
+            if (!gpu_bundle_detail::verify_vc_record_against_node(ctx, vc.name, vc.bad_cond, rec, err_out)) {
+                return false;
             }
-            const Sha256Digest expected_smt2 = sha256_string(ctx.export_smt2(vc.bad_cond));
-            if (rec.vc_smt2_sha256 != expected_smt2) {
-                return fail_bundle(err_out, "VC '" + vc.name + "' SMT-LIB2 SHA-256 mismatch");
-            }
-            if (rec.cert_kind == ProofCertificateKind::ConstantFalse) {
-                const BVNode& root = ctx.nodes()[vc.bad_cond];
-                if (!(root.op == BVOp::Const && root.imm == 0)) {
-                    return fail_bundle(err_out, "VC '" + vc.name +
-                                                "' claims ConstantFalse but re-derived VC is non-constant");
-                }
-            } else if (rec.cert_kind == ProofCertificateKind::LratSatProof) {
-                if (!rec.sat_proof.assumption_clauses.empty()) {
-                    return fail_bundle(err_out, "VC '" + vc.name +
-                                                "' LRAT proof must not carry unverified assumption clauses");
-                }
-                const Sha256Digest expected_cnf = compute_certified_vc_cnf_sha256(ctx, vc.bad_cond);
-                if (rec.cnf_sha256 != expected_cnf) {
-                    return fail_bundle(err_out, "VC '" + vc.name + "' CNF SHA-256 does not match kernel VC");
-                }
-                const SatProof canon = canonicalize_sat_proof(rec.sat_proof);
-                const Sha256Digest actual_cnf = sha256_string(export_dimacs_cnf(canon));
-                if (actual_cnf != expected_cnf) {
-                    return fail_bundle(err_out, "VC '" + vc.name +
-                                                "' attached SatProof original clauses do not match kernel VC CNF");
-                }
-                const SatProofCheckResult lrat = verify_lrat_proof(rec.sat_proof);
-                if (!lrat.valid) {
-                    return fail_bundle(err_out, "VC '" + vc.name +
-                                                "' LRAT proof failed independent verification: " + lrat.diagnostic);
-                }
+            if (rec.cert_kind == ProofCertificateKind::LratSatProof) {
                 verified_lrat_proofs.push_back(rec.sat_proof);
-            } else {
-                return fail_bundle(err_out, "VC '" + vc.name + "' has unsupported certificate kind");
             }
             tally_vc_kind(vc.kind, expected_mem, expected_bar);
         }
@@ -764,5 +733,75 @@ bool verify_gpu_mir_proof_bundle(
     }
     return true;
 }
+
+namespace gpu_bundle_detail {
+
+GpuProverOptions canonicalize_opts_from_contract(
+    const GpuKernelContract& contract,
+    const GpuProverOptions& opts
+) {
+    return ::brass::verify::canonicalize_opts_from_contract(contract, opts);
+}
+
+BVNodeId build_gpu_domain_constraints(
+    BVContext& ctx,
+    const GpuSymEnv& env,
+    const GpuProverOptions& eff
+) {
+    return ::brass::verify::build_gpu_domain_constraints(ctx, env, eff);
+}
+
+bool is_const_one(const BVContext& ctx, BVNodeId id) noexcept {
+    return ::brass::verify::is_const_one(ctx, id);
+}
+
+bool verify_vc_record_against_node(
+    const BVContext& ctx,
+    const std::string& expected_name,
+    BVNodeId bad_cond,
+    const GpuVcProofRecord& rec,
+    std::string* err_out
+) {
+    if (rec.vc_name != expected_name) {
+        return fail_bundle(err_out, "VC name mismatch: expected '" + expected_name +
+                                    "', got '" + rec.vc_name + "'");
+    }
+    const Sha256Digest expected_smt2 = sha256_string(ctx.export_smt2(bad_cond));
+    if (rec.vc_smt2_sha256 != expected_smt2) {
+        return fail_bundle(err_out, "VC '" + expected_name + "' SMT-LIB2 SHA-256 mismatch");
+    }
+    if (rec.cert_kind == ProofCertificateKind::ConstantFalse) {
+        const BVNode& root = ctx.nodes()[bad_cond];
+        if (!(root.op == BVOp::Const && root.imm == 0)) {
+            return fail_bundle(err_out, "VC '" + expected_name +
+                                        "' claims ConstantFalse but re-derived VC is non-constant");
+        }
+    } else if (rec.cert_kind == ProofCertificateKind::LratSatProof) {
+        if (!rec.sat_proof.assumption_clauses.empty()) {
+            return fail_bundle(err_out, "VC '" + expected_name +
+                                        "' LRAT proof must not carry unverified assumption clauses");
+        }
+        const Sha256Digest expected_cnf = compute_certified_vc_cnf_sha256(ctx, bad_cond);
+        if (rec.cnf_sha256 != expected_cnf) {
+            return fail_bundle(err_out, "VC '" + expected_name + "' CNF SHA-256 does not match kernel VC");
+        }
+        const SatProof canon = canonicalize_sat_proof(rec.sat_proof);
+        const Sha256Digest actual_cnf = sha256_string(export_dimacs_cnf(canon));
+        if (actual_cnf != expected_cnf) {
+            return fail_bundle(err_out, "VC '" + expected_name +
+                                        "' attached SatProof original clauses do not match kernel VC CNF");
+        }
+        const SatProofCheckResult lrat = verify_lrat_proof(rec.sat_proof);
+        if (!lrat.valid) {
+            return fail_bundle(err_out, "VC '" + expected_name +
+                                        "' LRAT proof failed independent verification: " + lrat.diagnostic);
+        }
+    } else {
+        return fail_bundle(err_out, "VC '" + expected_name + "' has unsupported certificate kind");
+    }
+    return true;
+}
+
+} // namespace gpu_bundle_detail
 
 } // namespace brass::verify

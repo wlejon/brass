@@ -401,12 +401,12 @@ bool execute_spirv_function_body(
                     res = gpu_add_addr64(ctx, a, b);
                 } else if (inst.op == spv::OpIMul) {
                     res = gpu_mul_or_shl(ctx, rw, a, b);
-                } else if (inst.op == spv::OpISub && sc.safe_div_orig.count(b)) {
+                } else if (!env.forbid_solver_rewrites && inst.op == spv::OpISub && sc.safe_div_orig.count(b)) {
                     res = bv_bin(ctx, BVOp::SRem, rw, a, sc.safe_div_orig[b]);
                 } else {
                     res = bv_bin(ctx, inst.op == spv::OpIAdd ? BVOp::Add : BVOp::Sub, rw, a, b);
                 }
-                if (inst.op == spv::OpIMul && sc.safe_div_orig.count(a)) {
+                if (!env.forbid_solver_rewrites && inst.op == spv::OpIMul && sc.safe_div_orig.count(a)) {
                     sc.safe_div_orig[res] = sc.safe_div_orig[a];
                 }
                 break;
@@ -419,12 +419,20 @@ bool execute_spirv_function_body(
                 BVNodeId a = gpu_coerce_width(ctx, get_v(inst.operands[0].value), rw);
                 BVNodeId b = gpu_coerce_width(ctx, get_v(inst.operands[1].value), rw);
                 BVNodeId orig_d = b;
-                const BVNode& bn = bv_node(ctx, b);
-                if (bn.op == BVOp::Ite && bv_node(ctx, bn.b).op == BVOp::Const && bv_node(ctx, bn.b).imm == 1) {
-                    orig_d = bn.c;
+                if (!env.forbid_solver_rewrites && (inst.op == spv::OpSDiv || inst.op == spv::OpSRem || inst.op == spv::OpSMod)) {
+                    const BVNode& bn = bv_node(ctx, b);
+                    if (bn.op == BVOp::Ite && bv_node(ctx, bn.b).op == BVOp::Const && bv_node(ctx, bn.b).imm == 1) {
+                        const BVNode& cn = bv_node(ctx, bn.a);
+                        const uint64_t m1 = width_mask(rw);
+                        const bool is_m1_guard =
+                            cn.op == BVOp::Eq &&
+                            ((cn.a == bn.c && bv_node(ctx, cn.b).op == BVOp::Const && bv_node(ctx, cn.b).imm == m1) ||
+                             (cn.b == bn.c && bv_node(ctx, cn.a).op == BVOp::Const && bv_node(ctx, cn.a).imm == m1));
+                        if (is_m1_guard) orig_d = bn.c;
+                    }
                 }
                 BVNodeId d_nz = bv_bin(ctx, BVOp::Ne, 1, orig_d, bv_const(ctx, rw, 0));
-                trace.domain_assumption = bv_bin(ctx, BVOp::And, 1, trace.domain_assumption,
+                trace.div_zero_safe = bv_bin(ctx, BVOp::And, 1, trace.div_zero_safe,
                     bv_bin(ctx, BVOp::Or, 1, bv_un(ctx, BVOp::Not, 1, cur.cond), d_nz));
                 BVOp bop = (inst.op == spv::OpUDiv) ? BVOp::UDiv
                          : (inst.op == spv::OpSDiv) ? BVOp::SDiv
@@ -568,10 +576,21 @@ bool execute_spirv_function_body(
                 } else {
                     BVNodeId tv = gpu_coerce_width(ctx, get_v(inst.operands[1].value), rw);
                     BVNodeId fv = gpu_coerce_width(ctx, get_v(inst.operands[2].value), rw);
-                    if (bv_node(ctx, fv).op == BVOp::SDiv || bv_node(ctx, fv).op == BVOp::SRem) {
+                    if (!env.forbid_solver_rewrites &&
+                        (bv_node(ctx, fv).op == BVOp::SDiv || bv_node(ctx, fv).op == BVOp::SRem)) {
+                        const BVNode& fn = bv_node(ctx, fv);
                         const BVNode& cn = bv_node(ctx, c);
-                        if (cn.op == BVOp::Eq && bv_node(ctx, cn.b).op == BVOp::Const &&
-                            bv_node(ctx, cn.b).imm == width_mask(rw)) {
+                        const uint64_t m1 = width_mask(rw);
+                        const bool cond_is_d_m1 =
+                            cn.op == BVOp::Eq &&
+                            ((cn.a == fn.b && bv_node(ctx, cn.b).op == BVOp::Const && bv_node(ctx, cn.b).imm == m1) ||
+                             (cn.b == fn.b && bv_node(ctx, cn.a).op == BVOp::Const && bv_node(ctx, cn.a).imm == m1));
+                        const bool tv_matches = (fn.op == BVOp::SRem)
+                            ? (bv_node(ctx, tv).op == BVOp::Const && bv_node(ctx, tv).imm == 0)
+                            : ((bv_node(ctx, tv).op == BVOp::Neg && bv_node(ctx, tv).a == fn.a) ||
+                               (bv_node(ctx, tv).op == BVOp::Sub && bv_node(ctx, bv_node(ctx, tv).a).op == BVOp::Const &&
+                                bv_node(ctx, bv_node(ctx, tv).a).imm == 0 && bv_node(ctx, tv).b == fn.a));
+                        if (cond_is_d_m1 && tv_matches) {
                             res = fv;
                             break;
                         }
@@ -647,9 +666,52 @@ bool execute_spirv_function_body(
                     return false;
                 }
                 break;
-            case spv::OpControlBarrier:
+            case spv::OpControlBarrier: {
+                // C4: Validate execution scope, memory scope, and memory semantics rather than
+                // treating any OpControlBarrier as a synchronizing workgroup barrier.
+                if (inst.operands.size() < 3) {
+                    trace.supported = false;
+                    trace.error_msg = "Malformed OpControlBarrier with fewer than 3 operands";
+                    return false;
+                }
+                const BVNode& es = bv_node(ctx, get_v(inst.operands[0].value));
+                const BVNode& ms_scope = bv_node(ctx, get_v(inst.operands[1].value));
+                const BVNode& ms = bv_node(ctx, get_v(inst.operands[2].value));
+                if (es.op != BVOp::Const || ms_scope.op != BVOp::Const || ms.op != BVOp::Const) {
+                    trace.supported = false;
+                    trace.error_msg = "Non-constant OpControlBarrier scope or memory semantics";
+                    return false;
+                }
+                const uint32_t exec_scope = static_cast<uint32_t>(es.imm);
+                const uint32_t mem_scope = static_cast<uint32_t>(ms_scope.imm);
+                const uint32_t mem_sem = static_cast<uint32_t>(ms.imm);
+                const bool has_sync_sem =
+                    (mem_sem & (spv::MemorySemanticsAcquireReleaseMask |
+                                spv::MemorySemanticsSequentiallyConsistentMask)) != 0;
+                const bool has_wg_mem = (mem_sem & spv::MemorySemanticsWorkgroupMemoryMask) != 0;
+                const bool mem_scope_wg_or_wider =
+                    mem_scope == static_cast<uint32_t>(spv::ScopeWorkgroup) ||
+                    mem_scope == static_cast<uint32_t>(spv::ScopeDevice) ||
+                    mem_scope == static_cast<uint32_t>(spv::ScopeCrossDevice);
+                const bool mem_scope_sg_or_wider =
+                    mem_scope_wg_or_wider ||
+                    mem_scope == static_cast<uint32_t>(spv::ScopeSubgroup);
+                if ((exec_scope == static_cast<uint32_t>(spv::ScopeWorkgroup) ||
+                     exec_scope == static_cast<uint32_t>(spv::ScopeDevice)) &&
+                    mem_scope_wg_or_wider && has_sync_sem && has_wg_mem) {
+                    trace.barriers.push_back({cur.cond, bv_const(ctx, 32, 0), false, sc.barrier_seq++});
+                } else if (exec_scope == static_cast<uint32_t>(spv::ScopeSubgroup) &&
+                           mem_scope_sg_or_wider && has_sync_sem) {
+                    trace.barriers.push_back({cur.cond, bv_const(ctx, 32, 0), true, sc.barrier_seq++});
+                } else if (env.forbid_solver_rewrites) {
+                    trace.supported = false;
+                    trace.error_msg = "Weak or insufficiently scoped OpControlBarrier in certified SPIR-V bundle";
+                    return false;
+                }
+                break;
+            }
             case spv::OpMemoryBarrier:
-                trace.barriers.push_back({cur.cond, bv_const(ctx, 32, 0), false, sc.barrier_seq++});
+                // OpMemoryBarrier is a memory fence only, never a workgroup execution barrier.
                 break;
             case spv::OpGroupNonUniformShuffle: {
                 BVNodeId val32 = gpu_coerce_width(ctx, get_v(inst.operands[1].value), 32);
@@ -826,6 +888,7 @@ GpuExecTrace execute_gpu_spirv(
     trace.trapped = bv_false(ctx);
     trace.returned = bv_false(ctx);
     trace.domain_assumption = bv_true(ctx);
+    trace.div_zero_safe = bv_true(ctx);
 
     const spirv::Function* entry_fn = find_spirv_entry_function(mod);
     if (!entry_fn || entry_fn->blocks.empty()) {
