@@ -488,6 +488,9 @@ public:
     // Whether anything encoded so far is a VEX.256 instruction (L = 1),
     // which leaves the upper halves of the YMM registers dirty.
     bool wrote_256() const noexcept { return wrote_256_; }
+    // Emit the two-address vector instructions (x64_encoder_vec.cpp) in their
+    // VEX.128 form. Only for a CPU that has AVX.
+    void set_vex(bool on) noexcept { vex_ = on; }
 
     // Scalar arithmetic in the three-operand VEX.128 form (AVX):
     // dst = src1 op src2, bits 127:64 (127:32 for ss) from src1 and 255:128
@@ -854,6 +857,15 @@ public:
 private:
     CodeBuffer& buffer_;
     bool wrote_256_ = false;
+    bool vex_ = false;
+
+    // One 128-bit instruction, legacy SSE or VEX by `vex_`: `pp` its prefix and
+    // `map` its opcode map as VEX numbers them, `vvvv` the first source the
+    // legacy form reads from its destination (0 when it reads none), `imm` an
+    // imm8 when >= 0.
+    void emit_simd_opcode(uint8_t pp, uint8_t map, uint8_t opcode, bool w, bool r, bool x, bool b, uint8_t vvvv);
+    void emit_simd(uint8_t pp, uint8_t map, uint8_t opcode, bool w, uint8_t reg, uint8_t rm, uint8_t vvvv = 0, int imm = -1);
+    void emit_simd(uint8_t pp, uint8_t map, uint8_t opcode, bool w, uint8_t reg, const MemAddress& rm, uint8_t vvvv = 0);
 
     // Low-level emission helpers
     void emit_rex(bool w, bool r, bool x, bool b);

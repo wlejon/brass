@@ -68,46 +68,6 @@ void X64Encoder::movups(const MemAddress& dst, XMM src) {
     emit_mem_operand(reg_code(src), dst);
 }
 
-void X64Encoder::movq(XMM dst, GPR src) {
-    buffer_.emit8(0x66);
-    emit_rex(true, is_extended(dst), false, is_extended(src));
-    buffer_.emit8(0x0F);
-    buffer_.emit8(0x6E);
-    emit_modrm(3, reg_code(dst), reg_code(src));
-}
-
-void X64Encoder::movq(GPR dst, XMM src) {
-    buffer_.emit8(0x66);
-    emit_rex(true, is_extended(src), false, is_extended(dst));
-    buffer_.emit8(0x0F);
-    buffer_.emit8(0x7E);
-    emit_modrm(3, reg_code(src), reg_code(dst));
-}
-
-void X64Encoder::movq(XMM dst, const MemAddress& src) {
-    buffer_.emit8(0xF3);
-    emit_rex(false, is_extended(dst), is_extended(src.index), is_extended(src.base));
-    buffer_.emit8(0x0F);
-    buffer_.emit8(0x7E);
-    emit_mem_operand(reg_code(dst), src);
-}
-
-void X64Encoder::movq(const MemAddress& dst, XMM src) {
-    buffer_.emit8(0x66);
-    emit_rex(false, is_extended(src), is_extended(dst.index), is_extended(dst.base));
-    buffer_.emit8(0x0F);
-    buffer_.emit8(0xD6);
-    emit_mem_operand(reg_code(src), dst);
-}
-
-void X64Encoder::movq(XMM dst, XMM src) {
-    buffer_.emit8(0xF3);
-    emit_rex(false, is_extended(dst), false, is_extended(src));
-    buffer_.emit8(0x0F);
-    buffer_.emit8(0x7E);
-    emit_modrm(3, reg_code(dst), reg_code(src));
-}
-
 // Double FP Arithmetic
 void X64Encoder::addsd(XMM dst, XMM src) {
     buffer_.emit8(0xF2);
@@ -449,20 +409,6 @@ void X64Encoder::ucomiss(XMM dst, const MemAddress& src) {
     emit_rex(false, is_extended(dst), is_extended(src.index), is_extended(src.base));
     buffer_.emit8(0x0F);
     buffer_.emit8(0x2E);
-    emit_mem_operand(reg_code(dst), src);
-}
-
-void X64Encoder::xorps(XMM dst, XMM src) {
-    emit_rex(false, is_extended(dst), false, is_extended(src));
-    buffer_.emit8(0x0F);
-    buffer_.emit8(0x57);
-    emit_modrm(3, reg_code(dst), reg_code(src));
-}
-
-void X64Encoder::xorps(XMM dst, const MemAddress& src) {
-    emit_rex(false, is_extended(dst), is_extended(src.index), is_extended(src.base));
-    buffer_.emit8(0x0F);
-    buffer_.emit8(0x57);
     emit_mem_operand(reg_code(dst), src);
 }
 

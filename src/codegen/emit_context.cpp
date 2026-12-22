@@ -226,6 +226,7 @@ CompilationResult EmitContext::compile() {
 
 CompilationResult EmitContext::compile_once() {
     CompilationResult result;
+    enc_.set_vex(fn_.x64_avx || dirties_upper_);
     stats_ = CodegenStats{};
     safepoints_.clear();
     stack_map_records_.clear();
