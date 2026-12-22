@@ -300,7 +300,7 @@ bool symbolically_execute_vec_inst(
             BVOp uop = (op == Opcode::vneg) ? (is_fl ? BVOp::FNeg : BVOp::Neg)
                      : (op == Opcode::vsqrt) ? BVOp::FSqrt
                      : (op == Opcode::vfloor) ? BVOp::FFloor
-                     : (op == Opcode::vceil) ? BVOp::FCeil : BVOp::FRound;
+                     : (op == Opcode::vceil) ? BVOp::FCeil : BVOp::FNearbyInt;
             std::vector<BVNodeId> dst(res_lanes);
             for (uint32_t i = 0; i < res_lanes; ++i) {
                 dst[i] = ctx.make_unary(uop, vec_coerce(ctx, a[i], res_ew), res_ew);

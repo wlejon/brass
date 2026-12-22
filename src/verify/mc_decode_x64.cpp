@@ -145,7 +145,10 @@ bool decode_x64_insn(const std::vector<uint8_t>& bytes, size_t pos, DecodedX64In
         out.op = bytes[pos++];
         if (out.vex_map == 1 && out.op == 0x77) { out.end = pos; return true; }
         if (!parse_modrm()) return false;
-        if (out.vex_map == 3 && !read_imm(1)) return false;
+        const bool map1_has_imm8 = (out.vex_map == 1 &&
+            (out.op == 0x70 || out.op == 0x71 || out.op == 0x72 || out.op == 0x73 ||
+             out.op == 0xC2 || out.op == 0xC4 || out.op == 0xC5 || out.op == 0xC6));
+        if ((out.vex_map == 3 || map1_has_imm8) && !read_imm(1)) return false;
         out.end = pos;
         return true;
     }
@@ -157,6 +160,15 @@ bool decode_x64_insn(const std::vector<uint8_t>& bytes, size_t pos, DecodedX64In
         if (pos >= len) { err = "truncated 0F escape"; return false; }
         out.esc = 1;
         uint8_t op2 = bytes[pos++];
+        if (op2 == 0x38 || op2 == 0x3A) {
+            if (pos >= len) { err = "truncated 0F38/0F3A escape"; return false; }
+            out.esc = (op2 == 0x38) ? 2 : 3;
+            out.op = bytes[pos++];
+            if (!parse_modrm()) return false;
+            if (out.esc == 3 && !read_imm(1)) return false;
+            out.end = pos;
+            return true;
+        }
         out.op = op2;
         if (op2 == 0x0B) { out.is_trap = true; out.end = pos; return true; }
         if (op2 >= 0x80 && op2 <= 0x8F) {
@@ -173,13 +185,22 @@ bool decode_x64_insn(const std::vector<uint8_t>& bytes, size_t pos, DecodedX64In
         if (op2 == 0x1F || (op2 >= 0x40 && op2 <= 0x4F) || (op2 >= 0x90 && op2 <= 0x9F) ||
             op2 == 0xAF || op2 == 0xB6 || op2 == 0xB7 || op2 == 0xB8 || op2 == 0xBC ||
             op2 == 0xBD || op2 == 0xBE || op2 == 0xBF ||
-            op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 ||
-            op2 == 0x2A || op2 == 0x2C || op2 == 0x2E || op2 == 0x51 || op2 == 0x57 ||
-            op2 == 0x58 || op2 == 0x59 || op2 == 0x5A || op2 == 0x5C || op2 == 0x5D ||
-            op2 == 0x5E || op2 == 0x5F || op2 == 0x6E || op2 == 0x7E || op2 == 0xEF ||
-            op2 == 0xAC || op2 == 0xAD) {
+            op2 == 0x10 || op2 == 0x11 || op2 == 0x12 || op2 == 0x28 || op2 == 0x29 ||
+            op2 == 0x2A || op2 == 0x2C || op2 == 0x2E || op2 == 0x50 || op2 == 0x51 ||
+            op2 == 0x54 || op2 == 0x56 || op2 == 0x57 || op2 == 0x58 || op2 == 0x59 ||
+            op2 == 0x5A || op2 == 0x5B || op2 == 0x5C || op2 == 0x5D || op2 == 0x5E ||
+            op2 == 0x5F || op2 == 0x60 || op2 == 0x63 || op2 == 0x64 || op2 == 0x65 ||
+            op2 == 0x66 || op2 == 0x6B || op2 == 0x6E || op2 == 0x70 || op2 == 0x71 ||
+            op2 == 0x72 || op2 == 0x73 || op2 == 0x74 || op2 == 0x75 || op2 == 0x76 ||
+            op2 == 0x7E || op2 == 0xAC || op2 == 0xAD || op2 == 0xC2 || op2 == 0xC4 ||
+            op2 == 0xC5 || op2 == 0xC6 || op2 == 0xD4 || op2 == 0xD5 || op2 == 0xD6 ||
+            op2 == 0xD7 || op2 == 0xDB || op2 == 0xDF || op2 == 0xE6 || op2 == 0xEA ||
+            op2 == 0xEB || op2 == 0xEE || op2 == 0xEF || op2 == 0xF8 || op2 == 0xF9 ||
+            op2 == 0xFA || op2 == 0xFB || op2 == 0xFC || op2 == 0xFD || op2 == 0xFE) {
             if (!parse_modrm()) return false;
-            if (op2 == 0xAC && !read_imm(1)) return false;
+            if ((op2 == 0xAC || op2 == 0x70 || op2 == 0x71 || op2 == 0x72 || op2 == 0x73 ||
+                 op2 == 0xC2 || op2 == 0xC4 || op2 == 0xC5 || op2 == 0xC6) &&
+                !read_imm(1)) return false;
             out.end = pos;
             return true;
         }

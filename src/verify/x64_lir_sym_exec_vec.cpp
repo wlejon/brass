@@ -616,7 +616,7 @@ bool symbolically_execute_x64_vec_inst(const LirInst& inst, X64VecExecCallbacks&
                     lr[i] = cb.init_mem.eval_uninterpreted_call(
                         ctx, is_f64 ? "trunc" : "truncf", {la[i]}, is_f64 ? Type::f64() : Type::f32());
                 } else {
-                    const BVOp rop = (mode == 1) ? BVOp::FFloor : (mode == 2) ? BVOp::FCeil : BVOp::FRound;
+                    const BVOp rop = (mode == 1) ? BVOp::FFloor : (mode == 2) ? BVOp::FCeil : BVOp::FNearbyInt;
                     lr[i] = ctx.make_unary(rop, la[i], ew);
                 }
             }

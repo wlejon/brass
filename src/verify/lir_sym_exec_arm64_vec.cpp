@@ -474,9 +474,7 @@ bool execute_arm64_vec_inst(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& s
                     r[i] = env.shared_mem->eval_uninterpreted_call(ctx, "truncf", {a[i]}, Type::f32());
                 }
             } else {
-                BVOp rop = (env.shared_mem != nullptr && (mode & 3) == 0)
-                    ? BVOp::FRound
-                    : static_cast<BVOp>(round_bv_op_for_mode(mode));
+                BVOp rop = static_cast<BVOp>(round_bv_op_for_mode(mode));
                 for (size_t i = 0; i < 4; ++i) r[i] = ctx.make_unary(rop, a[i], 32);
             }
             auto [r_lo, r_hi] = pack_4x32(ctx, r);
@@ -493,9 +491,7 @@ bool execute_arm64_vec_inst(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& s
                         env.shared_mem->eval_uninterpreted_call(ctx, "trunc", {lo}, Type::f64()),
                         env.shared_mem->eval_uninterpreted_call(ctx, "trunc", {hi}, Type::f64()));
             } else {
-                BVOp rop = (env.shared_mem != nullptr && (mode & 3) == 0)
-                    ? BVOp::FRound
-                    : static_cast<BVOp>(round_bv_op_for_mode(mode));
+                BVOp rop = static_cast<BVOp>(round_bv_op_for_mode(mode));
                 write_v(inst.defs[0], ctx.make_unary(rop, lo, 64), ctx.make_unary(rop, hi, 64));
             }
             return true;

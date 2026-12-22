@@ -1,5 +1,6 @@
 #include <brass/verify/bytecode_equiv.hpp>
 #include <brass/vm/bytecode_compiler.hpp>
+#include "bytecode_equiv_vec.hpp"
 #include "certified_vc_internal.hpp"
 #include "mir_sym_exec.hpp"
 
@@ -25,14 +26,25 @@ BVNodeId fit_w(BVContext& ctx, BVNodeId n, uint32_t w, bool sext = false) {
 
 struct BcState {
     std::vector<BVNodeId> regs;
+    std::vector<std::vector<BVNodeId>> vec_regs;
     BVNodeId cond = 0;
 
-    static void merge_into(BVContext& ctx, BcState& dst, BVNodeId ec, const BcState& src) {
+    static bool merge_into(BVContext& ctx, BcState& dst, BVNodeId ec, const BcState& src) {
         dst.cond = ctx.make_binary(BVOp::Or, dst.cond, ec, 1);
         const size_t n = std::min(dst.regs.size(), src.regs.size());
         for (size_t i = 0; i < n; ++i) {
             if (dst.regs[i] != src.regs[i]) dst.regs[i] = ctx.make_ite(ec, src.regs[i], dst.regs[i]);
         }
+        const size_t vn = std::min(dst.vec_regs.size(), src.vec_regs.size());
+        for (size_t i = 0; i < vn; ++i) {
+            if (dst.vec_regs[i].size() != src.vec_regs[i].size()) return false;
+            for (size_t li = 0; li < dst.vec_regs[i].size(); ++li) {
+                if (dst.vec_regs[i][li] != src.vec_regs[i][li]) {
+                    dst.vec_regs[i][li] = ctx.make_ite(ec, src.vec_regs[i][li], dst.vec_regs[i][li]);
+                }
+            }
+        }
+        return true;
     }
 };
 
@@ -45,6 +57,7 @@ struct BcExecResult {
     BVNodeId abi_error = 0;
     BVNodeId returned = 0;
     BVNodeId ret_val = 0;
+    std::vector<BVNodeId> ret_vec;
     std::vector<SymStore> stores;
 };
 
@@ -59,6 +72,7 @@ BcExecResult symbolically_execute_bytecode(
     const Function& mir_fn,
     const BytecodeFunction& bc_fn,
     const std::vector<BVNodeId>& param_vars,
+    const std::vector<std::vector<BVNodeId>>& param_vec_vars,
     InitMemEnv& init_mem,
     const EquivOptions& opts) {
 
@@ -67,8 +81,13 @@ BcExecResult symbolically_execute_bytecode(
     out.trapped = ctx.make_const(0, 1);
     out.abi_error = ctx.make_const(0, 1);
     out.returned = ctx.make_const(0, 1);
-    const uint32_t ret_w = type_bv_width(mir_fn.return_type());
+    const Type ret_ty = mir_fn.return_type();
+    const uint32_t ret_w = type_bv_width(ret_ty);
     out.ret_val = ret_w > 0 ? ctx.make_const(0, ret_w) : 0;
+    if (ret_ty.is_vector()) {
+        const uint32_t ew = type_bv_width(ret_ty.element_type());
+        out.ret_vec.assign(ret_ty.vector_lanes(), ctx.make_const(0, ew ? ew : 32));
+    }
 
     if (bc_fn.code.empty()) {
         out.supported = false;
@@ -195,11 +214,26 @@ BcExecResult symbolically_execute_bytecode(
     BcState seed;
     seed.cond = ctx.make_const(1, 1);
     seed.regs.resize(num_regs);
+    seed.vec_regs.resize(num_regs);
     for (uint32_t i = 0; i < num_regs; ++i) {
-        if (i < param_vars.size()) {
+        if (i < param_vars.size() && i < mir_fn.param_count() && mir_fn.param_type(i).is_vector()) {
+            seed.regs[i] = ctx.make_const(0, 64);
+            seed.vec_regs[i] = param_vec_vars[i];
+        } else if (i < param_vars.size()) {
             seed.regs[i] = fit_w(ctx, param_vars[i], 64, false);
         } else {
             seed.regs[i] = ctx.make_var("bc_init_r" + std::to_string(i), 64, false);
+            if (i < bc_fn.register_types.size() && bc_fn.register_types[i].is_vector()) {
+                const Type vt = bc_fn.register_types[i];
+                const uint32_t ew = type_bv_width(vt.element_type());
+                if (ew > 0 && vt.vector_lanes() > 0) {
+                    seed.vec_regs[i].reserve(vt.vector_lanes());
+                    for (uint32_t li = 0; li < vt.vector_lanes(); ++li) {
+                        seed.vec_regs[i].push_back(ctx.make_var(
+                            "bc_init_v" + std::to_string(i) + "_l" + std::to_string(li), ew, vt.element_type().is_float()));
+                    }
+                }
+            }
         }
     }
 
@@ -239,7 +273,11 @@ BcExecResult symbolically_execute_bytecode(
 
             BcState st = edges[0];
             for (size_t ei = 1; ei < edges.size(); ++ei) {
-                BcState::merge_into(ctx, st, edges[ei].cond, edges[ei]);
+                if (!BcState::merge_into(ctx, st, edges[ei].cond, edges[ei])) {
+                    out.supported = false;
+                    out.error_msg = "Mismatched vector register lane count across CFG merge in bytecode";
+                    return out;
+                }
             }
             BVNodeId cur_cond = st.cond;
 
@@ -459,7 +497,27 @@ BcExecResult symbolically_execute_bytecode(
 
                     case BytecodeOp::select: {
                         BVNodeId cond_nz = ctx.make_binary(BVOp::Ne, get_r64(b), ctx.make_const(0, 64), 1);
-                        set_r64(a, ctx.make_ite(cond_nz, get_r64(c), get_r64(a)));
+                        if (d == 0u) {
+                            set_r64(a, ctx.make_ite(cond_nz, get_r64(c), get_r64(a)));
+                        } else if (d == 1u) {
+                            if (!check_reg(a) || !check_reg(c) ||
+                                a >= bc_fn.register_types.size() || c >= bc_fn.register_types.size() ||
+                                !bc_fn.register_types[a].is_vector() ||
+                                bc_fn.register_types[a] != bc_fn.register_types[c] ||
+                                st.vec_regs[a].size() != st.vec_regs[c].size()) {
+                                out.supported = false;
+                                out.error_msg = "Invalid vector select operand register or type mismatch in bytecode";
+                                return out;
+                            }
+                            set_r64(a, ctx.make_ite(cond_nz, get_r64(c), get_r64(a)));
+                            for (size_t li = 0; li < st.vec_regs[a].size(); ++li) {
+                                st.vec_regs[a][li] = ctx.make_ite(cond_nz, st.vec_regs[c][li], st.vec_regs[a][li]);
+                            }
+                        } else {
+                            out.supported = false;
+                            out.error_msg = "Unsupported BytecodeOp::select flag d=" + std::to_string(d);
+                            return out;
+                        }
                         break;
                     }
 
@@ -607,17 +665,37 @@ BcExecResult symbolically_execute_bytecode(
                         out.returned = ctx.make_binary(BVOp::Or, out.returned, cur_cond, 1);
                         out.completed = ctx.make_binary(BVOp::Or, out.completed, cur_cond, 1);
                         if (op == BytecodeOp::ret && !is_void_fn) {
-                            BVNodeId rv = fit_w(ctx, get_r64(a), ret_w, false);
-                            out.ret_val = first_ret ? rv : ctx.make_ite(cur_cond, rv, out.ret_val);
+                            if (ret_ty.is_vector()) {
+                                if (!check_reg(a) || a >= bc_fn.register_types.size() ||
+                                    bc_fn.register_types[a] != ret_ty ||
+                                    st.vec_regs[a].size() != ret_ty.vector_lanes()) {
+                                    out.abi_error = ctx.make_binary(BVOp::Or, out.abi_error, cur_cond, 1);
+                                } else {
+                                    for (size_t li = 0; li < out.ret_vec.size(); ++li) {
+                                        out.ret_vec[li] = first_ret ? st.vec_regs[a][li]
+                                                                    : ctx.make_ite(cur_cond, st.vec_regs[a][li], out.ret_vec[li]);
+                                    }
+                                }
+                            } else {
+                                BVNodeId rv = fit_w(ctx, get_r64(a), ret_w, false);
+                                out.ret_val = first_ret ? rv : ctx.make_ite(cur_cond, rv, out.ret_val);
+                            }
                         }
                         terminated = true;
                         break;
                     }
-                    default:
+                    default: {
+                        BcVecCallbacks vcb{ctx, bc_fn, init_mem, st.regs, st.vec_regs, out.stores, cur_cond,
+                                           is_bc_local_alloca_store, &out.error_msg};
+                        BcVecStatus vs = try_exec_bytecode_vec(pc, vcb);
+                        if (vs == BcVecStatus::Handled) break;
                         out.supported = false;
-                        out.error_msg = "Unsupported BytecodeOp in MIR == Bytecode verifier: " +
-                                        std::string(bytecode_op_name(op));
+                        if (out.error_msg.empty()) {
+                            out.error_msg = "Unsupported BytecodeOp in MIR == Bytecode verifier: " +
+                                            std::string(bytecode_op_name(op));
+                        }
                         return out;
+                    }
                 }
                 if (!out.supported) return out;
                 if (terminated) break;
@@ -637,7 +715,8 @@ struct BuiltBytecodeQuery {
     BVContext ctx;
     SymExecOutput out_mir;
     BcExecResult out_bc;
-    BVNodeId trap_diff = 0, ret_diff = 0, mem_diff = 0, mismatch = 0;
+    BVNodeId trap_diff = 0, ret_diff = 0, mem_diff = 0, core_mismatch = 0, mismatch = 0;
+    std::vector<BVNodeId> mem_byte_vcs;
     EquivStatus early_status = EquivStatus::ProvenEquivalent;
     std::string early_diag;
 };
@@ -647,18 +726,34 @@ BuiltBytecodeQuery build_bytecode_query(
     const EquivOptions& opts, bool raw_no_rewrite) {
 
     BuiltBytecodeQuery q(raw_no_rewrite);
-    std::vector<BVNodeId> param_vars;
+    std::vector<BVNodeId> param_vars(mir_fn.param_count(), 0);
+    std::vector<std::vector<BVNodeId>> param_vec_vars(mir_fn.param_count());
     for (size_t i = 0; i < mir_fn.param_count(); ++i) {
         Type pt = mir_fn.param_type(i);
+        if (pt.is_vector()) {
+            uint32_t ew = type_bv_width(pt.element_type());
+            if (ew == 0 || pt.vector_lanes() == 0) {
+                q.early_status = EquivStatus::Unsupported;
+                q.early_diag = "Unsupported vector parameter element in MIR == Bytecode verifier";
+                return q;
+            }
+            bool is_f = pt.element_type().is_float();
+            param_vec_vars[i].reserve(pt.vector_lanes());
+            for (uint32_t li = 0; li < pt.vector_lanes(); ++li) {
+                param_vec_vars[i].push_back(q.ctx.make_var("arg" + std::to_string(i) + "_l" + std::to_string(li), ew, is_f));
+            }
+            continue;
+        }
         uint32_t w = type_bv_width(pt);
-        if (pt.is_vector() || w == 0) {
+        if (w == 0) {
             q.early_status = EquivStatus::Unsupported;
             q.early_diag = "Unsupported parameter type in MIR == Bytecode verifier";
             return q;
         }
-        param_vars.push_back(q.ctx.make_var("arg" + std::to_string(i), w, pt.is_float()));
+        param_vars[i] = q.ctx.make_var("arg" + std::to_string(i), w, pt.is_float());
     }
-    if (!mir_fn.return_type().is_void() && (mir_fn.return_type().is_vector() || type_bv_width(mir_fn.return_type()) == 0)) {
+    const Type ret_ty = mir_fn.return_type();
+    if (!ret_ty.is_void() && !ret_ty.is_vector() && type_bv_width(ret_ty) == 0) {
         q.early_status = EquivStatus::Unsupported;
         q.early_diag = "Unsupported return type in MIR == Bytecode verifier";
         return q;
@@ -668,15 +763,17 @@ BuiltBytecodeQuery build_bytecode_query(
     if (bc_fn.return_type != mir_fn.return_type() ||
         bc_fn.num_params != mir_fn.param_count() ||
         bc_fn.param_types.size() != mir_fn.param_count() ||
-        bc_fn.num_registers < mir_fn.param_count()) {
+        bc_fn.num_registers < mir_fn.param_count() ||
+        bc_fn.register_types.size() != bc_fn.num_registers) {
         q.early_status = EquivStatus::Counterexample;
-        q.early_diag = "BytecodeFunction ABI signature/register count mismatch vs MIR";
+        q.early_diag = "BytecodeFunction ABI signature/register metadata mismatch vs MIR";
         return q;
     }
     for (size_t i = 0; i < mir_fn.param_count(); ++i) {
-        if (bc_fn.param_types[i] != mir_fn.param_type(i)) {
+        if (bc_fn.param_types[i] != mir_fn.param_type(i) ||
+            bc_fn.register_types[i] != mir_fn.param_type(i)) {
             q.early_status = EquivStatus::Counterexample;
-            q.early_diag = "BytecodeFunction parameter type mismatch at index " + std::to_string(i);
+            q.early_diag = "BytecodeFunction parameter/register type mismatch at index " + std::to_string(i);
             return q;
         }
     }
@@ -684,13 +781,14 @@ BuiltBytecodeQuery build_bytecode_query(
     InitMemEnv init_mem;
     SymExecRegionConfig rcfg;
     rcfg.forbid_solver_rewrites = true;
+    rcfg.param_vec_vars = param_vec_vars;
     q.out_mir = symbolically_execute_mir_region(q.ctx, mir_fn, param_vars, init_mem, opts, rcfg);
     if (!q.out_mir.supported || q.out_mir.has_type_error || !q.out_mir.guard_exits.empty()) {
         q.early_status = EquivStatus::Unsupported;
         q.early_diag = !q.out_mir.guard_exits.empty() ? "MIR guards unsupported in certified bytecode TV" : q.out_mir.error_msg;
         return q;
     }
-    q.out_bc = symbolically_execute_bytecode(q.ctx, mir_fn, bc_fn, param_vars, init_mem, opts);
+    q.out_bc = symbolically_execute_bytecode(q.ctx, mir_fn, bc_fn, param_vars, param_vec_vars, init_mem, opts);
     if (!q.out_bc.supported) {
         q.early_status = EquivStatus::Unsupported;
         q.early_diag = q.out_bc.error_msg;
@@ -714,7 +812,13 @@ BuiltBytecodeQuery build_bytecode_query(
     q.ret_diff = q.ctx.make_binary(
         BVOp::Or, q.out_bc.abi_error,
         q.ctx.make_binary(BVOp::And, no_trap, q.ctx.make_binary(BVOp::Xor, q.out_mir.returned, q.out_bc.returned, 1), 1), 1);
-    if (!mir_fn.return_type().is_void()) {
+    if (ret_ty.is_vector()) {
+        BVNodeId can_cmp = q.ctx.make_binary(BVOp::And, no_trap, both_ret, 1);
+        for (size_t li = 0; li < q.out_mir.ret_vec.size() && li < q.out_bc.ret_vec.size(); ++li) {
+            BVNodeId lne = q.ctx.make_binary(BVOp::Ne, q.out_mir.ret_vec[li], q.out_bc.ret_vec[li], 1);
+            q.ret_diff = q.ctx.make_binary(BVOp::Or, q.ret_diff, q.ctx.make_binary(BVOp::And, can_cmp, lne, 1), 1);
+        }
+    } else if (!ret_ty.is_void()) {
         q.ret_diff = q.ctx.make_binary(
             BVOp::Or, q.ret_diff,
             q.ctx.make_binary(BVOp::And, q.ctx.make_binary(BVOp::And, no_trap, both_ret, 1),
@@ -723,13 +827,23 @@ BuiltBytecodeQuery build_bytecode_query(
 
     q.mem_diff = q.ctx.make_const(0, 1);
     if (opts.check_memory) {
+        auto addr_key = [&](BVNodeId base, uint32_t b) -> std::pair<BVNodeId, uint64_t> {
+            const BVNode& n = q.ctx.nodes()[base];
+            if (n.op == BVOp::Add && n.b < q.ctx.nodes().size() && q.ctx.nodes()[n.b].op == BVOp::Const) {
+                return {n.a, q.ctx.nodes()[n.b].imm + b};
+            }
+            return {base, b};
+        };
+        std::vector<std::pair<BVNodeId, uint64_t>> seen_keys;
         std::vector<BVNodeId> addrs;
         for (const auto* sl : {&q.out_mir.stores, &q.out_bc.stores}) {
             for (const auto& s : *sl) {
                 if (s.is_synthetic_stack_arg || s.is_local_alloca) continue;
                 for (uint32_t b = 0; b < s.num_bytes; ++b) {
-                    BVNodeId ba = (b == 0) ? s.addr : q.ctx.make_binary(BVOp::Add, s.addr, q.ctx.make_const(b, 64), 64);
-                    if (std::find(addrs.begin(), addrs.end(), ba) == addrs.end()) addrs.push_back(ba);
+                    auto k = addr_key(s.addr, b);
+                    if (std::find(seen_keys.begin(), seen_keys.end(), k) != seen_keys.end()) continue;
+                    seen_keys.push_back(k);
+                    addrs.push_back(make_byte_addr_offset(q.ctx, s.addr, static_cast<int64_t>(b)));
                 }
             }
         }
@@ -737,10 +851,13 @@ BuiltBytecodeQuery build_bytecode_query(
             BVNodeId ne = q.ctx.make_binary(
                 BVOp::Ne, read_byte_at(q.ctx, init_mem, q.out_mir.stores, ba),
                 read_byte_at(q.ctx, init_mem, q.out_bc.stores, ba), 1);
-            q.mem_diff = q.ctx.make_binary(BVOp::Or, q.mem_diff, q.ctx.make_binary(BVOp::And, no_trap, ne, 1), 1);
+            BVNodeId bdiff = q.ctx.make_binary(BVOp::And, no_trap, ne, 1);
+            q.mem_byte_vcs.push_back(bdiff);
+            q.mem_diff = q.ctx.make_binary(BVOp::Or, q.mem_diff, bdiff, 1);
         }
     }
-    q.mismatch = q.ctx.make_binary(BVOp::Or, q.trap_diff, q.ctx.make_binary(BVOp::Or, q.ret_diff, q.mem_diff, 1), 1);
+    q.core_mismatch = q.ctx.make_binary(BVOp::Or, q.trap_diff, q.ret_diff, 1);
+    q.mismatch = q.ctx.make_binary(BVOp::Or, q.core_mismatch, q.mem_diff, 1);
     return q;
 }
 
@@ -759,7 +876,15 @@ std::string format_bytecode_cex(const Function& mir_fn, const BuiltBytecodeQuery
 }
 
 std::vector<certified_vc_detail::ExpectedVcItem> build_bytecode_vcs(BuiltBytecodeQuery& q) {
-    std::vector<certified_vc_detail::ExpectedVcItem> vcs = {{"bytecode_mismatch", q.mismatch}};
+    std::vector<certified_vc_detail::ExpectedVcItem> vcs;
+    if (q.mem_byte_vcs.size() > 8) {
+        vcs.push_back({"bytecode_core_mismatch", q.core_mismatch, true});
+        for (size_t i = 0; i < q.mem_byte_vcs.size(); ++i) {
+            vcs.push_back({"bytecode_mem_b" + std::to_string(i), q.mem_byte_vcs[i], true});
+        }
+    } else {
+        vcs.push_back({"bytecode_mismatch", q.mismatch, true});
+    }
     const bool m_done = q.ctx.nodes()[q.out_mir.completed].op == BVOp::Const && q.ctx.nodes()[q.out_mir.completed].imm == 1;
     const bool b_done = q.ctx.nodes()[q.out_bc.completed].op == BVOp::Const && q.ctx.nodes()[q.out_bc.completed].imm == 1;
     if (!m_done || !b_done) {

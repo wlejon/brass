@@ -211,6 +211,7 @@ inline CertifiedMirEquivResult solve_single_vc_certified_result(
 struct ExpectedVcItem {
     std::string name;
     BVNodeId bad_cond = 0;
+    bool is_counterexample_vc = false;
 };
 
 inline Sha256Digest compute_vc_list_smt2_sha256(
@@ -285,7 +286,7 @@ inline CertifiedMirEquivResult solve_vc_list_certified_result(
         const auto& vc = expected_vcs[i];
         CertifiedSolveOutcome solved = solve_nonzero_certified(ctx, vc.bad_cond, copt);
         out.used_theory_lowering = out.used_theory_lowering || solved.used_theory_lowering;
-        if (i == 0 && solved.status == SolveOutcome::Sat) {
+        if ((i == 0 || vc.is_counterexample_vc) && solved.status == SolveOutcome::Sat) {
             out.equiv = {EquivStatus::Counterexample, {}, format_cex(solved.model)};
             out.cert_kind = solved.cert_kind;
             out.independently_verified = solved.independently_verified;

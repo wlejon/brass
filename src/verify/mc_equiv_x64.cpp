@@ -2,6 +2,7 @@
 #include <brass/codegen/emit_context.hpp>
 #include "certified_vc_internal.hpp"
 #include "mc_decode_x64.hpp"
+#include "mc_equiv_x64_vec.hpp"
 #include "mir_sym_exec.hpp"
 #include "x64_lir_fn_sym_exec.hpp"
 
@@ -32,12 +33,6 @@ BVNodeId fit_w(BVContext& ctx, BVNodeId n, uint32_t w, bool sext = false) {
     if (cur == w) return n;
     if (cur > w) return ctx.make_extract(n, w - 1, 0);
     return sext ? ctx.make_sext(n, w - cur) : ctx.make_zext(n, w - cur);
-}
-
-BVNodeId parity8(BVContext& ctx, BVNodeId v) {
-    BVNodeId p = ctx.make_extract(v, 0, 0);
-    for (uint32_t b = 1; b < 8; ++b) p = ctx.make_binary(BVOp::Xor, p, ctx.make_extract(v, b, b), 1);
-    return ctx.make_unary(BVOp::Not, p, 1);
 }
 
 // Only constant addresses strictly inside the callee's own private stack frame
@@ -72,7 +67,7 @@ BVNodeId addr_outside_private_frames(BVContext& ctx, BVNodeId a) {
 
 struct X64McState {
     std::array<BVNodeId, 16> gprs{};
-    std::array<BVNodeId, 16> xmm_lo{}, xmm_hi{};
+    std::array<BVNodeId, 16> xmm_lo{}, xmm_hi{}, xmm_q2{}, xmm_q3{};
     BVNodeId zf = 0, cf = 0, sf = 0, of = 0, pf = 0;
     BVNodeId cond = 0;
     BVNodeId cqo_rax = UINT32_MAX, cqo_rdx = UINT32_MAX;
@@ -84,6 +79,8 @@ struct X64McState {
             if (dst.gprs[i] != src.gprs[i]) dst.gprs[i] = ctx.make_ite(ec, src.gprs[i], dst.gprs[i]);
             if (dst.xmm_lo[i] != src.xmm_lo[i]) dst.xmm_lo[i] = ctx.make_ite(ec, src.xmm_lo[i], dst.xmm_lo[i]);
             if (dst.xmm_hi[i] != src.xmm_hi[i]) dst.xmm_hi[i] = ctx.make_ite(ec, src.xmm_hi[i], dst.xmm_hi[i]);
+            if (dst.xmm_q2[i] != src.xmm_q2[i]) dst.xmm_q2[i] = ctx.make_ite(ec, src.xmm_q2[i], dst.xmm_q2[i]);
+            if (dst.xmm_q3[i] != src.xmm_q3[i]) dst.xmm_q3[i] = ctx.make_ite(ec, src.xmm_q3[i], dst.xmm_q3[i]);
         }
         auto mb = [&](BVNodeId& d, BVNodeId s) { if (d != s) d = ctx.make_ite(ec, s, d); };
         mb(dst.zf, src.zf); mb(dst.cf, src.cf); mb(dst.sf, src.sf); mb(dst.of, src.of); mb(dst.pf, src.pf);
@@ -100,6 +97,7 @@ struct X64McExecResult {
     BVNodeId trapped = 0;
     BVNodeId returned = 0;
     BVNodeId ret_val = 0;
+    std::vector<BVNodeId> ret_vec;
     BVNodeId ret_addr = 0;
     std::array<BVNodeId, 16> ret_gprs{};
     std::array<BVNodeId, 16> ret_xmms{};
@@ -107,66 +105,41 @@ struct X64McExecResult {
 };
 
 BVNodeId eval_cc(BVContext& ctx, const X64McState& st, uint8_t cc) {
-    switch (cc & 0xFu) {
-        case 0x0: return st.of;
-        case 0x1: return ctx.make_unary(BVOp::Not, st.of, 1);
-        case 0x2: return st.cf;
-        case 0x3: return ctx.make_unary(BVOp::Not, st.cf, 1);
-        case 0x4: return st.zf;
-        case 0x5: return ctx.make_unary(BVOp::Not, st.zf, 1);
-        case 0x6: return ctx.make_binary(BVOp::Or, st.cf, st.zf, 1);
-        case 0x7: return ctx.make_unary(BVOp::Not, ctx.make_binary(BVOp::Or, st.cf, st.zf, 1), 1);
-        case 0x8: return st.sf;
-        case 0x9: return ctx.make_unary(BVOp::Not, st.sf, 1);
-        case 0xA: return st.pf;
-        case 0xB: return ctx.make_unary(BVOp::Not, st.pf, 1);
-        case 0xC: return ctx.make_binary(BVOp::Xor, st.sf, st.of, 1);
-        case 0xD: return ctx.make_unary(BVOp::Not, ctx.make_binary(BVOp::Xor, st.sf, st.of, 1), 1);
-        case 0xE: return ctx.make_binary(BVOp::Or, st.zf, ctx.make_binary(BVOp::Xor, st.sf, st.of, 1), 1);
-        case 0xF: return ctx.make_unary(BVOp::Not, ctx.make_binary(BVOp::Or, st.zf, ctx.make_binary(BVOp::Xor, st.sf, st.of, 1), 1), 1);
-        default:  return ctx.make_const(0, 1);
-    }
+    return x64_mc_eval_cc(ctx, {st.zf, st.cf, st.sf, st.of, st.pf}, cc);
 }
-
 void set_add_f(BVContext& ctx, X64McState& st, BVNodeId a, BVNodeId b, BVNodeId r, uint32_t w, bool keep_cf = false) {
-    st.zf = ctx.make_binary(BVOp::Eq, r, ctx.make_const(0, w), 1);
-    st.sf = ctx.make_extract(r, w - 1, w - 1);
-    if (!keep_cf) st.cf = ctx.make_binary(BVOp::Ult, r, a, 1);
-    BVNodeId ma = ctx.make_extract(a, w - 1, w - 1), mb = ctx.make_extract(b, w - 1, w - 1), mr = ctx.make_extract(r, w - 1, w - 1);
-    st.of = ctx.make_binary(BVOp::And, ctx.make_unary(BVOp::Not, ctx.make_binary(BVOp::Xor, ma, mb, 1), 1),
-                            ctx.make_binary(BVOp::Xor, ma, mr, 1), 1);
-    st.pf = parity8(ctx, r);
+    X64McFlags fl{st.zf, st.cf, st.sf, st.of, st.pf};
+    x64_mc_set_add_f(ctx, fl, a, b, r, w, keep_cf);
+    st.zf = fl.zf; st.cf = fl.cf; st.sf = fl.sf; st.of = fl.of; st.pf = fl.pf;
 }
-
 void set_sub_f(BVContext& ctx, X64McState& st, BVNodeId a, BVNodeId b, BVNodeId r, uint32_t w, bool keep_cf = false) {
-    st.zf = ctx.make_binary(BVOp::Eq, r, ctx.make_const(0, w), 1);
-    st.sf = ctx.make_extract(r, w - 1, w - 1);
-    if (!keep_cf) st.cf = ctx.make_binary(BVOp::Ult, a, b, 1);
-    BVNodeId ma = ctx.make_extract(a, w - 1, w - 1), mb = ctx.make_extract(b, w - 1, w - 1), mr = ctx.make_extract(r, w - 1, w - 1);
-    st.of = ctx.make_binary(BVOp::And, ctx.make_binary(BVOp::Xor, ma, mb, 1),
-                            ctx.make_binary(BVOp::Xor, ma, mr, 1), 1);
-    st.pf = parity8(ctx, r);
+    X64McFlags fl{st.zf, st.cf, st.sf, st.of, st.pf};
+    x64_mc_set_sub_f(ctx, fl, a, b, r, w, keep_cf);
+    st.zf = fl.zf; st.cf = fl.cf; st.sf = fl.sf; st.of = fl.of; st.pf = fl.pf;
 }
-
 void set_logic_f(BVContext& ctx, X64McState& st, BVNodeId r, uint32_t w) {
-    st.zf = ctx.make_binary(BVOp::Eq, r, ctx.make_const(0, w), 1);
-    st.sf = ctx.make_extract(r, w - 1, w - 1);
-    st.cf = ctx.make_const(0, 1);
-    st.of = ctx.make_const(0, 1);
-    st.pf = parity8(ctx, r);
+    X64McFlags fl{st.zf, st.cf, st.sf, st.of, st.pf};
+    x64_mc_set_logic_f(ctx, fl, r, w);
+    st.zf = fl.zf; st.cf = fl.cf; st.sf = fl.sf; st.of = fl.of; st.pf = fl.pf;
 }
 
 X64McExecResult symbolically_execute_x64_mc(
     BVContext& ctx, const Function& mir_fn, const CallingConvention& cc,
     const std::vector<uint8_t>& code_bytes, const std::vector<BVNodeId>& param_vars,
+    const std::vector<std::vector<BVNodeId>>& param_vec_vars,
     InitMemEnv& init_mem, X64EntryInitEnv& entry_env, const EquivOptions& opts) {
 
     X64McExecResult out;
     out.completed = ctx.make_const(0, 1);
     out.trapped = ctx.make_const(0, 1);
     out.returned = ctx.make_const(0, 1);
-    uint32_t ret_w = x64_mir_type_width(mir_fn.return_type());
+    const Type ret_ty = mir_fn.return_type();
+    uint32_t ret_w = x64_mir_type_width(ret_ty);
     out.ret_val = ret_w > 0 ? ctx.make_const(0, ret_w) : 0;
+    if (ret_ty.is_v128() || ret_ty.is_v256()) {
+        uint32_t ew = type_bv_width(ret_ty.element_type());
+        out.ret_vec.assign(ret_ty.vector_lanes(), ctx.make_const(0, ew ? ew : 32));
+    }
     out.ret_addr = ctx.make_const(kMcRetAddrSentinel, 64);
 
     X64McCfg cfg;
@@ -181,6 +154,8 @@ X64McExecResult symbolically_execute_x64_mc(
     for (size_t i = 0; i < 16; ++i) {
         seed.xmm_lo[i] = ctx.make_extract(entry_env.xmms[i], 63, 0);
         seed.xmm_hi[i] = ctx.make_extract(entry_env.xmms[i], 127, 64);
+        seed.xmm_q2[i] = entry_env.xmm_q2[i];
+        seed.xmm_q3[i] = entry_env.xmm_q3[i];
     }
     seed.gprs[static_cast<size_t>(GPR::RSP)] = ctx.make_const(kMcCanonicalRsp, 64);
     seed.zf = entry_env.zf; seed.cf = entry_env.cf; seed.sf = entry_env.sf;
@@ -194,7 +169,26 @@ X64McExecResult symbolically_execute_x64_mc(
     size_t gpr_idx = 0, xmm_idx = 0;
     for (size_t i = 0; i < mir_fn.param_count(); ++i) {
         Type pt = mir_fn.param_type(i);
-        if (pt.is_vector()) { out.supported = false; out.error_msg = "Vector params unsupported in x64 MC"; return out; }
+        if (pt.is_vector()) {
+            if ((!pt.is_v128() && !pt.is_v256()) || i >= param_vec_vars.size() ||
+                param_vec_vars[i].size() != pt.vector_lanes()) {
+                out.supported = false;
+                out.error_msg = "Unsupported or missing vector parameter in x64 MC";
+                return out;
+            }
+            X64Vec256 pv = x64_pack_vec_lanes(ctx, pt, param_vec_vars[i]);
+            if (cc.kind() == CallingConvKind::Win64) {
+                if (i >= 4) { out.supported = false; out.error_msg = "Stack-passed vector param unsupported in x64 MC"; return out; }
+                seed.xmm_lo[i] = pv.q[0]; seed.xmm_hi[i] = pv.q[1];
+                seed.xmm_q2[i] = pv.q[2]; seed.xmm_q3[i] = pv.q[3];
+            } else {
+                if (xmm_idx >= cc.num_arg_xmms()) { out.supported = false; out.error_msg = "Stack-passed vector param unsupported in x64 MC"; return out; }
+                size_t xi = static_cast<size_t>(cc.arg_xmm(xmm_idx++));
+                seed.xmm_lo[xi] = pv.q[0]; seed.xmm_hi[xi] = pv.q[1];
+                seed.xmm_q2[xi] = pv.q[2]; seed.xmm_q3[xi] = pv.q[3];
+            }
+            continue;
+        }
         BVNodeId pv = fit_w(ctx, param_vars[i], 64, false);
         auto place_stack_arg = [&](int32_t disp_from_rsp) {
             BVNodeId saddr = ctx.make_const(kMcCanonicalRsp + static_cast<uint64_t>(static_cast<int64_t>(disp_from_rsp)), 64);
@@ -349,52 +343,96 @@ X64McExecResult symbolically_execute_x64_mc(
                                       is_mc_callee_frame_store(ctx, addr, w / 8), false});
             };
 
+            auto read_rm_vec = [&](const DecodedX64Insn& ins, uint32_t nbytes) -> X64Vec256 {
+                X64Vec256 v = x64_zero_vec256(ctx);
+                if (ins.modrm.is_reg) {
+                    size_t idx = ins.modrm.rm_reg & 15u;
+                    v.q[0] = st.xmm_lo[idx];
+                    v.q[1] = st.xmm_hi[idx];
+                    if (nbytes > 16u) { v.q[2] = st.xmm_q2[idx]; v.q[3] = st.xmm_q3[idx]; }
+                    return v;
+                }
+                if (nbytes < 8u) {
+                    if (ins.modrm.rip_rel) {
+                        v.q[0] = fit_w(ctx, read_rip_const(ins, nbytes), 64u, false);
+                    } else {
+                        v.q[0] = fit_w(ctx, read_memory_bv_offset(ctx, init_mem, out.stores, eval_ea(ins), 0, nbytes), 64u, false);
+                    }
+                    return v;
+                }
+                const uint32_t nq = std::min<uint32_t>(4u, std::max<uint32_t>(1u, nbytes / 8u));
+                if (ins.modrm.rip_rel) {
+                    int64_t off = static_cast<int64_t>(ins.end) + static_cast<int64_t>(ins.modrm.disp);
+                    if (off < 0 || static_cast<size_t>(off) + nbytes > code_bytes.size()) {
+                        out.supported = false; out.error_msg = "RIP-relative vector read out of bounds"; return v;
+                    }
+                    for (uint32_t qi = 0; qi < nq; ++qi) {
+                        v.q[qi] = ctx.make_const(read_u64_le(&code_bytes[static_cast<size_t>(off) + qi * 8u]), 64);
+                    }
+                    return v;
+                }
+                BVNodeId base = eval_ea(ins);
+                for (uint32_t qi = 0; qi < nq; ++qi) {
+                    v.q[qi] = read_memory_bv_offset(ctx, init_mem, out.stores, base, static_cast<int64_t>(qi) * 8, 8);
+                }
+                return v;
+            };
+            auto write_reg_vec = [&](uint8_t r, const X64Vec256& v, uint32_t nbytes, bool zero_upper_128) {
+                size_t idx = r & 15u;
+                st.xmm_lo[idx] = fit_w(ctx, v.q[0], 64);
+                st.xmm_hi[idx] = fit_w(ctx, v.q[1], 64);
+                if (nbytes > 16u) {
+                    st.xmm_q2[idx] = fit_w(ctx, v.q[2], 64);
+                    st.xmm_q3[idx] = fit_w(ctx, v.q[3], 64);
+                } else if (zero_upper_128) {
+                    BVNodeId z = ctx.make_const(0, 64);
+                    st.xmm_q2[idx] = z;
+                    st.xmm_q3[idx] = z;
+                }
+            };
+            auto write_rm_vec = [&](const DecodedX64Insn& ins, const X64Vec256& v, uint32_t nbytes, bool zero_upper_128) {
+                if (ins.modrm.is_reg) { write_reg_vec(ins.modrm.rm_reg, v, nbytes, zero_upper_128); return; }
+                if (ins.modrm.rip_rel) { out.supported = false; out.error_msg = "Write to RIP-relative vector address unsupported"; return; }
+                BVNodeId base = eval_ea(ins);
+                const uint32_t nq = std::min<uint32_t>(4u, std::max<uint32_t>(1u, nbytes / 8u));
+                for (uint32_t qi = 0; qi < nq; ++qi) {
+                    const int64_t qoff = static_cast<int64_t>(qi) * 8;
+                    BVNodeId qa = make_byte_addr_offset(ctx, base, qoff);
+                    push_store_bytes_offset(ctx, out.stores, cur_cond, base, qoff, 8, fit_w(ctx, v.q[qi], 64),
+                                            is_mc_callee_frame_store(ctx, qa, 8));
+                }
+            };
+            auto set_ucomi_flags = [&](const DecodedX64Insn&, BVNodeId a, BVNodeId b, uint32_t fw) {
+                BVNodeId unord = ctx.make_binary(BVOp::Or,
+                    ctx.make_unary(BVOp::Not, ctx.make_binary(BVOp::FEq, a, a, 1), 1),
+                    ctx.make_unary(BVOp::Not, ctx.make_binary(BVOp::FEq, b, b, 1), 1), 1);
+                st.zf = ctx.make_binary(BVOp::Or, unord, ctx.make_binary(BVOp::FEq, a, b, 1), 1);
+                st.cf = ctx.make_binary(BVOp::Or, unord, ctx.make_binary(BVOp::FLt, a, b, 1), 1);
+                st.pf = unord; st.sf = st.of = ctx.make_const(0, 1);
+                (void)fw;
+            };
+            X64McVecCallbacks vec_cb{
+                ctx, init_mem, st.xmm_lo, st.xmm_hi, st.xmm_q2, st.xmm_q3,
+                read_rm_gpr, write_gpr, write_rm_gpr,
+                read_rm_vec, write_rm_vec, write_reg_vec,
+                write_xmm_scalar, read_rm_xmm,
+                [&](const DecodedX64Insn& i, BVNodeId v, uint32_t w) { write_rm_xmm(i, v, w, false); },
+                set_ucomi_flags, &out.error_msg
+            };
+
             const X64McBlock& blk = cfg.blocks[cfg.rpo_order[ri]];
             bool terminated = false;
             for (const DecodedX64Insn& ins : blk.insns) {
                 const uint32_t gw = ins.rex_w ? 64u : (ins.has_66 ? 16u : 32u);
-                if (ins.is_vex) {
-                    if (ins.vex_map == 1 && ins.op == 0x77 && ins.vex_pp == 0) {
-                        if (ins.vex_l == 1u) {
-                            for (size_t i = 0; i < 16; ++i) { st.xmm_lo[i] = ctx.make_const(0, 64); st.xmm_hi[i] = ctx.make_const(0, 64); }
-                        }
+                if (ins.is_vex || ins.esc >= 2) {
+                    X64McVecStatus vs = try_exec_x64_mc_vec(ins, vec_cb);
+                    if (vs == X64McVecStatus::Handled) {
+                        if (!out.supported) return out;
                         continue;
                     }
-                    if (ins.vex_map == 1 && (ins.vex_pp == 2 || ins.vex_pp == 3)) {
-                        const uint32_t fw = (ins.vex_pp == 2) ? 32u : 64u;
-                        auto write_vex_merge = [&](uint8_t dst_r, uint8_t vsrc_r, BVNodeId low_v) {
-                            size_t d = dst_r & 15u, v = vsrc_r & 15u;
-                            st.xmm_hi[d] = st.xmm_hi[v];
-                            st.xmm_lo[d] = (fw == 64) ? low_v : ctx.make_concat(ctx.make_extract(st.xmm_lo[v], 63, fw), low_v);
-                        };
-                        if (ins.op == 0x10) {
-                            BVNodeId rhs = read_rm_xmm(ins, fw);
-                            if (ins.modrm.is_reg) write_vex_merge(ins.reg, ins.vex_vvvv, rhs);
-                            else write_xmm_scalar(ins.reg, rhs, fw, true);
-                            continue;
-                        }
-                        if (ins.op == 0x11) {
-                            BVNodeId src = read_xmm_reg(ins.reg, fw);
-                            if (ins.modrm.is_reg) write_vex_merge(ins.modrm.rm_reg, ins.vex_vvvv, src);
-                            else write_rm_xmm(ins, src, fw, false);
-                            continue;
-                        }
-                        BVOp fop = BVOp::FAdd;
-                        bool is_fbin = true;
-                        if (ins.op == 0x58) fop = BVOp::FAdd;
-                        else if (ins.op == 0x5C) fop = BVOp::FSub;
-                        else if (ins.op == 0x59) fop = BVOp::FMul;
-                        else if (ins.op == 0x5E) fop = BVOp::FDiv;
-                        else if (ins.op == 0x5D) fop = BVOp::FMin;
-                        else if (ins.op == 0x5F) fop = BVOp::FMax;
-                        else is_fbin = false;
-                        if (is_fbin) {
-                            BVNodeId r = ctx.make_binary(fop, read_xmm_reg(ins.vex_vvvv, fw), read_rm_xmm(ins, fw), fw);
-                            write_vex_merge(ins.reg, ins.vex_vvvv, r);
-                            continue;
-                        }
-                    }
-                    out.supported = false; out.error_msg = "Unsupported VEX opcode in x64 MC"; return out;
+                    out.supported = false;
+                    if (out.error_msg.empty()) out.error_msg = "Unsupported VEX/0F38/0F3A opcode in x64 MC";
+                    return out;
                 }
 
                 if (ins.esc == 1) {
@@ -444,74 +482,13 @@ X64McExecResult symbolically_execute_x64_mc(
                         clobber_flags(st);
                         continue;
                     }
-                    if ((ins.has_f2 || ins.has_f3) && (op2 == 0x10 || op2 == 0x11)) {
-                        uint32_t fw = ins.has_f3 ? 32u : 64u;
-                        if (op2 == 0x10) write_xmm_scalar(ins.reg, read_rm_xmm(ins, fw), fw, !ins.modrm.is_reg);
-                        else             write_rm_xmm(ins, read_xmm_reg(ins.reg, fw), fw, false);
-                        continue;
-                    }
-                    if (!ins.has_f2 && !ins.has_f3 && (op2 == 0x28 || op2 == 0x29 || op2 == 0x10 || op2 == 0x11)) {
-                        const bool is_load = (op2 == 0x28 || op2 == 0x10);
-                        if (ins.modrm.is_reg) {
-                            size_t d = is_load ? (ins.reg & 15u) : (ins.modrm.rm_reg & 15u);
-                            size_t s = is_load ? (ins.modrm.rm_reg & 15u) : (ins.reg & 15u);
-                            st.xmm_lo[d] = st.xmm_lo[s];
-                            st.xmm_hi[d] = st.xmm_hi[s];
-                        } else if (is_load) {
-                            write_xmm_scalar(ins.reg, read_rm_xmm(ins, 128), 128, true);
-                        } else {
-                            write_rm_xmm(ins, read_xmm_reg(ins.reg, 128), 128, true);
-                        }
-                        continue;
-                    }
-                    if (ins.has_66 && op2 == 0x6E) { write_xmm_scalar(ins.reg, read_rm_gpr(ins, ins.rex_w ? 64u : 32u), ins.rex_w ? 64u : 32u, true); continue; }
-                    if (ins.has_66 && op2 == 0x7E) { uint32_t w = ins.rex_w ? 64u : 32u; write_rm_gpr(ins, read_xmm_reg(ins.reg, w), w); continue; }
-                    if (ins.has_f3 && op2 == 0x7E) { write_xmm_scalar(ins.reg, read_rm_xmm(ins, 64), 64, true); continue; }
-                    if ((ins.has_f2 || ins.has_f3) &&
-                        (op2 == 0x58 || op2 == 0x5C || op2 == 0x59 || op2 == 0x5E || op2 == 0x5D || op2 == 0x5F || op2 == 0x51)) {
-                        uint32_t fw = ins.has_f3 ? 32u : 64u;
-                        BVNodeId rhs = read_rm_xmm(ins, fw);
-                        BVNodeId res = (op2 == 0x51) ? ctx.make_unary(BVOp::FSqrt, rhs, fw)
-                            : ctx.make_binary((op2 == 0x58) ? BVOp::FAdd : (op2 == 0x5C) ? BVOp::FSub
-                                            : (op2 == 0x59) ? BVOp::FMul : (op2 == 0x5E) ? BVOp::FDiv
-                                            : (op2 == 0x5D) ? BVOp::FMin : BVOp::FMax,
-                                              read_xmm_reg(ins.reg, fw), rhs, fw);
-                        write_xmm_scalar(ins.reg, res, fw, false);
-                        continue;
-                    }
-                    if ((ins.has_f2 || ins.has_f3) && op2 == 0x2A) {
-                        uint32_t sw = ins.rex_w ? 64u : 32u, dw = ins.has_f3 ? 32u : 64u;
-                        write_xmm_scalar(ins.reg, ctx.make_unary(BVOp::SiToFp, read_rm_gpr(ins, sw), dw), dw, false);
-                        continue;
-                    }
-                    if ((ins.has_f2 || ins.has_f3) && op2 == 0x2C) {
-                        uint32_t sw = ins.has_f3 ? 32u : 64u, dw = ins.rex_w ? 64u : 32u;
-                        write_gpr(ins, ins.reg, ctx.make_unary(BVOp::FpToSi, read_rm_xmm(ins, sw), dw), dw);
-                        continue;
-                    }
-                    if ((ins.has_f2 || ins.has_f3) && op2 == 0x5A) {
-                        uint32_t sw = ins.has_f3 ? 32u : 64u, dw = ins.has_f3 ? 64u : 32u;
-                        write_xmm_scalar(ins.reg, ctx.make_unary(ins.has_f3 ? BVOp::FpExt : BVOp::FpTrunc, read_rm_xmm(ins, sw), dw), dw, false);
-                        continue;
-                    }
                     if (op2 == 0x2E) {
                         uint32_t fw = ins.has_66 ? 64u : 32u;
-                        BVNodeId a = read_xmm_reg(ins.reg, fw), b = read_rm_xmm(ins, fw);
-                        BVNodeId unord = ctx.make_binary(BVOp::Or,
-                            ctx.make_unary(BVOp::Not, ctx.make_binary(BVOp::FEq, a, a, 1), 1),
-                            ctx.make_unary(BVOp::Not, ctx.make_binary(BVOp::FEq, b, b, 1), 1), 1);
-                        st.zf = ctx.make_binary(BVOp::Or, unord, ctx.make_binary(BVOp::FEq, a, b, 1), 1);
-                        st.cf = ctx.make_binary(BVOp::Or, unord, ctx.make_binary(BVOp::FLt, a, b, 1), 1);
-                        st.pf = unord; st.sf = st.of = ctx.make_const(0, 1);
+                        set_ucomi_flags(ins, read_xmm_reg(ins.reg, fw), read_rm_xmm(ins, fw), fw);
                         continue;
                     }
-                    if (op2 == 0x57 || (ins.has_66 && op2 == 0xEF)) {
-                        if (ins.modrm.is_reg && (ins.reg & 15u) == (ins.modrm.rm_reg & 15u)) {
-                            st.xmm_lo[ins.reg & 15u] = ctx.make_const(0, 64);
-                            st.xmm_hi[ins.reg & 15u] = ctx.make_const(0, 64);
-                        } else {
-                            write_xmm_scalar(ins.reg, ctx.make_binary(BVOp::Xor, read_xmm_reg(ins.reg, 128), read_rm_xmm(ins, 128), 128), 128, true);
-                        }
+                    if (try_exec_x64_mc_vec(ins, vec_cb) == X64McVecStatus::Handled) {
+                        if (!out.supported) return out;
                         continue;
                     }
                     out.supported = false; out.error_msg = "Unsupported 0F opcode in x64 MC"; return out;
@@ -564,9 +541,15 @@ X64McExecResult symbolically_execute_x64_mc(
                         BVNodeId x128 = ctx.make_concat(st.xmm_hi[i], st.xmm_lo[i]);
                         out.ret_xmms[i] = first_ret ? x128 : ctx.make_ite(cur_cond, x128, out.ret_xmms[i]);
                     }
-                    if (!mir_fn.return_type().is_void()) {
-                        BVNodeId rv = mir_fn.return_type().is_float() ? fit_w(ctx, st.xmm_lo[0], ret_w, false)
-                                                                      : fit_w(ctx, st.gprs[0], ret_w, false);
+                    if (ret_ty.is_v128() || ret_ty.is_v256()) {
+                        X64Vec256 rv_vec{{st.xmm_lo[0], st.xmm_hi[0], st.xmm_q2[0], st.xmm_q3[0]}};
+                        std::vector<BVNodeId> lanes = x64_unpack_vec_lanes(ctx, ret_ty, rv_vec);
+                        for (size_t li = 0; li < lanes.size(); ++li) {
+                            out.ret_vec[li] = first_ret ? lanes[li] : ctx.make_ite(cur_cond, lanes[li], out.ret_vec[li]);
+                        }
+                    } else if (!ret_ty.is_void()) {
+                        BVNodeId rv = ret_ty.is_float() ? fit_w(ctx, st.xmm_lo[0], ret_w, false)
+                                                        : fit_w(ctx, st.gprs[0], ret_w, false);
                         out.ret_val = first_ret ? rv : ctx.make_ite(cur_cond, rv, out.ret_val);
                     }
                     terminated = true;
@@ -767,7 +750,9 @@ struct BuiltX64McQuery {
     BVContext ctx;
     X64LirExecResult out_lir;
     X64McExecResult out_mc;
-    BVNodeId trap_diff = 0, ret_diff = 0, mem_diff = 0, abi_diff = 0, mismatch = 0;
+    BVNodeId valid_caller_mem = 0;
+    BVNodeId trap_diff = 0, ret_diff = 0, mem_diff = 0, abi_diff = 0, core_mismatch = 0, mismatch = 0;
+    std::vector<BVNodeId> mem_byte_vcs;
     EquivStatus early_status = EquivStatus::ProvenEquivalent;
     std::string early_diag;
 };
@@ -777,14 +762,26 @@ BuiltX64McQuery build_x64_mc_query(
     const std::vector<uint8_t>& code_bytes, const EquivOptions& opts, bool raw_no_rewrite) {
 
     BuiltX64McQuery q(raw_no_rewrite);
-    std::vector<BVNodeId> param_vars;
+    std::vector<BVNodeId> param_vars(mir_fn.param_count(), 0);
+    std::vector<std::vector<BVNodeId>> param_vec_vars(mir_fn.param_count());
     for (size_t i = 0; i < mir_fn.param_count(); ++i) {
         Type pt = mir_fn.param_type(i);
+        if (pt.is_v128() || pt.is_v256()) {
+            uint32_t ew = type_bv_width(pt.element_type());
+            if (ew == 0) { q.early_status = EquivStatus::Unsupported; q.early_diag = "Unsupported vector param element in x64 MC"; return q; }
+            bool is_f = pt.element_type().is_float();
+            param_vec_vars[i].reserve(pt.vector_lanes());
+            for (uint32_t li = 0; li < pt.vector_lanes(); ++li) {
+                param_vec_vars[i].push_back(q.ctx.make_var("arg" + std::to_string(i) + "_l" + std::to_string(li), ew, is_f));
+            }
+            continue;
+        }
         uint32_t w = x64_mir_type_width(pt);
         if (w == 0) { q.early_status = EquivStatus::Unsupported; q.early_diag = "Unsupported param type in x64 MC"; return q; }
-        param_vars.push_back(q.ctx.make_var("arg" + std::to_string(i), w, pt.is_float()));
+        param_vars[i] = q.ctx.make_var("arg" + std::to_string(i), w, pt.is_float());
     }
-    if (!mir_fn.return_type().is_void() && x64_mir_type_width(mir_fn.return_type()) == 0) {
+    const Type ret_ty = mir_fn.return_type();
+    if (!ret_ty.is_void() && !ret_ty.is_v128() && !ret_ty.is_v256() && x64_mir_type_width(ret_ty) == 0) {
         q.early_status = EquivStatus::Unsupported; q.early_diag = "Unsupported return type in x64 MC"; return q;
     }
 
@@ -792,9 +789,9 @@ BuiltX64McQuery build_x64_mc_query(
     X64EntryInitEnv shared_entry;
     shared_entry.ensure_init(q.ctx);
 
-    q.out_lir = symbolically_execute_x64_lir(q.ctx, mir_fn, post_ra, param_vars, init_mem, opts, &shared_entry);
+    q.out_lir = symbolically_execute_x64_lir(q.ctx, mir_fn, post_ra, param_vars, init_mem, opts, &shared_entry, param_vec_vars);
     if (!q.out_lir.supported) { q.early_status = EquivStatus::Unsupported; q.early_diag = "post-RA x64 LIR: " + q.out_lir.error_msg; return q; }
-    q.out_mc = symbolically_execute_x64_mc(q.ctx, mir_fn, post_ra.calling_conv, code_bytes, param_vars, init_mem, shared_entry, opts);
+    q.out_mc = symbolically_execute_x64_mc(q.ctx, mir_fn, post_ra.calling_conv, code_bytes, param_vars, param_vec_vars, init_mem, shared_entry, opts);
     if (!q.out_mc.supported) { q.early_status = EquivStatus::Unsupported; q.early_diag = "x64 MC: " + q.out_mc.error_msg; return q; }
 
     // CompCert stack/heap separation precondition: constrain ONLY trusted source
@@ -816,7 +813,12 @@ BuiltX64McQuery build_x64_mc_query(
 
     q.ret_diff = q.ctx.make_binary(
         BVOp::And, no_trap, q.ctx.make_binary(BVOp::Xor, q.out_lir.returned, q.out_mc.returned, 1), 1);
-    if (!mir_fn.return_type().is_void()) {
+    if (ret_ty.is_v128() || ret_ty.is_v256()) {
+        for (size_t li = 0; li < q.out_lir.ret_vec.size() && li < q.out_mc.ret_vec.size(); ++li) {
+            BVNodeId lne = q.ctx.make_binary(BVOp::Ne, q.out_lir.ret_vec[li], q.out_mc.ret_vec[li], 1);
+            q.ret_diff = q.ctx.make_binary(BVOp::Or, q.ret_diff, q.ctx.make_binary(BVOp::And, can_cmp_ret, lne, 1), 1);
+        }
+    } else if (!ret_ty.is_void()) {
         q.ret_diff = q.ctx.make_binary(
             BVOp::Or, q.ret_diff,
             q.ctx.make_binary(BVOp::And, can_cmp_ret,
@@ -849,13 +851,23 @@ BuiltX64McQuery build_x64_mc_query(
 
     q.mem_diff = q.ctx.make_const(0, 1);
     if (opts.check_memory) {
+        auto addr_key = [&](BVNodeId base, uint32_t b) -> std::pair<BVNodeId, uint64_t> {
+            const BVNode& n = q.ctx.nodes()[base];
+            if (n.op == BVOp::Add && n.b < q.ctx.nodes().size() && q.ctx.nodes()[n.b].op == BVOp::Const) {
+                return {n.a, q.ctx.nodes()[n.b].imm + b};
+            }
+            return {base, b};
+        };
+        std::vector<std::pair<BVNodeId, uint64_t>> seen_keys;
         std::vector<BVNodeId> addrs;
         for (const auto* sl : {&q.out_lir.stores, &q.out_mc.stores}) {
             for (const auto& s : *sl) {
                 if (s.is_synthetic_stack_arg || s.is_local_alloca) continue;
                 for (uint32_t b = 0; b < s.num_bytes; ++b) {
-                    BVNodeId ba = (b == 0) ? s.addr : q.ctx.make_binary(BVOp::Add, s.addr, q.ctx.make_const(b, 64), 64);
-                    if (std::find(addrs.begin(), addrs.end(), ba) == addrs.end()) addrs.push_back(ba);
+                    auto k = addr_key(s.addr, b);
+                    if (std::find(seen_keys.begin(), seen_keys.end(), k) != seen_keys.end()) continue;
+                    seen_keys.push_back(k);
+                    addrs.push_back(make_byte_addr_offset(q.ctx, s.addr, static_cast<int64_t>(b)));
                 }
             }
         }
@@ -863,12 +875,16 @@ BuiltX64McQuery build_x64_mc_query(
             BVNodeId ne = q.ctx.make_binary(
                 BVOp::Ne, read_byte_at(q.ctx, init_mem, q.out_lir.stores, ba),
                 read_byte_at(q.ctx, init_mem, q.out_mc.stores, ba), 1);
-            q.mem_diff = q.ctx.make_binary(BVOp::Or, q.mem_diff, q.ctx.make_binary(BVOp::And, no_trap, ne, 1), 1);
+            BVNodeId bdiff = q.ctx.make_binary(BVOp::And, no_trap, ne, 1);
+            q.mem_byte_vcs.push_back(q.ctx.make_binary(BVOp::And, valid_caller_mem, bdiff, 1));
+            q.mem_diff = q.ctx.make_binary(BVOp::Or, q.mem_diff, bdiff, 1);
         }
     }
-    BVNodeId raw_mismatch = q.ctx.make_binary(
-        BVOp::Or, q.trap_diff,
-        q.ctx.make_binary(BVOp::Or, q.ret_diff, q.ctx.make_binary(BVOp::Or, q.mem_diff, q.abi_diff, 1), 1), 1);
+    q.valid_caller_mem = valid_caller_mem;
+    BVNodeId raw_core = q.ctx.make_binary(
+        BVOp::Or, q.trap_diff, q.ctx.make_binary(BVOp::Or, q.ret_diff, q.abi_diff, 1), 1);
+    q.core_mismatch = q.ctx.make_binary(BVOp::And, valid_caller_mem, raw_core, 1);
+    BVNodeId raw_mismatch = q.ctx.make_binary(BVOp::Or, raw_core, q.mem_diff, 1);
     q.mismatch = q.ctx.make_binary(BVOp::And, valid_caller_mem, raw_mismatch, 1);
     return q;
 }
@@ -889,7 +905,15 @@ std::string format_x64_mc_cex(const Function& mir_fn, const BuiltX64McQuery& q, 
 }
 
 std::vector<certified_vc_detail::ExpectedVcItem> build_x64_mc_vcs(BuiltX64McQuery& q) {
-    std::vector<certified_vc_detail::ExpectedVcItem> vcs = {{"x64_mc_mismatch", q.mismatch}};
+    std::vector<certified_vc_detail::ExpectedVcItem> vcs;
+    if (q.mem_byte_vcs.size() > 8) {
+        vcs.push_back({"x64_mc_core_mismatch", q.core_mismatch, true});
+        for (size_t i = 0; i < q.mem_byte_vcs.size(); ++i) {
+            vcs.push_back({"x64_mc_mem_b" + std::to_string(i), q.mem_byte_vcs[i], true});
+        }
+    } else {
+        vcs.push_back({"x64_mc_mismatch", q.mismatch, true});
+    }
     const bool l_done = q.ctx.nodes()[q.out_lir.completed].op == BVOp::Const && q.ctx.nodes()[q.out_lir.completed].imm == 1;
     const bool m_done = q.ctx.nodes()[q.out_mc.completed].op == BVOp::Const && q.ctx.nodes()[q.out_mc.completed].imm == 1;
     if (!l_done || !m_done) {

@@ -4,6 +4,7 @@
 #include "certified_vc_internal.hpp"
 #include "lir_sym_exec_arm64.hpp"
 #include "mc_decode_arm64.hpp"
+#include "mc_equiv_arm64_vec.hpp"
 #include "mir_sym_exec.hpp"
 
 #include <algorithm>
@@ -85,22 +86,54 @@ struct Arm64McExecResult {
     BVNodeId trapped = 0;
     BVNodeId returned = 0;
     BVNodeId ret_val = 0;
+    std::vector<BVNodeId> ret_vec;
     std::array<BVNodeId, 32> ret_gprs{};
     std::array<BVNodeId, 32> ret_vec_lo{};
     std::vector<SymStore> stores;
 };
 
+std::pair<BVNodeId, BVNodeId> pack_arm64_v128(BVContext& ctx, Type t, const std::vector<BVNodeId>& lanes) {
+    const uint32_t ew = type_bv_width(t.element_type());
+    const uint32_t half = static_cast<uint32_t>(lanes.size()) / 2u;
+    BVNodeId lo = fit_w(ctx, lanes[half - 1u], ew);
+    BVNodeId hi = fit_w(ctx, lanes[lanes.size() - 1u], ew);
+    for (uint32_t k = half - 1u; k-- > 0;) {
+        lo = ctx.make_concat(lo, fit_w(ctx, lanes[k], ew));
+        hi = ctx.make_concat(hi, fit_w(ctx, lanes[half + k], ew));
+    }
+    return {lo, hi};
+}
+
+std::vector<BVNodeId> unpack_arm64_v128(BVContext& ctx, Type t, BVNodeId lo, BVNodeId hi) {
+    const uint32_t ew = type_bv_width(t.element_type());
+    const uint32_t nlanes = t.vector_lanes();
+    const uint32_t half = nlanes / 2u;
+    std::vector<BVNodeId> out(nlanes);
+    for (uint32_t i = 0; i < half; ++i) {
+        const uint32_t bi = i * ew;
+        out[i] = (ew == 64u) ? fit_w(ctx, lo, 64u) : ctx.make_extract(lo, bi + ew - 1u, bi);
+        out[half + i] = (ew == 64u) ? fit_w(ctx, hi, 64u) : ctx.make_extract(hi, bi + ew - 1u, bi);
+    }
+    return out;
+}
+
 Arm64McExecResult symbolically_execute_arm64_mc(
     BVContext& ctx, const Function& mir_fn, const CallingConvention& cc,
     const std::vector<uint8_t>& code_bytes, const std::vector<BVNodeId>& param_vars,
+    const std::vector<std::vector<BVNodeId>>& param_vec_vars,
     InitMemEnv& init_mem, Arm64EntryInitEnv& entry_env, const EquivOptions& opts) {
 
     Arm64McExecResult out;
     out.completed = ctx.make_const(0, 1);
     out.trapped = ctx.make_const(0, 1);
     out.returned = ctx.make_const(0, 1);
-    uint32_t ret_w = type_bv_width(mir_fn.return_type());
+    const Type ret_ty = mir_fn.return_type();
+    uint32_t ret_w = type_bv_width(ret_ty);
     out.ret_val = ret_w > 0 ? ctx.make_const(0, ret_w) : 0;
+    if (ret_ty.is_v128()) {
+        uint32_t ew = type_bv_width(ret_ty.element_type());
+        out.ret_vec.assign(ret_ty.vector_lanes(), ctx.make_const(0, ew ? ew : 32));
+    }
 
     Arm64McCfg cfg;
     if (!build_arm64_mc_cfg(code_bytes, cfg, out.error_msg)) {
@@ -123,7 +156,17 @@ Arm64McExecResult symbolically_execute_arm64_mc(
     const bool is_apple = (cc.kind() == CallingConvKind::AppleAAPCS64);
     for (size_t i = 0; i < mir_fn.param_count(); ++i) {
         Type pt = mir_fn.param_type(i);
-        if (pt.is_vector()) { out.supported = false; out.error_msg = "Vector params unsupported in AArch64 MC"; return out; }
+        if (pt.is_vector()) {
+            if (!pt.is_v128() || i >= param_vec_vars.size() || param_vec_vars[i].size() != pt.vector_lanes() || fpr_idx >= 8) {
+                out.supported = false;
+                out.error_msg = "Unsupported or stack-passed vector param in AArch64 MC";
+                return out;
+            }
+            auto [vlo, vhi] = pack_arm64_v128(ctx, pt, param_vec_vars[i]);
+            seed.vec_lo[fpr_idx] = vlo;
+            seed.vec_hi[fpr_idx++] = vhi;
+            continue;
+        }
         uint8_t sz = static_cast<uint8_t>(pt.size_in_bytes());
         if (sz == 0) sz = 8;
         auto alloc_off = [&]() -> int32_t {
@@ -224,9 +267,14 @@ Arm64McExecResult symbolically_execute_arm64_mc(
                         out.ret_gprs[i] = first_ret ? st.gprs[i] : ctx.make_ite(cur_cond, st.gprs[i], out.ret_gprs[i]);
                         out.ret_vec_lo[i] = first_ret ? st.vec_lo[i] : ctx.make_ite(cur_cond, st.vec_lo[i], out.ret_vec_lo[i]);
                     }
-                    if (!mir_fn.return_type().is_void()) {
-                        BVNodeId rv = mir_fn.return_type().is_float() ? fit_w(ctx, st.vec_lo[0], ret_w, false)
-                                                                      : fit_w(ctx, st.gprs[0], ret_w, false);
+                    if (ret_ty.is_v128()) {
+                        std::vector<BVNodeId> lanes = unpack_arm64_v128(ctx, ret_ty, st.vec_lo[0], st.vec_hi[0]);
+                        for (size_t li = 0; li < lanes.size(); ++li) {
+                            out.ret_vec[li] = first_ret ? lanes[li] : ctx.make_ite(cur_cond, lanes[li], out.ret_vec[li]);
+                        }
+                    } else if (!ret_ty.is_void()) {
+                        BVNodeId rv = ret_ty.is_float() ? fit_w(ctx, st.vec_lo[0], ret_w, false)
+                                                        : fit_w(ctx, st.gprs[0], ret_w, false);
                         out.ret_val = first_ret ? rv : ctx.make_ite(cur_cond, rv, out.ret_val);
                     }
                     terminated = true;
@@ -451,12 +499,26 @@ Arm64McExecResult symbolically_execute_arm64_mc(
                     }
                     const bool is_ldpsw = (!is_v && opc == 1u && is_load);
                     uint32_t nb = is_v ? (4u << opc) : ((opc == 2u) ? 8u : 4u);
-                    if (nb > 8u) { out.supported = false; out.error_msg = "128-bit LDP/STP unsupported"; return out; }
+                    if (nb > 16u) { out.supported = false; out.error_msg = "Unsupported LDP/STP width"; return out; }
                     int64_t off = arm64_sign_extend((w >> 15) & 0x7Fu, 7) * static_cast<int64_t>(nb);
                     BVNodeId base = rd_x(rn, 64, true), off_n = ctx.make_const(static_cast<uint64_t>(off), 64);
                     BVNodeId ea = (mode == 1u) ? base : ctx.make_binary(BVOp::Add, base, off_n, 64);
-                    BVNodeId ea2 = ctx.make_binary(BVOp::Add, ea, ctx.make_const(nb, 64), 64);
-                    if (is_load) {
+                    BVNodeId ea2 = make_byte_addr_offset(ctx, ea, static_cast<int64_t>(nb));
+                    if (is_v && nb == 16u) {
+                        BVNodeId ea_hi = make_byte_addr_offset(ctx, ea, 8);
+                        BVNodeId ea2_hi = make_byte_addr_offset(ctx, ea2, 8);
+                        if (is_load) {
+                            st.vec_lo[rd] = read_memory_bv_offset(ctx, init_mem, out.stores, ea, 0, 8);
+                            st.vec_hi[rd] = read_memory_bv_offset(ctx, init_mem, out.stores, ea, 8, 8);
+                            st.vec_lo[rt2] = read_memory_bv_offset(ctx, init_mem, out.stores, ea2, 0, 8);
+                            st.vec_hi[rt2] = read_memory_bv_offset(ctx, init_mem, out.stores, ea2, 8, 8);
+                        } else {
+                            push_store_bytes_offset(ctx, out.stores, cur_cond, ea, 0, 8, st.vec_lo[rd], is_arm64_mc_callee_frame_store(ctx, ea, 8));
+                            push_store_bytes_offset(ctx, out.stores, cur_cond, ea, 8, 8, st.vec_hi[rd], is_arm64_mc_callee_frame_store(ctx, ea_hi, 8));
+                            push_store_bytes_offset(ctx, out.stores, cur_cond, ea2, 0, 8, st.vec_lo[rt2], is_arm64_mc_callee_frame_store(ctx, ea2, 8));
+                            push_store_bytes_offset(ctx, out.stores, cur_cond, ea2, 8, 8, st.vec_hi[rt2], is_arm64_mc_callee_frame_store(ctx, ea2_hi, 8));
+                        }
+                    } else if (is_load) {
                         BVNodeId v1 = mem_load(ea, nb), v2 = mem_load(ea2, nb);
                         if (is_v) {
                             st.vec_lo[rd] = fit_w(ctx, v1, 64, false); st.vec_hi[rd] = ctx.make_const(0, 64);
@@ -513,9 +575,14 @@ Arm64McExecResult symbolically_execute_arm64_mc(
                     } else { out.supported = false; out.error_msg = "Unsupported AArch64 LD/ST addressing"; return out; }
 
                     if (is_v && nb == 16u) {
-                        BVNodeId ea_hi = ctx.make_binary(BVOp::Add, ea, ctx.make_const(8, 64), 64);
-                        if (is_load) { st.vec_lo[rd] = mem_load(ea, 8); st.vec_hi[rd] = mem_load(ea_hi, 8); }
-                        else         { mem_store(ea, 8, st.vec_lo[rd]); mem_store(ea_hi, 8, st.vec_hi[rd]); }
+                        BVNodeId ea_hi = make_byte_addr_offset(ctx, ea, 8);
+                        if (is_load) {
+                            st.vec_lo[rd] = read_memory_bv_offset(ctx, init_mem, out.stores, ea, 0, 8);
+                            st.vec_hi[rd] = read_memory_bv_offset(ctx, init_mem, out.stores, ea, 8, 8);
+                        } else {
+                            push_store_bytes_offset(ctx, out.stores, cur_cond, ea, 0, 8, st.vec_lo[rd], is_arm64_mc_callee_frame_store(ctx, ea, 8));
+                            push_store_bytes_offset(ctx, out.stores, cur_cond, ea, 8, 8, st.vec_hi[rd], is_arm64_mc_callee_frame_store(ctx, ea_hi, 8));
+                        }
                     } else if (is_load) {
                         BVNodeId v = mem_load(ea, nb);
                         if (is_v) { st.vec_lo[rd] = fit_w(ctx, v, 64, false); st.vec_hi[rd] = ctx.make_const(0, 64); }
@@ -566,6 +633,14 @@ Arm64McExecResult symbolically_execute_arm64_mc(
                     }
                 }
 
+                // Advanced SIMD (NEON) vector instructions
+                {
+                    Arm64McVecCallbacks vcb{ctx, init_mem, st.vec_lo, st.vec_hi, rd_x, wr_x, &out.error_msg};
+                    Arm64McVecStatus vs = try_exec_arm64_mc_vec(w, vcb);
+                    if (vs == Arm64McVecStatus::Handled) continue;
+                    if (vs == Arm64McVecStatus::Unsupported) { out.supported = false; return out; }
+                }
+
                 std::ostringstream oss;
                 oss << "Unsupported AArch64 machine word 0x" << std::hex << w << " at offset " << std::dec << wi.pc;
                 out.supported = false; out.error_msg = oss.str(); return out;
@@ -583,7 +658,8 @@ struct BuiltArm64McQuery {
     BVContext ctx;
     Arm64LirExecResult out_lir;
     Arm64McExecResult out_mc;
-    BVNodeId trap_diff = 0, ret_diff = 0, mem_diff = 0, abi_diff = 0, mismatch = 0;
+    BVNodeId trap_diff = 0, ret_diff = 0, mem_diff = 0, abi_diff = 0, core_mismatch = 0, mismatch = 0;
+    std::vector<BVNodeId> mem_byte_vcs;
     EquivStatus early_status = EquivStatus::ProvenEquivalent;
     std::string early_diag;
 };
@@ -597,11 +673,22 @@ BuiltArm64McQuery build_arm64_mc_query(
     std::vector<std::vector<BVNodeId>> param_vec_vars(mir_fn.param_count());
     for (size_t i = 0; i < mir_fn.param_count(); ++i) {
         Type pt = mir_fn.param_type(i);
+        if (pt.is_v128()) {
+            uint32_t ew = type_bv_width(pt.element_type());
+            if (ew == 0) { q.early_status = EquivStatus::Unsupported; q.early_diag = "Unsupported vector param element in AArch64 MC"; return q; }
+            bool is_f = pt.element_type().is_float();
+            param_vec_vars[i].reserve(pt.vector_lanes());
+            for (uint32_t li = 0; li < pt.vector_lanes(); ++li) {
+                param_vec_vars[i].push_back(q.ctx.make_var("arg" + std::to_string(i) + "_l" + std::to_string(li), ew, is_f));
+            }
+            continue;
+        }
         uint32_t w = type_bv_width(pt);
         if (pt.is_vector() || w == 0) { q.early_status = EquivStatus::Unsupported; q.early_diag = "Unsupported param type in AArch64 MC"; return q; }
         param_vars[i] = q.ctx.make_var("arg" + std::to_string(i), w, pt.is_float());
     }
-    if (!mir_fn.return_type().is_void() && (mir_fn.return_type().is_vector() || type_bv_width(mir_fn.return_type()) == 0)) {
+    const Type ret_ty = mir_fn.return_type();
+    if (!ret_ty.is_void() && !ret_ty.is_v128() && (ret_ty.is_vector() || type_bv_width(ret_ty) == 0)) {
         q.early_status = EquivStatus::Unsupported; q.early_diag = "Unsupported return type in AArch64 MC"; return q;
     }
 
@@ -613,7 +700,7 @@ BuiltArm64McQuery build_arm64_mc_query(
         q.ctx, mir_fn, post_ra, param_vars, param_vec_vars, init_mem, opts, &shared_entry);
     if (!q.out_lir.supported) { q.early_status = EquivStatus::Unsupported; q.early_diag = "post-RA AArch64 LIR: " + q.out_lir.error_msg; return q; }
     q.out_mc = symbolically_execute_arm64_mc(
-        q.ctx, mir_fn, post_ra.calling_conv, code_bytes, param_vars, init_mem, shared_entry, opts);
+        q.ctx, mir_fn, post_ra.calling_conv, code_bytes, param_vars, param_vec_vars, init_mem, shared_entry, opts);
     if (!q.out_mc.supported) { q.early_status = EquivStatus::Unsupported; q.early_diag = "AArch64 MC: " + q.out_mc.error_msg; return q; }
 
     // CompCert stack/heap separation precondition: constrain ONLY trusted source
@@ -634,7 +721,12 @@ BuiltArm64McQuery build_arm64_mc_query(
 
     q.ret_diff = q.ctx.make_binary(
         BVOp::And, no_trap, q.ctx.make_binary(BVOp::Xor, q.out_lir.returned, q.out_mc.returned, 1), 1);
-    if (!mir_fn.return_type().is_void()) {
+    if (ret_ty.is_v128()) {
+        for (size_t li = 0; li < q.out_lir.ret_vec.size() && li < q.out_mc.ret_vec.size(); ++li) {
+            BVNodeId lne = q.ctx.make_binary(BVOp::Ne, q.out_lir.ret_vec[li], q.out_mc.ret_vec[li], 1);
+            q.ret_diff = q.ctx.make_binary(BVOp::Or, q.ret_diff, q.ctx.make_binary(BVOp::And, can_cmp_ret, lne, 1), 1);
+        }
+    } else if (!ret_ty.is_void()) {
         q.ret_diff = q.ctx.make_binary(
             BVOp::Or, q.ret_diff,
             q.ctx.make_binary(BVOp::And, can_cmp_ret,
@@ -665,13 +757,23 @@ BuiltArm64McQuery build_arm64_mc_query(
 
     q.mem_diff = q.ctx.make_const(0, 1);
     if (opts.check_memory) {
+        auto addr_key = [&](BVNodeId base, uint32_t b) -> std::pair<BVNodeId, uint64_t> {
+            const BVNode& n = q.ctx.nodes()[base];
+            if (n.op == BVOp::Add && n.b < q.ctx.nodes().size() && q.ctx.nodes()[n.b].op == BVOp::Const) {
+                return {n.a, q.ctx.nodes()[n.b].imm + b};
+            }
+            return {base, b};
+        };
+        std::vector<std::pair<BVNodeId, uint64_t>> seen_keys;
         std::vector<BVNodeId> addrs;
         for (const auto* sl : {&q.out_lir.stores, &q.out_mc.stores}) {
             for (const auto& s : *sl) {
                 if (s.is_synthetic_stack_arg || s.is_local_alloca) continue;
                 for (uint32_t b = 0; b < s.num_bytes; ++b) {
-                    BVNodeId ba = (b == 0) ? s.addr : q.ctx.make_binary(BVOp::Add, s.addr, q.ctx.make_const(b, 64), 64);
-                    if (std::find(addrs.begin(), addrs.end(), ba) == addrs.end()) addrs.push_back(ba);
+                    auto k = addr_key(s.addr, b);
+                    if (std::find(seen_keys.begin(), seen_keys.end(), k) != seen_keys.end()) continue;
+                    seen_keys.push_back(k);
+                    addrs.push_back(make_byte_addr_offset(q.ctx, s.addr, static_cast<int64_t>(b)));
                 }
             }
         }
@@ -679,12 +781,15 @@ BuiltArm64McQuery build_arm64_mc_query(
             BVNodeId ne = q.ctx.make_binary(
                 BVOp::Ne, read_byte_at(q.ctx, init_mem, q.out_lir.stores, ba),
                 read_byte_at(q.ctx, init_mem, q.out_mc.stores, ba), 1);
-            q.mem_diff = q.ctx.make_binary(BVOp::Or, q.mem_diff, q.ctx.make_binary(BVOp::And, no_trap, ne, 1), 1);
+            BVNodeId bdiff = q.ctx.make_binary(BVOp::And, no_trap, ne, 1);
+            q.mem_byte_vcs.push_back(q.ctx.make_binary(BVOp::And, valid_caller_mem, bdiff, 1));
+            q.mem_diff = q.ctx.make_binary(BVOp::Or, q.mem_diff, bdiff, 1);
         }
     }
-    BVNodeId raw_mismatch = q.ctx.make_binary(
-        BVOp::Or, q.trap_diff,
-        q.ctx.make_binary(BVOp::Or, q.ret_diff, q.ctx.make_binary(BVOp::Or, q.mem_diff, q.abi_diff, 1), 1), 1);
+    BVNodeId raw_core = q.ctx.make_binary(
+        BVOp::Or, q.trap_diff, q.ctx.make_binary(BVOp::Or, q.ret_diff, q.abi_diff, 1), 1);
+    q.core_mismatch = q.ctx.make_binary(BVOp::And, valid_caller_mem, raw_core, 1);
+    BVNodeId raw_mismatch = q.ctx.make_binary(BVOp::Or, raw_core, q.mem_diff, 1);
     q.mismatch = q.ctx.make_binary(BVOp::And, valid_caller_mem, raw_mismatch, 1);
     return q;
 }
@@ -705,7 +810,15 @@ std::string format_arm64_mc_cex(const Function& mir_fn, const BuiltArm64McQuery&
 }
 
 std::vector<certified_vc_detail::ExpectedVcItem> build_arm64_mc_vcs(BuiltArm64McQuery& q) {
-    std::vector<certified_vc_detail::ExpectedVcItem> vcs = {{"arm64_mc_mismatch", q.mismatch}};
+    std::vector<certified_vc_detail::ExpectedVcItem> vcs;
+    if (q.mem_byte_vcs.size() > 8) {
+        vcs.push_back({"arm64_mc_core_mismatch", q.core_mismatch, true});
+        for (size_t i = 0; i < q.mem_byte_vcs.size(); ++i) {
+            vcs.push_back({"arm64_mc_mem_b" + std::to_string(i), q.mem_byte_vcs[i], true});
+        }
+    } else {
+        vcs.push_back({"arm64_mc_mismatch", q.mismatch, true});
+    }
     const bool l_done = q.ctx.nodes()[q.out_lir.completed].op == BVOp::Const && q.ctx.nodes()[q.out_lir.completed].imm == 1;
     const bool m_done = q.ctx.nodes()[q.out_mc.completed].op == BVOp::Const && q.ctx.nodes()[q.out_mc.completed].imm == 1;
     if (!l_done || !m_done) {

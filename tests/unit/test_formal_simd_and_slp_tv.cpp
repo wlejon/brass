@@ -1,14 +1,25 @@
 #include "test_framework.hpp"
 
+#include <brass/codegen/emit_context.hpp>
+#include <brass/codegen/linear_scan.hpp>
+#include <brass/codegen/live_range.hpp>
 #include <brass/mir/builder.hpp>
 #include <brass/mir/module.hpp>
 #include <brass/mir/slp_vectorize.hpp>
 #include <brass/mir/verifier.hpp>
+#include <brass/target/aarch64/aarch64_emit.hpp>
 #include <brass/target/aarch64/aarch64_isel.hpp>
 #include <brass/target/calling_conv.hpp>
 #include <brass/target/target.hpp>
 #include <brass/target/x64/x64_isel.hpp>
+#include <brass/verify/bytecode_equiv.hpp>
+#include <brass/verify/mc_equiv.hpp>
+#include <brass/verify/proof_bundle.hpp>
 #include <brass/verify/smt_equiv.hpp>
+#include <brass/vm/bytecode_compiler.hpp>
+
+#include <cstring>
+#include <filesystem>
 
 #include <cstdint>
 #include <iostream>
@@ -523,6 +534,297 @@ TEST_CASE("Formal SIMD TV - Certified x64 SSE2/AVX2 (128-bit & 256-bit) And ARM6
         CHECK(verify_x64_isel_equivalence_certified(*fn256, *xlir256_hi, copts).equiv.is_counterexample());
         CHECK(!verify_x64_isel_certificate(*fn256, *xlir256_hi, good_256, copts, &err));
     }
+}
+
+#include "test_formal_simd_mc_ext.hpp"
+
+TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + Bytecode + Byte-Level Mutations") {
+    CertifiedMirEquivOptions copts;
+    copts.raw_no_rewrite = true;
+    copts.prefer_lrat_only = true;
+    copts.retain_sat_proof = true;
+    copts.equiv_opts.check_memory = true;
+    copts.equiv_opts.max_sat_conflicts = 50000;
+
+    auto verify_x64_mc = [&](const Function& fn, bool avx, const char* tag) -> std::pair<std::unique_ptr<codegen::LirFunction>, std::vector<uint8_t>> {
+        const CallingConvention cc = CallingConvention::sysv64();
+        x64::X64ISel isel(Target::x64_linux(), cc);
+        isel.set_avx(avx);
+        auto lir = isel.lower(fn);
+        REQUIRE(lir != nullptr);
+        lir->sort_blocks_rpo();
+        codegen::LivenessAnalysis live(*lir);
+        live.run();
+        codegen::run_linear_scan_regalloc(*lir, live, cc);
+        codegen::CompilationResult cr = codegen::compile_lir_to_x64(*lir, Target::x64_linux());
+        REQUIRE(!cr.code_buffer.bytes().empty());
+        auto cert = verify_x64_mc_equivalence_certified(fn, *lir, cr.code_buffer.bytes(), copts);
+        if (!cert.is_equivalent()) {
+            std::cerr << "[x64 SIMD MC FAIL] " << tag << " (avx=" << avx << "): " << cert.equiv.diagnostic << "\n";
+        }
+        CHECK(cert.is_equivalent());
+        CHECK(cert.independently_verified);
+        std::string err;
+        CHECK(verify_x64_mc_certificate(fn, *lir, cr.code_buffer.bytes(), cert, copts, &err));
+        return {std::move(lir), cr.code_buffer.bytes()};
+    };
+
+    auto verify_arm64_mc = [&](const Function& fn, const char* tag) -> std::pair<std::unique_ptr<codegen::LirFunction>, std::vector<uint8_t>> {
+        const CallingConvention cc = CallingConvention::apple_aapcs64();
+        aarch64::AArch64ISel isel(Target::aarch64_macos(), cc);
+        auto lir = isel.lower(fn);
+        REQUIRE(lir != nullptr);
+        lir->sort_blocks_rpo();
+        codegen::LivenessAnalysis live(*lir);
+        live.run();
+        codegen::run_linear_scan_regalloc(*lir, live, cc);
+        aarch64::AArch64CompilationResult cr = aarch64::compile_lir_to_aarch64(*lir, Target::aarch64_macos());
+        REQUIRE(!cr.code_buffer.bytes().empty());
+        auto cert = verify_arm64_mc_equivalence_certified(fn, *lir, cr.code_buffer.bytes(), copts);
+        if (!cert.is_equivalent()) {
+            std::cerr << "[ARM64 NEON MC FAIL] " << tag << ": " << cert.equiv.diagnostic << "\n";
+        }
+        CHECK(cert.is_equivalent());
+        CHECK(cert.independently_verified);
+        std::string err;
+        CHECK(verify_arm64_mc_certificate(fn, *lir, cr.code_buffer.bytes(), cert, copts, &err));
+        return {std::move(lir), cr.code_buffer.bytes()};
+    };
+
+    auto verify_bc = [&](const Function& fn, const char* tag) -> std::unique_ptr<BytecodeFunction> {
+        BytecodeCompiler compiler;
+        auto bfn = compiler.compile(fn);
+        REQUIRE(bfn != nullptr);
+        auto cert = verify_bytecode_equivalence_certified(fn, *bfn, copts);
+        if (!cert.is_equivalent()) {
+            std::cerr << "[Bytecode SIMD FAIL] " << tag << ": " << cert.equiv.diagnostic << "\n";
+        }
+        CHECK(cert.is_equivalent());
+        CHECK(cert.independently_verified);
+        std::string err;
+        CHECK(verify_bytecode_certificate(fn, *bfn, cert, copts, &err));
+        return bfn;
+    };
+
+    // 1) 128-bit integer (i32x4) & float (f32x4, f64x2) -> x64 SSE2 + AVX2 + ARM64 NEON + Bytecode
+    {
+        Module mod("simd_mc_128");
+        Builder b;
+
+        Function* fi32 = mod.create_function("mc_i32x4", Type::i32x4(), {Type::i32x4(), Type::i32x4()});
+        b.set_function(fi32);
+        BasicBlock* e0 = b.append_block("entry");
+        Value* x0 = b.add_block_param(e0, Type::i32x4());
+        Value* y0 = b.add_block_param(e0, Type::i32x4());
+        b.position_at_end(e0);
+        b.build_ret(b.build_vxor(b.build_vadd(x0, y0), b.build_vsub(x0, y0)));
+        fi32->rebuild_cfg_predecessors();
+
+        auto [x_lir_sse, x_bytes_sse] = verify_x64_mc(*fi32, false, "mc_i32x4_sse2");
+        verify_x64_mc(*fi32, true, "mc_i32x4_avx");
+        auto [a_lir_i32, a_bytes_i32] = verify_arm64_mc(*fi32, "mc_i32x4_neon");
+        auto bc_i32 = verify_bc(*fi32, "mc_i32x4_bc");
+
+        // Negative mutation 1 (x64 SSE2 machine bytes): mutate PADDD (0xFE) -> PSUBD (0xFA)
+        {
+            std::vector<uint8_t> bad = x_bytes_sse;
+            bool mutated = false;
+            for (size_t i = 1; i < bad.size(); ++i) {
+                if (bad[i - 1] == 0x0Fu && bad[i] == 0xFEu) { bad[i] = 0xFAu; mutated = true; break; }
+            }
+            REQUIRE(mutated);
+            CHECK(verify_x64_mc_equivalence_certified(*fi32, *x_lir_sse, bad, copts).equiv.is_counterexample());
+        }
+
+        // Negative mutation 2 (ARM64 NEON machine words): flip bit 29 turning ADD.4S -> SUB.4S
+        {
+            std::vector<uint8_t> bad = a_bytes_i32;
+            bool mutated = false;
+            for (size_t off = 0; off + 4 <= bad.size(); off += 4) {
+                uint32_t w = 0;
+                std::memcpy(&w, &bad[off], 4);
+                if ((w & 0xFFE0FC00u) == 0x4EA08400u) {
+                    w |= (1u << 29); // ADD.4S -> SUB.4S
+                    std::memcpy(&bad[off], &w, 4);
+                    mutated = true;
+                    break;
+                }
+            }
+            REQUIRE(mutated);
+            CHECK(verify_arm64_mc_equivalence_certified(*fi32, *a_lir_i32, bad, copts).equiv.is_counterexample());
+        }
+
+        // Negative mutation 3 (Bytecode SIMD): mutate BytecodeOp::vadd -> BytecodeOp::vsub
+        {
+            BytecodeFunction bad_bc = *bc_i32;
+            bool mutated = false;
+            for (BytecodeWord& word : bad_bc.code) {
+                if (decode_op(word) == BytecodeOp::vadd) {
+                    word = (word & ~uint64_t{0xFF}) | static_cast<uint64_t>(BytecodeOp::vsub);
+                    mutated = true;
+                    break;
+                }
+            }
+            REQUIRE(mutated);
+            CHECK(verify_bytecode_equivalence_certified(*fi32, bad_bc, copts).equiv.is_counterexample());
+        }
+
+        Function* ff32 = mod.create_function("mc_f32x4", Type::f32x4(), {Type::f32x4(), Type::f32x4()});
+        b.set_function(ff32);
+        BasicBlock* e1 = b.append_block("entry");
+        Value* fx0 = b.add_block_param(e1, Type::f32x4());
+        Value* fy0 = b.add_block_param(e1, Type::f32x4());
+        b.position_at_end(e1);
+        b.build_ret(b.build_vmul(b.build_vadd(fx0, fy0), b.build_vsub(fx0, fy0)));
+        ff32->rebuild_cfg_predecessors();
+
+        verify_x64_mc(*ff32, false, "mc_f32x4_sse2");
+        verify_x64_mc(*ff32, true, "mc_f32x4_avx");
+        auto [a_lir_f32, a_bytes_f32] = verify_arm64_mc(*ff32, "mc_f32x4_neon");
+        verify_bc(*ff32, "mc_f32x4_bc");
+
+        // Negative mutation 4 (ARM64 NEON float words): flip bit 23 turning FADD.4S -> FSUB.4S
+        {
+            std::vector<uint8_t> bad = a_bytes_f32;
+            bool mutated = false;
+            for (size_t off = 0; off + 4 <= bad.size(); off += 4) {
+                uint32_t w = 0;
+                std::memcpy(&w, &bad[off], 4);
+                if ((w & 0xFFE0FC00u) == 0x4E20D400u) {
+                    w |= (1u << 23); // FADD.4S -> FSUB.4S
+                    std::memcpy(&bad[off], &w, 4);
+                    mutated = true;
+                    break;
+                }
+            }
+            REQUIRE(mutated);
+            CHECK(verify_arm64_mc_equivalence_certified(*ff32, *a_lir_f32, bad, copts).equiv.is_counterexample());
+        }
+
+        Function* ff64 = mod.create_function("mc_f64x2", Type::f64x2(), {Type::f64x2(), Type::f64x2()});
+        b.set_function(ff64);
+        BasicBlock* e2 = b.append_block("entry");
+        Value* dx0 = b.add_block_param(e2, Type::f64x2());
+        Value* dy0 = b.add_block_param(e2, Type::f64x2());
+        b.position_at_end(e2);
+        b.build_ret(b.build_vadd(dx0, dy0));
+        ff64->rebuild_cfg_predecessors();
+
+        verify_x64_mc(*ff64, false, "mc_f64x2_sse2");
+        verify_x64_mc(*ff64, true, "mc_f64x2_avx");
+        verify_arm64_mc(*ff64, "mc_f64x2_neon");
+        verify_bc(*ff64, "mc_f64x2_bc");
+    }
+
+    // 2) 256-bit AVX2 (i32x8, f32x8, f64x4) -> x64 AVX2 MC + Bytecode + VEX.L bit mutation!
+    {
+        Module mod("simd_mc_256");
+        Builder b;
+
+        Function* f256i = mod.create_function("mc_i32x8", Type::i32x8(), {Type::i32x8(), Type::i32x8()});
+        b.set_function(f256i);
+        BasicBlock* e0 = b.append_block("entry");
+        Value* a0 = b.add_block_param(e0, Type::i32x8());
+        Value* b0 = b.add_block_param(e0, Type::i32x8());
+        b.position_at_end(e0);
+        b.build_ret(b.build_vadd(a0, b0));
+        f256i->rebuild_cfg_predecessors();
+
+        auto [x_lir_256, x_bytes_256] = verify_x64_mc(*f256i, true, "mc_i32x8_avx2");
+        verify_bc(*f256i, "mc_i32x8_bc");
+
+        // Negative mutation 5 (x64 AVX2 VEX.L bit 1 -> 0): silently downgrades 256-bit VPADDD
+        // to 128-bit VPADDD (zeroing upper 128 bits!). MUST catch counterexample!
+        {
+            std::vector<uint8_t> bad = x_bytes_256;
+            bool mutated = false;
+            for (size_t i = 0; i + 2 < bad.size(); ++i) {
+                if (bad[i] == 0xC5u && (bad[i + 1] & 0x04u) != 0u && bad[i + 2] == 0xFEu) {
+                    bad[i + 1] &= static_cast<uint8_t>(~0x04u); // L: 1 -> 0
+                    mutated = true;
+                    break;
+                }
+                if (bad[i] == 0xC4u && i + 3 < bad.size() && (bad[i + 2] & 0x04u) != 0u && bad[i + 3] == 0xFEu) {
+                    bad[i + 2] &= static_cast<uint8_t>(~0x04u); // L: 1 -> 0
+                    mutated = true;
+                    break;
+                }
+            }
+            REQUIRE(mutated);
+            CHECK(verify_x64_mc_equivalence_certified(*f256i, *x_lir_256, bad, copts).equiv.is_counterexample());
+        }
+
+        Function* f256f = mod.create_function("mc_f32x8", Type::f32x8(), {Type::f32x8(), Type::f32x8()});
+        b.set_function(f256f);
+        BasicBlock* e1 = b.append_block("entry");
+        Value* fa = b.add_block_param(e1, Type::f32x8());
+        Value* fb = b.add_block_param(e1, Type::f32x8());
+        b.position_at_end(e1);
+        b.build_ret(b.build_vadd(fa, fb));
+        f256f->rebuild_cfg_predecessors();
+
+        auto [x_lir_256f, x_bytes_256f] = verify_x64_mc(*f256f, true, "mc_f32x8_avx2");
+        verify_bc(*f256f, "mc_f32x8_bc");
+
+        // Negative mutation 6 (x64 AVX2 float opcode): mutate VADDPS (0x58) -> VSUBPS (0x5C)
+        {
+            std::vector<uint8_t> bad = x_bytes_256f;
+            bool mutated = false;
+            for (size_t i = 0; i + 2 < bad.size(); ++i) {
+                if (bad[i] == 0xC5u && bad[i + 2] == 0x58u) { bad[i + 2] = 0x5Cu; mutated = true; break; }
+                if (bad[i] == 0xC4u && i + 3 < bad.size() && bad[i + 3] == 0x58u) { bad[i + 3] = 0x5Cu; mutated = true; break; }
+            }
+            REQUIRE(mutated);
+            CHECK(verify_x64_mc_equivalence_certified(*f256f, *x_lir_256f, bad, copts).equiv.is_counterexample());
+        }
+    }
+
+    // 3) Full 8-tier atomic proof bundle export on SLP-vectorized f32x4 memory kernel
+    {
+        Module before_mod("slp_8tier_before");
+        Module after_mod("slp_8tier_after");
+        auto build_slp = [](Module& m) -> Function* {
+            Function* fn = m.create_function("slp_fadd4", Type::i32(), {Type::ptr(), Type::ptr(), Type::ptr()});
+            Builder b(*fn);
+            BasicBlock* bb = b.append_block("entry");
+            Value* pa = b.add_block_param(bb, Type::ptr());
+            Value* pb = b.add_block_param(bb, Type::ptr());
+            Value* po = b.add_block_param(bb, Type::ptr());
+            b.position_at_end(bb);
+            Value* a[4], *bv[4], *s[4];
+            for (int i = 0; i < 4; ++i) a[i] = b.build_load(Type::f32(), pa, i * 4);
+            for (int i = 0; i < 4; ++i) bv[i] = b.build_load(Type::f32(), pb, i * 4);
+            for (int i = 0; i < 4; ++i) s[i] = b.build_add(a[i], bv[i]);
+            for (int i = 0; i < 4; ++i) b.build_store(Type::f32(), po, i * 4, s[i]);
+            b.build_ret(b.build_iconst_i32(0));
+            fn->rebuild_cfg_predecessors();
+            return fn;
+        };
+        build_slp(before_mod);
+        Function* aft = build_slp(after_mod);
+        SlpOptions slp_opts;
+        REQUIRE(slp_vectorize_function(*aft, slp_opts));
+        aft->rebuild_cfg_predecessors();
+        REQUIRE(has_vector_opcode(*aft, Opcode::vload));
+        REQUIRE(has_vector_opcode(*aft, Opcode::vstore));
+
+        std::filesystem::path bdir = std::filesystem::temp_directory_path() / "brass_m43_slp_8tier_bundle";
+        std::error_code ec;
+        std::filesystem::remove_all(bdir, ec);
+        FullPipelineProofBundleOptions fopts;
+        auto rep = export_full_pipeline_proof_bundle(before_mod, after_mod, bdir.string(), fopts);
+        if (!rep.ok) std::cerr << "[8-tier SLP bundle FAIL] " << rep.error << "\n";
+        CHECK(rep.ok);
+        CHECK(rep.functions_certified == 1);
+        CHECK(rep.tiers_certified == 8);
+        CHECK(rep.lrat_vcs_exported > 0);
+        CHECK(rep.stack_maps_verified == 4);
+        std::filesystem::remove_all(bdir, ec);
+    }
+
+    // 4) Extended M43 MC + Bytecode SIMD coverage (FMA, vshuffle, vector select,
+    //    rounding/RNE, PINSRB on RDI/RSI, 16-byte mem store counterexample & forged cert)
+    run_m43_extended_simd_mc_and_bc_tests(copts, verify_x64_mc, verify_arm64_mc, verify_bc);
 }
 
 #ifdef BRASS_STANDALONE_TEST
