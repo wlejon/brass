@@ -378,9 +378,12 @@ bool eliminate_arrays_and_uf(
         (void)sym_id;
         for (size_t i = 0; i < calls.size(); ++i) {
             for (size_t j = i + 1; j < calls.size(); ++j) {
+                // Distinct return widths or arities (e.g. variadic JS host calls
+                // `host.api.reg(a)` vs `host.api.reg(a, b)`) represent distinct
+                // uninterpreted signatures with no congruence axiom between them.
                 if (calls[i].width != calls[j].width ||
                     calls[i].out_args.size() != calls[j].out_args.size()) {
-                    return false;
+                    continue;
                 }
                 bool widths_match = true;
                 for (size_t k = 0; k < calls[i].out_args.size(); ++k) {
