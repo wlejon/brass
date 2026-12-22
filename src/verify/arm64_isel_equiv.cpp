@@ -4,6 +4,7 @@
 #include <brass/target/calling_conv.hpp>
 #include <brass/mir/function.hpp>
 #include "certified_vc_internal.hpp"
+#include "arm64_lir_fn_sym_exec.hpp"
 #include "lir_sym_exec_arm64.hpp"
 
 #include <algorithm>
@@ -60,42 +61,32 @@ std::vector<BVNodeId> unpack_v128_lanes(BVContext& ctx, Type t, BVNodeId lo, BVN
     return out;
 }
 
-void merge_u32_map(BVContext& ctx, std::unordered_map<uint32_t, BVNodeId>& dst,
-                   BVNodeId ec, const std::unordered_map<uint32_t, BVNodeId>& src,
-                   BVNodeId default_fallback = UINT32_MAX) {
-    auto merge_node = [&](BVNodeId& d, BVNodeId s) {
-        if (d == s) return;
-        uint32_t w = std::max(ctx.width(d), ctx.width(s));
-        d = ctx.make_ite(ec, fit_width(ctx, s, w), fit_width(ctx, d, w));
-    };
-    if (default_fallback != UINT32_MAX) {
-        for (auto& [k, dv] : dst) {
-            auto sit = src.find(k);
-            if (sit != src.end()) merge_node(dv, sit->second);
-        }
-    }
-    for (const auto& [k, sv] : src) {
-        auto it = dst.find(k);
-        if (it == dst.end()) dst[k] = sv;
-        else merge_node(it->second, sv);
-    }
-}
-
-template <typename KeyT>
+template <typename KeyT, typename GetInitFn>
 void merge_slot_map(BVContext& ctx, std::unordered_map<KeyT, BVNodeId>& dst,
-                    BVNodeId ec, const std::unordered_map<KeyT, BVNodeId>& src) {
-    for (const auto& [k, sv] : src) {
-        auto it = dst.find(k);
-        if (it == dst.end()) {
-            dst[k] = sv;
-        } else if (it->second != sv) {
-            uint32_t w = std::max(ctx.width(it->second), ctx.width(sv));
-            it->second = ctx.make_ite(ec, fit_width(ctx, sv, w), fit_width(ctx, it->second, w));
+                    BVNodeId ec, const std::unordered_map<KeyT, BVNodeId>& src,
+                    GetInitFn&& get_init) {
+    std::vector<KeyT> keys;
+    keys.reserve(dst.size() + src.size());
+    for (const auto& [k, _] : dst) keys.push_back(k);
+    for (const auto& [k, _] : src) {
+        if (!dst.count(k)) keys.push_back(k);
+    }
+    std::sort(keys.begin(), keys.end());
+    for (KeyT k : keys) {
+        auto dit = dst.find(k);
+        auto sit = src.find(k);
+        BVNodeId dv = (dit != dst.end()) ? dit->second : get_init(k);
+        BVNodeId sv = (sit != src.end()) ? sit->second : get_init(k);
+        if (dv != sv) {
+            uint32_t w = std::max(ctx.width(dv), ctx.width(sv));
+            dst[k] = ctx.make_ite(ec, fit_width(ctx, sv, w), fit_width(ctx, dv, w));
+        } else {
+            dst[k] = dv;
         }
     }
 }
 
-void merge_arm64_state(BVContext& ctx, Arm64ExecState& dst, BVNodeId& dst_cond,
+void merge_arm64_state(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& dst, BVNodeId& dst_cond,
                        BVNodeId ec, const Arm64ExecState& src) {
     dst_cond = ctx.make_binary(BVOp::Or, dst_cond, ec, 1);
     for (size_t i = 0; i < 32; ++i) {
@@ -103,12 +94,16 @@ void merge_arm64_state(BVContext& ctx, Arm64ExecState& dst, BVNodeId& dst_cond,
         if (dst.vec_lo[i] != src.vec_lo[i]) dst.vec_lo[i] = ctx.make_ite(ec, src.vec_lo[i], dst.vec_lo[i]);
         if (dst.vec_hi[i] != src.vec_hi[i]) dst.vec_hi[i] = ctx.make_ite(ec, src.vec_hi[i], dst.vec_hi[i]);
     }
-    merge_u32_map(ctx, dst.vregs, ec, src.vregs);
-    merge_u32_map(ctx, dst.vreg_hi, ec, src.vreg_hi);
-    merge_slot_map(ctx, dst.spill_slots, ec, src.spill_slots);
-    merge_slot_map(ctx, dst.spill_slots_hi, ec, src.spill_slots_hi);
-    merge_slot_map(ctx, dst.local_slots, ec, src.local_slots);
-    merge_slot_map(ctx, dst.local_slots_hi, ec, src.local_slots_hi);
+    merge_slot_map(ctx, dst.vregs, ec, src.vregs,
+                   [&](uint32_t id) { return env.get_vreg_init(ctx, id); });
+    merge_slot_map(ctx, dst.vreg_hi, ec, src.vreg_hi,
+                   [&](uint32_t id) { return env.get_vreg_hi_init(ctx, id); });
+    merge_slot_map(ctx, dst.spill_slots, ec, src.spill_slots,
+                   [&](int32_t s) { return env.get_spill_init(ctx, s); });
+    merge_slot_map(ctx, dst.local_slots, ec, src.local_slots,
+                   [&](int32_t o) { return env.get_local_init(ctx, o); });
+    merge_slot_map(ctx, dst.local_slots_hi, ec, src.local_slots_hi,
+                   [&](int32_t o) { return env.get_local_hi_init(ctx, o); });
 
     auto mb = [&](BVNodeId& d, BVNodeId s) {
         if (d != s) {
@@ -155,29 +150,39 @@ void compute_arm64_lir_rpo(const LirFunction& fn, const std::unordered_map<uint3
     postorder.push_back(bi);
 }
 
-struct Arm64ExecResult {
-    bool supported = true;
-    bool hit_truncation = false;
-    std::string error_msg;
-    BVNodeId completed = 0;
-    BVNodeId trapped = 0;
-    BVNodeId returned = 0;
-    BVNodeId ret_val = 0;
-    std::vector<BVNodeId> ret_vec;
-    std::vector<SymStore> stores;
-};
-
 struct PendingIncoming {
     BVNodeId edge_cond = 0;
     Arm64ExecState state;
 };
 
-Arm64ExecResult symbolically_execute_arm64_lir(
+} // namespace
+
+void Arm64EntryInitEnv::ensure_init(BVContext& ctx) {
+    if (initialized) return;
+    for (uint8_t i = 0; i < 31; ++i) {
+        auto g = static_cast<aarch64::GPR>(i);
+        gprs[i] = ctx.make_var(std::string(aarch64::to_string(g, aarch64::OperandSize::Xword)), 64, false);
+    }
+    gprs[static_cast<size_t>(GPR::FP)] = ctx.make_const(kArm64CanonicalFp, 64);
+    gprs[static_cast<size_t>(GPR::SP)] = ctx.make_const(kArm64CanonicalFp, 64);
+    for (uint8_t i = 0; i < 32; ++i) {
+        std::string vn = "v" + std::to_string(i);
+        vec_lo[i] = ctx.make_var(vn + "_lo", 64, true);
+        vec_hi[i] = ctx.make_var(vn + "_hi", 64, true);
+    }
+    nzcv_n = ctx.make_var("init_n", 1, false);
+    nzcv_z = ctx.make_var("init_z", 1, false);
+    nzcv_c = ctx.make_var("init_c", 1, false);
+    nzcv_v = ctx.make_var("init_v", 1, false);
+    initialized = true;
+}
+
+Arm64LirExecResult symbolically_execute_arm64_lir(
     BVContext& ctx, const Function& mir_fn, const LirFunction& lir_fn,
     const std::vector<BVNodeId>& param_vars, const std::vector<std::vector<BVNodeId>>& param_vec_vars,
-    InitMemEnv& init_mem, const EquivOptions& opts) {
+    InitMemEnv& init_mem, const EquivOptions& opts, Arm64EntryInitEnv* shared_entry_env) {
 
-    Arm64ExecResult out;
+    Arm64LirExecResult out;
     out.completed = ctx.make_const(0, 1);
     out.trapped = ctx.make_const(0, 1);
     out.returned = ctx.make_const(0, 1);
@@ -203,22 +208,40 @@ Arm64ExecResult symbolically_execute_arm64_lir(
     std::vector<size_t> rpo_pos(lir_fn.blocks.size(), SIZE_MAX);
     for (size_t i = 0; i < postorder.size(); ++i) rpo_pos[postorder[i]] = i;
 
+    Arm64EntryInitEnv local_entry_env;
+    Arm64EntryInitEnv& entry_env = shared_entry_env ? *shared_entry_env : local_entry_env;
+    entry_env.ensure_init(ctx);
+
     Arm64InitEnv env;
-    env.init_defaults(ctx);
+    for (size_t i = 0; i < 32; ++i) {
+        env.gpr_init[i] = entry_env.gprs[i];
+        env.vec_lo_init[i] = entry_env.vec_lo[i];
+        env.vec_hi_init[i] = entry_env.vec_hi[i];
+    }
+    env.nzcv_init.n = entry_env.nzcv_n;
+    env.nzcv_init.z = entry_env.nzcv_z;
+    env.nzcv_init.c = entry_env.nzcv_c;
+    env.nzcv_init.v = entry_env.nzcv_v;
     env.shared_mem = &init_mem;
 
+    std::unordered_set<int32_t> readonly_constant_slots;
     Arm64ExecState seed;
     for (int i = 0; i < 32; ++i) {
         seed.gpr[i] = env.gpr_init[i];
         seed.vec_lo[i] = env.vec_lo_init[i];
         seed.vec_hi[i] = env.vec_hi_init[i];
+        out.ret_gprs[i] = env.gpr_init[i];
+        out.ret_vec_lo[i] = env.vec_lo_init[i];
     }
-    seed.gpr[static_cast<size_t>(GPR::FP)] = ctx.make_const(kArm64CanonicalFp, 64);
-    seed.gpr[static_cast<size_t>(GPR::SP)] = ctx.make_const(kArm64CanonicalFp, 64);
-    seed.nzcv.n = seed.nzcv.z = seed.nzcv.c = seed.nzcv.v = ctx.make_const(0, 1);
+    seed.nzcv = env.nzcv_init;
     seed.shared_stores = &out.stores;
+    seed.readonly_constant_slots = &readonly_constant_slots;
     seed.local_slot_base = kArm64LocalSlotBase;
     seed.canonical_fp = kArm64CanonicalFp;
+    for (const auto& [slot, imm] : lir_fn.frame.constant_slots) {
+        seed.spill_slots[slot] = ctx.make_const(static_cast<uint64_t>(imm), 64);
+        readonly_constant_slots.insert(slot);
+    }
 
     // Seed ABI parameters identically to AArch64ISel::lower_entry_parameters.
     size_t gpr_idx = 0, fpr_idx = 0, stack_bytes = 0;
@@ -311,7 +334,7 @@ Arm64ExecResult symbolically_execute_arm64_lir(
             BVNodeId cur_cond = edges[0].edge_cond;
             Arm64ExecState st = std::move(edges[0].state);
             for (size_t ei = 1; ei < edges.size(); ++ei) {
-                merge_arm64_state(ctx, st, cur_cond, edges[ei].edge_cond, edges[ei].state);
+                merge_arm64_state(ctx, env, st, cur_cond, edges[ei].edge_cond, edges[ei].state);
             }
             edges.clear();
 
@@ -347,6 +370,10 @@ Arm64ExecResult symbolically_execute_arm64_lir(
                                             ctx.nodes()[out.returned].imm == 0);
                     out.returned = ctx.make_binary(BVOp::Or, out.returned, cur_cond, 1);
                     out.completed = ctx.make_binary(BVOp::Or, out.completed, cur_cond, 1);
+                    for (size_t i = 0; i < 32; ++i) {
+                        out.ret_gprs[i] = first_ret ? st.gpr[i] : ctx.make_ite(cur_cond, st.gpr[i], out.ret_gprs[i]);
+                        out.ret_vec_lo[i] = first_ret ? st.vec_lo[i] : ctx.make_ite(cur_cond, st.vec_lo[i], out.ret_vec_lo[i]);
+                    }
                     if (!mir_fn.return_type().is_void()) {
                         if (mir_fn.return_type().is_v128()) {
                             std::vector<BVNodeId> rlanes =
@@ -371,6 +398,11 @@ Arm64ExecResult symbolically_execute_arm64_lir(
                     const bool is_s = (op == LirOpcode::Idiv || op == LirOpcode::Idiv32);
                     BVNodeId a = arm64_read_op(ctx, env, st, inst.uses.size() >= 2 ? inst.uses[0] : inst.defs[0], w);
                     BVNodeId b = arm64_read_op(ctx, env, st, inst.uses.back(), w);
+                    if (!st.supported) {
+                        out.supported = false;
+                        out.error_msg = st.error_msg;
+                        return out;
+                    }
                     BVNodeId trap_c = ctx.make_binary(BVOp::Eq, b, ctx.make_const(0, w), 1);
                     if (is_s) {
                         uint64_t smin = (w == 32) ? 0x80000000ULL : 0x8000000000000000ULL;
@@ -386,10 +418,17 @@ Arm64ExecResult symbolically_execute_arm64_lir(
 
                 st.has_cond_branch = false;
                 st.has_uncond_branch = false;
-                if (!execute_arm64_inst(ctx, env, st, inst)) {
+                st.hit_readonly_constant_write = false;
+                if (!execute_arm64_inst(ctx, env, st, inst) || !st.supported) {
                     out.supported = false;
                     out.error_msg = st.error_msg;
                     return out;
+                }
+                if (st.hit_readonly_constant_write) {
+                    st.hit_readonly_constant_write = false;
+                    emit_trap(ctx.make_const(1, 1));
+                    terminated = true;
+                    break;
                 }
 
                 if (st.has_cond_branch) {
@@ -397,11 +436,13 @@ Arm64ExecResult symbolically_execute_arm64_lir(
                     uint32_t target = st.cond_target_label;
                     st.has_cond_branch = false;
                     route_label(ri, level, ctx.make_binary(BVOp::And, cur_cond, taken, 1), target, st);
+                    if (!out.supported) return out;
                     cur_cond = ctx.make_binary(BVOp::And, cur_cond, ctx.make_unary(BVOp::Not, taken, 1), 1);
                 } else if (st.has_uncond_branch) {
                     uint32_t target = st.uncond_target_label;
                     st.has_uncond_branch = false;
                     route_label(ri, level, cur_cond, target, st);
+                    if (!out.supported) return out;
                     terminated = true;
                     break;
                 }
@@ -409,17 +450,20 @@ Arm64ExecResult symbolically_execute_arm64_lir(
 
             if (!terminated && postorder[ri] + 1 < lir_fn.blocks.size()) {
                 route_label(ri, level, cur_cond, lir_fn.blocks[postorder[ri] + 1]->id, st);
+                if (!out.supported) return out;
             }
         }
     }
     return out;
 }
 
+namespace {
+
 struct BuiltArm64IselQuery {
     explicit BuiltArm64IselQuery(bool raw_no_rewrite = false) : ctx(raw_no_rewrite) {}
     BVContext ctx;
     SymExecOutput out_mir;
-    Arm64ExecResult out_lir;
+    Arm64LirExecResult out_lir;
     BVNodeId trap_diff = 0, ret_diff = 0, mem_diff = 0, mismatch = 0;
     EquivStatus early_status = EquivStatus::ProvenEquivalent;
     std::string early_diag;

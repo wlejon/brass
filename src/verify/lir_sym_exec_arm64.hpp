@@ -4,6 +4,7 @@
 #include "mir_sym_exec.hpp"
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace brass::verify {
@@ -20,7 +21,8 @@ struct Arm64InitEnv {
     BVNodeId gpr_init[32]{}, vec_lo_init[32]{}, vec_hi_init[32]{};
     Arm64NzcvState nzcv_init{};
     std::unordered_map<uint32_t, BVNodeId> vreg_init, vreg_hi_init;
-    std::unordered_map<int32_t, BVNodeId> spill_init, spill_hi_init, local_init, local_hi_init;
+    // Physical 8-byte spill slots (on AArch64, 16-byte spill at `slot` spans `{slot, slot + 1}`).
+    std::unordered_map<int32_t, BVNodeId> spill_init, local_init, local_hi_init;
     struct MemReadEntry { BVNodeId addr; uint32_t size; BVNodeId val; };
     std::vector<MemReadEntry> mem_reads;
     InitMemEnv* shared_mem = nullptr;
@@ -29,7 +31,6 @@ struct Arm64InitEnv {
     BVNodeId get_vreg_init(BVContext& ctx, uint32_t id);
     BVNodeId get_vreg_hi_init(BVContext& ctx, uint32_t id);
     BVNodeId get_spill_init(BVContext& ctx, int32_t slot);
-    BVNodeId get_spill_hi_init(BVContext& ctx, int32_t slot);
     BVNodeId get_local_init(BVContext& ctx, int32_t off);
     BVNodeId get_local_hi_init(BVContext& ctx, int32_t off);
     BVNodeId read_init_mem(BVContext& ctx, BVNodeId addr, uint32_t sz);
@@ -41,13 +42,17 @@ struct Arm64ExecState {
     BVNodeId gpr[32]{}, vec_lo[32]{}, vec_hi[32]{};
     Arm64NzcvState nzcv{};
     std::unordered_map<uint32_t, BVNodeId> vregs, vreg_hi;
-    std::unordered_map<int32_t, BVNodeId> spill_slots, spill_slots_hi, local_slots, local_slots_hi;
+    std::unordered_map<int32_t, BVNodeId> spill_slots, local_slots, local_slots_hi;
     std::vector<Arm64SymMemStore> mem_stores;
     std::vector<SymStore>* shared_stores = nullptr;
+    const std::unordered_set<int32_t>* readonly_constant_slots = nullptr;
+    bool hit_readonly_constant_write = false;
     BVNodeId path_cond = 0;
     uint64_t local_slot_base = 0;
     uint64_t canonical_fp = 0;
-    bool has_cond_branch = false, has_uncond_branch = false, uses_vec128 = false;
+    bool single_block_mode = false;
+    bool has_cond_branch = false, has_uncond_branch = false, has_ret = false, has_trap = false;
+    bool terminated = false, uses_vec128 = false;
     BVNodeId cond_branch_taken = 0;
     uint32_t cond_target_label = UINT32_MAX, uncond_target_label = UINT32_MAX;
 };

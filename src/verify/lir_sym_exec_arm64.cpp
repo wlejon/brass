@@ -42,12 +42,6 @@ BVNodeId Arm64InitEnv::get_spill_init(BVContext& ctx, int32_t slot) {
     return it->second;
 }
 
-BVNodeId Arm64InitEnv::get_spill_hi_init(BVContext& ctx, int32_t slot) {
-    auto [it, ins] = spill_hi_init.try_emplace(slot, 0);
-    if (ins) it->second = ctx.make_var("spill_" + std::to_string(slot) + "_hi", 64, true);
-    return it->second;
-}
-
 BVNodeId Arm64InitEnv::get_local_init(BVContext& ctx, int32_t off) {
     auto [it, ins] = local_init.try_emplace(off, 0);
     if (ins) it->second = ctx.make_var("local_" + std::to_string(off), 64, false);
@@ -278,6 +272,11 @@ BVNodeId arm64_read_op(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st,
         auto it = st.spill_slots.find(op.spill_slot);
         raw64 = (it != st.spill_slots.end()) ? it->second : env.get_spill_init(ctx, op.spill_slot);
     } else if (op.is_local_slot()) {
+        if (st.shared_stores != nullptr && st.local_slot_base != 0) {
+            BVNodeId addr = ctx.make_const(
+                st.local_slot_base + static_cast<uint64_t>(static_cast<int64_t>(op.local_offset)), 64);
+            return read_mem_sized(ctx, env, st, addr, width_bits / 8);
+        }
         auto it = st.local_slots.find(op.local_offset);
         raw64 = (it != st.local_slots.end()) ? it->second : env.get_local_init(ctx, op.local_offset);
     } else if (op.is_mem()) {
@@ -309,8 +308,22 @@ void arm64_write_op(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st,
             st.vreg_hi[dst.vreg_val.id] = ctx.make_const(0, 64);
         }
     } else if (dst.is_spill_slot()) {
+        if (st.readonly_constant_slots && st.readonly_constant_slots->count(dst.spill_slot)) {
+            st.hit_readonly_constant_write = true;
+            return;
+        }
         st.spill_slots[dst.spill_slot] = v64;
     } else if (dst.is_local_slot()) {
+        if (st.shared_stores != nullptr && st.local_slot_base != 0) {
+            BVNodeId addr = ctx.make_const(
+                st.local_slot_base + static_cast<uint64_t>(static_cast<int64_t>(dst.local_offset)), 64);
+            uint32_t sz = (dst.size == 1 || dst.size == 2 || dst.size == 4 || dst.size == 8) ? dst.size : (w / 8);
+            BVNodeId sv = (w > sz * 8) ? ctx.make_extract(val, sz * 8 - 1, 0)
+                        : (w < sz * 8) ? ctx.make_zext(val, sz * 8 - w) : val;
+            BVNodeId g = (st.path_cond != 0) ? st.path_cond : ctx.make_const(1, 1);
+            st.shared_stores->push_back({g, addr, sz, sv, true});
+            return;
+        }
         st.local_slots[dst.local_offset] = v64;
     } else if (dst.is_mem()) {
         BVNodeId addr = eval_mem_addr(ctx, env, st, dst.mem_val);
@@ -327,6 +340,9 @@ void arm64_write_op(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st,
         } else {
             st.mem_stores.push_back({addr, sz, val});
         }
+    } else {
+        st.supported = false;
+        st.error_msg = "Unsupported AArch64 LIR destination operand kind in equivalence checker";
     }
 }
 
@@ -343,12 +359,19 @@ std::pair<BVNodeId, BVNodeId> arm64_read_vec128(BVContext& ctx, Arm64InitEnv& en
         return {lo, it->second};
     }
     if (op.is_spill_slot()) {
+        // On AArch64, 16-byte spill at `slot` spans physical slots `{slot (lo), slot + 1 (hi)}`.
         BVNodeId lo = arm64_read_op(ctx, env, st, op, 64);
-        auto [it, ins] = st.spill_slots_hi.try_emplace(op.spill_slot, 0);
-        if (ins) it->second = env.get_spill_hi_init(ctx, op.spill_slot);
-        return {lo, it->second};
+        auto it = st.spill_slots.find(op.spill_slot + 1);
+        BVNodeId hi = (it != st.spill_slots.end()) ? it->second : env.get_spill_init(ctx, op.spill_slot + 1);
+        return {lo, hi};
     }
     if (op.is_local_slot()) {
+        if (st.shared_stores != nullptr && st.local_slot_base != 0) {
+            BVNodeId addr_lo = ctx.make_const(
+                st.local_slot_base + static_cast<uint64_t>(static_cast<int64_t>(op.local_offset)), 64);
+            BVNodeId addr_hi = ctx.make_binary(BVOp::Add, addr_lo, ctx.make_const(8, 64), 64);
+            return {read_mem_sized(ctx, env, st, addr_lo, 8), read_mem_sized(ctx, env, st, addr_hi, 8)};
+        }
         BVNodeId lo = arm64_read_op(ctx, env, st, op, 64);
         auto [it, ins] = st.local_slots_hi.try_emplace(op.local_offset, 0);
         if (ins) it->second = env.get_local_hi_init(ctx, op.local_offset);
@@ -372,9 +395,25 @@ void arm64_write_vec128(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st,
         st.vregs[dst.vreg_val.id] = lo;
         st.vreg_hi[dst.vreg_val.id] = hi;
     } else if (dst.is_spill_slot()) {
+        if (st.readonly_constant_slots &&
+            (st.readonly_constant_slots->count(dst.spill_slot) ||
+             st.readonly_constant_slots->count(dst.spill_slot + 1))) {
+            st.hit_readonly_constant_write = true;
+            return;
+        }
+        // Physical 16-byte AArch64 spill spans `{slot (lo), slot + 1 (hi)}`.
         st.spill_slots[dst.spill_slot] = lo;
-        st.spill_slots_hi[dst.spill_slot] = hi;
+        st.spill_slots[dst.spill_slot + 1] = hi;
     } else if (dst.is_local_slot()) {
+        if (st.shared_stores != nullptr && st.local_slot_base != 0) {
+            BVNodeId addr_lo = ctx.make_const(
+                st.local_slot_base + static_cast<uint64_t>(static_cast<int64_t>(dst.local_offset)), 64);
+            BVNodeId addr_hi = ctx.make_binary(BVOp::Add, addr_lo, ctx.make_const(8, 64), 64);
+            BVNodeId g = (st.path_cond != 0) ? st.path_cond : ctx.make_const(1, 1);
+            st.shared_stores->push_back({g, addr_lo, 8, lo, true});
+            st.shared_stores->push_back({g, addr_hi, 8, hi, true});
+            return;
+        }
         st.local_slots[dst.local_offset] = lo;
         st.local_slots_hi[dst.local_offset] = hi;
     } else if (dst.is_mem()) {
@@ -418,7 +457,17 @@ bool execute_arm64_inst(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st, c
 
     switch (op) {
             case LirOpcode::Nop: case LirOpcode::KeepAlive:
-            case LirOpcode::Cdq: case LirOpcode::Cqo: case LirOpcode::Ret:
+            case LirOpcode::Cdq: case LirOpcode::Cqo:
+                break;
+
+            case LirOpcode::Ret:
+                st.has_ret = true;
+                st.terminated = true;
+                break;
+
+            case LirOpcode::Trap:
+                st.has_trap = true;
+                st.terminated = true;
                 break;
 
             case LirOpcode::Mov: case LirOpcode::Movabs: {
@@ -427,9 +476,10 @@ bool execute_arm64_inst(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st, c
                 uint8_t sz = (dst.size == 1 || src.size == 1) ? 1
                            : (dst.size == 2 || src.size == 2) ? 2
                            : (dst.size == 4 || src.size == 4) ? 4 : 8;
-                if ((op == LirOpcode::Mov && dst.is_preg() &&
-                     (src.is_preg() || src.is_vreg() || src.is_imm_int() || src.is_imm_float())) ||
-                    dst.is_spill_slot() || dst.is_local_slot() || dst.is_vreg()) {
+                if (!src.is_mem() &&
+                    ((op == LirOpcode::Mov && dst.is_preg() &&
+                      (src.is_preg() || src.is_vreg() || src.is_imm_int() || src.is_imm_float())) ||
+                     dst.is_spill_slot() || dst.is_local_slot() || dst.is_vreg())) {
                     sz = 8;
                 }
                 write_op(dst, read_op(src, static_cast<uint32_t>(sz) * 8));
@@ -679,7 +729,15 @@ bool execute_arm64_inst(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st, c
             case LirOpcode::Push: {
                 if (inst.uses.empty()) break;
                 st.gpr[31] = ctx.make_binary(BVOp::Sub, st.gpr[31], ctx.make_const(16, 64), 64);
-                st.mem_stores.push_back({st.gpr[31], 8, read_op(inst.uses[0], 64)});
+                BVNodeId pv = read_op(inst.uses[0], 64);
+                if (st.shared_stores != nullptr) {
+                    BVNodeId g = (st.path_cond != 0) ? st.path_cond : ctx.make_const(1, 1);
+                    st.shared_stores->push_back(
+                        {g, st.gpr[31], 8, pv,
+                         is_arm64_local_stack_addr(ctx, st.gpr[31], st.local_slot_base, st.canonical_fp)});
+                } else {
+                    st.mem_stores.push_back({st.gpr[31], 8, pv});
+                }
                 break;
             }
 
@@ -839,14 +897,27 @@ bool execute_arm64_inst(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st, c
                 }
                 st.has_uncond_branch = true;
                 st.uncond_target_label = inst.uses[0].label_id;
+                st.terminated = true;
                 break;
 
             case LirOpcode::Jcc:
-                if (!inst.uses.empty() && inst.uses[0].is_label()) {
-                    st.has_cond_branch = true;
-                    st.cond_branch_taken = eval_arm64_cond(ctx, st.nzcv, aarch64::to_aarch64_cond(inst.condition));
-                    st.cond_target_label = inst.uses[0].label_id;
+                if (inst.uses.empty() || !inst.uses[0].is_label()) {
+                    st.supported = false;
+                    st.error_msg = "Jcc missing target label in AArch64 LIR equivalence checker";
+                    #undef eval_mem_addr
+                    #undef read_mem_sized
+                    return false;
                 }
+                if (st.single_block_mode && st.has_cond_branch) {
+                    st.supported = false;
+                    st.error_msg = "Multiple Jcc instructions in single AArch64 LIR block unsupported";
+                    #undef eval_mem_addr
+                    #undef read_mem_sized
+                    return false;
+                }
+                st.has_cond_branch = true;
+                st.cond_branch_taken = eval_arm64_cond(ctx, st.nzcv, aarch64::to_aarch64_cond(inst.condition));
+                st.cond_target_label = inst.uses[0].label_id;
                 break;
 
             default:
@@ -859,11 +930,12 @@ bool execute_arm64_inst(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st, c
     }
     #undef eval_mem_addr
     #undef read_mem_sized
-    return true;
+    return st.supported;
 }
 
 Arm64ExecState execute_arm64_block(BVContext& ctx, const LirBlock& block, Arm64InitEnv& env) {
     Arm64ExecState st;
+    st.single_block_mode = true;
     for (int i = 0; i < 32; ++i) {
         st.gpr[i] = env.gpr_init[i];
         st.vec_lo[i] = env.vec_lo_init[i];
@@ -874,6 +946,7 @@ Arm64ExecState execute_arm64_block(BVContext& ctx, const LirBlock& block, Arm64I
     for (const auto& inst_ptr : block.instructions) {
         if (!inst_ptr) continue;
         if (!execute_arm64_inst(ctx, env, st, *inst_ptr) || !st.supported) return st;
+        if (st.terminated) break;
     }
     return st;
 }

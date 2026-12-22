@@ -1,4 +1,5 @@
 #include <brass/verify/pipeline_tv.hpp>
+#include <brass/verify/arm64_lir_equiv.hpp>
 #include <brass/codegen/linear_scan.hpp>
 #include <brass/codegen/live_range.hpp>
 #include <brass/core/env.hpp>
@@ -125,6 +126,42 @@ CertifiedMirEquivOptions effective_cert_opts(const PipelineTvOptions& opts) {
         copts.prefer_lrat_only = true;
     }
     return copts;
+}
+
+std::unique_ptr<codegen::LirFunction> clone_lir_function_for_tv(const codegen::LirFunction& fn) {
+    auto copy = std::make_unique<codegen::LirFunction>();
+    copy->name = fn.name;
+    copy->return_type = fn.return_type;
+    copy->calling_conv = fn.calling_conv;
+    copy->vreg_table = fn.vreg_table;
+    copy->frame = fn.frame;
+    copy->resume_entries = fn.resume_entries;
+    copy->reserved_gprs = fn.reserved_gprs;
+    copy->forced_saved_gprs = fn.forced_saved_gprs;
+    copy->pinned_constants = fn.pinned_constants;
+    copy->clear_dead_roots_at_calls = fn.clear_dead_roots_at_calls;
+    copy->loop_depths_computed = fn.loop_depths_computed;
+    copy->x64_avx = fn.x64_avx;
+    copy->allow_tail_calls = fn.allow_tail_calls;
+
+    std::unordered_map<uint32_t, codegen::LirBlock*> id_map;
+    for (const auto& blk : fn.blocks) {
+        auto cloned = std::make_unique<codegen::LirBlock>(blk->id, blk->name);
+        cloned->loop_depth = blk->loop_depth;
+        cloned->is_landing_pad = blk->is_landing_pad;
+        cloned->cold = blk->cold;
+        for (const auto& inst : blk->instructions) {
+            if (inst) cloned->append_inst(std::make_unique<codegen::LirInst>(*inst));
+        }
+        id_map[cloned->id] = cloned.get();
+        copy->blocks.push_back(std::move(cloned));
+    }
+    for (size_t i = 0; i < fn.blocks.size(); ++i) {
+        for (const codegen::LirBlock* succ : fn.blocks[i]->successors) {
+            if (succ && id_map.count(succ->id)) codegen::link_blocks(*copy->blocks[i], *id_map[succ->id]);
+        }
+    }
+    return copy;
 }
 
 } // namespace
@@ -367,8 +404,11 @@ PipelineTvReport verify_module_isel_certified(
     const CertifiedMirEquivOptions copts = effective_cert_opts(opts);
 
     if (check_x64) ++report.passes_checked;
-    if (check_arm64) ++report.passes_checked;
+    if (check_x64 && opts.verify_regalloc) ++report.passes_checked;
     if (check_x64 && opts.verify_x64_peephole) ++report.passes_checked;
+    if (check_arm64) ++report.passes_checked;
+    if (check_arm64 && opts.verify_regalloc) ++report.passes_checked;
+    if (check_arm64 && opts.verify_arm64_peephole) ++report.passes_checked;
 
     for (const Function* fn : mod.functions()) {
         if (!fn || fn->blocks().empty()) continue;
@@ -390,6 +430,7 @@ PipelineTvReport verify_module_isel_certified(
                 if (opts.strict_require_proven) record_failure(report, rec);
                 report.records.push_back(std::move(rec));
             } else {
+                lir_fn->sort_blocks_rpo();
                 CertifiedMirEquivResult res = verify_x64_isel_equivalence_certified(*fn, *lir_fn, copts);
                 rec.status = res.equiv.status;
                 rec.certified = res.is_equivalent();
@@ -438,65 +479,121 @@ PipelineTvReport verify_module_isel_certified(
                 }
                 report.records.push_back(std::move(rec));
 
-                // Certified post-regalloc x64 peephole check on RPO-sorted LIR.
-                if (opts.verify_x64_peephole) {
-                    ++report.functions_checked;
-                    PassTvRecord prec;
-                    prec.pass_name = "x64_peephole";
-                    prec.function_name = std::string(fn->name());
-                    lir_fn->sort_blocks_rpo();
+                // Certified post-regalloc x64 regalloc & peephole checks on RPO-sorted LIR.
+                if (opts.verify_regalloc || opts.verify_x64_peephole) {
+                    std::unique_ptr<codegen::LirFunction> pre_ra_copy;
+                    if (opts.verify_regalloc) pre_ra_copy = clone_lir_function_for_tv(*lir_fn);
                     codegen::LivenessAnalysis live(*lir_fn);
                     live.run();
                     codegen::run_linear_scan_regalloc(*lir_fn, live, CallingConvention::sysv64());
-                    CertifiedLirEquivResult pres = verify_x64_peephole_certified(*lir_fn, copts);
-                    prec.status = pres.equiv.status;
-                    prec.certified = pres.is_equivalent();
-                    prec.cert_kind = pres.cert_kind;
-                    prec.proof_steps_checked = pres.proof_steps_checked;
-                    prec.diagnostic = pres.equiv.diagnostic;
-                    if (pres.is_equivalent()) {
-                        if (opts.verify_certificates) {
-                            std::string err;
-                            prec.certificate_rechecked = verify_x64_peephole_certificate(*lir_fn, pres, copts, &err);
-                            if (!prec.certificate_rechecked) {
-                                prec.certified = false;
-                                prec.diagnostic = "x64 peephole zero-SAT certificate check failed: " + err;
-                                ++report.certificate_failures;
+
+                    if (opts.verify_regalloc) {
+                        ++report.functions_checked;
+                        PassTvRecord rrec;
+                        rrec.pass_name = "x64_regalloc";
+                        rrec.function_name = std::string(fn->name());
+                        CertifiedMirEquivResult rres =
+                            verify_x64_regalloc_equivalence_certified(*fn, *pre_ra_copy, *lir_fn, copts);
+                        rrec.status = rres.equiv.status;
+                        rrec.certified = rres.is_equivalent();
+                        rrec.cert_kind = rres.cert_kind;
+                        rrec.proof_steps_checked = rres.proof_steps_checked;
+                        rrec.diagnostic = rres.equiv.diagnostic;
+                        if (rres.is_equivalent()) {
+                            if (opts.verify_certificates) {
+                                std::string err;
+                                rrec.certificate_rechecked =
+                                    verify_x64_regalloc_certificate(*fn, *pre_ra_copy, *lir_fn, rres, copts, &err);
+                                if (!rrec.certificate_rechecked) {
+                                    rrec.certified = false;
+                                    rrec.diagnostic = "x64 regalloc zero-SAT certificate check failed: " + err;
+                                    ++report.certificate_failures;
+                                    record_failure(report, rrec);
+                                }
+                            }
+                            if (rrec.certified) {
+                                ++report.proven_certified;
+                                report.total_proof_steps_checked += rres.proof_steps_checked;
+                            }
+                        } else if (rres.equiv.is_equivalent()) {
+                            rrec.certified = false;
+                            rrec.diagnostic = "x64 regalloc returned ProvenEquivalent without an independently verified certificate";
+                            ++report.certificate_failures;
+                            record_failure(report, rrec);
+                        } else if (rres.equiv.is_counterexample()) {
+                            ++report.counterexamples;
+                            record_failure(report, rrec);
+                        } else if (rres.equiv.status == EquivStatus::Unknown) {
+                            ++report.unknowns;
+                            if (opts.strict_require_proven) {
+                                if (rrec.diagnostic.empty()) rrec.diagnostic = "x64 regalloc solver returned Unknown under strict TV";
+                                record_failure(report, rrec);
+                            }
+                        } else {
+                            ++report.unsupported;
+                            if (opts.strict_require_proven) {
+                                if (rrec.diagnostic.empty()) rrec.diagnostic = "x64 regalloc unsupported under strict TV";
+                                record_failure(report, rrec);
+                            }
+                        }
+                        report.records.push_back(std::move(rrec));
+                    }
+
+                    if (opts.verify_x64_peephole) {
+                        ++report.functions_checked;
+                        PassTvRecord prec;
+                        prec.pass_name = "x64_peephole";
+                        prec.function_name = std::string(fn->name());
+                        CertifiedLirEquivResult pres = verify_x64_peephole_certified(*lir_fn, copts);
+                        prec.status = pres.equiv.status;
+                        prec.certified = pres.is_equivalent();
+                        prec.cert_kind = pres.cert_kind;
+                        prec.proof_steps_checked = pres.proof_steps_checked;
+                        prec.diagnostic = pres.equiv.diagnostic;
+                        if (pres.is_equivalent()) {
+                            if (opts.verify_certificates) {
+                                std::string err;
+                                prec.certificate_rechecked = verify_x64_peephole_certificate(*lir_fn, pres, copts, &err);
+                                if (!prec.certificate_rechecked) {
+                                    prec.certified = false;
+                                    prec.diagnostic = "x64 peephole zero-SAT certificate check failed: " + err;
+                                    ++report.certificate_failures;
+                                    record_failure(report, prec);
+                                }
+                            }
+                            if (prec.certified) {
+                                ++report.proven_certified;
+                                report.total_proof_steps_checked += pres.proof_steps_checked;
+                            }
+                        } else if (pres.equiv.is_equivalent()) {
+                            prec.certified = false;
+                            prec.diagnostic = prec.diagnostic.empty()
+                                ? "x64 peephole returned ProvenEquivalent without an independently verified certificate"
+                                : prec.diagnostic;
+                            ++report.certificate_failures;
+                            record_failure(report, prec);
+                        } else if (pres.equiv.is_counterexample()) {
+                            ++report.counterexamples;
+                            record_failure(report, prec);
+                        } else if (pres.equiv.status == EquivStatus::Unknown) {
+                            ++report.unknowns;
+                            if (opts.strict_require_proven) {
+                                if (prec.diagnostic.empty()) {
+                                    prec.diagnostic = "x64 peephole solver returned Unknown under strict TV";
+                                }
+                                record_failure(report, prec);
+                            }
+                        } else {
+                            ++report.unsupported;
+                            if (opts.strict_require_proven) {
+                                if (prec.diagnostic.empty()) {
+                                    prec.diagnostic = "x64 peephole unsupported under strict TV";
+                                }
                                 record_failure(report, prec);
                             }
                         }
-                        if (prec.certified) {
-                            ++report.proven_certified;
-                            report.total_proof_steps_checked += pres.proof_steps_checked;
-                        }
-                    } else if (pres.equiv.is_equivalent()) {
-                        prec.certified = false;
-                        prec.diagnostic = prec.diagnostic.empty()
-                            ? "x64 peephole returned ProvenEquivalent without an independently verified certificate"
-                            : prec.diagnostic;
-                        ++report.certificate_failures;
-                        record_failure(report, prec);
-                    } else if (pres.equiv.is_counterexample()) {
-                        ++report.counterexamples;
-                        record_failure(report, prec);
-                    } else if (pres.equiv.status == EquivStatus::Unknown) {
-                        ++report.unknowns;
-                        if (opts.strict_require_proven) {
-                            if (prec.diagnostic.empty()) {
-                                prec.diagnostic = "x64 peephole solver returned Unknown under strict TV";
-                            }
-                            record_failure(report, prec);
-                        }
-                    } else {
-                        ++report.unsupported;
-                        if (opts.strict_require_proven) {
-                            if (prec.diagnostic.empty()) {
-                                prec.diagnostic = "x64 peephole unsupported under strict TV";
-                            }
-                            record_failure(report, prec);
-                        }
+                        report.records.push_back(std::move(prec));
                     }
-                    report.records.push_back(std::move(prec));
                 }
             }
         }
@@ -517,6 +614,7 @@ PipelineTvReport verify_module_isel_certified(
                 if (opts.strict_require_proven) record_failure(report, rec);
                 report.records.push_back(std::move(rec));
             } else {
+                lir_fn->sort_blocks_rpo();
                 CertifiedMirEquivResult res = verify_arm64_isel_equivalence_certified(*fn, *lir_fn, copts);
                 rec.status = res.equiv.status;
                 rec.certified = res.is_equivalent();
@@ -566,6 +664,116 @@ PipelineTvReport verify_module_isel_certified(
                     }
                 }
                 report.records.push_back(std::move(rec));
+
+                if (opts.verify_regalloc || opts.verify_arm64_peephole) {
+                    std::unique_ptr<codegen::LirFunction> pre_ra_copy;
+                    if (opts.verify_regalloc) pre_ra_copy = clone_lir_function_for_tv(*lir_fn);
+                    codegen::LivenessAnalysis live(*lir_fn);
+                    live.run();
+                    codegen::run_linear_scan_regalloc(*lir_fn, live, CallingConvention::apple_aapcs64());
+
+                    if (opts.verify_regalloc) {
+                        ++report.functions_checked;
+                        PassTvRecord rrec;
+                        rrec.pass_name = "arm64_regalloc";
+                        rrec.function_name = std::string(fn->name());
+                        CertifiedMirEquivResult rres =
+                            verify_arm64_regalloc_equivalence_certified(*fn, *pre_ra_copy, *lir_fn, copts);
+                        rrec.status = rres.equiv.status;
+                        rrec.certified = rres.is_equivalent();
+                        rrec.cert_kind = rres.cert_kind;
+                        rrec.proof_steps_checked = rres.proof_steps_checked;
+                        rrec.diagnostic = rres.equiv.diagnostic;
+                        if (rres.is_equivalent()) {
+                            if (opts.verify_certificates) {
+                                std::string err;
+                                rrec.certificate_rechecked =
+                                    verify_arm64_regalloc_certificate(*fn, *pre_ra_copy, *lir_fn, rres, copts, &err);
+                                if (!rrec.certificate_rechecked) {
+                                    rrec.certified = false;
+                                    rrec.diagnostic = "ARM64 regalloc zero-SAT certificate check failed: " + err;
+                                    ++report.certificate_failures;
+                                    record_failure(report, rrec);
+                                }
+                            }
+                            if (rrec.certified) {
+                                ++report.proven_certified;
+                                report.total_proof_steps_checked += rres.proof_steps_checked;
+                            }
+                        } else if (rres.equiv.is_equivalent()) {
+                            rrec.certified = false;
+                            rrec.diagnostic = "ARM64 regalloc returned ProvenEquivalent without an independently verified certificate";
+                            ++report.certificate_failures;
+                            record_failure(report, rrec);
+                        } else if (rres.equiv.is_counterexample()) {
+                            ++report.counterexamples;
+                            record_failure(report, rrec);
+                        } else if (rres.equiv.status == EquivStatus::Unknown) {
+                            ++report.unknowns;
+                            if (opts.strict_require_proven) {
+                                if (rrec.diagnostic.empty()) rrec.diagnostic = "ARM64 regalloc solver returned Unknown under strict TV";
+                                record_failure(report, rrec);
+                            }
+                        } else {
+                            ++report.unsupported;
+                            if (opts.strict_require_proven) {
+                                if (rrec.diagnostic.empty()) rrec.diagnostic = "ARM64 regalloc unsupported under strict TV";
+                                record_failure(report, rrec);
+                            }
+                        }
+                        report.records.push_back(std::move(rrec));
+                    }
+
+                    if (opts.verify_arm64_peephole) {
+                        ++report.functions_checked;
+                        PassTvRecord prec;
+                        prec.pass_name = "arm64_peephole";
+                        prec.function_name = std::string(fn->name());
+                        CertifiedLirEquivResult pres = verify_arm64_peephole_certified(*lir_fn, copts);
+                        prec.status = pres.equiv.status;
+                        prec.certified = pres.is_equivalent();
+                        prec.cert_kind = pres.cert_kind;
+                        prec.proof_steps_checked = pres.proof_steps_checked;
+                        prec.diagnostic = pres.equiv.diagnostic;
+                        if (pres.is_equivalent()) {
+                            if (opts.verify_certificates) {
+                                std::string err;
+                                prec.certificate_rechecked = verify_arm64_peephole_certificate(*lir_fn, pres, copts, &err);
+                                if (!prec.certificate_rechecked) {
+                                    prec.certified = false;
+                                    prec.diagnostic = "ARM64 peephole zero-SAT certificate check failed: " + err;
+                                    ++report.certificate_failures;
+                                    record_failure(report, prec);
+                                }
+                            }
+                            if (prec.certified) {
+                                ++report.proven_certified;
+                                report.total_proof_steps_checked += pres.proof_steps_checked;
+                            }
+                        } else if (pres.equiv.is_equivalent()) {
+                            prec.certified = false;
+                            prec.diagnostic = "ARM64 peephole returned ProvenEquivalent without an independently verified certificate";
+                            ++report.certificate_failures;
+                            record_failure(report, prec);
+                        } else if (pres.equiv.is_counterexample()) {
+                            ++report.counterexamples;
+                            record_failure(report, prec);
+                        } else if (pres.equiv.status == EquivStatus::Unknown) {
+                            ++report.unknowns;
+                            if (opts.strict_require_proven) {
+                                if (prec.diagnostic.empty()) prec.diagnostic = "ARM64 peephole solver returned Unknown under strict TV";
+                                record_failure(report, prec);
+                            }
+                        } else {
+                            ++report.unsupported;
+                            if (opts.strict_require_proven) {
+                                if (prec.diagnostic.empty()) prec.diagnostic = "ARM64 peephole unsupported under strict TV";
+                                record_failure(report, prec);
+                            }
+                        }
+                        report.records.push_back(std::move(prec));
+                    }
+                }
             }
         }
     }

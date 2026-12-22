@@ -367,6 +367,49 @@ CertifiedMirEquivResult verify_arm64_isel_certified(
     const CertifiedMirEquivOptions& opts = {}
 );
 
+/// Proof-carrying semantic equivalence between pre-regalloc and post-regalloc
+/// x64 LIR functions (`pre_ra == post_ra`), verifying bit-exact return value,
+/// trap conditions, and observable memory stores across spills, reloads,
+/// interval splits, constant-slot pooling, and parallel copies.
+CertifiedMirEquivResult verify_x64_regalloc_equivalence_certified(
+    const Function& mir_fn,
+    const codegen::LirFunction& pre_ra,
+    const codegen::LirFunction& post_ra,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedMirEquivResult` for `pre_ra == post_ra`
+/// x64 register allocation with ZERO SAT search.
+bool verify_x64_regalloc_certificate(
+    const Function& mir_fn,
+    const codegen::LirFunction& pre_ra,
+    const codegen::LirFunction& post_ra,
+    const CertifiedMirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
+);
+
+/// Proof-carrying semantic equivalence between pre-regalloc and post-regalloc
+/// AArch64 LIR functions (`pre_ra == post_ra`), verifying bit-exact return value,
+/// vector lanes, trap conditions, and observable memory stores.
+CertifiedMirEquivResult verify_arm64_regalloc_equivalence_certified(
+    const Function& mir_fn,
+    const codegen::LirFunction& pre_ra,
+    const codegen::LirFunction& post_ra,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedMirEquivResult` for `pre_ra == post_ra`
+/// AArch64 register allocation with ZERO SAT search.
+bool verify_arm64_regalloc_certificate(
+    const Function& mir_fn,
+    const codegen::LirFunction& pre_ra,
+    const codegen::LirFunction& post_ra,
+    const CertifiedMirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
+);
+
 inline LirEquivResult verify_lir_equivalence(
     const codegen::LirBlock& before,
     const codegen::LirBlock& after,
@@ -414,6 +457,10 @@ using verify::verify_arm64_isel_equivalence;
 using verify::verify_arm64_isel_equivalence_certified;
 using verify::verify_arm64_isel;
 using verify::verify_arm64_isel_certified;
+using verify::verify_x64_regalloc_equivalence_certified;
+using verify::verify_x64_regalloc_certificate;
+using verify::verify_arm64_regalloc_equivalence_certified;
+using verify::verify_arm64_regalloc_certificate;
 } // namespace brass
 
 #include <brass/verify/gpu_equiv.hpp>

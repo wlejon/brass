@@ -23,6 +23,11 @@ struct PipelineTvOptions {
     bool strict_require_proven = false;
     /// Also verify x64 post-regalloc peephole optimization during `verify_module_isel_certified`.
     bool verify_x64_peephole = true;
+    /// Also verify AArch64 post-regalloc peephole optimization during `verify_module_isel_certified`.
+    bool verify_arm64_peephole = false;
+    /// Also verify certified `Pre-RA LIR == Post-RA LIR` register allocation equivalence
+    /// during `verify_module_isel_certified` for each enabled target.
+    bool verify_regalloc = false;
 
     PipelineTvOptions() {
         cert_opts.prefer_lrat_only = true;

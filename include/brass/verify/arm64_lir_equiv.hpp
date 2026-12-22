@@ -35,17 +35,7 @@ struct Arm64CcmpStep {
     aarch64::Condition cond = aarch64::Condition::EQ;
 };
 
-/// Verify semantic equivalence between two AArch64 LIR basic blocks (`before` and `after`),
-/// modeling:
-/// - All 31 AArch64 GPRs (`X0..X30` as 64-bit `BV64`, plus `SP` and `XZR`), enforcing the
-///   ARMv8-A architectural rule that any 32-bit `W`-register write unconditionally zero-extends
-///   bits `[63:32]` of `Xn`,
-/// - All 32 SIMD/FP `V0..V31` 128-bit registers (including scalar `S`/`D` upper-bit zeroing),
-/// - Virtual registers, stack/spill slots, local frame slots, and memory loads/stores,
-/// - `NZCV` condition flags (`Negative`, `Zero`, `Carry` with ARM64 not-borrow subtraction
-///   polarity, and signed `oVerflow` for `adds`/`subs`/`cmp`/`cmn`/`ands`/`tst`/`fcmp`),
-/// - Conditional select (`csel` / `Cmovcc`), conditional set (`cset` / `Setcc`), and
-///   conditional/unconditional branches (`b.cond` / `Jcc`, `b` / `Jmp`).
+/// Verify semantic equivalence between two AArch64 LIR basic blocks (`before` and `after`).
 LirEquivResult verify_arm64_lir_block_equivalence(
     const codegen::LirBlock& before,
     const codegen::LirBlock& after,
@@ -53,6 +43,30 @@ LirEquivResult verify_arm64_lir_block_equivalence(
     uint32_t live_out_vec_mask = kArm64AllVecMask,
     bool check_flags = true,
     uint32_t fallthrough_block_id = UINT32_MAX
+);
+
+/// Proof-carrying AArch64 LIR basic block equivalence with independently verified certificate.
+CertifiedLirEquivResult verify_arm64_lir_block_equivalence_certified(
+    const codegen::LirBlock& before,
+    const codegen::LirBlock& after,
+    uint32_t live_out_gpr_mask = kArm64AllGprsMask,
+    uint32_t live_out_vec_mask = kArm64AllVecMask,
+    bool check_flags = true,
+    uint32_t fallthrough_block_id = UINT32_MAX,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedLirEquivResult` for an AArch64 LIR block pair with ZERO SAT search.
+bool verify_arm64_lir_block_certificate(
+    const codegen::LirBlock& before,
+    const codegen::LirBlock& after,
+    const CertifiedLirEquivResult& cert,
+    uint32_t live_out_gpr_mask = kArm64AllGprsMask,
+    uint32_t live_out_vec_mask = kArm64AllVecMask,
+    bool check_flags = true,
+    uint32_t fallthrough_block_id = UINT32_MAX,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
 );
 
 inline LirEquivResult verify_aarch64_lir_block_equivalence(
@@ -86,16 +100,47 @@ inline LirEquivResult verify_aarch64_lir_equivalence(
 }
 
 /// Verify every basic block of two AArch64 LIR functions (`before` and `after`),
-/// automatically computing per-block fallthrough successors and whether `NZCV` is live
-/// at the end of each block.
+/// automatically computing per-block fallthrough successors and transitive `NZCV` liveness.
 LirEquivResult verify_arm64_lir_function_equivalence(
     const codegen::LirFunction& before,
     const codegen::LirFunction& after
 );
 
+/// Proof-carrying equivalence across all basic blocks of two AArch64 LIR functions.
+CertifiedLirEquivResult verify_arm64_lir_function_equivalence_certified(
+    const codegen::LirFunction& before,
+    const codegen::LirFunction& after,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedLirEquivResult` across all blocks of two
+/// AArch64 LIR functions with ZERO SAT search.
+bool verify_arm64_lir_function_certificate(
+    const codegen::LirFunction& before,
+    const codegen::LirFunction& after,
+    const CertifiedLirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
+);
+
 /// Run `PeepholeOptimizer` on a clone of an AArch64 `LirFunction` and symbolically
 /// verify that every optimized basic block is bit-exact equivalent to the original.
 LirEquivResult verify_arm64_peephole(const codegen::LirFunction& fn);
+
+/// Clone an AArch64 `LirFunction`, run `PeepholeOptimizer` on the clone, and return a certified proof.
+CertifiedLirEquivResult verify_arm64_peephole_certified(
+    const codegen::LirFunction& fn,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedLirEquivResult` produced by
+/// `verify_arm64_peephole_certified` with ZERO SAT search.
+bool verify_arm64_peephole_certificate(
+    const codegen::LirFunction& fn,
+    const CertifiedLirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
+);
 
 /// Symbolically verify that an AArch64 `ccmp` / `ccmn` sequence after an initial compare
 /// is bit-exact equivalent to a boolean conjunction/disjunction of two comparisons
@@ -122,8 +167,14 @@ using verify::kArm64AllVecMask;
 using verify::verify_aarch64_lir_block_equivalence;
 using verify::verify_aarch64_lir_equivalence;
 using verify::verify_arm64_ccmp_chain;
+using verify::verify_arm64_lir_block_certificate;
 using verify::verify_arm64_lir_block_equivalence;
+using verify::verify_arm64_lir_block_equivalence_certified;
 using verify::verify_arm64_lir_equivalence;
+using verify::verify_arm64_lir_function_certificate;
 using verify::verify_arm64_lir_function_equivalence;
+using verify::verify_arm64_lir_function_equivalence_certified;
 using verify::verify_arm64_peephole;
+using verify::verify_arm64_peephole_certificate;
+using verify::verify_arm64_peephole_certified;
 } // namespace brass
