@@ -1,6 +1,7 @@
 #pragma once
 
 #include <brass/verify/sat_proof.hpp>
+#include <brass/verify/verify_sha256.hpp>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -178,7 +179,9 @@ inline constexpr int64_t sign_extend_bits(uint64_t v, uint32_t w) noexcept {
 
 class BVContext {
 public:
-    BVContext();
+    explicit BVContext(bool raw_no_rewrite = false);
+
+    bool is_raw_no_rewrite() const noexcept { return raw_no_rewrite_; }
 
     BVNodeId make_const(uint64_t val, uint32_t width);
     BVNodeId make_var(std::string name, uint32_t width, bool is_float = false);
@@ -238,6 +241,7 @@ private:
     std::unordered_map<BVNode, BVNodeId, BVNodeHasher> memo_;
     std::unordered_map<uint64_t, BVNodeId> extract_memo_;
     mutable BVCone scratch_cone_;
+    bool raw_no_rewrite_ = false;
 };
 
 struct SolveOutcome {
@@ -296,6 +300,8 @@ struct CertifiedSolveOptions {
     bool require_checked_proof = true;
     /// Retain the full SatProof object in CertifiedSolveOutcome when LratSatProof is used.
     bool retain_sat_proof = true;
+    /// Skip Simplex/Farkas and always produce an LRAT SatProof for non-constant VCs.
+    bool prefer_lrat_only = false;
 };
 
 struct CertifiedSolveOutcome {
@@ -303,6 +309,9 @@ struct CertifiedSolveOutcome {
     std::vector<uint64_t> model;
     ProofCertificateKind cert_kind = ProofCertificateKind::None;
     bool independently_verified = false;
+    /// True when the input BVContext was built in raw_no_rewrite mode (no
+    /// construction-time algebraic, interval, FP, or array folding).
+    bool constructed_without_rewrites = false;
     /// True when Array/UF Ackermann/McCarthy elimination lowered the query to
     /// pure BV before proof generation (so the proof certifies the lowered BV
     /// formula, and Sat models cannot be replayed directly via ctx.eval_concrete).
@@ -319,6 +328,15 @@ CertifiedSolveOutcome solve_nonzero_certified(
     const BVContext& ctx,
     BVNodeId bad_cond,
     const CertifiedSolveOptions& opts = {}
+);
+
+/// Deterministically emit the exact bit-blasted CNF (original clauses only,
+/// no SAT solving) used by `solve_nonzero_certified` for `bad_cond`, and
+/// return the SHA-256 digest of its canonical DIMACS CNF text.
+Sha256Digest compute_certified_vc_cnf_sha256(
+    const BVContext& ctx,
+    BVNodeId bad_cond,
+    SatProof* out_cnf = nullptr
 );
 
 struct MagicConstU32 {

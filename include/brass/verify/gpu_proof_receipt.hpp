@@ -1,8 +1,10 @@
 #pragma once
 
+#include <brass/verify/bv_solver.hpp>
 #include <brass/verify/gpu_kernel_prover.hpp>
 #include <brass/verify/gpu_sandbox_instrument.hpp>
 #include <brass/verify/sat_proof.hpp>
+#include <brass/verify/verify_sha256.hpp>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -49,9 +51,41 @@ struct GpuProofBundle {
     std::vector<SatProof> sat_proofs;
 };
 
+/// One verification condition (VC) proof record bound to its exact SMT-LIB2
+/// formula digest and bit-blasted DIMACS CNF SHA-256 digest.
+struct GpuVcProofRecord {
+    std::string vc_name;
+    Sha256Digest vc_smt2_sha256{};
+    Sha256Digest cnf_sha256{};
+    ProofCertificateKind cert_kind = ProofCertificateKind::None;
+    SatProof sat_proof;
+};
+
+/// VC-bound, SHA-256-digested proof-carrying GPU kernel safety bundle.
+/// Unlike raw `GpuProofBundle`, `verify_gpu_mir_proof_bundle` re-derives every
+/// expected VC and its bit-blasted CNF directly from `(mir_fn, contract, opts)`
+/// (without running SAT search) and checks 1:1 SHA-256 correspondence with
+/// every attached LRAT proof, preventing dummy-proof forgery.
+struct GpuCertifiedBundle {
+    GpuProofReceipt receipt{};
+    Sha256Digest spirv_sha256{};
+    Sha256Digest contract_sha256{};
+    Sha256Digest prover_opts_sha256{};
+    Sha256Digest vc_bundle_sha256{};
+    std::vector<GpuVcProofRecord> vc_records;
+    bool proven = false;
+    std::string diagnostic;
+};
+
 std::pair<uint64_t, uint64_t> hash_spirv_words(std::span<const uint32_t> words) noexcept;
 std::pair<uint64_t, uint64_t> hash_gpu_contract(const GpuKernelContract& contract) noexcept;
 std::pair<uint64_t, uint64_t> hash_gpu_proof_bundle(std::span<const SatProof> proofs) noexcept;
+Sha256Digest sha256_spirv_words(std::span<const uint32_t> words) noexcept;
+Sha256Digest sha256_gpu_contract(const GpuKernelContract& contract) noexcept;
+Sha256Digest sha256_gpu_prover_options(
+    const GpuKernelContract& contract,
+    const GpuProverOptions& opts) noexcept;
+Sha256Digest sha256_gpu_vc_records(std::span<const GpuVcProofRecord> records) noexcept;
 uint64_t current_codegen_fingerprint_hash() noexcept;
 
 GpuProofReceipt issue_gpu_proof_receipt(
@@ -94,22 +128,52 @@ bool verify_gpu_proof_bundle(
     std::string* err_out = nullptr,
     bool require_pure_smt = false);
 
+/// Extract all memory-safety & barrier VCs from `(mir_fn, contract, opts)`,
+/// discharge every VC with `solve_nonzero_certified` (LRAT), and package a
+/// SHA-256 VC-bound `GpuCertifiedBundle`.
+GpuCertifiedBundle issue_gpu_mir_proof_bundle(
+    const Function& mir_fn,
+    std::span<const uint32_t> spirv_words,
+    const GpuKernelContract& contract,
+    const GpuProverOptions& opts);
+
+/// Verify a VC-bound `GpuCertifiedBundle` in linear time (zero SAT search):
+/// checks SHA-256 digests of SPIR-V, contract, and VC records; re-derives every
+/// expected VC and its canonical DIMACS CNF SHA-256 from `(mir_fn, contract, opts)`;
+/// enforces 1:1 VC correspondence; and independently runs `verify_lrat_proof`
+/// on every LRAT record.
+bool verify_gpu_mir_proof_bundle(
+    const Function& mir_fn,
+    const GpuCertifiedBundle& bundle,
+    std::span<const uint32_t> spirv_words,
+    const GpuKernelContract& contract,
+    const GpuProverOptions& opts,
+    std::string* err_out = nullptr);
+
 std::vector<uint8_t> serialize_gpu_proof_receipt(const GpuProofReceipt& receipt);
 bool deserialize_gpu_proof_receipt(std::span<const uint8_t> bytes, GpuProofReceipt& out);
 
 } // namespace brass::verify
 
 namespace brass {
+using verify::GpuCertifiedBundle;
 using verify::GpuProofBundle;
 using verify::GpuProofReceipt;
+using verify::GpuVcProofRecord;
 using verify::current_codegen_fingerprint_hash;
 using verify::deserialize_gpu_proof_receipt;
 using verify::hash_gpu_contract;
 using verify::hash_gpu_proof_bundle;
 using verify::hash_spirv_words;
+using verify::issue_gpu_mir_proof_bundle;
 using verify::issue_gpu_proof_bundle;
 using verify::issue_gpu_proof_receipt;
 using verify::serialize_gpu_proof_receipt;
+using verify::sha256_gpu_contract;
+using verify::sha256_gpu_prover_options;
+using verify::sha256_gpu_vc_records;
+using verify::sha256_spirv_words;
+using verify::verify_gpu_mir_proof_bundle;
 using verify::verify_gpu_proof_bundle;
 using verify::verify_gpu_proof_receipt;
 } // namespace brass

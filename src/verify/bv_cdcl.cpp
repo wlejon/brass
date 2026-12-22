@@ -491,7 +491,9 @@ void BitBlaster::blast_node(size_t id) {
         case BVOp::Sge: out[0] = CDCLSolver::neg(blast_slt(bits[n.a], bits[n.b])); break;
 
         case BVOp::Ite: {
-            Lit c = bit_at(bits[n.a], 0);
+            const auto& bc = bits[n.a];
+            Lit c = sat.false_lit();
+            for (Lit b : bc) c = sat.mk_or(c, b);
             const auto& bt = bits[n.b];
             const auto& bf = bits[n.c];
             for (uint32_t i = 0; i < w; ++i) {
@@ -748,7 +750,7 @@ SolveOutcome solve_nonzero_impl(
 
     // Theory lowering for Arrays (Select/Store) & Uninterpreted Functions (EUF)
     if (cone_has_arrays_or_uf(ctx, bad_cond)) {
-        BVContext lowered_ctx;
+        BVContext lowered_ctx(ctx.is_raw_no_rewrite());
         BVNodeId lowered_root = 0;
         std::vector<uint32_t> orig_to_out;
         if (!eliminate_arrays_and_uf(ctx, bad_cond, lowered_ctx, lowered_root, orig_to_out)) {

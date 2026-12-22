@@ -33,17 +33,18 @@ GpuMemorySafetyResult check_trace_memory_safety(
         if (c.param_index >= env.param_vars.size()) continue;
         BVNodeId lhs = env.param_vars[c.param_index];
         uint32_t lw = ctx.width(lhs);
+        BVNodeId lhs64 = gpu_coerce_width(ctx, lhs, 64, false);
         if (c.min_val > 0) {
             light_domain = bv_bin(ctx, BVOp::And, 1, light_domain,
-                bv_bin(ctx, BVOp::Uge, 1, lhs, bv_const(ctx, lw, c.min_val)));
+                bv_bin(ctx, BVOp::Uge, 1, lhs64, bv_const(ctx, 64, c.min_val)));
         }
         if (c.max_val > 0) {
             light_domain = bv_bin(ctx, BVOp::And, 1, light_domain,
-                bv_bin(ctx, BVOp::Ule, 1, lhs, bv_const(ctx, lw, c.max_val)));
+                bv_bin(ctx, BVOp::Ule, 1, lhs64, bv_const(ctx, 64, c.max_val)));
         }
         if (c.rhs_param_index != UINT32_MAX && c.rhs_param_index < env.param_vars.size()) {
-            BVNodeId rhs = gpu_coerce_width(ctx, env.param_vars[c.rhs_param_index], lw, false);
-            light_domain = bv_bin(ctx, BVOp::And, 1, light_domain, bv_bin(ctx, BVOp::Ule, 1, lhs, rhs));
+            BVNodeId rhs64 = gpu_coerce_width(ctx, env.param_vars[c.rhs_param_index], 64, false);
+            light_domain = bv_bin(ctx, BVOp::And, 1, light_domain, bv_bin(ctx, BVOp::Ule, 1, lhs64, rhs64));
         }
         if (c.divisor_param != UINT32_MAX && c.divisor_param < env.param_vars.size()) {
             BVNodeId rhs32 = gpu_coerce_width(ctx, env.param_vars[c.divisor_param], 32, false);
@@ -84,10 +85,9 @@ GpuMemorySafetyResult check_trace_memory_safety(
         uint64_t off = std::min<uint64_t>(bspec.elem_offset, kMaxProverDim1D);
         uint64_t avail = kMaxProverDim1D - off;
         auto bound_dim = [&](uint32_t idx, uint64_t hi) {
-            BVNodeId lvar = env.param_vars[idx];
-            uint32_t lw = ctx.width(lvar);
+            BVNodeId lvar64 = gpu_coerce_width(ctx, env.param_vars[idx], 64, false);
             light_domain = bv_bin(ctx, BVOp::And, 1, light_domain,
-                bv_bin(ctx, BVOp::Ule, 1, lvar, bv_const(ctx, lw, hi)));
+                bv_bin(ctx, BVOp::Ule, 1, lvar64, bv_const(ctx, 64, hi)));
         };
         if (dims.size() == 1) {
             bound_dim(dims[0], avail / scale);

@@ -34,7 +34,7 @@ constexpr bool is_commutative(BVOp op) noexcept {
 
 } // namespace
 
-BVContext::BVContext() {
+BVContext::BVContext(bool raw_no_rewrite) : raw_no_rewrite_(raw_no_rewrite) {
     // Node 0 is always 1-bit constant 0
     BVNode zero;
     zero.op = BVOp::Const;
@@ -74,6 +74,9 @@ BVInterval BVContext::compute_interval(const BVNode& n) const noexcept {
         iv.known_zeros = ~c;
         iv.known_ones = c;
         compute_fp_interval(n, iv);
+        return iv;
+    }
+    if (raw_no_rewrite_) {
         return iv;
     }
 
@@ -282,6 +285,10 @@ BVNodeId BVContext::make_var(std::string name, uint32_t width, bool is_float) {
 BVNodeId BVContext::make_extract(BVNodeId a, uint32_t hi, uint32_t lo) {
     const BVNode na = nodes_[a];
     uint32_t w = hi - lo + 1;
+    if (raw_no_rewrite_) {
+        BVNode n; n.op = BVOp::Extract; n.width = w; n.a = a; n.imm = hi; n.extra = lo;
+        return intern(n);
+    }
     uint64_t w_mask = width_mask(w);
     if (lo == 0 && hi + 1 == na.width) {
         return a;
@@ -352,6 +359,10 @@ BVNodeId BVContext::make_concat(BVNodeId hi, BVNodeId lo) {
     const BVNode nhi = nodes_[hi];
     const BVNode nlo = nodes_[lo];
     uint32_t w = nhi.width + nlo.width;
+    if (raw_no_rewrite_) {
+        BVNode n; n.op = BVOp::Concat; n.width = w; n.a = hi; n.b = lo;
+        return intern(n);
+    }
     if (nhi.op == BVOp::Const && nlo.op == BVOp::Const && w <= 64 && nlo.width < 64) {
         uint64_t v = ((nhi.imm & width_mask(nhi.width)) << nlo.width) | (nlo.imm & width_mask(nlo.width));
         return make_const(v, w);
@@ -375,6 +386,10 @@ BVNodeId BVContext::make_zext(BVNodeId a, uint32_t ext_bits) {
     if (ext_bits == 0) return a;
     const BVNode na = nodes_[a];
     uint32_t w = na.width + ext_bits;
+    if (raw_no_rewrite_) {
+        BVNode n; n.op = BVOp::ZExt; n.width = w; n.a = a; n.extra = ext_bits;
+        return intern(n);
+    }
     if (na.op == BVOp::Const) {
         return make_const(na.imm & width_mask(na.width), w);
     }
@@ -418,6 +433,10 @@ BVNodeId BVContext::make_sext(BVNodeId a, uint32_t ext_bits) {
     if (ext_bits == 0) return a;
     const BVNode na = nodes_[a];
     uint32_t w = na.width + ext_bits;
+    if (raw_no_rewrite_) {
+        BVNode n; n.op = BVOp::SExt; n.width = w; n.a = a; n.extra = ext_bits;
+        return intern(n);
+    }
     if (na.op == BVOp::Const) {
         int64_t sv = sign_extend_bits(na.imm, na.width);
         return make_const(static_cast<uint64_t>(sv), w);
@@ -443,6 +462,10 @@ BVNodeId BVContext::make_sext(BVNodeId a, uint32_t ext_bits) {
 BVNodeId BVContext::make_unary(BVOp op, BVNodeId a, uint32_t res_width) {
     const BVNode na = nodes_[a];
     uint32_t w = (res_width != 0) ? res_width : na.width;
+    if (raw_no_rewrite_) {
+        BVNode n; n.op = op; n.width = w; n.a = a;
+        return intern(n);
+    }
     if (na.op == BVOp::Const) {
         BVNode tmp;
         tmp.op = op;
@@ -476,6 +499,10 @@ BVNodeId BVContext::make_binary(BVOp op, BVNodeId a, BVNodeId b, uint32_t res_wi
                     op == BVOp::UAddOvf || op == BVOp::USubOvf || op == BVOp::UMulOvf ||
                     op == BVOp::SAddOvf || op == BVOp::SSubOvf || op == BVOp::SMulOvf);
     uint32_t w = (res_width != 0) ? res_width : (is_pred ? 1u : std::max(na.width, nb.width));
+    if (raw_no_rewrite_) {
+        BVNode n; n.op = op; n.width = w; n.a = a; n.b = b;
+        return intern(n);
+    }
     const uint64_t m = width_mask(na.width);
 
     if (op == BVOp::Ugt) return make_binary(BVOp::Ult, b, a, 1);
@@ -806,6 +833,10 @@ BVNodeId BVContext::make_ternary(BVOp op, BVNodeId a, BVNodeId b, BVNodeId c, ui
     const BVNode nb = nodes_[b];
     const BVNode nc = nodes_[c];
     uint32_t w = (res_width != 0) ? res_width : std::max({na.width, nb.width, nc.width});
+    if (raw_no_rewrite_) {
+        BVNode n; n.op = op; n.width = w; n.a = a; n.b = b; n.c = c;
+        return intern(n);
+    }
     if (na.op == BVOp::Const && nb.op == BVOp::Const && nc.op == BVOp::Const) {
         BVNode tmp;
         tmp.op = op;
@@ -825,6 +856,10 @@ BVNodeId BVContext::make_ternary(BVOp op, BVNodeId a, BVNodeId b, BVNodeId c, ui
 }
 
 BVNodeId BVContext::make_ite(BVNodeId cond, BVNodeId t_val, BVNodeId f_val) {
+    if (raw_no_rewrite_) {
+        BVNode n; n.op = BVOp::Ite; n.width = nodes_[t_val].width; n.a = cond; n.b = t_val; n.c = f_val;
+        return intern(n);
+    }
     if (t_val == f_val) return t_val;
     const BVNode nc = nodes_[cond];
     if (nc.op == BVOp::Const) {
@@ -873,15 +908,17 @@ BVNodeId BVContext::make_array_var(std::string name, uint32_t idx_width, uint32_
 }
 
 BVNodeId BVContext::make_select(BVNodeId arr, BVNodeId idx) {
-    while (arr < nodes_.size() && nodes_[arr].op == BVOp::Store) {
-        const BVNode& st = nodes_[arr];
-        if (st.b == idx) return st.c;
-        if (nodes_[st.b].op == BVOp::Const && nodes_[idx].op == BVOp::Const &&
-            nodes_[st.b].imm != nodes_[idx].imm) {
-            arr = st.a;
-            continue;
+    if (!raw_no_rewrite_) {
+        while (arr < nodes_.size() && nodes_[arr].op == BVOp::Store) {
+            const BVNode& st = nodes_[arr];
+            if (st.b == idx) return st.c;
+            if (nodes_[st.b].op == BVOp::Const && nodes_[idx].op == BVOp::Const &&
+                nodes_[st.b].imm != nodes_[idx].imm) {
+                arr = st.a;
+                continue;
+            }
+            break;
         }
-        break;
     }
     BVNode n;
     n.op = BVOp::Select;
@@ -892,7 +929,7 @@ BVNodeId BVContext::make_select(BVNodeId arr, BVNodeId idx) {
 }
 
 BVNodeId BVContext::make_store(BVNodeId arr, BVNodeId idx, BVNodeId val) {
-    if (arr < nodes_.size() && nodes_[arr].op == BVOp::Store && nodes_[arr].b == idx) {
+    if (!raw_no_rewrite_ && arr < nodes_.size() && nodes_[arr].op == BVOp::Store && nodes_[arr].b == idx) {
         arr = nodes_[arr].a;
     }
     BVNode n;

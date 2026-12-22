@@ -68,6 +68,102 @@ bool finalize_sat_proof(
     return true;
 }
 
+struct EmittedVcCnf {
+    bool root_unsat = false;
+    bool used_bit_split = false;
+    std::vector<CDCLSolver::Lit> diff_lits;
+};
+
+// Deterministic CNF emission shared between solve_bitblasted_cdcl and
+// compute_certified_vc_cnf_sha256 so proof-carrying verifiers can re-derive
+// the exact expected original_clauses without running SAT search.
+EmittedVcCnf emit_vc_cnf_into_blaster(
+    BitBlaster& blaster,
+    BVNodeId bad_cond,
+    bool add_bit_split_disjunction
+) {
+    EmittedVcCnf emitted;
+    const auto& nodes = blaster.ctx.nodes();
+    const auto& root = nodes[bad_cond];
+
+    if (root.width == 1) {
+        BVNodeId neq_eq_node = UINT32_MAX;
+        std::vector<BVNodeId> dom_nodes;
+        std::vector<BVNodeId> stack = {bad_cond};
+        while (!stack.empty()) {
+            BVNodeId u = stack.back();
+            stack.pop_back();
+            const BVNode& n = nodes[u];
+            if (n.op == BVOp::And && n.width == 1) {
+                stack.push_back(n.a);
+                stack.push_back(n.b);
+            } else if (neq_eq_node == UINT32_MAX && n.op == BVOp::Not && n.width == 1 &&
+                       nodes[n.a].op == BVOp::Eq && nodes[nodes[n.a].a].width > 1) {
+                neq_eq_node = n.a;
+            } else {
+                dom_nodes.push_back(u);
+            }
+        }
+        if (neq_eq_node != UINT32_MAX) {
+            emitted.used_bit_split = true;
+            blaster.blast_cone(bad_cond);
+            for (BVNodeId d : dom_nodes) {
+                if (!blaster.sat.add_clause(blaster.bits[d][0])) {
+                    emitted.root_unsat = true;
+                    return emitted;
+                }
+            }
+            const auto& ba = blaster.bits[nodes[neq_eq_node].a];
+            const auto& bb = blaster.bits[nodes[neq_eq_node].b];
+            const size_t bw = std::max(ba.size(), bb.size());
+            emitted.diff_lits.reserve(bw);
+            for (size_t bi = 0; bi < bw; ++bi) {
+                emitted.diff_lits.push_back(
+                    blaster.sat.mk_xor(blaster.bit_at(ba, bi), blaster.bit_at(bb, bi)));
+            }
+            if (add_bit_split_disjunction) {
+                if (!blaster.sat.add_clause(emitted.diff_lits)) {
+                    emitted.root_unsat = true;
+                    return emitted;
+                }
+            }
+            return emitted;
+        }
+
+        std::vector<BVNodeId> conjuncts;
+        std::vector<BVNodeId> cstack = {bad_cond};
+        while (!cstack.empty()) {
+            BVNodeId u = cstack.back();
+            cstack.pop_back();
+            const BVNode& n = nodes[u];
+            if (n.op == BVOp::And && n.width == 1) {
+                cstack.push_back(n.a);
+                cstack.push_back(n.b);
+            } else {
+                conjuncts.push_back(u);
+            }
+        }
+        for (BVNodeId c : conjuncts) {
+            blaster.blast_cone(c);
+            if (!blaster.sat.add_clause(blaster.bits[c][0])) {
+                emitted.root_unsat = true;
+                return emitted;
+            }
+        }
+        return emitted;
+    }
+
+    blaster.blast_cone(bad_cond);
+    CDCLSolver::Lit root_lit = blaster.sat.false_lit();
+    for (CDCLSolver::Lit b : blaster.bits[bad_cond]) {
+        root_lit = blaster.sat.mk_or(root_lit, b);
+    }
+    if (!blaster.sat.add_clause(root_lit)) {
+        emitted.root_unsat = true;
+    }
+    return emitted;
+}
+
 } // namespace
 
 void set_verify_sat_proofs(bool enabled) noexcept {
@@ -80,6 +176,34 @@ bool verify_sat_proofs_enabled() noexcept {
 
 uint64_t sat_proofs_verified_count() noexcept {
     return g_sat_proofs_verified.load(std::memory_order_relaxed);
+}
+
+Sha256Digest compute_certified_vc_cnf_sha256(
+    const BVContext& ctx,
+    BVNodeId bad_cond,
+    SatProof* out_cnf
+) {
+    if (bad_cond >= ctx.nodes().size()) {
+        return Sha256Digest{};
+    }
+    if (cone_has_arrays_or_uf(ctx, bad_cond)) {
+        BVContext lowered_ctx(ctx.is_raw_no_rewrite());
+        BVNodeId lowered_root = 0;
+        std::vector<uint32_t> orig_to_out;
+        if (!eliminate_arrays_and_uf(ctx, bad_cond, lowered_ctx, lowered_root, orig_to_out)) {
+            return Sha256Digest{};
+        }
+        return compute_certified_vc_cnf_sha256(lowered_ctx, lowered_root, out_cnf);
+    }
+    BitBlaster blaster(ctx);
+    blaster.sat.enable_proof_recording();
+    (void)emit_vc_cnf_into_blaster(blaster, bad_cond, /*add_bit_split_disjunction=*/true);
+    SatProof cnf = blaster.sat.extract_proof();
+    cnf.steps.clear();
+    SatProof canon = canonicalize_sat_proof(cnf);
+    const Sha256Digest digest = sha256_string(export_dimacs_cnf(canon));
+    if (out_cnf) *out_cnf = std::move(canon);
+    return digest;
 }
 
 SolveOutcome solve_bitblasted_cdcl(
@@ -134,123 +258,93 @@ SolveOutcome solve_bitblasted_cdcl(
         return false;
     };
 
-    if (root.width == 1) {
-        BVNodeId neq_eq_node = UINT32_MAX;
-        std::vector<BVNodeId> dom_nodes, stack = {bad_cond};
-        while (!stack.empty()) {
-            BVNodeId u = stack.back();
-            stack.pop_back();
-            const BVNode& n = nodes[u];
-            if (n.op == BVOp::And && n.width == 1) {
-                stack.push_back(n.a);
-                stack.push_back(n.b);
-            } else if (neq_eq_node == UINT32_MAX && n.op == BVOp::Not && n.width == 1 &&
-                       nodes[n.a].op == BVOp::Eq && nodes[nodes[n.a].a].width > 1) {
-                neq_eq_node = n.a;
-            } else {
-                dom_nodes.push_back(u);
-            }
-        }
-        if (neq_eq_node != UINT32_MAX) {
-            blaster.blast_cone(bad_cond);
-            for (BVNodeId d : dom_nodes) {
-                if (!blaster.sat.add_clause(blaster.bits[d][0])) {
-                    return accept_unsat();
-                }
-            }
-            const auto& ba = blaster.bits[nodes[neq_eq_node].a];
-            const auto& bb = blaster.bits[nodes[neq_eq_node].b];
-            const size_t bw = std::max(ba.size(), bb.size());
-            std::vector<CDCLSolver::Lit> diff_lits;
-            diff_lits.reserve(bw);
-            for (size_t bi = 0; bi < bw; ++bi) {
-                diff_lits.push_back(blaster.sat.mk_xor(blaster.bit_at(ba, bi), blaster.bit_at(bb, bi)));
-            }
-            if (record_and_verify_proof) {
-                if (!blaster.sat.add_clause(diff_lits)) {
-                    return accept_unsat();
-                }
-            }
+    EmittedVcCnf emitted = emit_vc_cnf_into_blaster(
+        blaster, bad_cond, /*add_bit_split_disjunction=*/record_and_verify_proof);
+    if (emitted.root_unsat) {
+        return accept_unsat();
+    }
 
-            bool all_bits_unsat = true;
-            uint32_t rem_conflicts = max_sat_conflicts;
-            for (size_t bi = 0; bi < bw; ++bi) {
-                CDCLSolver::Lit diff_i = diff_lits[bi];
-                SolveOutcome::Status bst = blaster.sat.solve_assuming(diff_i, rem_conflicts);
-                uint32_t used = blaster.sat.last_conflicts();
-                rem_conflicts = (used >= rem_conflicts) ? 0u : (rem_conflicts - used);
-                if (bst == SolveOutcome::Sat) {
-                    if (try_accept_sat()) {
-                        return out;
-                    }
-                    all_bits_unsat = false;
-                    break;
+    if (emitted.used_bit_split) {
+        bool all_bits_unsat = true;
+        uint32_t rem_conflicts = max_sat_conflicts;
+        const size_t bw = emitted.diff_lits.size();
+        for (size_t bi = 0; bi < bw; ++bi) {
+            CDCLSolver::Lit diff_i = emitted.diff_lits[bi];
+            SolveOutcome::Status bst = blaster.sat.solve_assuming(diff_i, rem_conflicts);
+            uint32_t used = blaster.sat.last_conflicts();
+            rem_conflicts = (used >= rem_conflicts) ? 0u : (rem_conflicts - used);
+            if (bst == SolveOutcome::Sat) {
+                if (try_accept_sat()) {
+                    return out;
                 }
-                if (bst == SolveOutcome::Unsat) {
-                    if (!blaster.sat.is_ok()) {
+                all_bits_unsat = false;
+                break;
+            }
+            if (bst == SolveOutcome::Unsat) {
+                if (!blaster.sat.is_ok()) {
+                    return accept_unsat();
+                }
+                if (record_and_verify_proof) {
+                    const uint64_t core_pid = blaster.sat.last_core_proof_id();
+                    if (core_pid == 0) {
+                        all_bits_unsat = false;
+                        break;
+                    }
+                    if (!blaster.sat.assert_derived_unit(CDCLSolver::neg(diff_i), core_pid)) {
                         return accept_unsat();
                     }
-                    if (record_and_verify_proof) {
-                        const uint64_t core_pid = blaster.sat.last_core_proof_id();
-                        if (core_pid == 0) {
-                            all_bits_unsat = false;
-                            break;
-                        }
-                        if (!blaster.sat.assert_derived_unit(CDCLSolver::neg(diff_i), core_pid)) {
-                            return accept_unsat();
-                        }
-                    } else {
-                        if (!blaster.sat.add_clause(CDCLSolver::neg(diff_i))) {
-                            out.status = SolveOutcome::Unsat;
-                            return out;
-                        }
-                    }
                 } else {
-                    all_bits_unsat = false;
-                    break;
+                    if (!blaster.sat.add_clause(CDCLSolver::neg(diff_i))) {
+                        out.status = SolveOutcome::Unsat;
+                        return out;
+                    }
                 }
-                if (rem_conflicts == 0 && bi + 1 < bw) {
-                    all_bits_unsat = false;
-                    break;
-                }
+            } else {
+                all_bits_unsat = false;
+                break;
             }
-            if (all_bits_unsat) {
-                return accept_unsat();
+            if (rem_conflicts == 0 && bi + 1 < bw) {
+                all_bits_unsat = false;
+                break;
             }
+        }
+        if (all_bits_unsat) {
+            return accept_unsat();
+        }
+        if (record_and_verify_proof) {
+            // In proof-recording mode, the disjunction (OR_i diff_i) is already asserted
+            // as an original clause; run a direct solve without appending duplicate clauses.
             if (rem_conflicts == 0) {
                 out.status = SolveOutcome::Unknown;
                 return out;
             }
-        }
-    }
-
-    if (root.width == 1) {
-        std::vector<BVNodeId> conjuncts, stack = {bad_cond};
-        while (!stack.empty()) {
-            BVNodeId u = stack.back();
-            stack.pop_back();
-            const BVNode& n = nodes[u];
-            if (n.op == BVOp::And && n.width == 1) {
-                stack.push_back(n.a);
-                stack.push_back(n.b);
-            } else {
-                conjuncts.push_back(u);
+            max_sat_conflicts = rem_conflicts;
+        } else {
+            if (rem_conflicts == 0) {
+                out.status = SolveOutcome::Unknown;
+                return out;
             }
-        }
-        for (BVNodeId c : conjuncts) {
-            blaster.blast_cone(c);
-            if (!blaster.sat.add_clause(blaster.bits[c][0])) {
-                return accept_unsat();
+            // Non-proof mode did not assert (OR_i diff_i); fall through to conjunct assertion.
+            if (root.width == 1) {
+                std::vector<BVNodeId> conjuncts, stack = {bad_cond};
+                while (!stack.empty()) {
+                    BVNodeId u = stack.back();
+                    stack.pop_back();
+                    const BVNode& n = nodes[u];
+                    if (n.op == BVOp::And && n.width == 1) {
+                        stack.push_back(n.a);
+                        stack.push_back(n.b);
+                    } else {
+                        conjuncts.push_back(u);
+                    }
+                }
+                for (BVNodeId c : conjuncts) {
+                    blaster.blast_cone(c);
+                    if (!blaster.sat.add_clause(blaster.bits[c][0])) {
+                        return accept_unsat();
+                    }
+                }
             }
-        }
-    } else {
-        blaster.blast_cone(bad_cond);
-        CDCLSolver::Lit root_lit = blaster.sat.false_lit();
-        for (CDCLSolver::Lit b : blaster.bits[bad_cond]) {
-            root_lit = blaster.sat.mk_or(root_lit, b);
-        }
-        if (!blaster.sat.add_clause(root_lit)) {
-            return accept_unsat();
         }
     }
 
@@ -300,6 +394,7 @@ CertifiedSolveOutcome solve_nonzero_certified(
     const CertifiedSolveOptions& opts
 ) {
     CertifiedSolveOutcome res;
+    res.constructed_without_rewrites = ctx.is_raw_no_rewrite();
     const auto& nodes = ctx.nodes();
     if (bad_cond >= nodes.size()) {
         res.diagnostic = "bad_cond node index out of range";
@@ -350,7 +445,7 @@ CertifiedSolveOutcome solve_nonzero_certified(
 
     // 2) Theory lowering for Arrays/UF: lower to pure BV, then run certified solve.
     if (cone_has_arrays_or_uf(ctx, bad_cond)) {
-        BVContext lowered_ctx;
+        BVContext lowered_ctx(ctx.is_raw_no_rewrite());
         BVNodeId lowered_root = 0;
         std::vector<uint32_t> orig_to_out;
         if (!eliminate_arrays_and_uf(ctx, bad_cond, lowered_ctx, lowered_root, orig_to_out)) {
@@ -358,6 +453,7 @@ CertifiedSolveOutcome solve_nonzero_certified(
             return res;
         }
         CertifiedSolveOutcome sub = solve_nonzero_certified(lowered_ctx, lowered_root, opts);
+        sub.constructed_without_rewrites = ctx.is_raw_no_rewrite();
         sub.used_theory_lowering = true;
         if (sub.status == SolveOutcome::Sat) {
             std::vector<uint64_t> mapped(ctx.vars().size(), 0);
@@ -374,7 +470,7 @@ CertifiedSolveOutcome solve_nonzero_certified(
     }
 
     // 3) Certified Dual-Simplex LIA (exact Farkas + B&B proof tree verification).
-    {
+    if (!opts.prefer_lrat_only) {
         LiaProofCheckResult lia_chk;
         std::pair<uint64_t, uint64_t> lia_hash{0, 0};
         SolveOutcome simp = solve_linear_bv_simplex_certified(ctx, bad_cond, &lia_chk, &lia_hash);

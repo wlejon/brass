@@ -365,6 +365,8 @@ add_executable(brass_unit_tests
     unit/test_bv_solver_upgrade.cpp
     unit/test_bv_theories_egraph_simplex.cpp
     unit/test_formal_proof_core.cpp
+    unit/test_formal_vc_and_raw_bv.cpp
+    unit/test_gc_protocol_model.cpp
 )
 
 # Its cases reach the CDCL core's own header.
@@ -401,6 +403,16 @@ add_executable(test_formal_proof_core unit/test_formal_proof_core.cpp)
 target_compile_definitions(test_formal_proof_core PRIVATE BRASS_STANDALONE_TEST)
 target_link_libraries(test_formal_proof_core PRIVATE brass)
 target_include_directories(test_formal_proof_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
+
+add_executable(test_formal_vc_and_raw_bv unit/test_formal_vc_and_raw_bv.cpp)
+target_compile_definitions(test_formal_vc_and_raw_bv PRIVATE BRASS_STANDALONE_TEST)
+target_link_libraries(test_formal_vc_and_raw_bv PRIVATE brass)
+target_include_directories(test_formal_vc_and_raw_bv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
+
+add_executable(test_gc_protocol_model unit/test_gc_protocol_model.cpp)
+target_compile_definitions(test_gc_protocol_model PRIVATE BRASS_STANDALONE_TEST)
+target_link_libraries(test_gc_protocol_model PRIVATE brass)
+target_include_directories(test_gc_protocol_model PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
 
 add_executable(test_bv_fp_icp unit/test_bv_fp_icp.cpp)
 target_compile_definitions(test_bv_fp_icp PRIVATE BRASS_STANDALONE_TEST)

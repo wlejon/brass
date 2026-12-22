@@ -511,10 +511,11 @@ uint64_t BVContext::eval_node_concrete(const BVNode& n, uint64_t va, uint64_t vb
     switch (n.op) {
         case BVOp::Const:   return n.imm & m;
         case BVOp::Var:     return va & m;
-        case BVOp::Extract: return (va >> n.extra) & m;
+        case BVOp::Extract: return (n.extra < 64) ? ((va >> n.extra) & m) : 0ULL;
         case BVOp::Concat: {
             uint32_t lo_w = nodes_[n.b].width;
-            return ((va << lo_w) | (vb & width_mask(lo_w))) & m;
+            uint64_t hi = (lo_w < 64) ? (va << lo_w) : 0ULL;
+            return (hi | (vb & width_mask(lo_w))) & m;
         }
         case BVOp::ZExt:    return va & m;
         case BVOp::SExt:    return static_cast<uint64_t>(sign_extend_bits(va, aw)) & m;

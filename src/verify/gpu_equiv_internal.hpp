@@ -106,6 +106,7 @@ struct GpuSymEnv {
     uint32_t subgroup_size = 32;
     bool inductive_loops = false;
     bool exact_loop_exit_reachability = false;
+    bool forbid_solver_rewrites = false;
     uint32_t global_loop_epoch = 0;
 
     BVNodeId read_init_byte(BVContext& ctx, std::vector<ByteEntry>& table, std::string_view prefix, BVNodeId byte_addr);

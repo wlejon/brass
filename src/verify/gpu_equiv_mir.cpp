@@ -253,7 +253,7 @@ GpuExecTrace execute_gpu_mir(
                     BVOp bv_op = (op == Opcode::sdiv) ? BVOp::SDiv
                                : (op == Opcode::udiv) ? BVOp::UDiv
                                : (op == Opcode::smod) ? BVOp::SRem : BVOp::URem;
-                    if (rw == 32 && (bv_op == BVOp::SDiv || bv_op == BVOp::SRem)) {
+                    if (!env.forbid_solver_rewrites && rw == 32 && (bv_op == BVOp::SDiv || bv_op == BVOp::SRem)) {
                         const BVNode& cb = bv_node(ctx, b);
                         if (cb.op == BVOp::Const) {
                             const uint32_t u_d = static_cast<uint32_t>(cb.imm & 0xFFFFFFFFULL);
