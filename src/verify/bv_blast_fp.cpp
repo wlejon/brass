@@ -1,5 +1,7 @@
 #include "bv_blast_fp.hpp"
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 
 namespace brass::verify {
 
@@ -167,6 +169,222 @@ constexpr bool is_const_pos_two(const BVNode& n) noexcept {
     return n.op == BVOp::Const &&
            ((n.width == 32 && n.imm == 0x40000000ULL) ||
             (n.width == 64 && n.imm == 0x4000000000000000ULL));
+}
+
+void blast_twos_neg(CDCLSolver& sat, const std::vector<Lit>& a, std::vector<Lit>& out) {
+    const size_t n = a.size();
+    out.resize(n);
+    Lit carry = sat.true_lit();
+    for (size_t i = 0; i < n; ++i) {
+        Lit inv = CDCLSolver::neg(a[i]);
+        out[i] = sat.mk_xor(inv, carry);
+        carry = sat.mk_and(inv, carry);
+    }
+}
+
+Lit blast_eq_const_bits(CDCLSolver& sat, const std::vector<Lit>& b, size_t lo, size_t len, uint64_t val) {
+    Lit acc = sat.true_lit();
+    for (size_t i = 0; i < len; ++i) {
+        Lit bit = b[lo + i];
+        acc = sat.mk_and(acc, ((val >> i) & 1ULL) ? bit : CDCLSolver::neg(bit));
+    }
+    return acc;
+}
+
+Lit blast_ult_const_bits(CDCLSolver& sat, const std::vector<Lit>& b, size_t lo, size_t len, uint64_t c) {
+    // Unsigned b[lo..lo+len-1] < c: compute borrow out of (b - c).
+    Lit carry = sat.true_lit();
+    for (size_t i = 0; i < len; ++i) {
+        Lit ai = b[lo + i];
+        Lit nbi = ((c >> i) & 1ULL) ? sat.false_lit() : sat.true_lit();
+        Lit axb = sat.mk_xor(ai, nbi);
+        Lit ab = sat.mk_and(ai, nbi);
+        Lit c_axb = sat.mk_and(carry, axb);
+        carry = sat.mk_or(ab, c_axb);
+    }
+    return CDCLSolver::neg(carry);
+}
+
+// Exact IEEE-754 double conversion from a <=52-bit signed two's-complement integer.
+// Every <=52-bit signed integer has magnitude <= 2^51, which fits in f64's 52-bit
+// mantissa with zero rounding and exact +0.0 for zero.
+void blast_sitofp_signed_to_f64(CDCLSolver& sat, const std::vector<Lit>& ba, uint32_t eff_w, std::vector<Lit>& out) {
+    const uint32_t nw = eff_w;
+    std::vector<Lit> x(nw);
+    for (uint32_t i = 0; i < nw; ++i) x[i] = ba[i];
+    Lit sign = x[nw - 1];
+    std::vector<Lit> neg_x;
+    blast_twos_neg(sat, x, neg_x);
+    std::vector<Lit> mag(nw);
+    for (uint32_t i = 0; i < nw; ++i) {
+        mag[i] = sat.mk_ite(sign, neg_x[i], x[i]);
+    }
+
+    // Mutually exclusive MSB one-hot indicators `is_msb[k]` for k = nw-1 down to 0.
+    std::vector<Lit> is_msb(nw, sat.false_lit());
+    Lit higher_any = sat.false_lit();
+    for (int k = static_cast<int>(nw) - 1; k >= 0; --k) {
+        const size_t ku = static_cast<size_t>(k);
+        is_msb[ku] = sat.mk_and(mag[ku], CDCLSolver::neg(higher_any));
+        higher_any = sat.mk_or(higher_any, mag[ku]);
+    }
+
+    out.assign(64, sat.false_lit());
+    out[63] = sign; // For mag == 0, x == 0 so sign == 0 (+0.0).
+    for (uint32_t k = 0; k < nw; ++k) {
+        const uint32_t exp_val = 1023u + k;
+        Lit mk = is_msb[k];
+        for (uint32_t eb = 0; eb < 11; ++eb) {
+            if ((exp_val >> eb) & 1u) {
+                out[52u + eb] = sat.mk_or(out[52u + eb], mk);
+            }
+        }
+        // Place mag[k-1 .. 0] into out[51 .. 52-k] (valid for all k <= 51).
+        for (uint32_t b = 0; b < k; ++b) {
+            const uint32_t dst = 52u - k + b;
+            out[dst] = sat.mk_or(out[dst], sat.mk_and(mk, mag[b]));
+        }
+    }
+}
+
+void blast_ripple_add_sub(CDCLSolver& sat, const std::vector<Lit>& a, const std::vector<Lit>& b,
+                          bool is_sub, std::vector<Lit>& out) {
+    const size_t n = a.size();
+    out.resize(n);
+    Lit carry = is_sub ? sat.true_lit() : sat.false_lit();
+    for (size_t i = 0; i < n; ++i) {
+        Lit bi = is_sub ? CDCLSolver::neg(b[i]) : b[i];
+        Lit axb = sat.mk_xor(a[i], bi);
+        out[i] = sat.mk_xor(axb, carry);
+        carry = sat.mk_or(sat.mk_and(a[i], bi), sat.mk_and(carry, axb));
+    }
+}
+
+// Extract an exact signed integer bit-vector (width <= 51) from an f64 BVNode
+// when it is guaranteed to represent an exact integer in [-2^50, 2^50] (never NaN,
+// never -0.0). Also peels NaN-canonicalization ITEs `ite(f != f, qNaN, x)` and
+// `ite(f == f, x, qNaN)` because exact finite integers are never NaN.
+bool try_extract_exact_int_from_f64(
+    CDCLSolver& sat,
+    const std::vector<BVNode>& nodes,
+    const std::vector<std::vector<Lit>>& bits,
+    BVNodeId id,
+    std::vector<Lit>& out_bits,
+    int depth = 10
+) {
+    if (depth < 0 || id >= nodes.size()) return false;
+    const BVNode& n = nodes[id];
+    if (n.width != 64) return false;
+    auto sext_to = [](const std::vector<Lit>& src, size_t w) {
+        std::vector<Lit> r(w);
+        for (size_t i = 0; i < w; ++i) r[i] = (i < src.size()) ? src[i] : src.back();
+        return r;
+    };
+    if (n.op == BVOp::Ite && n.a < nodes.size() && !bits[n.a].empty()) {
+        // Peel box_f64_bits: ite(FNe(x, x), _, x) or ite(FEq(x, x), x, _).
+        const BVNode& cn = nodes[n.a];
+        if (cn.op == BVOp::FNe && cn.a == cn.b && cn.a == n.c) {
+            return try_extract_exact_int_from_f64(sat, nodes, bits, n.c, out_bits, depth - 1);
+        }
+        if (cn.op == BVOp::FEq && cn.a == cn.b && cn.a == n.b) {
+            return try_extract_exact_int_from_f64(sat, nodes, bits, n.b, out_bits, depth - 1);
+        }
+        std::vector<Lit> tb, tc;
+        if (try_extract_exact_int_from_f64(sat, nodes, bits, n.b, tb, depth - 1) &&
+            try_extract_exact_int_from_f64(sat, nodes, bits, n.c, tc, depth - 1)) {
+            const size_t mw = std::max(tb.size(), tc.size());
+            tb = sext_to(tb, mw);
+            tc = sext_to(tc, mw);
+            Lit cond = sat.false_lit();
+            for (Lit l : bits[n.a]) cond = sat.mk_or(cond, l);
+            out_bits.resize(mw);
+            for (size_t i = 0; i < mw; ++i) out_bits[i] = sat.mk_ite(cond, tb[i], tc[i]);
+            return true;
+        }
+        return false;
+    }
+    if (n.op == BVOp::Const) {
+        if (n.imm == 0x8000000000000000ULL) return false; // Exclude -0.0!
+        double d = 0.0;
+        std::memcpy(&d, &n.imm, sizeof(double));
+        if (!std::isfinite(d) || std::trunc(d) != d || d < -2147483648.0 || d > 2147483647.0) {
+            return false;
+        }
+        const uint32_t u = static_cast<uint32_t>(static_cast<int32_t>(d));
+        out_bits.resize(32);
+        for (uint32_t i = 0; i < 32; ++i) {
+            out_bits[i] = ((u >> i) & 1u) ? sat.true_lit() : sat.false_lit();
+        }
+        return true;
+    }
+    if (n.op == BVOp::SiToFp && n.a < nodes.size()) {
+        const auto& ba = bits[n.a];
+        if (!ba.empty() && ba.size() <= 50) {
+            out_bits = ba;
+            return true;
+        }
+        const BVNode& ch = nodes[n.a];
+        if (ba.size() == 64 && ch.op == BVOp::SExt &&
+            ch.a < nodes.size() && nodes[ch.a].width > 0 && nodes[ch.a].width <= 50) {
+            out_bits.assign(ba.begin(), ba.begin() + nodes[ch.a].width);
+            return true;
+        }
+        return false;
+    }
+    if (n.op == BVOp::FAdd || n.op == BVOp::FSub) {
+        std::vector<Lit> ta, tb;
+        if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ta, depth - 1) &&
+            try_extract_exact_int_from_f64(sat, nodes, bits, n.b, tb, depth - 1)) {
+            const size_t rw = std::max(ta.size(), tb.size()) + 1;
+            if (rw <= 51) {
+                ta = sext_to(ta, rw);
+                tb = sext_to(tb, rw);
+                blast_ripple_add_sub(sat, ta, tb, n.op == BVOp::FSub, out_bits);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Exact IEEE-754 f64 -> signed i32/i64 truncation matching BVContext::eval_concrete:
+// NaN/Inf -> 0; |d| < 1.0 -> 0; d <= INT_MIN -> INT_MIN; d >= INT_MAX -> INT_MAX.
+void blast_fptosi_f64(CDCLSolver& sat, const std::vector<Lit>& ba, uint32_t w, std::vector<Lit>& out) {
+    Lit sign = ba[63];
+    Lit exp_all_ones = is_exp_all_ones(sat, ba, 64);
+    const uint32_t max_exp = (w == 32) ? 1054u : 1086u;
+    Lit exp_ge_max = CDCLSolver::neg(blast_ult_const_bits(sat, ba, 52, 11, max_exp));
+
+    std::vector<Lit> sig(53);
+    for (uint32_t i = 0; i < 52; ++i) sig[i] = ba[i];
+    sig[52] = sat.true_lit();
+
+    std::vector<Lit> mag(w, sat.false_lit());
+    for (uint32_t e = 1023u; e < max_exp; ++e) {
+        Lit is_e = blast_eq_const_bits(sat, ba, 52, 11, e);
+        if (e <= 1075u) {
+            const uint32_t rsh = 1075u - e;
+            for (uint32_t j = 0; j < w && (j + rsh) < 53u; ++j) {
+                mag[j] = sat.mk_or(mag[j], sat.mk_and(is_e, sig[j + rsh]));
+            }
+        } else {
+            const uint32_t lsh = e - 1075u;
+            for (uint32_t j = lsh; j < w && (j - lsh) < 53u; ++j) {
+                mag[j] = sat.mk_or(mag[j], sat.mk_and(is_e, sig[j - lsh]));
+            }
+        }
+    }
+
+    std::vector<Lit> neg_mag;
+    blast_twos_neg(sat, mag, neg_mag);
+
+    out.resize(w);
+    for (uint32_t j = 0; j < w; ++j) {
+        Lit signed_j = sat.mk_ite(sign, neg_mag[j], mag[j]);
+        Lit sat_j = (j + 1 == w) ? sign : CDCLSolver::neg(sign);
+        Lit finite_j = sat.mk_ite(exp_ge_max, sat_j, signed_j);
+        out[j] = sat.mk_and(CDCLSolver::neg(exp_all_ones), finite_j);
+    }
 }
 
 } // namespace
@@ -339,6 +557,23 @@ bool blast_fp_node(
                 blast_quiet_copy(sat, bx, w, nan_x, out);
                 return true;
             }
+            if (w == 64) {
+                std::vector<Lit> ia, ib;
+                if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ia) &&
+                    try_extract_exact_int_from_f64(sat, nodes, bits, n.b, ib)) {
+                    const size_t rw = std::max(ia.size(), ib.size()) + 1;
+                    if (rw <= 52) {
+                        std::vector<Lit> a_ext(rw), b_ext(rw), sum_w;
+                        for (size_t i = 0; i < rw; ++i) {
+                            a_ext[i] = (i < ia.size()) ? ia[i] : ia.back();
+                            b_ext[i] = (i < ib.size()) ? ib[i] : ib.back();
+                        }
+                        blast_ripple_add_sub(sat, a_ext, b_ext, /*is_sub=*/false, sum_w);
+                        blast_sitofp_signed_to_f64(sat, sum_w, static_cast<uint32_t>(rw), out);
+                        return true;
+                    }
+                }
+            }
             return false;
         }
 
@@ -377,6 +612,23 @@ bool blast_fp_node(
                                         sat.mk_and(CDCLSolver::neg(zero_x), CDCLSolver::neg(bx[w - 1])));
                 return true;
             }
+            if (w == 64) {
+                std::vector<Lit> ia, ib;
+                if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ia) &&
+                    try_extract_exact_int_from_f64(sat, nodes, bits, n.b, ib)) {
+                    const size_t rw = std::max(ia.size(), ib.size()) + 1;
+                    if (rw <= 52) {
+                        std::vector<Lit> a_ext(rw), b_ext(rw), diff_w;
+                        for (size_t i = 0; i < rw; ++i) {
+                            a_ext[i] = (i < ia.size()) ? ia[i] : ia.back();
+                            b_ext[i] = (i < ib.size()) ? ib[i] : ib.back();
+                        }
+                        blast_ripple_add_sub(sat, a_ext, b_ext, /*is_sub=*/true, diff_w);
+                        blast_sitofp_signed_to_f64(sat, diff_w, static_cast<uint32_t>(rw), out);
+                        return true;
+                    }
+                }
+            }
             return false;
         }
 
@@ -404,6 +656,58 @@ bool blast_fp_node(
                 return true;
             }
             return false;
+        }
+
+        case BVOp::SiToFp: {
+            if (w != 64) return false;
+            const auto& ba = bits[n.a];
+            if (ba.empty()) return false;
+            if (ba.size() <= 52) {
+                blast_sitofp_signed_to_f64(sat, ba, static_cast<uint32_t>(ba.size()), out);
+                return true;
+            }
+            const BVNode& child = nodes[n.a];
+            if (ba.size() == 64 && child.op == BVOp::SExt &&
+                child.a < nodes.size() && nodes[child.a].width > 0 && nodes[child.a].width <= 52) {
+                blast_sitofp_signed_to_f64(sat, ba, nodes[child.a].width, out);
+                return true;
+            }
+            return false;
+        }
+
+        case BVOp::FpToSi: {
+            if (w != 32 && w != 64) return false;
+            const auto& ba = bits[n.a];
+            if (ba.size() != 64) return false;
+            // Exact fast-path: FpToSi of any exact signed integer f64 (width <= 51)
+            // fits cleanly in i64 (or clamps to [INT32_MIN, INT32_MAX] when w == 32).
+            std::vector<Lit> iv;
+            if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, iv)) {
+                out.resize(w);
+                if (w == 64 || iv.size() <= 32) {
+                    for (uint32_t i = 0; i < w; ++i) {
+                        out[i] = (i < iv.size()) ? iv[i] : iv.back();
+                    }
+                } else {
+                    Lit sign = iv.back();
+                    Lit any_hi = sat.false_lit();
+                    Lit any_not_hi = sat.false_lit();
+                    for (size_t i = 31; i + 1 < iv.size(); ++i) {
+                        any_hi = sat.mk_or(any_hi, iv[i]);
+                        any_not_hi = sat.mk_or(any_not_hi, CDCLSolver::neg(iv[i]));
+                    }
+                    Lit too_hi = sat.mk_and(CDCLSolver::neg(sign), any_hi);
+                    Lit too_lo = sat.mk_and(sign, any_not_hi);
+                    for (uint32_t i = 0; i < 32; ++i) {
+                        Lit hi_bit = (i == 31) ? sat.false_lit() : sat.true_lit();
+                        Lit lo_bit = (i == 31) ? sat.true_lit() : sat.false_lit();
+                        out[i] = sat.mk_ite(too_hi, hi_bit, sat.mk_ite(too_lo, lo_bit, iv[i]));
+                    }
+                }
+                return true;
+            }
+            blast_fptosi_f64(sat, ba, w, out);
+            return true;
         }
 
         default:

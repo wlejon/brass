@@ -505,6 +505,105 @@ TEST_CASE("Formal Core - VC-Bound SHA-256 GPU Proof Bundle Prevents Forgery, Div
     }
 }
 
+TEST_CASE("FormalBitblast: Exact SiToFp, FpToSi, and bounded-int FAdd/FSub bitblasting") {
+    using namespace brass::verify;
+    CertifiedSolveOptions copts;
+    copts.max_sat_conflicts = 50000;
+    copts.require_checked_proof = true;
+    copts.prefer_lrat_only = true;
+    copts.retain_sat_proof = true;
+
+    // 1) Round-trip SiToFp(i32 -> f64) -> FpToSi(f64 -> i32/i64) + NaN-box bound under raw_no_rewrite=true.
+    {
+        BVContext ctx(/*raw_no_rewrite=*/true);
+        BVNodeId x32 = ctx.make_var("x", 32);
+        BVNodeId f = ctx.make_unary(BVOp::SiToFp, x32, 64);
+        BVNodeId back32 = ctx.make_unary(BVOp::FpToSi, f, 32);
+        BVNodeId back64 = ctx.make_unary(BVOp::FpToSi, f, 64);
+        BVNodeId diff32 = ctx.make_binary(BVOp::Ne, back32, x32, 1);
+        BVNodeId diff64 = ctx.make_binary(BVOp::Ne, back64, ctx.make_sext(x32, 32), 1);
+        BVNodeId not_num = ctx.make_binary(BVOp::Ugt, f, ctx.make_const(0xFFF8000000000000ULL, 64), 1);
+        BVNodeId is_nan = ctx.make_unary(BVOp::Not, ctx.make_binary(BVOp::FEq, f, f, 1), 1);
+        BVNodeId bad = ctx.make_binary(BVOp::Or, ctx.make_binary(BVOp::Or, diff32, diff64, 1),
+                                       ctx.make_binary(BVOp::Or, not_num, is_nan, 1), 1);
+        auto res = solve_nonzero_certified(ctx, bad, copts);
+        CHECK(res.status == SolveOutcome::Unsat);
+        CHECK(res.independently_verified);
+        CHECK(res.cert_kind == ProofCertificateKind::LratSatProof);
+    }
+
+    // 2) Exact bounded-int FAdd/FSub + box_f64_bits peel + FpToSi_i64 trunc_i32 == wrap32 add/sub.
+    {
+        BVContext ctx(/*raw_no_rewrite=*/true);
+        BVNodeId a32 = ctx.make_var("a", 32);
+        BVNodeId b32 = ctx.make_var("b", 32);
+        BVNodeId fa = ctx.make_unary(BVOp::SiToFp, a32, 64);
+        BVNodeId fb = ctx.make_unary(BVOp::SiToFp, b32, 64);
+        BVNodeId fsum = ctx.make_binary(BVOp::FAdd, fa, fb, 64);
+        BVNodeId fsum_boxed = ctx.make_ite(ctx.make_binary(BVOp::FNe, fsum, fsum, 1),
+                                           ctx.make_const(0x7FF8000000000000ULL, 64), fsum);
+        BVNodeId fdiff = ctx.make_binary(BVOp::FSub, fa, fb, 64);
+        BVNodeId sum32 = ctx.make_extract(ctx.make_unary(BVOp::FpToSi, fsum_boxed, 64), 31, 0);
+        BVNodeId diff32 = ctx.make_extract(ctx.make_unary(BVOp::FpToSi, fdiff, 64), 31, 0);
+        BVNodeId bad = ctx.make_binary(
+            BVOp::Or,
+            ctx.make_binary(BVOp::Ne, sum32, ctx.make_binary(BVOp::Add, a32, b32, 32), 1),
+            ctx.make_binary(BVOp::Ne, diff32, ctx.make_binary(BVOp::Sub, a32, b32, 32), 1), 1);
+        auto res = solve_nonzero_certified(ctx, bad, copts);
+        CHECK(res.status == SolveOutcome::Unsat);
+        CHECK(res.independently_verified);
+        CHECK(res.cert_kind == ProofCertificateKind::LratSatProof);
+
+        // Negative: 32-bit FpToSi saturates on INT32_MAX + 1, so it MUST NOT equal wrapping add32!
+        BVNodeId sat32 = ctx.make_unary(BVOp::FpToSi, fsum, 32);
+        BVNodeId ovf_diff = ctx.make_binary(BVOp::Ne, sat32, ctx.make_binary(BVOp::Add, a32, b32, 32), 1);
+        auto cex = solve_nonzero_certified(ctx, ovf_diff, copts);
+        CHECK(cex.status == SolveOutcome::Sat);
+        CHECK(cex.independently_verified);
+    }
+
+    // 3) General FpToSi(f64 -> i32 / i64) boundary conformance vs eval_concrete.
+    {
+        const uint64_t edges[] = {
+            0x0000000000000000ULL, // +0.0
+            0x8000000000000000ULL, // -0.0
+            0x0000000000000001ULL, // smallest positive subnormal
+            0x3FECCCCCCCCCCCCCULL, // +0.9
+            0xBFECCCCCCCCCCCCCULL, // -0.9
+            0xBFFE666666666666ULL, // -1.9
+            0x7FF8000000000000ULL, // qNaN
+            0x7FF0000000000000ULL, // +Inf
+            0xFFF0000000000000ULL, // -Inf
+            0x41DFFFFFFFC00000ULL, // +2147483647.0 (INT32_MAX)
+            0x41DFFFFFFFE00000ULL, // +2147483647.5
+            0xC1E0000000000000ULL, // -2147483648.0 (INT32_MIN)
+            0x41E0000000000000ULL, // +2^31
+            0x43DFFFFFFFFFFFFFULL, // 2^63 - 1024 (largest f64 < 2^63)
+            0x43E0000000000000ULL, // +2^63
+            0xC3E0000000000000ULL, // -2^63
+        };
+        for (uint64_t bits : edges) {
+            BVContext ctx(/*raw_no_rewrite=*/true);
+            BVNodeId v = ctx.make_var("d", 64);
+            BVNodeId eq_v = ctx.make_binary(BVOp::Eq, v, ctx.make_const(bits, 64), 1);
+            BVNodeId i32n = ctx.make_unary(BVOp::FpToSi, v, 32);
+            BVNodeId i64n = ctx.make_unary(BVOp::FpToSi, v, 64);
+            const std::vector<uint64_t> model = {bits};
+            const uint64_t exp32 = ctx.eval_concrete(i32n, model);
+            const uint64_t exp64 = ctx.eval_concrete(i64n, model);
+            BVNodeId bad = ctx.make_binary(
+                BVOp::And, eq_v,
+                ctx.make_binary(
+                    BVOp::Or,
+                    ctx.make_binary(BVOp::Ne, i32n, ctx.make_const(exp32, 32), 1),
+                    ctx.make_binary(BVOp::Ne, i64n, ctx.make_const(exp64, 64), 1), 1), 1);
+            auto res = solve_nonzero_certified(ctx, bad, copts);
+            CHECK(res.status == SolveOutcome::Unsat);
+            CHECK(res.independently_verified);
+        }
+    }
+}
+
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif
