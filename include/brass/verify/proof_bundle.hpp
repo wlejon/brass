@@ -1,7 +1,9 @@
 #pragma once
 
+#include <brass/mir/module.hpp>
 #include <brass/verify/smt_equiv.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -20,6 +22,33 @@ struct ProofBundleEntry {
     Sha256Digest cnf_sha256{};
     uint64_t proof_steps = 0;
     uint64_t proof_hints = 0;
+};
+
+/// Options controlling multi-tier end-to-end proof bundle export across MIR,
+/// x64/ARM64 ISel, register allocation, machine-code emission, and bytecode.
+struct FullPipelineProofBundleOptions {
+    bool include_mir_end_to_end = true;
+    bool include_x64_isel = true;
+    bool include_x64_regalloc = true;
+    bool include_x64_emit = true;
+    bool include_arm64_isel = true;
+    bool include_arm64_regalloc = true;
+    bool include_arm64_emit = true;
+    bool include_bytecode_emit = true;
+    bool x64_avx = false;
+    bool verify_zero_sat_certificates = true;
+};
+
+/// Outcome of `export_full_pipeline_proof_bundle`.
+struct FullPipelineProofBundleReport {
+    bool ok = false;
+    std::string error;
+    std::vector<ProofBundleEntry> entries;
+    size_t functions_certified = 0;
+    size_t tiers_certified = 0;
+    size_t lrat_vcs_exported = 0;
+    uint64_t total_proof_steps = 0;
+    uint64_t total_proof_hints = 0;
 };
 
 /// Export every VC of a verified `CertifiedMirEquivResult` into `bundle_dir`:
@@ -42,6 +71,18 @@ bool write_proof_bundle_manifest(
     const std::string& bundle_dir,
     const std::vector<ProofBundleEntry>& entries,
     std::string* err_out = nullptr
+);
+
+/// Certify and export a self-contained multi-tier LRAT proof bundle across
+/// `before_mod -> after_mod` and all enabled backend tiers (x64 ISel/RA/MC,
+/// ARM64 ISel/RA/MC, FastInterpreter bytecode). When
+/// `opts.verify_zero_sat_certificates` is true, re-checks every tier's
+/// certificate with zero SAT search before writing any files or `manifest.json`.
+FullPipelineProofBundleReport export_full_pipeline_proof_bundle(
+    const Module& before_mod,
+    const Module& after_mod,
+    const std::string& bundle_dir,
+    const FullPipelineProofBundleOptions& opts = {}
 );
 
 } // namespace brass::verify

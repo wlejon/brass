@@ -268,44 +268,32 @@ int main(int argc, char** argv) {
         if (!ok) return 1;
     }
 
-    if (!cli.emit_proof_bundle_dir.empty() && unopt_mod) {
-        brass::verify::CertifiedMirEquivOptions bopts;
-        bopts.raw_no_rewrite = true;
-        bopts.prefer_lrat_only = true;
-        bopts.retain_sat_proof = true;
-        std::vector<brass::verify::ProofBundleEntry> entries;
-        for (const brass::Function* fb : unopt_mod->functions()) {
-            if (!fb || fb->blocks().empty()) continue;
-            const brass::Function* fa = mod->get_function(fb->name());
-            if (!fa || fa->blocks().empty()) {
-                std::cerr << "Error: proof bundle certification failed: function @" << fb->name()
-                          << " was removed or emptied during optimization\n";
-                return 1;
-            }
-            brass::verify::CertifiedMirEquivResult cert =
-                brass::verify::verify_mir_equivalence_certified(*fb, *fa, bopts);
-            if (!cert.is_equivalent()) {
-                std::cerr << "Error: proof bundle certification failed for @" << fb->name()
-                          << ": " << cert.equiv.diagnostic << "\n";
-                return 1;
-            }
-            std::string berr;
-            if (!brass::verify::export_certified_equiv_bundle(
-                    cli.emit_proof_bundle_dir, "mir_end_to_end", std::string(fb->name()),
-                    cert, entries, &berr)) {
-                std::cerr << "Error: " << berr << "\n";
-                return 1;
-            }
-        }
-        if (entries.empty()) {
-            std::cerr << "Error: --emit-proof-bundle produced zero certified verification conditions\n";
+    if (!cli.emit_proof_bundle_dir.empty()) {
+        if (!unopt_mod) {
+            std::cerr << "Error: internal error: missing pre-optimization module snapshot for proof bundle\n";
             return 1;
         }
-        std::string merr;
-        if (!brass::verify::write_proof_bundle_manifest(cli.emit_proof_bundle_dir, entries, &merr)) {
-            std::cerr << "Error: " << merr << "\n";
+        brass::verify::FullPipelineProofBundleOptions bopts;
+        bopts.include_mir_end_to_end = true;
+        bopts.include_x64_isel = cli.emit_proof_bundle_full;
+        bopts.include_x64_regalloc = cli.emit_proof_bundle_full;
+        bopts.include_x64_emit = cli.emit_proof_bundle_full;
+        bopts.include_arm64_isel = cli.emit_proof_bundle_full;
+        bopts.include_arm64_regalloc = cli.emit_proof_bundle_full;
+        bopts.include_arm64_emit = cli.emit_proof_bundle_full;
+        bopts.include_bytecode_emit = cli.emit_proof_bundle_full;
+        bopts.x64_avx = cli.x64_avx;
+        bopts.verify_zero_sat_certificates = true;
+        brass::verify::FullPipelineProofBundleReport brep =
+            brass::verify::export_full_pipeline_proof_bundle(*unopt_mod, *mod, cli.emit_proof_bundle_dir, bopts);
+        if (!brep.ok) {
+            std::cerr << "Error: " << brep.error << "\n";
             return 1;
         }
+        std::cerr << "[proof-bundle] EXPORTED: " << brep.functions_certified << " function(s), "
+                  << brep.tiers_certified << " tier(s), " << brep.entries.size() << " VC(s) ("
+                  << brep.lrat_vcs_exported << " LRAT, " << brep.total_proof_steps
+                  << " proof step(s)) -> " << cli.emit_proof_bundle_dir << "\n";
     }
 
     if (cli.verify_isel) {

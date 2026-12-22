@@ -28,6 +28,7 @@ struct OptCli {
     bool tv_strict = false;
     std::string emit_smt2_file;
     std::string emit_proof_bundle_dir;
+    bool emit_proof_bundle_full = false;
     bool compile_object = false;
     bool emit_shared = false;
     bool use_jit = false;

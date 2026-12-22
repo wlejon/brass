@@ -1,13 +1,28 @@
 #include <brass/verify/proof_bundle.hpp>
+#include <brass/codegen/emit_context.hpp>
+#include <brass/codegen/linear_scan.hpp>
+#include <brass/codegen/live_range.hpp>
+#include <brass/target/aarch64/aarch64_emit.hpp>
+#include <brass/target/aarch64/aarch64_isel.hpp>
+#include <brass/target/calling_conv.hpp>
+#include <brass/target/target.hpp>
+#include <brass/target/x64/x64_isel.hpp>
+#include <brass/verify/bytecode_equiv.hpp>
+#include <brass/verify/mc_equiv.hpp>
 #include <brass/verify/sat_proof.hpp>
 #include <brass/verify/verify_sha256.hpp>
+#include <brass/vm/bytecode.hpp>
+#include <brass/vm/bytecode_compiler.hpp>
 
 #include <cctype>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <sstream>
 #include <tuple>
+#include <unordered_map>
 
 namespace brass::verify {
 
@@ -71,14 +86,18 @@ bool write_text_file(const std::filesystem::path& p, const std::string& content,
     return true;
 }
 
-} // namespace
+struct StagedVc {
+    ProofBundleEntry entry;
+    std::string cnf_text;
+    std::string lrat_text;
+};
 
-bool export_certified_equiv_bundle(
-    const std::string& bundle_dir,
+bool stage_certified_equiv_vcs(
     const std::string& stage,
     const std::string& function_name,
     const CertifiedMirEquivResult& cert,
-    std::vector<ProofBundleEntry>& out_entries,
+    size_t base_index,
+    std::vector<StagedVc>& out_staged,
     std::string* err_out) {
 
     if (!cert.is_equivalent() || !cert.independently_verified) {
@@ -90,14 +109,8 @@ bool export_certified_equiv_bundle(
         return false;
     }
 
-    // Stage and validate EVERY VC before creating files or mutating `out_entries`.
-    struct StagedVc {
-        ProofBundleEntry entry;
-        std::string cnf_text;
-        std::string lrat_text;
-    };
-    std::vector<StagedVc> staged;
-    staged.reserve(cert.vcs.size());
+    std::vector<StagedVc> local_staged;
+    local_staged.reserve(cert.vcs.size());
 
     for (size_t vi = 0; vi < cert.vcs.size(); ++vi) {
         const MirEquivVcRecord& vc = cert.vcs[vi];
@@ -153,7 +166,7 @@ bool export_certified_equiv_bundle(
                 if (err_out) *err_out = "VC '" + vc.vc_name + "' exported CNF SHA-256 mismatch";
                 return false;
             }
-            const size_t idx = out_entries.size() + vi;
+            const size_t idx = base_index + vi;
             const std::string stem = std::to_string(idx) + "_" + sanitize_filename(stage) + "_" +
                                      sanitize_filename(function_name) + "_" + sanitize_filename(vc.vc_name);
             item.entry.cnf_file = stem + ".cnf";
@@ -174,7 +187,26 @@ bool export_certified_equiv_bundle(
             }
             return false;
         }
-        staged.push_back(std::move(item));
+        local_staged.push_back(std::move(item));
+    }
+
+    for (auto& item : local_staged) out_staged.push_back(std::move(item));
+    return true;
+}
+
+} // namespace
+
+bool export_certified_equiv_bundle(
+    const std::string& bundle_dir,
+    const std::string& stage,
+    const std::string& function_name,
+    const CertifiedMirEquivResult& cert,
+    std::vector<ProofBundleEntry>& out_entries,
+    std::string* err_out) {
+
+    std::vector<StagedVc> staged;
+    if (!stage_certified_equiv_vcs(stage, function_name, cert, out_entries.size(), staged, err_out)) {
+        return false;
     }
 
     std::error_code ec;
@@ -227,6 +259,312 @@ bool write_proof_bundle_manifest(
     }
     os << "  ]\n}\n";
     return write_text_file(dir / "manifest.json", os.str(), err_out);
+}
+
+namespace {
+
+std::unique_ptr<codegen::LirFunction> clone_lir_for_bundle(const codegen::LirFunction& fn) {
+    auto copy = std::make_unique<codegen::LirFunction>();
+    copy->name = fn.name;
+    copy->return_type = fn.return_type;
+    copy->calling_conv = fn.calling_conv;
+    copy->vreg_table = fn.vreg_table;
+    copy->frame = fn.frame;
+    copy->resume_entries = fn.resume_entries;
+    copy->reserved_gprs = fn.reserved_gprs;
+    copy->forced_saved_gprs = fn.forced_saved_gprs;
+    copy->pinned_constants = fn.pinned_constants;
+    copy->clear_dead_roots_at_calls = fn.clear_dead_roots_at_calls;
+    copy->loop_depths_computed = fn.loop_depths_computed;
+    copy->x64_avx = fn.x64_avx;
+    copy->allow_tail_calls = fn.allow_tail_calls;
+
+    std::unordered_map<uint32_t, codegen::LirBlock*> id_map;
+    for (const auto& blk : fn.blocks) {
+        if (!blk) continue;
+        auto cloned = std::make_unique<codegen::LirBlock>(blk->id, blk->name);
+        cloned->loop_depth = blk->loop_depth;
+        cloned->is_landing_pad = blk->is_landing_pad;
+        cloned->cold = blk->cold;
+        cloned->rotated_loop_top = blk->rotated_loop_top;
+        cloned->rotated_loop_test = blk->rotated_loop_test;
+        for (const auto& inst : blk->instructions) {
+            if (inst) cloned->append_inst(std::make_unique<codegen::LirInst>(*inst));
+        }
+        id_map[cloned->id] = cloned.get();
+        copy->blocks.push_back(std::move(cloned));
+    }
+    for (const auto& blk : fn.blocks) {
+        if (!blk) continue;
+        auto src_it = id_map.find(blk->id);
+        if (src_it == id_map.end()) continue;
+        for (const codegen::LirBlock* succ : blk->successors) {
+            if (succ && id_map.count(succ->id)) codegen::link_blocks(*src_it->second, *id_map[succ->id]);
+        }
+    }
+    return copy;
+}
+
+} // namespace
+
+FullPipelineProofBundleReport export_full_pipeline_proof_bundle(
+    const Module& before_mod,
+    const Module& after_mod,
+    const std::string& bundle_dir,
+    const FullPipelineProofBundleOptions& opts) {
+
+    FullPipelineProofBundleReport rep;
+    if (bundle_dir.empty()) {
+        rep.error = "proof bundle output directory must not be empty";
+        return rep;
+    }
+
+    // Invalidate any pre-existing manifest.json upfront so a failed export can
+    // never leave stale previously-verified receipts behind.
+    {
+        std::error_code rm_ec;
+        std::filesystem::remove(std::filesystem::path(bundle_dir) / "manifest.json", rm_ec);
+    }
+
+    const bool any_x64 = opts.include_x64_isel || opts.include_x64_regalloc || opts.include_x64_emit;
+    const bool any_arm64 = opts.include_arm64_isel || opts.include_arm64_regalloc || opts.include_arm64_emit;
+    if (!opts.include_mir_end_to_end && !any_x64 && !any_arm64 && !opts.include_bytecode_emit) {
+        rep.error = "no proof bundle tiers enabled";
+        return rep;
+    }
+
+    CertifiedMirEquivOptions bopts;
+    bopts.raw_no_rewrite = true;
+    bopts.prefer_lrat_only = true;
+    bopts.retain_sat_proof = true;
+
+    auto fail = [&](std::string msg) -> FullPipelineProofBundleReport {
+        rep.ok = false;
+        rep.error = std::move(msg);
+        rep.entries.clear();
+        return rep;
+    };
+
+    // Stage ALL tiers & functions in memory before touching disk (atomic bundle commit).
+    std::vector<StagedVc> all_staged;
+    auto stage_tier = [&](const std::string& stage,
+                          const std::string& fn_name,
+                          const CertifiedMirEquivResult& cert,
+                          bool zero_sat_ok,
+                          const std::string& zero_sat_err) -> bool {
+        if (!cert.is_equivalent()) {
+            rep.error = "tier '" + stage + "' certification failed for @" + fn_name + ": " + cert.equiv.diagnostic;
+            return false;
+        }
+        if (opts.verify_zero_sat_certificates && !zero_sat_ok) {
+            rep.error = "tier '" + stage + "' zero-SAT certificate recheck failed for @" + fn_name + ": " +
+                        zero_sat_err;
+            return false;
+        }
+        std::string berr;
+        if (!stage_certified_equiv_vcs(stage, fn_name, cert, all_staged.size(), all_staged, &berr)) {
+            rep.error = "tier '" + stage + "' bundle export failed for @" + fn_name + ": " + berr;
+            return false;
+        }
+        rep.tiers_certified += 1;
+        return true;
+    };
+
+    std::vector<std::pair<const Function*, const Function*>> fn_pairs;
+    if (opts.include_mir_end_to_end) {
+        for (const Function* fb : before_mod.functions()) {
+            if (!fb || fb->blocks().empty()) continue;
+            const Function* fa = after_mod.get_function(fb->name());
+            if (!fa || fa->blocks().empty()) {
+                return fail("proof bundle certification failed: function @" + std::string(fb->name()) +
+                            " was removed or emptied during optimization");
+            }
+            if (fb->param_types() != fa->param_types() || fb->return_type() != fa->return_type()) {
+                return fail("proof bundle certification failed: function @" + std::string(fb->name()) +
+                            " changed signature during optimization");
+            }
+            fn_pairs.emplace_back(fb, fa);
+        }
+        // Reject newly-added defined functions in after_mod so no uncertified code can slip through.
+        for (const Function* fa : after_mod.functions()) {
+            if (!fa || fa->blocks().empty()) continue;
+            const Function* fb = before_mod.get_function(fa->name());
+            if (!fb || fb->blocks().empty()) {
+                return fail("proof bundle certification failed: newly-added defined function @" +
+                            std::string(fa->name()) + " has no counterpart in pre-optimization module");
+            }
+        }
+    } else {
+        for (const Function* fa : after_mod.functions()) {
+            if (!fa || fa->blocks().empty()) continue;
+            fn_pairs.emplace_back(nullptr, fa);
+        }
+    }
+
+    if (fn_pairs.empty()) {
+        return fail("proof bundle module contains no defined functions");
+    }
+
+    try {
+        for (const auto& [fb, fa] : fn_pairs) {
+            const std::string fname(fa->name());
+
+            if (opts.include_mir_end_to_end) {
+                CertifiedMirEquivResult cert = verify_mir_equivalence_certified(*fb, *fa, bopts);
+                std::string zerr;
+                const bool zok = !opts.verify_zero_sat_certificates ||
+                                 (cert.is_equivalent() &&
+                                  verify_mir_equivalence_certificate(*fb, *fa, cert, bopts, &zerr));
+                if (!stage_tier("mir_end_to_end", fname, cert, zok, zerr)) return fail(rep.error);
+            }
+
+            if (any_x64) {
+                x64::X64ISel isel(Target::x64_linux(), CallingConvention::sysv64());
+                isel.set_callee_module(&after_mod);
+                isel.set_avx(opts.x64_avx);
+                auto lir_fn = isel.lower(*fa);
+                if (!lir_fn) return fail("x64 ISel returned null for @" + fname);
+                lir_fn->sort_blocks_rpo();
+
+                if (opts.include_x64_isel) {
+                    CertifiedMirEquivResult cert = verify_x64_isel_equivalence_certified(*fa, *lir_fn, bopts);
+                    std::string zerr;
+                    const bool zok = !opts.verify_zero_sat_certificates ||
+                                     (cert.is_equivalent() &&
+                                      verify_x64_isel_certificate(*fa, *lir_fn, cert, bopts, &zerr));
+                    if (!stage_tier("x64_isel", fname, cert, zok, zerr)) return fail(rep.error);
+                }
+
+                if (opts.include_x64_regalloc || opts.include_x64_emit) {
+                    std::unique_ptr<codegen::LirFunction> pre_ra;
+                    if (opts.include_x64_regalloc) pre_ra = clone_lir_for_bundle(*lir_fn);
+                    codegen::LivenessAnalysis live(*lir_fn);
+                    live.run();
+                    codegen::run_linear_scan_regalloc(*lir_fn, live, CallingConvention::sysv64());
+
+                    if (opts.include_x64_regalloc) {
+                        CertifiedMirEquivResult cert =
+                            verify_x64_regalloc_equivalence_certified(*fa, *pre_ra, *lir_fn, bopts);
+                        std::string zerr;
+                        const bool zok = !opts.verify_zero_sat_certificates ||
+                                         (cert.is_equivalent() &&
+                                          verify_x64_regalloc_certificate(*fa, *pre_ra, *lir_fn, cert, bopts, &zerr));
+                        if (!stage_tier("x64_regalloc", fname, cert, zok, zerr)) return fail(rep.error);
+                    }
+                    if (opts.include_x64_emit) {
+                        codegen::CompilationResult cr = codegen::compile_lir_to_x64(*lir_fn, Target::x64_linux());
+                        const auto& bytes = cr.code_buffer.bytes();
+                        if (bytes.empty()) return fail("x64 machine-code emitter returned empty bytes for @" + fname);
+                        CertifiedMirEquivResult cert = verify_x64_mc_equivalence_certified(*fa, *lir_fn, bytes, bopts);
+                        std::string zerr;
+                        const bool zok = !opts.verify_zero_sat_certificates ||
+                                         (cert.is_equivalent() &&
+                                          verify_x64_mc_certificate(*fa, *lir_fn, bytes, cert, bopts, &zerr));
+                        if (!stage_tier("x64_emit", fname, cert, zok, zerr)) return fail(rep.error);
+                    }
+                }
+            }
+
+            if (any_arm64) {
+                aarch64::AArch64ISel isel(Target::aarch64_macos(), CallingConvention::apple_aapcs64());
+                isel.set_callee_module(&after_mod);
+                auto lir_fn = isel.lower(*fa);
+                if (!lir_fn) return fail("AArch64 ISel returned null for @" + fname);
+                lir_fn->sort_blocks_rpo();
+
+                if (opts.include_arm64_isel) {
+                    CertifiedMirEquivResult cert = verify_arm64_isel_equivalence_certified(*fa, *lir_fn, bopts);
+                    std::string zerr;
+                    const bool zok = !opts.verify_zero_sat_certificates ||
+                                     (cert.is_equivalent() &&
+                                      verify_arm64_isel_certificate(*fa, *lir_fn, cert, bopts, &zerr));
+                    if (!stage_tier("arm64_isel", fname, cert, zok, zerr)) return fail(rep.error);
+                }
+
+                if (opts.include_arm64_regalloc || opts.include_arm64_emit) {
+                    std::unique_ptr<codegen::LirFunction> pre_ra;
+                    if (opts.include_arm64_regalloc) pre_ra = clone_lir_for_bundle(*lir_fn);
+                    codegen::LivenessAnalysis live(*lir_fn);
+                    live.run();
+                    codegen::run_linear_scan_regalloc(*lir_fn, live, CallingConvention::apple_aapcs64());
+
+                    if (opts.include_arm64_regalloc) {
+                        CertifiedMirEquivResult cert =
+                            verify_arm64_regalloc_equivalence_certified(*fa, *pre_ra, *lir_fn, bopts);
+                        std::string zerr;
+                        const bool zok = !opts.verify_zero_sat_certificates ||
+                                         (cert.is_equivalent() &&
+                                          verify_arm64_regalloc_certificate(*fa, *pre_ra, *lir_fn, cert, bopts, &zerr));
+                        if (!stage_tier("arm64_regalloc", fname, cert, zok, zerr)) return fail(rep.error);
+                    }
+                    if (opts.include_arm64_emit) {
+                        aarch64::AArch64CompilationResult cr =
+                            aarch64::compile_lir_to_aarch64(*lir_fn, Target::aarch64_macos());
+                        const auto& bytes = cr.code_buffer.bytes();
+                        if (bytes.empty()) {
+                            return fail("AArch64 machine-code emitter returned empty bytes for @" + fname);
+                        }
+                        CertifiedMirEquivResult cert =
+                            verify_arm64_mc_equivalence_certified(*fa, *lir_fn, bytes, bopts);
+                        std::string zerr;
+                        const bool zok = !opts.verify_zero_sat_certificates ||
+                                         (cert.is_equivalent() &&
+                                          verify_arm64_mc_certificate(*fa, *lir_fn, bytes, cert, bopts, &zerr));
+                        if (!stage_tier("arm64_emit", fname, cert, zok, zerr)) return fail(rep.error);
+                    }
+                }
+            }
+
+            if (opts.include_bytecode_emit) {
+                BytecodeCompiler compiler;
+                auto bfn = compiler.compile(*fa);
+                if (!bfn) return fail("BytecodeCompiler::compile returned null for @" + fname);
+                CertifiedMirEquivResult cert = verify_bytecode_equivalence_certified(*fa, *bfn, bopts);
+                std::string zerr;
+                const bool zok = !opts.verify_zero_sat_certificates ||
+                                 (cert.is_equivalent() &&
+                                  verify_bytecode_certificate(*fa, *bfn, cert, bopts, &zerr));
+                if (!stage_tier("bytecode_emit", fname, cert, zok, zerr)) return fail(rep.error);
+            }
+
+            rep.functions_certified += 1;
+        }
+    } catch (const std::exception& ex) {
+        return fail(std::string("proof bundle backend exception: ") + ex.what());
+    }
+
+    if (all_staged.empty()) {
+        return fail("proof bundle export produced zero verification conditions");
+    }
+
+    std::error_code ec;
+    std::filesystem::path dir(bundle_dir);
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return fail("failed to create proof bundle directory '" + bundle_dir + "': " + ec.message());
+    }
+
+    // Write all staged `.cnf`/`.lrat` files only after every tier & function passed.
+    std::string werr;
+    rep.entries.reserve(all_staged.size());
+    for (auto& item : all_staged) {
+        if (item.entry.cert_kind == ProofCertificateKind::LratSatProof) {
+            if (!write_text_file(dir / item.entry.cnf_file, item.cnf_text, &werr)) return fail(werr);
+            if (!write_text_file(dir / item.entry.lrat_file, item.lrat_text, &werr)) return fail(werr);
+            rep.lrat_vcs_exported += 1;
+            rep.total_proof_steps += item.entry.proof_steps;
+            rep.total_proof_hints += item.entry.proof_hints;
+        }
+        rep.entries.push_back(std::move(item.entry));
+    }
+
+    std::string merr;
+    if (!write_proof_bundle_manifest(bundle_dir, rep.entries, &merr)) {
+        return fail("failed writing manifest.json: " + merr);
+    }
+
+    rep.ok = true;
+    return rep;
 }
 
 } // namespace brass::verify

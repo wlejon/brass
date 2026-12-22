@@ -43,4 +43,9 @@ if(BRASS_BUILD_TOOLS)
     brass_add_formal_test(test_formal_tcb_and_encoder_conformance unit/test_formal_tcb_and_encoder_conformance.cpp)
     target_include_directories(test_formal_tcb_and_encoder_conformance PRIVATE "${CMAKE_SOURCE_DIR}/src")
     add_dependencies(test_formal_tcb_and_encoder_conformance brass-lrat-check brass-opt)
+
+    set_source_files_properties(unit/test_formal_pipeline_tv.cpp PROPERTIES
+        COMPILE_DEFINITIONS "BRASS_LRAT_CHECK_PATH=\"$<TARGET_FILE:brass-lrat-check>\";BRASS_OPT_PATH=\"$<TARGET_FILE:brass-opt>\""
+    )
+    add_dependencies(test_formal_pipeline_tv brass-lrat-check brass-opt)
 endif()
