@@ -17,6 +17,10 @@ using codegen::LirFunction;
 
 namespace {
 
+bool is_supported_x64_vec_type(Type t) noexcept {
+    return (t.is_v128() || t.is_v256()) && type_bv_width(t.element_type()) > 0;
+}
+
 struct BuiltX64IselQuery {
     explicit BuiltX64IselQuery(bool raw_no_rewrite = false) : ctx(raw_no_rewrite) {}
     BVContext ctx;
@@ -32,8 +36,20 @@ BuiltX64IselQuery build_x64_isel_query(
     bool raw_no_rewrite, bool strict_certified) {
     BuiltX64IselQuery q(raw_no_rewrite);
     std::vector<BVNodeId> param_vars;
+    std::vector<std::vector<BVNodeId>> param_vec_vars(mir_fn.param_count());
     for (size_t i = 0; i < mir_fn.param_count(); ++i) {
         Type pt = mir_fn.param_type(i);
+        if (is_supported_x64_vec_type(pt)) {
+            const uint32_t ew = type_bv_width(pt.element_type());
+            const bool is_fl = pt.element_type().is_float();
+            param_vec_vars[i].reserve(pt.vector_lanes());
+            for (uint32_t l = 0; l < pt.vector_lanes(); ++l) {
+                param_vec_vars[i].push_back(
+                    q.ctx.make_var("arg" + std::to_string(i) + "_l" + std::to_string(l), ew, is_fl));
+            }
+            param_vars.push_back(0);
+            continue;
+        }
         uint32_t w = x64_mir_type_width(pt);
         if (w == 0) {
             q.early_status = EquivStatus::Unsupported;
@@ -42,13 +58,15 @@ BuiltX64IselQuery build_x64_isel_query(
         }
         param_vars.push_back(q.ctx.make_var("arg" + std::to_string(i), w, pt.is_float()));
     }
-    if (!mir_fn.return_type().is_void() && x64_mir_type_width(mir_fn.return_type()) == 0) {
+    const Type rty = mir_fn.return_type();
+    if (!rty.is_void() && !is_supported_x64_vec_type(rty) && x64_mir_type_width(rty) == 0) {
         q.early_status = EquivStatus::Unsupported;
         q.early_diag = "Unsupported return type in x64 ISel verifier";
         return q;
     }
     InitMemEnv init_mem;
     SymExecRegionConfig rcfg;
+    rcfg.param_vec_vars = param_vec_vars;
     rcfg.forbid_solver_rewrites = strict_certified;
     q.out_mir = symbolically_execute_mir_region(q.ctx, mir_fn, param_vars, init_mem, opts, rcfg);
     if (!q.out_mir.supported || (strict_certified && (q.out_mir.has_type_error || !q.out_mir.guard_exits.empty()))) {
@@ -56,7 +74,8 @@ BuiltX64IselQuery build_x64_isel_query(
         q.early_diag = !q.out_mir.guard_exits.empty() ? "MIR guards unsupported in certified x64 ISel" : q.out_mir.error_msg;
         return q;
     }
-    q.out_lir = symbolically_execute_x64_lir(q.ctx, mir_fn, lir_fn, param_vars, init_mem, opts);
+    q.out_lir = symbolically_execute_x64_lir(
+        q.ctx, mir_fn, lir_fn, param_vars, init_mem, opts, nullptr, param_vec_vars);
     if (!q.out_lir.supported) {
         q.early_status = EquivStatus::Unsupported;
         q.early_diag = q.out_lir.error_msg;
@@ -76,12 +95,25 @@ BuiltX64IselQuery build_x64_isel_query(
         BVOp::And, q.ctx.make_unary(BVOp::Not, q.out_mir.trapped, 1),
         q.ctx.make_unary(BVOp::Not, q.out_lir.trapped, 1), 1);
     BVNodeId both_ret = q.ctx.make_binary(BVOp::And, q.out_mir.returned, q.out_lir.returned, 1);
+    BVNodeId can_cmp_ret = q.ctx.make_binary(BVOp::And, no_trap, both_ret, 1);
     q.ret_diff = strict_certified
         ? q.ctx.make_binary(BVOp::And, no_trap, q.ctx.make_binary(BVOp::Xor, q.out_mir.returned, q.out_lir.returned, 1), 1)
         : q.ctx.make_const(0, 1);
-    if (!mir_fn.return_type().is_void()) {
+    if (is_supported_x64_vec_type(rty)) {
+        if (q.out_mir.ret_vec.size() != q.out_lir.ret_vec.size()) {
+            q.early_status = EquivStatus::Unsupported;
+            q.early_diag = "Vector return lane count mismatch in x64 ISel verifier";
+            return q;
+        }
+        BVNodeId any_lane_ne = q.ctx.make_const(0, 1);
+        for (size_t li = 0; li < q.out_mir.ret_vec.size(); ++li) {
+            any_lane_ne = q.ctx.make_binary(
+                BVOp::Or, any_lane_ne, q.ctx.make_binary(BVOp::Ne, q.out_mir.ret_vec[li], q.out_lir.ret_vec[li], 1), 1);
+        }
+        q.ret_diff = q.ctx.make_binary(BVOp::Or, q.ret_diff, q.ctx.make_binary(BVOp::And, can_cmp_ret, any_lane_ne, 1), 1);
+    } else if (!rty.is_void()) {
         q.ret_diff = q.ctx.make_binary(BVOp::Or, q.ret_diff,
-            q.ctx.make_binary(BVOp::And, q.ctx.make_binary(BVOp::And, no_trap, both_ret, 1),
+            q.ctx.make_binary(BVOp::And, can_cmp_ret,
                               q.ctx.make_binary(BVOp::Ne, q.out_mir.ret_val, q.out_lir.ret_val, 1), 1), 1);
     }
     q.mem_diff = q.ctx.make_const(0, 1);
@@ -110,8 +142,12 @@ std::string format_x64_isel_cex(const Function& mir_fn, const BuiltX64IselQuery&
     std::ostringstream d;
     d << "MIR != x64 LIR counterexample in @" << mir_fn.name()
       << " (trap_diff=" << q.ctx.eval_concrete(q.trap_diff, model) << ", ret_diff=" << q.ctx.eval_concrete(q.ret_diff, model)
-      << ", mem_diff=" << q.ctx.eval_concrete(q.mem_diff, model) << ", mir_ret=0x" << std::hex
-      << q.ctx.eval_concrete(q.out_mir.ret_val, model) << ", lir_ret=0x" << q.ctx.eval_concrete(q.out_lir.ret_val, model) << ")";
+      << ", mem_diff=" << q.ctx.eval_concrete(q.mem_diff, model);
+    if (q.out_mir.ret_val != 0 && q.out_lir.ret_val != 0) {
+        d << ", mir_ret=0x" << std::hex << q.ctx.eval_concrete(q.out_mir.ret_val, model)
+          << ", lir_ret=0x" << q.ctx.eval_concrete(q.out_lir.ret_val, model) << std::dec;
+    }
+    d << ")";
     return d.str();
 }
 

@@ -17,6 +17,8 @@ namespace brass::verify {
 struct X64EntryInitEnv {
     std::array<BVNodeId, 16> gprs{};
     std::array<BVNodeId, 16> xmms{};
+    std::array<BVNodeId, 16> xmm_q2{};
+    std::array<BVNodeId, 16> xmm_q3{};
     BVNodeId zf = 0, cf = 0, sf = 0, of = 0, pf = 0;
     bool initialized = false;
 
@@ -31,6 +33,7 @@ struct X64LirExecResult {
     BVNodeId trapped = 0;
     BVNodeId returned = 0;
     BVNodeId ret_val = 0;
+    std::vector<BVNodeId> ret_vec;
     std::array<BVNodeId, 16> ret_gprs{};
     std::array<BVNodeId, 16> ret_xmms{};
     std::vector<SymStore> stores;
@@ -50,7 +53,8 @@ X64LirExecResult symbolically_execute_x64_lir(
     const std::vector<BVNodeId>& param_vars,
     InitMemEnv& init_mem,
     const EquivOptions& opts,
-    X64EntryInitEnv* shared_entry_env = nullptr
+    X64EntryInitEnv* shared_entry_env = nullptr,
+    const std::vector<std::vector<BVNodeId>>& param_vec_vars = {}
 );
 
 } // namespace brass::verify

@@ -95,13 +95,17 @@ BVNodeId InitMemEnv::read_init_byte(BVContext& ctx, BVNodeId byte_addr) {
     for (const auto& e : bytes) {
         if (e.addr == byte_addr || (!raw && e.key == key)) return e.val;
     }
-    BVNodeId v = ctx.make_var("mem_b" + std::to_string(bytes.size()), 8, false);
-    for (const auto& e : bytes) {
+    BVNodeId raw_v = ctx.make_var("mem_b" + std::to_string(bytes.size()), 8, false);
+    BVNodeId v = raw_v;
+    // Reverse order with raw_val: selects the earliest matching entry j = min{i : addr_i == byte_addr}.
+    // Semantically exact Ackermannization without nested val DAG cascades or late-entry case splits.
+    for (size_t idx = bytes.size(); idx-- > 0;) {
+        const auto& e = bytes[idx];
         // Same base terms with distinct constant offsets mod 2^64 can never alias.
         if (!raw && e.key.same_base(key) && e.key.offset != key.offset) continue;
-        v = ctx.make_ite(ctx.make_binary(BVOp::Eq, byte_addr, e.addr, 1), e.val, v);
+        v = ctx.make_ite(ctx.make_binary(BVOp::Eq, byte_addr, e.addr, 1), e.raw_val, v);
     }
-    bytes.push_back({byte_addr, v, std::move(key)});
+    bytes.push_back({byte_addr, raw_v, v, std::move(key)});
     return v;
 }
 
@@ -114,38 +118,40 @@ BVNodeId InitMemEnv::eval_uninterpreted_call(BVContext& ctx, std::string_view sy
     for (const auto& c : calls) {
         if (c.sym == sym && c.args == args && ctx.width(c.ret_val) == w) return c.ret_val;
     }
-    BVNodeId v = ctx.make_var("call_" + std::string(sym) + "_" + std::to_string(calls.size()),
-                              w, ret_type.is_float());
+    BVNodeId raw_v = ctx.make_var("call_" + std::string(sym) + "_" + std::to_string(calls.size()),
+                                  w, ret_type.is_float());
     if (w == 32 && args.empty() && sym.substr(0, 4) == "ptx_") {
         if (sym == "ptx_tid_x" || sym == "ptx_tid_y" || sym == "ptx_tid_z") {
-            v = ctx.make_binary(BVOp::And, v, ctx.make_const(0x3FFu, 32), 32);
+            raw_v = ctx.make_binary(BVOp::And, raw_v, ctx.make_const(0x3FFu, 32), 32);
         } else if (sym == "ptx_ntid_x" || sym == "ptx_ntid_y" || sym == "ptx_ntid_z") {
-            v = ctx.make_binary(BVOp::Add,
-                                ctx.make_binary(BVOp::And, v, ctx.make_const(0x3FFu, 32), 32),
-                                ctx.make_const(1u, 32), 32);
+            raw_v = ctx.make_binary(BVOp::Add,
+                                    ctx.make_binary(BVOp::And, raw_v, ctx.make_const(0x3FFu, 32), 32),
+                                    ctx.make_const(1u, 32), 32);
         } else if (sym == "ptx_ctaid_x" || sym == "ptx_ctaid_y" || sym == "ptx_ctaid_z") {
-            v = ctx.make_binary(BVOp::And, v, ctx.make_const(0xFFFFu, 32), 32);
+            raw_v = ctx.make_binary(BVOp::And, raw_v, ctx.make_const(0xFFFFu, 32), 32);
         } else if (sym == "ptx_nctaid_x" || sym == "ptx_nctaid_y" || sym == "ptx_nctaid_z") {
-            BVNodeId m = ctx.make_binary(BVOp::And, v, ctx.make_const(0xFFFFu, 32), 32);
+            BVNodeId m = ctx.make_binary(BVOp::And, raw_v, ctx.make_const(0xFFFFu, 32), 32);
             BVNodeId is0 = ctx.make_binary(BVOp::Eq, m, ctx.make_const(0u, 32), 1);
-            v = ctx.make_ite(is0, ctx.make_const(1u, 32), m);
+            raw_v = ctx.make_ite(is0, ctx.make_const(1u, 32), m);
         } else if (sym == "ptx_laneid" || sym == "ptx_lane_id") {
-            v = ctx.make_binary(BVOp::And, v, ctx.make_const(0x1Fu, 32), 32);
+            raw_v = ctx.make_binary(BVOp::And, raw_v, ctx.make_const(0x1Fu, 32), 32);
         } else {
-            v = ctx.make_binary(BVOp::And, v, ctx.make_const(0x3FFFFFFu, 32), 32);
+            raw_v = ctx.make_binary(BVOp::And, raw_v, ctx.make_const(0x3FFFFFFu, 32), 32);
         }
     }
-    for (const auto& c : calls) {
-        if (c.sym == sym && c.args.size() == args.size() && ctx.width(c.ret_val) == w) {
+    BVNodeId v = raw_v;
+    for (size_t idx = calls.size(); idx-- > 0;) {
+        const auto& c = calls[idx];
+        if (c.sym == sym && c.args.size() == args.size() && ctx.width(c.raw_val) == w) {
             BVNodeId all_eq = ctx.make_const(1, 1);
             for (size_t i = 0; i < args.size(); ++i) {
                 if (ctx.width(args[i]) != ctx.width(c.args[i])) { all_eq = ctx.make_const(0, 1); break; }
                 all_eq = ctx.make_binary(BVOp::And, all_eq, ctx.make_binary(BVOp::Eq, args[i], c.args[i], 1), 1);
             }
-            v = ctx.make_ite(all_eq, c.ret_val, v);
+            v = ctx.make_ite(all_eq, c.raw_val, v);
         }
     }
-    calls.push_back({std::string(sym), args, v});
+    calls.push_back({std::string(sym), args, raw_v, v});
     return v;
 }
 

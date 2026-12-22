@@ -335,6 +335,8 @@ BVNodeId BVContext::make_extract(BVNodeId a, uint32_t hi, uint32_t lo) {
         if (lo >= lo_w) {
             return make_extract(na.a, hi - lo_w, lo - lo_w);
         }
+        return make_concat(make_extract(na.a, hi - lo_w, 0),
+                           make_extract(na.b, lo_w - 1, lo));
     }
     const bool is_branching_ite = (na.op == BVOp::Ite);
     const bool is_branching_low_bin =

@@ -193,7 +193,9 @@ AdVerificationCertificate verify_autodiff(
                 grad_ptrs.push_back(gp);
                 vjp_args.push_back(gp);
                 for (uint32_t bi = 0; bi < fp_w / 8; ++bi) {
-                    init_mem.bytes.push_back({ctx.make_const(kGradBase + k * 64ULL + bi, 64), ctx.make_const(0, 8), {}});
+                    const uint64_t baddr = kGradBase + k * 64ULL + bi;
+                    BVNodeId z8 = ctx.make_const(0, 8);
+                    init_mem.bytes.push_back({ctx.make_const(baddr, 64), z8, z8, LinearAddrKey{{}, baddr}});
                 }
             }
         }

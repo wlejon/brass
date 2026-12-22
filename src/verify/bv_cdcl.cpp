@@ -651,6 +651,37 @@ void BitBlaster::blast_node(size_t id) {
                 for (uint32_t i = 0; i < w; ++i) {
                     out[i] = CDCLSolver::mk_lit(sat.new_var());
                 }
+                // Sound functional congruence for pure uninterpreted FP ops:
+                // (a1 == a2 [&& b1 == b2]) => (op(a1, b1) == op(a2, b2)).
+                const bool is_unary_fp = (n.op == BVOp::FSqrt || n.op == BVOp::FFloor || n.op == BVOp::FCeil ||
+                                          n.op == BVOp::FRound || n.op == BVOp::FTrunc || n.op == BVOp::FNearbyInt ||
+                                          n.op == BVOp::SiToFp || n.op == BVOp::FpToSi || n.op == BVOp::FpExt ||
+                                          n.op == BVOp::FpTrunc);
+                const bool is_binary_fp = (n.op == BVOp::FAdd || n.op == BVOp::FSub || n.op == BVOp::FMul ||
+                                           n.op == BVOp::FDiv || n.op == BVOp::FMin || n.op == BVOp::FMax);
+                if (is_unary_fp || is_binary_fp) {
+                    const auto& all_nodes = ctx.nodes();
+                    const uint32_t aw = (n.a < all_nodes.size()) ? static_cast<uint32_t>(bits[n.a].size()) : 0u;
+                    const uint32_t bw = (is_binary_fp && n.b < all_nodes.size()) ? static_cast<uint32_t>(bits[n.b].size()) : 0u;
+                    const uint64_t key = (static_cast<uint64_t>(n.op) << 40) | (static_cast<uint64_t>(w) << 24) |
+                                         (static_cast<uint64_t>(aw) << 12) | static_cast<uint64_t>(bw);
+                    auto& bucket = uninterp_fp_apps[key];
+                    if (bucket.size() < 64) {
+                        const std::vector<Lit> empty_lits;
+                        const auto& ab = (n.a < all_nodes.size()) ? bits[n.a] : empty_lits;
+                        const auto& bb = (is_binary_fp && n.b < all_nodes.size()) ? bits[n.b] : empty_lits;
+                        for (const auto& prev : bucket) {
+                            Lit eq = blast_eq(ab, prev.a_bits);
+                            if (is_binary_fp) eq = sat.mk_and(eq, blast_eq(bb, prev.b_bits));
+                            Lit neq = CDCLSolver::neg(eq);
+                            for (uint32_t i = 0; i < w; ++i) {
+                                sat.add_clause(neq, CDCLSolver::neg(out[i]), prev.out_bits[i]);
+                                sat.add_clause(neq, out[i], CDCLSolver::neg(prev.out_bits[i]));
+                            }
+                        }
+                        bucket.push_back(UninterpFpApp{ab, bb, out});
+                    }
+                }
             }
             break;
         }

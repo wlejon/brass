@@ -117,9 +117,9 @@ struct LinearAddrKey {
 };
 
 struct InitMemEnv {
-    struct ByteEntry { BVNodeId addr, val; LinearAddrKey key; };
+    struct ByteEntry { BVNodeId addr, raw_val, val; LinearAddrKey key; };
     std::vector<ByteEntry> bytes;
-    struct CallEntry { std::string sym; std::vector<BVNodeId> args; BVNodeId ret_val; };
+    struct CallEntry { std::string sym; std::vector<BVNodeId> args; BVNodeId raw_val, ret_val; };
     std::vector<CallEntry> calls;
     std::unordered_map<std::string, BVNodeId> patchable_consts;
 

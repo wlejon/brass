@@ -17,6 +17,13 @@ struct BitBlaster {
     bool local_unsat = false;
     bool has_unsupported_op = false;
 
+    struct UninterpFpApp {
+        std::vector<Lit> a_bits;
+        std::vector<Lit> b_bits;
+        std::vector<Lit> out_bits;
+    };
+    std::unordered_map<uint64_t, std::vector<UninterpFpApp>> uninterp_fp_apps;
+
     explicit BitBlaster(const BVContext& c);
 
     void sync_nodes();
