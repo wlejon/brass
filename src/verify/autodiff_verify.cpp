@@ -18,10 +18,6 @@ namespace {
 
 using namespace ad_verify_detail;
 
-BVNodeId make_fp_is_nan(BVContext& ctx, BVNodeId x) {
-    return ctx.make_binary(BVOp::FNe, x, x, 1);
-}
-
 BVNodeId make_fp_in_box(BVContext& ctx, BVNodeId x, uint32_t w, double lo, double hi) {
     BVNodeId c_lo = ctx.make_const(fp_const_bits(lo, w), w);
     BVNodeId c_hi = ctx.make_const(fp_const_bits(hi, w), w);
@@ -242,25 +238,44 @@ AdVerificationCertificate verify_autodiff(
                 dom_ok = ctx.make_binary(BVOp::And, dom_ok,
                                          make_fp_in_box(ctx, xv, ctx.width(xv), opts.input_lo, opts.input_hi), 1);
             }
-            BVNodeId any_nan = ctx.make_const(0, 1);
+            // Exact IEEE-754 non-finite check (NaN OR +/-Inf): exponent bits all 1s.
+            auto make_fp_non_finite = [&](BVNodeId gn) -> BVNodeId {
+                const uint32_t w = ctx.width(gn);
+                const uint64_t exp_mask = (w == 32) ? 0x7F800000ULL : 0x7FF0000000000000ULL;
+                BVNodeId masked = ctx.make_binary(BVOp::And, gn, ctx.make_const(exp_mask, w), w);
+                return ctx.make_binary(BVOp::Eq, masked, ctx.make_const(exp_mask, w), 1);
+            };
+            BVNodeId any_non_finite = ctx.make_const(0, 1);
             for (BVNodeId gn : vjp_grad_nodes) {
-                any_nan = ctx.make_binary(BVOp::Or, any_nan, make_fp_is_nan(ctx, gn), 1);
+                any_non_finite = ctx.make_binary(BVOp::Or, any_non_finite, make_fp_non_finite(gn), 1);
             }
-            SolveOutcome so = solve_nonzero(ctx, ctx.make_binary(BVOp::And, dom_ok, any_nan, 1), opts.max_sat_conflicts);
-            if (so.status == SolveOutcome::Unsat) {
+            CertifiedSolveOptions copt;
+            copt.max_sat_conflicts = opts.max_sat_conflicts;
+            copt.require_checked_proof = true;
+            copt.retain_sat_proof = false;
+            copt.prefer_lrat_only = false;
+            CertifiedSolveOutcome so = solve_nonzero_certified(
+                ctx, ctx.make_binary(BVOp::And, dom_ok, any_non_finite, 1), copt);
+            cert.proof_steps_checked += so.proof_steps_checked;
+            if (so.status == SolveOutcome::Unsat && so.independently_verified) {
                 cert.nan_safe = AdCheckStatus::Proven;
                 cert.nan_method = "smt-bv-fp-unsat";
+                cert.smt_certified = true;
+                cert.smt_cert_kind = so.cert_kind;
                 ++cert.queries_proven;
-            } else if (so.status == SolveOutcome::Sat) {
+            } else if (so.status == SolveOutcome::Sat && so.independently_verified) {
                 cert.nan_safe = AdCheckStatus::Counterexample;
                 cert.nan_method = "smt-bv-fp-sat";
+                cert.smt_certified = false;
+                cert.smt_cert_kind = so.cert_kind;
                 AdCounterexample cex;
                 cex.property = "nan_safety";
-                cex.detail = "SMT solver found finite input producing NaN adjoint";
+                cex.detail = "SMT solver found finite input producing NaN or infinite adjoint";
                 cert.counterexamples.push_back(std::move(cex));
             } else {
                 cert.nan_safe = AdCheckStatus::Unknown;
                 cert.nan_method = "smt-budget-exceeded";
+                cert.smt_certified = false;
             }
         }
     }
@@ -320,16 +335,31 @@ AdVerificationCertificate verify_autodiff(
                         BVNodeId bound = ctx.make_binary(BVOp::FMul,
                                                          ctx.make_const(fp_const_bits(opts.duality_rel_tol, fp_w), fp_w),
                                                          mag, fp_w);
-                        BVNodeId bad = ctx.make_binary(BVOp::And, dom_ok, ctx.make_binary(BVOp::FGt, diff, bound, 1), 1);
+                        // Use Not(FLe(diff, bound)) rather than FGt(diff, bound): in IEEE-754,
+                        // FGt(NaN, bound) is FALSE, so FGt would falsely certify NaN / Inf-Inf as UNSAT!
+                        BVNodeId bad = ctx.make_binary(
+                            BVOp::And, dom_ok,
+                            ctx.make_unary(BVOp::Not, ctx.make_binary(BVOp::FLe, diff, bound, 1), 1), 1);
                         if (opts.export_smt2) cert.smt2_duality = ctx.export_smt2(bad, "adjoint duality IEEE-754");
-                        SolveOutcome so = solve_nonzero(ctx, bad, opts.max_sat_conflicts);
-                        if (so.status == SolveOutcome::Unsat) {
+                        CertifiedSolveOptions copt;
+                        copt.max_sat_conflicts = opts.max_sat_conflicts;
+                        copt.require_checked_proof = true;
+                        copt.retain_sat_proof = false;
+                        copt.prefer_lrat_only = false;
+                        CertifiedSolveOutcome so = solve_nonzero_certified(ctx, bad, copt);
+                        cert.proof_steps_checked += so.proof_steps_checked;
+                        if (so.status == SolveOutcome::Unsat && so.independently_verified) {
                             cert.duality = AdCheckStatus::Proven;
                             cert.duality_method = "smt-bv-fp-unsat";
+                            cert.smt_certified = (cert.nan_safe != AdCheckStatus::Unknown &&
+                                                  cert.nan_safe != AdCheckStatus::Counterexample);
+                            cert.smt_cert_kind = so.cert_kind;
                             ++cert.queries_proven;
-                        } else if (so.status == SolveOutcome::Sat) {
+                        } else if (so.status == SolveOutcome::Sat && so.independently_verified) {
                             cert.duality = AdCheckStatus::Counterexample;
                             cert.duality_method = "smt-bv-fp-sat";
+                            cert.smt_certified = false;
+                            cert.smt_cert_kind = so.cert_kind;
                             AdCounterexample smt_cex;
                             smt_cex.property = "adjoint_duality";
                             smt_cex.detail = "SMT solver found duality violation";
@@ -337,6 +367,7 @@ AdVerificationCertificate verify_autodiff(
                         } else {
                             cert.duality = AdCheckStatus::Unknown;
                             cert.duality_method = "smt-budget-exceeded";
+                            cert.smt_certified = false;
                         }
                     }
                 }

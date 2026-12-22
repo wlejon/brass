@@ -60,12 +60,24 @@ BVNodeId build_region_obs_diff(
     const SymExecOutput& out_b,
     const SymExecOutput& out_a,
     Type ret_type,
-    const EquivOptions& opts);
+    const EquivOptions& opts,
+    bool strict_alloca = false);
 
 EquivResult validate_bounded_counterexample(
     const Function& before,
     const Function& after,
     const EquivOptions& opts);
+
+EquivResult verify_mir_multi_loop_equivalence(
+    const Function& before,
+    const Function& after,
+    const std::vector<const BasicBlock*>& hb,
+    const std::vector<const BasicBlock*>& ha,
+    const EquivOptions& opts,
+    const CertifiedMirEquivOptions* cert_opts = nullptr,
+    CertifiedMirEquivResult* cert_out = nullptr,
+    const CertifiedMirEquivResult* verify_cert = nullptr,
+    std::string* verify_err = nullptr);
 
 // Shared helpers for coupled/unrolled/affine loop equivalence (mir_loop_equiv_affine.cpp)
 bool is_const_zero(const BVContext& ctx, BVNodeId id);

@@ -153,12 +153,47 @@ bool verify_mir_equivalence_certificate(
     std::string* err_out = nullptr
 );
 
+struct CertifiedLirEquivResult {
+    LirEquivResult equiv;
+    ProofCertificateKind cert_kind = ProofCertificateKind::None;
+    bool independently_verified = false;
+    bool constructed_without_rewrites = false;
+    bool used_theory_lowering = false;
+    uint64_t proof_steps_checked = 0;
+    uint64_t proof_hints_checked = 0;
+    Sha256Digest query_smt2_sha256{};
+    std::vector<MirEquivVcRecord> vcs;
+
+    constexpr bool is_equivalent() const noexcept {
+        return equiv.is_equivalent() && independently_verified;
+    }
+};
+
 /// Prove equivalence of two single-loop MIR functions for unbounded trip counts via
 /// relational k-induction over the loop header block parameters (induction variables & accumulators).
 EquivResult verify_mir_loop_equivalence(
     const Function& before,
     const Function& after,
     const EquivOptions& opts = {}
+);
+
+/// Certified unbounded loop k-induction equivalence: discharges every inductive
+/// invariant assumption and the base+step relational VC via `solve_nonzero_certified`
+/// with no uncertified solver rewrites or heuristic fallbacks.
+CertifiedMirEquivResult verify_mir_loop_equivalence_certified(
+    const Function& before,
+    const Function& after,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedMirEquivResult` produced by
+/// `verify_mir_loop_equivalence_certified` with ZERO SAT search.
+bool verify_mir_loop_equivalence_certificate(
+    const Function& before,
+    const Function& after,
+    const CertifiedMirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
 );
 
 /// Verify semantic equivalence across all matching functions in two MIR modules.
@@ -187,15 +222,52 @@ LirEquivResult verify_x64_lir_block_equivalence(
     uint32_t fallthrough_block_id = UINT32_MAX
 );
 
+/// Proof-carrying x64 LIR block equivalence with independently verified LRAT/Farkas certificate.
+CertifiedLirEquivResult verify_x64_lir_block_equivalence_certified(
+    const codegen::LirBlock& before,
+    const codegen::LirBlock& after,
+    uint16_t live_out_gpr_mask = 0xFFFF,
+    uint16_t live_out_xmm_mask = 0xFFFF,
+    bool check_flags = true,
+    uint32_t fallthrough_block_id = UINT32_MAX,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedLirEquivResult` for an x64 LIR block pair with ZERO SAT search.
+bool verify_x64_lir_block_certificate(
+    const codegen::LirBlock& before,
+    const codegen::LirBlock& after,
+    const CertifiedLirEquivResult& cert,
+    uint16_t live_out_gpr_mask = 0xFFFF,
+    uint16_t live_out_xmm_mask = 0xFFFF,
+    bool check_flags = true,
+    uint32_t fallthrough_block_id = UINT32_MAX,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
+);
+
 /// Verify semantic equivalence across all basic blocks of two x64 LIR functions.
 LirEquivResult verify_x64_lir_function_equivalence(
     const codegen::LirFunction& before,
     const codegen::LirFunction& after
 );
 
+/// Proof-carrying equivalence across all basic blocks of two x64 LIR functions.
+CertifiedLirEquivResult verify_x64_lir_function_equivalence_certified(
+    const codegen::LirFunction& before,
+    const codegen::LirFunction& after,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
 /// Clone an x64 LIR function, run PeepholeOptimizer on the clone, and verify equivalence.
 LirEquivResult verify_x64_peephole(
     const codegen::LirFunction& fn
+);
+
+/// Clone an x64 LIR function, run PeepholeOptimizer on the clone, and return a certified proof.
+CertifiedLirEquivResult verify_x64_peephole_certified(
+    const codegen::LirFunction& fn,
+    const CertifiedMirEquivOptions& opts = {}
 );
 
 /// Prove symbolic equivalence between a MIR function and its lowered x64 LIR
@@ -207,12 +279,35 @@ EquivResult verify_x64_isel_equivalence(
     const EquivOptions& opts = {}
 );
 
+/// Proof-carrying MIR == x64 LIR equivalence via `solve_nonzero_certified`.
+CertifiedMirEquivResult verify_x64_isel_equivalence_certified(
+    const Function& mir_fn,
+    const codegen::LirFunction& lir_fn,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedMirEquivResult` for MIR == x64 LIR with ZERO SAT search.
+bool verify_x64_isel_certificate(
+    const Function& mir_fn,
+    const codegen::LirFunction& lir_fn,
+    const CertifiedMirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
+);
+
 /// Lower `mir_fn` through X64ISel (`Target::x64_linux()`, `avx`) and prove
 /// MIR == x64 LIR equivalence symbolically.
 EquivResult verify_x64_isel(
     const Function& mir_fn,
     bool avx = false,
     const EquivOptions& opts = {}
+);
+
+/// Lower `mir_fn` through X64ISel and return a proof-carrying certificate.
+CertifiedMirEquivResult verify_x64_isel_certified(
+    const Function& mir_fn,
+    bool avx = false,
+    const CertifiedMirEquivOptions& opts = {}
 );
 
 /// Prove symbolic equivalence between a MIR function and its lowered AArch64 LIR
@@ -224,11 +319,33 @@ EquivResult verify_arm64_isel_equivalence(
     const EquivOptions& opts = {}
 );
 
+/// Proof-carrying MIR == AArch64 LIR equivalence via `solve_nonzero_certified`.
+CertifiedMirEquivResult verify_arm64_isel_equivalence_certified(
+    const Function& mir_fn,
+    const codegen::LirFunction& lir_fn,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedMirEquivResult` for MIR == AArch64 LIR with ZERO SAT search.
+bool verify_arm64_isel_certificate(
+    const Function& mir_fn,
+    const codegen::LirFunction& lir_fn,
+    const CertifiedMirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
+);
+
 /// Lower `mir_fn` through AArch64ISel (`Target::aarch64_macos()`, Apple AAPCS64)
 /// and prove MIR == AArch64 LIR equivalence symbolically.
 EquivResult verify_arm64_isel(
     const Function& mir_fn,
     const EquivOptions& opts = {}
+);
+
+/// Lower `mir_fn` through AArch64ISel and return a proof-carrying certificate.
+CertifiedMirEquivResult verify_arm64_isel_certified(
+    const Function& mir_fn,
+    const CertifiedMirEquivOptions& opts = {}
 );
 
 inline LirEquivResult verify_lir_equivalence(
@@ -242,6 +359,7 @@ inline LirEquivResult verify_lir_equivalence(
 } // namespace brass::verify
 
 namespace brass {
+using verify::CertifiedLirEquivResult;
 using verify::CertifiedMirEquivOptions;
 using verify::CertifiedMirEquivResult;
 using verify::EquivOptions;
@@ -255,14 +373,26 @@ using verify::verify_mir_equivalence;
 using verify::verify_mir_equivalence_certificate;
 using verify::verify_mir_equivalence_certified;
 using verify::verify_mir_loop_equivalence;
+using verify::verify_mir_loop_equivalence_certificate;
+using verify::verify_mir_loop_equivalence_certified;
 using verify::verify_mir_module_equivalence;
+using verify::verify_x64_lir_block_certificate;
 using verify::verify_x64_lir_block_equivalence;
+using verify::verify_x64_lir_block_equivalence_certified;
 using verify::verify_x64_lir_function_equivalence;
+using verify::verify_x64_lir_function_equivalence_certified;
 using verify::verify_x64_peephole;
+using verify::verify_x64_peephole_certified;
+using verify::verify_x64_isel_certificate;
 using verify::verify_x64_isel_equivalence;
+using verify::verify_x64_isel_equivalence_certified;
 using verify::verify_x64_isel;
+using verify::verify_x64_isel_certified;
+using verify::verify_arm64_isel_certificate;
 using verify::verify_arm64_isel_equivalence;
+using verify::verify_arm64_isel_equivalence_certified;
 using verify::verify_arm64_isel;
+using verify::verify_arm64_isel_certified;
 } // namespace brass
 
 #include <brass/verify/gpu_equiv.hpp>

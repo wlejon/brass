@@ -3,6 +3,7 @@
 #include <brass/target/target.hpp>
 #include <brass/target/calling_conv.hpp>
 #include <brass/mir/function.hpp>
+#include "certified_vc_internal.hpp"
 #include "lir_sym_exec_arm64.hpp"
 
 #include <algorithm>
@@ -252,8 +253,8 @@ Arm64ExecResult symbolically_execute_arm64_lir(
                 int32_t off = alloc_caller_offset();
                 BVNodeId a_lo = ctx.make_const(kArm64CanonicalFp + static_cast<uint64_t>(static_cast<int64_t>(-1 - off)), 64);
                 BVNodeId a_hi = ctx.make_const(kArm64CanonicalFp + static_cast<uint64_t>(static_cast<int64_t>(-1 - off)) + 8ULL, 64);
-                out.stores.push_back({always, a_lo, 8, vlo, true});
-                out.stores.push_back({always, a_hi, 8, vhi, true});
+                out.stores.push_back({always, a_lo, 8, vlo, true, true});
+                out.stores.push_back({always, a_hi, 8, vhi, true, true});
             }
             seed.uses_vec128 = true;
         } else if (pt.is_float()) {
@@ -265,7 +266,7 @@ Arm64ExecResult symbolically_execute_arm64_lir(
             } else {
                 int32_t off = alloc_caller_offset();
                 BVNodeId saddr = ctx.make_const(kArm64CanonicalFp + static_cast<uint64_t>(static_cast<int64_t>(-1 - off)), 64);
-                out.stores.push_back({always, saddr, sz, fit_width(ctx, param_vars[i], sz * 8u, false), true});
+                out.stores.push_back({always, saddr, sz, fit_width(ctx, param_vars[i], sz * 8u, false), true, true});
             }
         } else {
             BVNodeId pv = fit_width(ctx, param_vars[i], 64, false);
@@ -274,7 +275,7 @@ Arm64ExecResult symbolically_execute_arm64_lir(
             } else {
                 int32_t off = alloc_caller_offset();
                 BVNodeId saddr = ctx.make_const(kArm64CanonicalFp + static_cast<uint64_t>(static_cast<int64_t>(-1 - off)), 64);
-                out.stores.push_back({always, saddr, sz, fit_width(ctx, param_vars[i], sz * 8u, false), true});
+                out.stores.push_back({always, saddr, sz, fit_width(ctx, param_vars[i], sz * 8u, false), true, true});
             }
         }
     }
@@ -288,9 +289,12 @@ Arm64ExecResult symbolically_execute_arm64_lir(
                            const Arm64ExecState& st) {
         if (ctx.nodes()[edge_cond].op == BVOp::Const && ctx.nodes()[edge_cond].imm == 0) return;
         auto it = id_to_idx.find(label_id);
-        if (it == id_to_idx.end()) return;
+        if (it == id_to_idx.end() || rpo_pos[it->second] == SIZE_MAX) {
+            out.supported = false;
+            out.error_msg = "Unknown or unreachable AArch64 LIR branch target label";
+            return;
+        }
         size_t dst_rpo = rpo_pos[it->second];
-        if (dst_rpo == SIZE_MAX) return;
         uint32_t dst_level = (dst_rpo <= src_rpo) ? (level + 1) : level;
         if (dst_level > max_level) {
             out.hit_truncation = true;
@@ -411,13 +415,21 @@ Arm64ExecResult symbolically_execute_arm64_lir(
     return out;
 }
 
-} // namespace
-
-EquivResult verify_arm64_isel_equivalence(
-    const Function& mir_fn, const LirFunction& lir_fn, const EquivOptions& opts) {
-
-    EquivResult res;
+struct BuiltArm64IselQuery {
+    explicit BuiltArm64IselQuery(bool raw_no_rewrite = false) : ctx(raw_no_rewrite) {}
     BVContext ctx;
+    SymExecOutput out_mir;
+    Arm64ExecResult out_lir;
+    BVNodeId trap_diff = 0, ret_diff = 0, mem_diff = 0, mismatch = 0;
+    EquivStatus early_status = EquivStatus::ProvenEquivalent;
+    std::string early_diag;
+};
+
+BuiltArm64IselQuery build_arm64_isel_query(
+    const Function& mir_fn, const LirFunction& lir_fn, const EquivOptions& opts,
+    bool raw_no_rewrite, bool strict_certified) {
+
+    BuiltArm64IselQuery q(raw_no_rewrite);
     std::vector<BVNodeId> param_vars(mir_fn.param_count(), 0);
     std::vector<std::vector<BVNodeId>> param_vec_vars(mir_fn.param_count());
     for (size_t i = 0; i < mir_fn.param_count(); ++i) {
@@ -428,122 +440,177 @@ EquivResult verify_arm64_isel_equivalence(
             bool is_fp = pt.element_type().is_float();
             param_vec_vars[i].resize(lanes);
             for (uint32_t l = 0; l < lanes; ++l) {
-                param_vec_vars[i][l] = ctx.make_var(
+                param_vec_vars[i][l] = q.ctx.make_var(
                     "arg" + std::to_string(i) + "_l" + std::to_string(l), ew, is_fp);
             }
         } else {
             uint32_t w = type_bv_width(pt);
             if (w == 0) {
-                res.status = EquivStatus::Unsupported;
-                res.diagnostic = "Unsupported parameter type in AArch64 ISel verifier";
-                return res;
+                q.early_status = EquivStatus::Unsupported;
+                q.early_diag = "Unsupported parameter type in AArch64 ISel verifier";
+                return q;
             }
-            param_vars[i] = ctx.make_var("arg" + std::to_string(i), w, pt.is_float());
+            param_vars[i] = q.ctx.make_var("arg" + std::to_string(i), w, pt.is_float());
         }
     }
     if (!mir_fn.return_type().is_void() && !mir_fn.return_type().is_v128() &&
         type_bv_width(mir_fn.return_type()) == 0) {
-        res.status = EquivStatus::Unsupported;
-        res.diagnostic = "Unsupported return type in AArch64 ISel verifier";
-        return res;
+        q.early_status = EquivStatus::Unsupported;
+        q.early_diag = "Unsupported return type in AArch64 ISel verifier";
+        return q;
     }
 
     SymExecRegionConfig region_cfg;
     region_cfg.param_vec_vars = param_vec_vars;
+    region_cfg.forbid_solver_rewrites = strict_certified;
 
     InitMemEnv init_mem;
-    SymExecOutput out_mir = symbolically_execute_mir_region(ctx, mir_fn, param_vars, init_mem, opts, region_cfg);
-    if (!out_mir.supported) {
-        res.status = EquivStatus::Unsupported;
-        res.diagnostic = out_mir.error_msg;
-        return res;
+    q.out_mir = symbolically_execute_mir_region(q.ctx, mir_fn, param_vars, init_mem, opts, region_cfg);
+    if (!q.out_mir.supported || (strict_certified && (q.out_mir.has_type_error || !q.out_mir.guard_exits.empty()))) {
+        q.early_status = EquivStatus::Unsupported;
+        q.early_diag = !q.out_mir.guard_exits.empty()
+            ? "MIR guards unsupported in certified AArch64 ISel"
+            : (q.out_mir.error_msg.empty() ? "MIR symbolic execution unsupported" : q.out_mir.error_msg);
+        return q;
     }
-    Arm64ExecResult out_lir = symbolically_execute_arm64_lir(
-        ctx, mir_fn, lir_fn, param_vars, param_vec_vars, init_mem, opts);
-    if (!out_lir.supported) {
-        res.status = EquivStatus::Unsupported;
-        res.diagnostic = out_lir.error_msg;
-        return res;
+    q.out_lir = symbolically_execute_arm64_lir(
+        q.ctx, mir_fn, lir_fn, param_vars, param_vec_vars, init_mem, opts);
+    if (!q.out_lir.supported) {
+        q.early_status = EquivStatus::Unsupported;
+        q.early_diag = q.out_lir.error_msg;
+        return q;
     }
 
-    BVNodeId trap_diff = ctx.make_binary(BVOp::Xor, out_mir.trapped, out_lir.trapped, 1);
-    BVNodeId no_trap = ctx.make_binary(
-        BVOp::And, ctx.make_unary(BVOp::Not, out_mir.trapped, 1),
-        ctx.make_unary(BVOp::Not, out_lir.trapped, 1), 1);
-    BVNodeId both_ret = ctx.make_binary(BVOp::And, out_mir.returned, out_lir.returned, 1);
-    BVNodeId can_cmp_ret = ctx.make_binary(BVOp::And, no_trap, both_ret, 1);
-    BVNodeId ret_diff = ctx.make_const(0, 1);
+    q.trap_diff = q.ctx.make_binary(BVOp::Xor, q.out_mir.trapped, q.out_lir.trapped, 1);
+    BVNodeId no_trap = q.ctx.make_binary(
+        BVOp::And, q.ctx.make_unary(BVOp::Not, q.out_mir.trapped, 1),
+        q.ctx.make_unary(BVOp::Not, q.out_lir.trapped, 1), 1);
+    BVNodeId both_ret = q.ctx.make_binary(BVOp::And, q.out_mir.returned, q.out_lir.returned, 1);
+    BVNodeId can_cmp_ret = q.ctx.make_binary(BVOp::And, no_trap, both_ret, 1);
+    q.ret_diff = strict_certified
+        ? q.ctx.make_binary(BVOp::And, no_trap, q.ctx.make_binary(BVOp::Xor, q.out_mir.returned, q.out_lir.returned, 1), 1)
+        : q.ctx.make_const(0, 1);
     if (mir_fn.return_type().is_v128()) {
-        if (out_mir.ret_vec.size() != out_lir.ret_vec.size()) {
-            res.status = EquivStatus::Unsupported;
-            res.diagnostic = "Vector return lane count mismatch in AArch64 ISel verifier";
-            return res;
+        if (q.out_mir.ret_vec.size() != q.out_lir.ret_vec.size()) {
+            q.early_status = EquivStatus::Unsupported;
+            q.early_diag = "Vector return lane count mismatch in AArch64 ISel verifier";
+            return q;
         }
-        BVNodeId any_lane_ne = ctx.make_const(0, 1);
-        for (size_t li = 0; li < out_mir.ret_vec.size(); ++li) {
-            any_lane_ne = ctx.make_binary(
-                BVOp::Or, any_lane_ne, ctx.make_binary(BVOp::Ne, out_mir.ret_vec[li], out_lir.ret_vec[li], 1), 1);
+        BVNodeId any_lane_ne = q.ctx.make_const(0, 1);
+        for (size_t li = 0; li < q.out_mir.ret_vec.size(); ++li) {
+            any_lane_ne = q.ctx.make_binary(
+                BVOp::Or, any_lane_ne, q.ctx.make_binary(BVOp::Ne, q.out_mir.ret_vec[li], q.out_lir.ret_vec[li], 1), 1);
         }
-        ret_diff = ctx.make_binary(BVOp::And, can_cmp_ret, any_lane_ne, 1);
+        q.ret_diff = q.ctx.make_binary(BVOp::Or, q.ret_diff, q.ctx.make_binary(BVOp::And, can_cmp_ret, any_lane_ne, 1), 1);
     } else if (!mir_fn.return_type().is_void()) {
-        ret_diff = ctx.make_binary(BVOp::And, can_cmp_ret,
-                                   ctx.make_binary(BVOp::Ne, out_mir.ret_val, out_lir.ret_val, 1), 1);
+        q.ret_diff = q.ctx.make_binary(BVOp::Or, q.ret_diff,
+            q.ctx.make_binary(BVOp::And, can_cmp_ret, q.ctx.make_binary(BVOp::Ne, q.out_mir.ret_val, q.out_lir.ret_val, 1), 1), 1);
     }
 
-    BVNodeId mem_diff = ctx.make_const(0, 1);
+    q.mem_diff = q.ctx.make_const(0, 1);
     if (opts.check_memory) {
         std::vector<BVNodeId> check_addrs;
         auto add_addrs = [&](const std::vector<SymStore>& stores) {
             for (const auto& s : stores) {
-                if (s.is_local_alloca) continue;
+                if (s.is_synthetic_stack_arg || (!strict_certified && s.is_local_alloca)) continue;
                 for (uint32_t b = 0; b < s.num_bytes; ++b) {
-                    BVNodeId ba = (b == 0) ? s.addr : ctx.make_binary(BVOp::Add, s.addr, ctx.make_const(b, 64), 64);
+                    BVNodeId ba = (b == 0) ? s.addr : q.ctx.make_binary(BVOp::Add, s.addr, q.ctx.make_const(b, 64), 64);
                     if (std::find(check_addrs.begin(), check_addrs.end(), ba) == check_addrs.end()) {
                         check_addrs.push_back(ba);
                     }
                 }
             }
         };
-        add_addrs(out_mir.stores);
-        add_addrs(out_lir.stores);
+        add_addrs(q.out_mir.stores);
+        add_addrs(q.out_lir.stores);
         for (BVNodeId ba : check_addrs) {
-            BVNodeId mb = read_byte_at(ctx, init_mem, out_mir.stores, ba);
-            BVNodeId lb = read_byte_at(ctx, init_mem, out_lir.stores, ba);
-            mem_diff = ctx.make_binary(BVOp::Or, mem_diff,
-                ctx.make_binary(BVOp::And, no_trap, ctx.make_binary(BVOp::Ne, mb, lb, 1), 1), 1);
+            BVNodeId mb = read_byte_at(q.ctx, init_mem, q.out_mir.stores, ba);
+            BVNodeId lb = read_byte_at(q.ctx, init_mem, q.out_lir.stores, ba);
+            q.mem_diff = q.ctx.make_binary(BVOp::Or, q.mem_diff,
+                q.ctx.make_binary(BVOp::And, no_trap, q.ctx.make_binary(BVOp::Ne, mb, lb, 1), 1), 1);
         }
     }
+    q.mismatch = q.ctx.make_binary(BVOp::Or, q.trap_diff, q.ctx.make_binary(BVOp::Or, q.ret_diff, q.mem_diff, 1), 1);
+    return q;
+}
 
-    BVNodeId mismatch = ctx.make_binary(BVOp::Or, trap_diff, ctx.make_binary(BVOp::Or, ret_diff, mem_diff, 1), 1);
-    SolveOutcome solved = solve_nonzero(ctx, mismatch, opts.max_sat_conflicts);
-    if (solved.status == SolveOutcome::Unsat) {
-        if (out_mir.hit_truncation || out_lir.hit_truncation) {
-            res.status = EquivStatus::Unknown;
-            res.diagnostic = "Bounded loop unrolling truncated AArch64 ISel check";
-            return res;
-        }
-        res.status = EquivStatus::ProvenEquivalent;
-        return res;
-    }
-    if (solved.status == SolveOutcome::Unknown) {
-        res.status = EquivStatus::Unknown;
-        res.diagnostic = "Solver returned Unknown for AArch64 ISel check";
-        return res;
-    }
-
-    res.status = EquivStatus::Counterexample;
+std::string format_arm64_isel_cex(const Function& mir_fn, const BuiltArm64IselQuery& q, const std::vector<uint64_t>& model) {
     std::ostringstream diag;
     diag << "MIR != AArch64 LIR counterexample in @" << mir_fn.name()
-         << " (trap_diff=" << ctx.eval_concrete(trap_diff, solved.model)
-         << ", ret_diff=" << ctx.eval_concrete(ret_diff, solved.model)
-         << ", mem_diff=" << ctx.eval_concrete(mem_diff, solved.model);
-    if (out_mir.ret_val != 0 && out_lir.ret_val != 0) {
-        diag << ", mir_ret=0x" << std::hex << ctx.eval_concrete(out_mir.ret_val, solved.model)
-             << ", lir_ret=0x" << ctx.eval_concrete(out_lir.ret_val, solved.model);
+         << " (trap_diff=" << q.ctx.eval_concrete(q.trap_diff, model)
+         << ", ret_diff=" << q.ctx.eval_concrete(q.ret_diff, model)
+         << ", mem_diff=" << q.ctx.eval_concrete(q.mem_diff, model);
+    if (q.out_mir.ret_val != 0 && q.out_lir.ret_val != 0) {
+        diag << ", mir_ret=0x" << std::hex << q.ctx.eval_concrete(q.out_mir.ret_val, model)
+             << ", lir_ret=0x" << q.ctx.eval_concrete(q.out_lir.ret_val, model);
     }
     diag << ")";
-    res.diagnostic = diag.str();
-    return res;
+    return diag.str();
+}
+
+std::vector<certified_vc_detail::ExpectedVcItem> build_arm64_isel_vcs(BuiltArm64IselQuery& q) {
+    std::vector<certified_vc_detail::ExpectedVcItem> vcs = {{"arm64_isel_mismatch", q.mismatch}};
+    const bool m_done = q.ctx.nodes()[q.out_mir.completed].op == BVOp::Const && q.ctx.nodes()[q.out_mir.completed].imm == 1;
+    const bool l_done = q.ctx.nodes()[q.out_lir.completed].op == BVOp::Const && q.ctx.nodes()[q.out_lir.completed].imm == 1;
+    if (!m_done || !l_done) {
+        BVNodeId both = q.ctx.make_binary(BVOp::And, q.out_mir.completed, q.out_lir.completed, 1);
+        vcs.push_back({"arm64_isel_no_truncation", q.ctx.make_unary(BVOp::Not, both, 1)});
+    }
+    return vcs;
+}
+
+} // namespace
+
+EquivResult verify_arm64_isel_equivalence(
+    const Function& mir_fn, const LirFunction& lir_fn, const EquivOptions& opts) {
+    EquivResult res;
+    BuiltArm64IselQuery q = build_arm64_isel_query(mir_fn, lir_fn, opts, false, false);
+    if (q.early_status != EquivStatus::ProvenEquivalent) return {q.early_status, {}, q.early_diag};
+    SolveOutcome solved = solve_nonzero(q.ctx, q.mismatch, opts.max_sat_conflicts);
+    if (solved.status == SolveOutcome::Unsat) {
+        if (q.out_mir.hit_truncation || q.out_lir.hit_truncation) {
+            return {EquivStatus::Unknown, {}, "Bounded loop unrolling truncated AArch64 ISel check"};
+        }
+        return {EquivStatus::ProvenEquivalent, {}, {}};
+    }
+    if (solved.status == SolveOutcome::Unknown) {
+        return {EquivStatus::Unknown, {}, "Solver returned Unknown for AArch64 ISel check"};
+    }
+    return {EquivStatus::Counterexample, {}, format_arm64_isel_cex(mir_fn, q, solved.model)};
+}
+
+CertifiedMirEquivResult verify_arm64_isel_equivalence_certified(
+    const Function& mir_fn, const LirFunction& lir_fn, const CertifiedMirEquivOptions& opts) {
+    using namespace certified_vc_detail;
+    BuiltArm64IselQuery q = build_arm64_isel_query(mir_fn, lir_fn, opts.equiv_opts, opts.raw_no_rewrite, true);
+    if (q.early_status != EquivStatus::ProvenEquivalent) {
+        CertifiedMirEquivResult out;
+        out.constructed_without_rewrites = opts.raw_no_rewrite;
+        out.equiv = {q.early_status, {}, q.early_diag};
+        return out;
+    }
+    if (q.out_mir.hit_truncation || q.out_lir.hit_truncation) {
+        CertifiedMirEquivResult out;
+        out.constructed_without_rewrites = opts.raw_no_rewrite;
+        out.equiv = {EquivStatus::Unknown, {}, "Bounded loop unrolling truncated certified AArch64 ISel check"};
+        return out;
+    }
+    return solve_vc_list_certified_result(
+        q.ctx, build_arm64_isel_vcs(q), "MIR == AArch64 LIR certified query for @" + std::string(mir_fn.name()), opts,
+        [&](const std::vector<uint64_t>& model) { return format_arm64_isel_cex(mir_fn, q, model); });
+}
+
+bool verify_arm64_isel_certificate(
+    const Function& mir_fn, const LirFunction& lir_fn, const CertifiedMirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts, std::string* err_out) {
+    using namespace certified_vc_detail;
+    BuiltArm64IselQuery q = build_arm64_isel_query(mir_fn, lir_fn, opts.equiv_opts, opts.raw_no_rewrite, true);
+    if (q.early_status != EquivStatus::ProvenEquivalent || q.out_mir.hit_truncation || q.out_lir.hit_truncation) {
+        return fail_cert(err_out, "re-derived AArch64 ISel query failed or truncated: " + q.early_diag);
+    }
+    return verify_vc_list_result_zero_sat(
+        q.ctx, build_arm64_isel_vcs(q), "MIR == AArch64 LIR certified query for @" + std::string(mir_fn.name()),
+        cert, opts, err_out);
 }
 
 EquivResult verify_arm64_isel(const Function& mir_fn, const EquivOptions& opts) {
@@ -551,10 +618,21 @@ EquivResult verify_arm64_isel(const Function& mir_fn, const EquivOptions& opts) 
     CallingConvention cc = CallingConvention::apple_aapcs64();
     aarch64::AArch64ISel isel(target, cc);
     std::unique_ptr<LirFunction> lir_fn = isel.lower(mir_fn);
-    if (!lir_fn) {
-        return {EquivStatus::Unsupported, {}, "AArch64ISel::lower returned null"};
-    }
+    if (!lir_fn) return {EquivStatus::Unsupported, {}, "AArch64ISel::lower returned null"};
     return verify_arm64_isel_equivalence(mir_fn, *lir_fn, opts);
+}
+
+CertifiedMirEquivResult verify_arm64_isel_certified(const Function& mir_fn, const CertifiedMirEquivOptions& opts) {
+    Target target = Target::aarch64_macos();
+    CallingConvention cc = CallingConvention::apple_aapcs64();
+    aarch64::AArch64ISel isel(target, cc);
+    std::unique_ptr<LirFunction> lir_fn = isel.lower(mir_fn);
+    if (!lir_fn) {
+        CertifiedMirEquivResult out;
+        out.equiv = {EquivStatus::Unsupported, {}, "AArch64ISel::lower returned null"};
+        return out;
+    }
+    return verify_arm64_isel_equivalence_certified(mir_fn, *lir_fn, opts);
 }
 
 } // namespace brass::verify

@@ -55,6 +55,9 @@ struct AdVerificationCertificate {
     std::string smt2_duality;
     std::vector<AdCounterexample> counterexamples;
     uint32_t queries_proven = 0;
+    bool smt_certified = false;
+    ProofCertificateKind smt_cert_kind = ProofCertificateKind::None;
+    uint64_t proof_steps_checked = 0;
 
     /// Every applicable check was proven, and at least one was.
     bool all_proven() const noexcept {

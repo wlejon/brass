@@ -17,6 +17,7 @@ struct SymStore {
     uint32_t num_bytes = 0;
     BVNodeId val = 0;
     bool is_local_alloca = false;
+    bool is_synthetic_stack_arg = false;
 };
 
 // The symbolic executor places a frame's allocas one after another from here,

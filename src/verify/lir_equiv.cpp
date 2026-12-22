@@ -1,75 +1,95 @@
 #include <brass/verify/smt_equiv.hpp>
 #include "bv_solver.hpp"
+#include "certified_vc_internal.hpp"
 #include "lir_sym_exec_x64.hpp"
 #include <brass/codegen/lir.hpp>
 #include <brass/codegen/lir_flags.hpp>
 #include <brass/codegen/peephole.hpp>
 #include <algorithm>
+#include <deque>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace brass::verify {
 
 using namespace brass::codegen;
 using namespace x64_lir_detail;
 
-LirEquivResult verify_x64_lir_block_equivalence(
-    const codegen::LirBlock& before,
-    const codegen::LirBlock& after,
-    uint16_t live_out_gpr_mask,
-    uint16_t live_out_xmm_mask,
-    bool check_flags,
-    uint32_t fallthrough_block_id) {
+namespace {
 
-    LirEquivResult res;
-    BVContext ctx;
-    LirInitEnv env;
-    env.init_defaults(ctx);
-
-    LirExecState st_b = execute_x64_lir_block(ctx, before, env, "b_");
-    if (!st_b.supported) {
-        res.status = EquivStatus::Unsupported;
-        res.diagnostic = st_b.error_msg;
-        return res;
-    }
-    LirExecState st_a = execute_x64_lir_block(ctx, after, env, "a_");
-    if (!st_a.supported) {
-        res.status = EquivStatus::Unsupported;
-        res.diagnostic = st_a.error_msg;
-        return res;
-    }
-
+struct BuiltLirBlockQuery {
+    explicit BuiltLirBlockQuery(bool raw_no_rewrite = false) : ctx(raw_no_rewrite) {}
     struct NamedCheck {
         std::string name;
         BVNodeId b_val;
         BVNodeId a_val;
         BVNodeId diff;
     };
+    BVContext ctx;
     std::vector<NamedCheck> checks;
+    BVNodeId total_diff = 0;
+    EquivStatus early_status = EquivStatus::ProvenEquivalent;
+    std::string early_diag;
+};
+
+BuiltLirBlockQuery build_x64_lir_block_query(
+    const codegen::LirBlock& before,
+    const codegen::LirBlock& after,
+    uint16_t live_out_gpr_mask,
+    uint16_t live_out_xmm_mask,
+    bool check_flags,
+    uint32_t fallthrough_block_id,
+    bool raw_no_rewrite = false) {
+
+    BuiltLirBlockQuery q(raw_no_rewrite);
+    LirInitEnv env;
+    env.init_defaults(q.ctx);
+
+    LirExecState st_b = execute_x64_lir_block(q.ctx, before, env, "b_");
+    if (!st_b.supported) {
+        q.early_status = EquivStatus::Unsupported;
+        q.early_diag = st_b.error_msg;
+        return q;
+    }
+    LirExecState st_a = execute_x64_lir_block(q.ctx, after, env, "a_");
+    if (!st_a.supported) {
+        q.early_status = EquivStatus::Unsupported;
+        q.early_diag = st_a.error_msg;
+        return q;
+    }
 
     for (uint8_t i = 0; i < 16; ++i) {
         if (live_out_gpr_mask & (1u << i)) {
             auto g = static_cast<x64::GPR>(i);
-            checks.push_back({std::string(x64::to_string(g, x64::OperandSize::Qword)), st_b.gpr[i], st_a.gpr[i],
-                              ctx.make_binary(BVOp::Ne, st_b.gpr[i], st_a.gpr[i], 1)});
+            q.checks.push_back({std::string(x64::to_string(g, x64::OperandSize::Qword)), st_b.gpr[i], st_a.gpr[i],
+                                q.ctx.make_binary(BVOp::Ne, st_b.gpr[i], st_a.gpr[i], 1)});
         }
         if (live_out_xmm_mask & (1u << i)) {
             std::string xn(x64::to_string(static_cast<x64::XMM>(i)));
-            checks.push_back({xn + ".lo", st_b.xmm_lo[i], st_a.xmm_lo[i], ctx.make_binary(BVOp::Ne, st_b.xmm_lo[i], st_a.xmm_lo[i], 1)});
-            checks.push_back({xn + ".hi", st_b.xmm_hi[i], st_a.xmm_hi[i], ctx.make_binary(BVOp::Ne, st_b.xmm_hi[i], st_a.xmm_hi[i], 1)});
+            q.checks.push_back({xn + ".lo", st_b.xmm_lo[i], st_a.xmm_lo[i], q.ctx.make_binary(BVOp::Ne, st_b.xmm_lo[i], st_a.xmm_lo[i], 1)});
+            q.checks.push_back({xn + ".hi", st_b.xmm_hi[i], st_a.xmm_hi[i], q.ctx.make_binary(BVOp::Ne, st_b.xmm_hi[i], st_a.xmm_hi[i], 1)});
         }
     }
 
-    // Check any vregs defined in either block
-    for (const auto& [vid, b_v] : st_b.vregs) {
-        auto it = st_a.vregs.find(vid);
-        if (it != st_a.vregs.end()) {
-            BVNodeId d = ctx.make_binary(BVOp::Ne, b_v, it->second, 1);
-            checks.push_back({"vreg" + std::to_string(vid), b_v, it->second, d});
+    // Check the sorted UNION of all vregs defined on either side (missing side
+    // reads its initial symbolic value, preventing one-sided clobber blind spots
+    // and ensuring deterministic SMT2/CNF hashes across runs).
+    std::vector<uint32_t> all_vregs;
+    for (const auto& [vid, _] : st_b.vregs) all_vregs.push_back(vid);
+    for (const auto& [vid, _] : st_a.vregs) {
+        if (std::find(all_vregs.begin(), all_vregs.end(), vid) == all_vregs.end()) {
+            all_vregs.push_back(vid);
         }
     }
+    std::sort(all_vregs.begin(), all_vregs.end());
+    for (uint32_t vid : all_vregs) {
+        BVNodeId bv = st_b.vregs.count(vid) ? st_b.vregs[vid] : env.get_vreg_init(q.ctx, vid);
+        BVNodeId av = st_a.vregs.count(vid) ? st_a.vregs[vid] : env.get_vreg_init(q.ctx, vid);
+        BVNodeId d = q.ctx.make_binary(BVOp::Ne, bv, av, 1);
+        q.checks.push_back({"vreg" + std::to_string(vid), bv, av, d});
+    }
 
-    // Check spill slots written in either block
     std::vector<int32_t> all_spills;
     for (const auto& [slot, _] : st_b.spill_slots) all_spills.push_back(slot);
     for (const auto& [slot, _] : st_a.spill_slots) {
@@ -77,109 +97,105 @@ LirEquivResult verify_x64_lir_block_equivalence(
             all_spills.push_back(slot);
         }
     }
+    std::sort(all_spills.begin(), all_spills.end());
     for (int32_t slot : all_spills) {
-        BVNodeId bv = st_b.spill_slots.count(slot) ? st_b.spill_slots[slot] : env.get_spill_init(ctx, slot);
-        BVNodeId av = st_a.spill_slots.count(slot) ? st_a.spill_slots[slot] : env.get_spill_init(ctx, slot);
-        BVNodeId d = ctx.make_binary(BVOp::Ne, bv, av, 1);
-        checks.push_back({"spill[" + std::to_string(slot) + "]", bv, av, d});
+        BVNodeId bv = st_b.spill_slots.count(slot) ? st_b.spill_slots[slot] : env.get_spill_init(q.ctx, slot);
+        BVNodeId av = st_a.spill_slots.count(slot) ? st_a.spill_slots[slot] : env.get_spill_init(q.ctx, slot);
+        BVNodeId d = q.ctx.make_binary(BVOp::Ne, bv, av, 1);
+        q.checks.push_back({"spill[" + std::to_string(slot) + "]", bv, av, d});
     }
 
-    // Check memory stores
-    auto eval_final_mem = [&](const std::vector<LirSymMemStore>& stores, BVNodeId addr, uint32_t sz) {
-        BVNodeId v = env.read_init_mem(ctx, addr, sz);
+    // Check sorted union of local stack slots written on either side.
+    std::vector<int32_t> all_locals;
+    for (const auto& [slot, _] : st_b.local_slots) all_locals.push_back(slot);
+    for (const auto& [slot, _] : st_a.local_slots) {
+        if (std::find(all_locals.begin(), all_locals.end(), slot) == all_locals.end()) {
+            all_locals.push_back(slot);
+        }
+    }
+    std::sort(all_locals.begin(), all_locals.end());
+    for (int32_t slot : all_locals) {
+        BVNodeId bv = st_b.local_slots.count(slot) ? st_b.local_slots[slot] : env.get_local_init(q.ctx, slot);
+        BVNodeId av = st_a.local_slots.count(slot) ? st_a.local_slots[slot] : env.get_local_init(q.ctx, slot);
+        BVNodeId d = q.ctx.make_binary(BVOp::Ne, bv, av, 1);
+        q.checks.push_back({"local[" + std::to_string(slot) + "]", bv, av, d});
+    }
+
+    // Byte-granular memory comparison catches mixed-size / overlapping stores.
+    auto eval_final_byte = [&](const std::vector<LirSymMemStore>& stores, BVNodeId byte_addr) {
+        BVNodeId v = env.read_init_mem(q.ctx, byte_addr, 1);
         for (const auto& s : stores) {
-            if (s.size == sz) v = ctx.make_ite(ctx.make_binary(BVOp::Eq, addr, s.addr, 1), s.val, v);
+            const uint32_t nb = std::max<uint32_t>(1u, s.size);
+            for (uint32_t b = 0; b < nb; ++b) {
+                BVNodeId s_ba = (b == 0) ? s.addr : q.ctx.make_binary(BVOp::Add, s.addr, q.ctx.make_const(b, 64), 64);
+                BVNodeId sb = (nb == 1 && q.ctx.width(s.val) == 8) ? s.val : q.ctx.make_extract(s.val, b * 8 + 7, b * 8);
+                v = q.ctx.make_ite(q.ctx.make_binary(BVOp::Eq, byte_addr, s_ba, 1), sb, v);
+            }
         }
         return v;
     };
+    std::vector<BVNodeId> check_byte_addrs;
     for (const auto* side : {&st_b.mem_stores, &st_a.mem_stores}) {
         for (const auto& ms : *side) {
-            BVNodeId bv = eval_final_mem(st_b.mem_stores, ms.addr, ms.size);
-            BVNodeId av = eval_final_mem(st_a.mem_stores, ms.addr, ms.size);
-            checks.push_back({"mem_store", bv, av, ctx.make_binary(BVOp::Ne, bv, av, 1)});
+            const uint32_t nb = std::max<uint32_t>(1u, ms.size);
+            for (uint32_t b = 0; b < nb; ++b) {
+                BVNodeId ba = (b == 0) ? ms.addr : q.ctx.make_binary(BVOp::Add, ms.addr, q.ctx.make_const(b, 64), 64);
+                if (std::find(check_byte_addrs.begin(), check_byte_addrs.end(), ba) == check_byte_addrs.end()) {
+                    check_byte_addrs.push_back(ba);
+                }
+            }
         }
+    }
+    for (BVNodeId ba : check_byte_addrs) {
+        BVNodeId bv = eval_final_byte(st_b.mem_stores, ba);
+        BVNodeId av = eval_final_byte(st_a.mem_stores, ba);
+        q.checks.push_back({"mem_byte", bv, av, q.ctx.make_binary(BVOp::Ne, bv, av, 1)});
     }
 
     if (check_flags) {
-        checks.push_back({"ZF", st_b.flags.zf, st_a.flags.zf, ctx.make_binary(BVOp::Xor, st_b.flags.zf, st_a.flags.zf, 1)});
-        checks.push_back({"SF", st_b.flags.sf, st_a.flags.sf, ctx.make_binary(BVOp::Xor, st_b.flags.sf, st_a.flags.sf, 1)});
-        checks.push_back({"OF", st_b.flags.of, st_a.flags.of, ctx.make_binary(BVOp::Xor, st_b.flags.of, st_a.flags.of, 1)});
-        checks.push_back({"CF", st_b.flags.cf, st_a.flags.cf, ctx.make_binary(BVOp::Xor, st_b.flags.cf, st_a.flags.cf, 1)});
-        checks.push_back({"PF", st_b.flags.pf, st_a.flags.pf, ctx.make_binary(BVOp::Xor, st_b.flags.pf, st_a.flags.pf, 1)});
+        q.checks.push_back({"ZF", st_b.flags.zf, st_a.flags.zf, q.ctx.make_binary(BVOp::Xor, st_b.flags.zf, st_a.flags.zf, 1)});
+        q.checks.push_back({"SF", st_b.flags.sf, st_a.flags.sf, q.ctx.make_binary(BVOp::Xor, st_b.flags.sf, st_a.flags.sf, 1)});
+        q.checks.push_back({"OF", st_b.flags.of, st_a.flags.of, q.ctx.make_binary(BVOp::Xor, st_b.flags.of, st_a.flags.of, 1)});
+        q.checks.push_back({"CF", st_b.flags.cf, st_a.flags.cf, q.ctx.make_binary(BVOp::Xor, st_b.flags.cf, st_a.flags.cf, 1)});
+        q.checks.push_back({"PF", st_b.flags.pf, st_a.flags.pf, q.ctx.make_binary(BVOp::Xor, st_b.flags.pf, st_a.flags.pf, 1)});
     }
 
     if (st_b.has_branch || st_a.has_branch || fallthrough_block_id != UINT32_MAX) {
         auto target_of = [&](const LirExecState& st) -> BVNodeId {
             uint32_t ft = (st.fallthrough_label != UINT32_MAX) ? st.fallthrough_label : fallthrough_block_id;
-            BVNodeId ft_node = ctx.make_const(ft, 32);
-            return st.has_branch ? ctx.make_ite(st.branch_taken, ctx.make_const(st.taken_label, 32), ft_node) : ft_node;
+            BVNodeId ft_node = q.ctx.make_const(ft, 32);
+            return st.has_branch ? q.ctx.make_ite(st.branch_taken, q.ctx.make_const(st.taken_label, 32), ft_node) : ft_node;
         };
         BVNodeId tb = target_of(st_b), ta = target_of(st_a);
-        checks.push_back({"branch_target", tb, ta, ctx.make_binary(BVOp::Ne, tb, ta, 1)});
+        q.checks.push_back({"branch_target", tb, ta, q.ctx.make_binary(BVOp::Ne, tb, ta, 1)});
     }
 
-    BVNodeId total_diff = ctx.make_const(0, 1);
-    for (const auto& c : checks) {
-        total_diff = ctx.make_binary(BVOp::Or, total_diff, c.diff, 1);
+    q.total_diff = q.ctx.make_const(0, 1);
+    for (const auto& c : q.checks) {
+        q.total_diff = q.ctx.make_binary(BVOp::Or, q.total_diff, c.diff, 1);
     }
+    return q;
+}
 
-    SolveOutcome solved = solve_nonzero(ctx, total_diff, 10000);
-    if (solved.status == SolveOutcome::Unsat) {
-        res.status = EquivStatus::ProvenEquivalent;
-        return res;
-    }
-    if (solved.status == SolveOutcome::Unknown) {
-        res.status = EquivStatus::Unknown;
-        res.diagnostic = "Solver budget exhausted in LIR equivalence check";
-        return res;
-    }
-
-    res.status = EquivStatus::Counterexample;
+std::string format_lir_counterexample(
+    const codegen::LirBlock& before,
+    const BuiltLirBlockQuery& q,
+    const std::vector<uint64_t>& model) {
     std::ostringstream diag;
     diag << "x64 LIR equivalence counterexample in block '" << before.name << "': ";
-    for (const auto& c : checks) {
-        if (ctx.eval_concrete(c.diff, solved.model) != 0) {
-            uint64_t bv = ctx.eval_concrete(c.b_val, solved.model);
-            uint64_t av = ctx.eval_concrete(c.a_val, solved.model);
+    for (const auto& c : q.checks) {
+        if (q.ctx.eval_concrete(c.diff, model) != 0) {
+            uint64_t bv = q.ctx.eval_concrete(c.b_val, model);
+            uint64_t av = q.ctx.eval_concrete(c.a_val, model);
             diag << c.name << " mismatch (before=0x" << std::hex << bv
                  << ", after=0x" << av << std::dec << ")";
             break;
         }
     }
-    res.diagnostic = diag.str();
-    return res;
+    return diag.str();
 }
 
-static bool are_x64_flags_live_out_of_block(const LirFunction& fn, size_t block_idx) noexcept {
-    if (block_idx >= fn.blocks.size()) return false;
-    for (const LirBlock* succ : fn.blocks[block_idx]->successors) {
-        if (!succ) continue;
-        for (const auto& inst : succ->instructions) {
-            if (!inst) continue;
-            if (lir_reads_flags(*inst, Arch::x64)) return true;
-            if (lir_kills_flags(*inst, Arch::x64)) break;
-        }
-    }
-    return false;
-}
-
-LirEquivResult verify_x64_lir_function_equivalence(
-    const codegen::LirFunction& before, const codegen::LirFunction& after) {
-
-    if (before.blocks.size() != after.blocks.size()) {
-        return {EquivStatus::Counterexample, "Block count mismatch between before and after LirFunction"};
-    }
-    for (size_t i = 0; i < before.blocks.size(); ++i) {
-        uint32_t fallthrough_id = (i + 1 < before.blocks.size()) ? before.blocks[i + 1]->id : UINT32_MAX;
-        bool check_flags = are_x64_flags_live_out_of_block(before, i) || are_x64_flags_live_out_of_block(after, i);
-        LirEquivResult blk_res = verify_x64_lir_block_equivalence(
-            *before.blocks[i], *after.blocks[i], 0xFFFF, 0xFFFF, check_flags, fallthrough_id);
-        if (blk_res.status != EquivStatus::ProvenEquivalent) return blk_res;
-    }
-    return {EquivStatus::ProvenEquivalent, {}};
-}
-
-LirEquivResult verify_x64_peephole(const codegen::LirFunction& fn) {
+LirFunction clone_and_peephole_x64(const LirFunction& fn) {
     LirFunction copy;
     copy.name = fn.name;
     copy.return_type = fn.return_type;
@@ -207,7 +223,244 @@ LirEquivResult verify_x64_peephole(const codegen::LirFunction& fn) {
         }
     }
     run_lir_peephole_optimizations(copy);
+    return copy;
+}
+
+} // namespace
+
+LirEquivResult verify_x64_lir_block_equivalence(
+    const codegen::LirBlock& before,
+    const codegen::LirBlock& after,
+    uint16_t live_out_gpr_mask,
+    uint16_t live_out_xmm_mask,
+    bool check_flags,
+    uint32_t fallthrough_block_id) {
+
+    LirEquivResult res;
+    BuiltLirBlockQuery q = build_x64_lir_block_query(
+        before, after, live_out_gpr_mask, live_out_xmm_mask, check_flags, fallthrough_block_id, false);
+    if (q.early_status != EquivStatus::ProvenEquivalent) {
+        res.status = q.early_status;
+        res.diagnostic = q.early_diag;
+        return res;
+    }
+
+    SolveOutcome solved = solve_nonzero(q.ctx, q.total_diff, 10000);
+    if (solved.status == SolveOutcome::Unsat) {
+        res.status = EquivStatus::ProvenEquivalent;
+        return res;
+    }
+    if (solved.status == SolveOutcome::Unknown) {
+        res.status = EquivStatus::Unknown;
+        res.diagnostic = "Solver budget exhausted in LIR equivalence check";
+        return res;
+    }
+    res.status = EquivStatus::Counterexample;
+    res.diagnostic = format_lir_counterexample(before, q, solved.model);
+    return res;
+}
+
+CertifiedLirEquivResult verify_x64_lir_block_equivalence_certified(
+    const codegen::LirBlock& before,
+    const codegen::LirBlock& after,
+    uint16_t live_out_gpr_mask,
+    uint16_t live_out_xmm_mask,
+    bool check_flags,
+    uint32_t fallthrough_block_id,
+    const CertifiedMirEquivOptions& opts) {
+
+    using namespace certified_vc_detail;
+    CertifiedLirEquivResult out;
+    out.constructed_without_rewrites = opts.raw_no_rewrite;
+
+    BuiltLirBlockQuery q = build_x64_lir_block_query(
+        before, after, live_out_gpr_mask, live_out_xmm_mask, check_flags, fallthrough_block_id, opts.raw_no_rewrite);
+    if (q.early_status != EquivStatus::ProvenEquivalent) {
+        out.equiv.status = q.early_status;
+        out.equiv.diagnostic = q.early_diag;
+        return out;
+    }
+
+    out.query_smt2_sha256 = sha256_string(
+        q.ctx.export_smt2(q.total_diff, "x64 LIR block certified equivalence query"));
+    CertifiedSolveOptions copt = make_certified_solve_opts(opts);
+    CertifiedSolveOutcome solved = solve_nonzero_certified(q.ctx, q.total_diff, copt);
+    out.used_theory_lowering = solved.used_theory_lowering;
+
+    if (solved.status == SolveOutcome::Sat) {
+        out.equiv.status = EquivStatus::Counterexample;
+        out.equiv.diagnostic = format_lir_counterexample(before, q, solved.model);
+        out.cert_kind = solved.cert_kind;
+        out.independently_verified = solved.independently_verified;
+        return out;
+    }
+    if (solved.status != SolveOutcome::Unsat || !solved.independently_verified) {
+        out.equiv.status = EquivStatus::Unknown;
+        out.equiv.diagnostic = solved.diagnostic.empty()
+            ? "Solver budget exhausted or proof unverified in x64 LIR block check"
+            : solved.diagnostic;
+        return out;
+    }
+
+    MirEquivVcRecord rec = build_vc_record(q.ctx, "lir_block_mismatch", q.total_diff, solved, opts.retain_sat_proof);
+    out.proof_steps_checked = rec.proof_steps_checked;
+    out.proof_hints_checked = rec.proof_hints_checked;
+    out.cert_kind = rec.cert_kind;
+    out.vcs.push_back(std::move(rec));
+    out.equiv.status = EquivStatus::ProvenEquivalent;
+    out.independently_verified = true;
+    return out;
+}
+
+bool verify_x64_lir_block_certificate(
+    const codegen::LirBlock& before,
+    const codegen::LirBlock& after,
+    const CertifiedLirEquivResult& cert,
+    uint16_t live_out_gpr_mask,
+    uint16_t live_out_xmm_mask,
+    bool check_flags,
+    uint32_t fallthrough_block_id,
+    const CertifiedMirEquivOptions& opts,
+    std::string* err_out) {
+
+    using namespace certified_vc_detail;
+    if (cert.equiv.status != EquivStatus::ProvenEquivalent || !cert.independently_verified) {
+        return fail_cert(err_out, "certificate does not claim a verified ProvenEquivalent verdict");
+    }
+    if (cert.constructed_without_rewrites != opts.raw_no_rewrite) {
+        return fail_cert(err_out, "certificate raw_no_rewrite flag mismatch");
+    }
+    BuiltLirBlockQuery q = build_x64_lir_block_query(
+        before, after, live_out_gpr_mask, live_out_xmm_mask, check_flags, fallthrough_block_id, opts.raw_no_rewrite);
+    if (q.early_status != EquivStatus::ProvenEquivalent) {
+        return fail_cert(err_out, "re-derived x64 LIR block query failed: " + q.early_diag);
+    }
+    const Sha256Digest expected_q = sha256_string(
+        q.ctx.export_smt2(q.total_diff, "x64 LIR block certified equivalence query"));
+    if (cert.query_smt2_sha256 != expected_q) {
+        return fail_cert(err_out, "x64 LIR block query_smt2_sha256 mismatch");
+    }
+    if (cert.vcs.size() != 1u) {
+        return fail_cert(err_out, "x64 LIR block certificate VC count mismatch");
+    }
+    uint64_t total_steps = 0, total_hints = 0;
+    bool expected_theory = false;
+    if (!verify_vc_record_zero_sat(q.ctx, "lir_block_mismatch", q.total_diff, cert.vcs[0],
+                                   total_steps, total_hints, expected_theory, err_out)) {
+        return false;
+    }
+    if (cert.cert_kind != aggregate_vc_cert_kind(cert.vcs)) {
+        return fail_cert(err_out, "x64 LIR block aggregate cert_kind mismatch");
+    }
+    if (cert.used_theory_lowering != expected_theory) {
+        return fail_cert(err_out, "x64 LIR block used_theory_lowering mismatch");
+    }
+    if (cert.proof_steps_checked != total_steps || cert.proof_hints_checked != total_hints) {
+        return fail_cert(err_out, "x64 LIR block proof step/hint count mismatch");
+    }
+    return true;
+}
+
+// Transitive multi-hop CFG flag liveness: walk successors through flag-preserving
+// blocks until a block reads flags (live) or kills flags (dead on that path).
+static bool are_x64_flags_live_out_of_block(const LirFunction& fn, size_t block_idx) noexcept {
+    if (block_idx >= fn.blocks.size()) return false;
+    std::deque<const LirBlock*> worklist;
+    std::unordered_set<const LirBlock*> visited;
+    for (const LirBlock* succ : fn.blocks[block_idx]->successors) {
+        if (succ && visited.insert(succ).second) worklist.push_back(succ);
+    }
+    while (!worklist.empty()) {
+        const LirBlock* cur = worklist.front();
+        worklist.pop_front();
+        bool killed = false;
+        for (const auto& inst : cur->instructions) {
+            if (!inst) continue;
+            if (lir_reads_flags(*inst, Arch::x64)) return true;
+            if (lir_kills_flags(*inst, Arch::x64)) { killed = true; break; }
+        }
+        if (!killed) {
+            for (const LirBlock* next : cur->successors) {
+                if (next && visited.insert(next).second) worklist.push_back(next);
+            }
+        }
+    }
+    return false;
+}
+
+LirEquivResult verify_x64_lir_function_equivalence(
+    const codegen::LirFunction& before, const codegen::LirFunction& after) {
+
+    if (before.blocks.size() != after.blocks.size()) {
+        return {EquivStatus::Counterexample, "Block count mismatch between before and after LirFunction"};
+    }
+    for (size_t i = 0; i < before.blocks.size(); ++i) {
+        uint32_t fallthrough_id = (i + 1 < before.blocks.size()) ? before.blocks[i + 1]->id : UINT32_MAX;
+        bool check_flags = are_x64_flags_live_out_of_block(before, i) || are_x64_flags_live_out_of_block(after, i);
+        LirEquivResult blk_res = verify_x64_lir_block_equivalence(
+            *before.blocks[i], *after.blocks[i], 0xFFFF, 0xFFFF, check_flags, fallthrough_id);
+        if (blk_res.status != EquivStatus::ProvenEquivalent) return blk_res;
+    }
+    return {EquivStatus::ProvenEquivalent, {}};
+}
+
+CertifiedLirEquivResult verify_x64_lir_function_equivalence_certified(
+    const codegen::LirFunction& before,
+    const codegen::LirFunction& after,
+    const CertifiedMirEquivOptions& opts) {
+
+    using namespace certified_vc_detail;
+    CertifiedLirEquivResult out;
+    out.constructed_without_rewrites = opts.raw_no_rewrite;
+    if (before.blocks.size() != after.blocks.size()) {
+        out.equiv = {EquivStatus::Counterexample, "Block count mismatch between before and after LirFunction"};
+        return out;
+    }
+    if (before.blocks.empty()) {
+        out.equiv = {EquivStatus::ProvenEquivalent, {}};
+        out.cert_kind = ProofCertificateKind::ConstantFalse;
+        out.independently_verified = true;
+        return out;
+    }
+    Sha256 fn_q_hash;
+    fn_q_hash.update("BRASS-X64-LIR-FN-CERT-V1");
+    fn_q_hash.update_u64_le(before.blocks.size());
+    for (size_t i = 0; i < before.blocks.size(); ++i) {
+        if (before.blocks[i]->id != after.blocks[i]->id) {
+            out.equiv = {EquivStatus::Counterexample, "Block ID mismatch between before and after LirFunction"};
+            return out;
+        }
+        uint32_t fallthrough_id = (i + 1 < before.blocks.size()) ? before.blocks[i + 1]->id : UINT32_MAX;
+        bool check_flags = are_x64_flags_live_out_of_block(before, i) || are_x64_flags_live_out_of_block(after, i);
+        CertifiedLirEquivResult blk_res = verify_x64_lir_block_equivalence_certified(
+            *before.blocks[i], *after.blocks[i], 0xFFFF, 0xFFFF, check_flags, fallthrough_id, opts);
+        if (!blk_res.is_equivalent()) return blk_res;
+        fn_q_hash.update(blk_res.query_smt2_sha256.bytes);
+        out.used_theory_lowering = out.used_theory_lowering || blk_res.used_theory_lowering;
+        out.proof_steps_checked += blk_res.proof_steps_checked;
+        out.proof_hints_checked += blk_res.proof_hints_checked;
+        for (auto& rec : blk_res.vcs) {
+            rec.vc_name = "block_" + std::to_string(i) + "." + rec.vc_name;
+            out.vcs.push_back(std::move(rec));
+        }
+    }
+    out.query_smt2_sha256 = fn_q_hash.finish();
+    out.equiv = {EquivStatus::ProvenEquivalent, {}};
+    out.cert_kind = aggregate_vc_cert_kind(out.vcs);
+    out.independently_verified = !out.vcs.empty();
+    return out;
+}
+
+LirEquivResult verify_x64_peephole(const codegen::LirFunction& fn) {
+    LirFunction copy = clone_and_peephole_x64(fn);
     return verify_x64_lir_function_equivalence(fn, copy);
+}
+
+CertifiedLirEquivResult verify_x64_peephole_certified(
+    const codegen::LirFunction& fn,
+    const CertifiedMirEquivOptions& opts) {
+    LirFunction copy = clone_and_peephole_x64(fn);
+    return verify_x64_lir_function_equivalence_certified(fn, copy, opts);
 }
 
 } // namespace brass::verify

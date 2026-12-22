@@ -1,4 +1,5 @@
 #include <brass/verify/smt_equiv.hpp>
+#include "certified_vc_internal.hpp"
 #include "mir_loop_equiv_internal.hpp"
 #include "mir_sym_exec.hpp"
 #include <brass/mir/function.hpp>
@@ -245,7 +246,8 @@ BVNodeId build_region_obs_diff(
     const SymExecOutput& out_b,
     const SymExecOutput& out_a,
     Type ret_type,
-    const EquivOptions& opts) {
+    const EquivOptions& opts,
+    bool strict_alloca) {
 
     BVNodeId diff = ctx.make_const(0, 1);
     if (opts.check_guards) {
@@ -320,7 +322,7 @@ BVNodeId build_region_obs_diff(
         std::vector<BVNodeId> check_byte_addrs;
         auto collect_addrs = [&](const std::vector<SymStore>& stores) {
             for (const auto& st : stores) {
-                if (st.is_local_alloca) continue;
+                if (!strict_alloca && st.is_local_alloca) continue;
                 for (uint32_t b = 0; b < st.num_bytes; ++b) {
                     BVNodeId ba = (b == 0) ? st.addr : ctx.make_binary(BVOp::Add, st.addr, ctx.make_const(b, 64), 64);
                     if (std::find(check_byte_addrs.begin(), check_byte_addrs.end(), ba) == check_byte_addrs.end())
@@ -389,182 +391,16 @@ EquivResult validate_bounded_counterexample(
     return res;
 }
 
-EquivResult verify_mir_multi_loop_equivalence(
+EquivResult verify_mir_loop_equivalence_impl(
     const Function& before,
     const Function& after,
-    const std::vector<const BasicBlock*>& hb,
-    const std::vector<const BasicBlock*>& ha,
-    const EquivOptions& opts) {
-
-    EquivResult res;
-    const size_t m = hb.size();
-    if (m != ha.size() || m < 2) {
-        res.status = EquivStatus::Unsupported;
-        res.diagnostic = "Multi-loop cutset count mismatch";
-        return res;
-    }
-    for (size_t i = 0; i < m; ++i) {
-        if (hb[i]->param_count() != ha[i]->param_count()) {
-            res.status = EquivStatus::Unsupported;
-            res.diagnostic = "Loop header block parameter count mismatch";
-            return res;
-        }
-        for (size_t k = 0; k < hb[i]->param_count(); ++k) {
-            if (hb[i]->param(k)->type() != ha[i]->param(k)->type()) {
-                res.status = EquivStatus::Unsupported;
-                res.diagnostic = "Loop header parameter types do not match";
-                return res;
-            }
-        }
-    }
-
-    std::unordered_set<const BasicBlock*> cut_b(hb.begin(), hb.end());
-    std::unordered_set<const BasicBlock*> cut_a(ha.begin(), ha.end());
-
-    BVContext ctx;
-    std::vector<BVNodeId> param_vars;
-    std::vector<std::vector<BVNodeId>> param_vec_vars;
-    if (!init_fn_sym_params(ctx, before, param_vars, param_vec_vars)) {
-        res.status = EquivStatus::Unsupported;
-        res.diagnostic = "Unsupported parameter type";
-        return res;
-    }
-
-    EquivOptions reg_opts = opts;
-    reg_opts.loop_unroll_bound = 0;
-
-    std::vector<std::vector<SymCapturedEdge>> incoming_b(m);
-    std::vector<std::vector<SymCapturedEdge>> incoming_a(m);
-    std::vector<BVNodeId> reach_cond(m, ctx.make_const(0, 1));
-    BVNodeId total_diff = ctx.make_const(0, 1);
-
-    for (int s = -1; s < static_cast<int>(m); ++s) {
-        SymExecRegionConfig seg_cfg_b;
-        SymExecRegionConfig seg_cfg_a;
-        seg_cfg_b.capture_blocks = cut_b;
-        seg_cfg_a.capture_blocks = cut_a;
-        seg_cfg_b.param_vec_vars = param_vec_vars;
-        seg_cfg_a.param_vec_vars = param_vec_vars;
-
-        BVNodeId seg_reach = ctx.make_const(1, 1);
-        if (s < 0) {
-            seg_cfg_b.start_block = before.entry_block();
-            seg_cfg_a.start_block = after.entry_block();
-            seg_cfg_b.capture_on_first_visit = true;
-            seg_cfg_a.capture_on_first_visit = true;
-        } else {
-            const size_t si = static_cast<size_t>(s);
-            if (incoming_b[si].empty() || incoming_a[si].empty()) {
-                continue;
-            }
-            MergedCapture init_b = merge_captured_edges(ctx, hb[si], incoming_b[si]);
-            MergedCapture init_a = merge_captured_edges(ctx, ha[si], incoming_a[si]);
-            seg_cfg_b.initial_vals = std::move(init_b.vals);
-            seg_cfg_a.initial_vals = std::move(init_a.vals);
-            seg_cfg_b.initial_vec_vals = std::move(init_b.vec_vals);
-            seg_cfg_a.initial_vec_vals = std::move(init_a.vec_vals);
-            for (size_t k = 0; k < hb[si]->param_count(); ++k) {
-                Type pt = hb[si]->param(k)->type();
-                if (pt.is_vector()) {
-                    uint32_t lanes = pt.vector_lanes();
-                    uint32_t ew = type_bv_width(pt.element_type());
-                    std::vector<BVNodeId> shv(lanes);
-                    for (uint32_t l = 0; l < lanes; ++l) {
-                        shv[l] = ctx.make_var("loop" + std::to_string(si) + "_h" + std::to_string(k) + "_l" + std::to_string(l),
-                                              ew, pt.element_type().is_float());
-                    }
-                    seg_cfg_b.initial_vec_vals[hb[si]->param(k)] = shv;
-                    seg_cfg_a.initial_vec_vals[ha[si]->param(k)] = std::move(shv);
-                } else {
-                    BVNodeId sh = ctx.make_var("loop" + std::to_string(si) + "_h" + std::to_string(k),
-                                               type_bv_width(pt), pt.is_float());
-                    seg_cfg_b.initial_vals[hb[si]->param(k)] = sh;
-                    seg_cfg_a.initial_vals[ha[si]->param(k)] = sh;
-                }
-            }
-            seg_cfg_b.start_block = hb[si];
-            seg_cfg_a.start_block = ha[si];
-            seg_cfg_b.capture_on_first_visit = false;
-            seg_cfg_a.capture_on_first_visit = false;
-            seg_reach = reach_cond[si];
-        }
-
-        InitMemEnv seg_mem;
-        SymExecOutput seg_b = symbolically_execute_mir_region(ctx, before, param_vars, seg_mem, reg_opts, seg_cfg_b);
-        if (!seg_b.supported) {
-            res.status = EquivStatus::Unsupported;
-            res.diagnostic = seg_b.error_msg;
-            return res;
-        }
-        SymExecOutput seg_a = symbolically_execute_mir_region(ctx, after, param_vars, seg_mem, reg_opts, seg_cfg_a);
-        if (!seg_a.supported) {
-            res.status = EquivStatus::Unsupported;
-            res.diagnostic = seg_a.error_msg;
-            return res;
-        }
-        if (seg_b.hit_truncation || seg_a.hit_truncation) {
-            res.status = EquivStatus::Unknown;
-            res.diagnostic = "Cutset segment hit loop truncation bound";
-            return res;
-        }
-
-        BVNodeId seg_diff = build_region_obs_diff(ctx, seg_reach, seg_mem, seg_b, seg_a, before.return_type(), opts);
-        BVNodeId seg_no_abort = ctx.make_binary(
-            BVOp::And, seg_reach,
-            ctx.make_binary(
-                BVOp::And,
-                ctx.make_binary(BVOp::And,
-                                ctx.make_unary(BVOp::Not, seg_b.guard_failed, 1),
-                                ctx.make_unary(BVOp::Not, seg_a.guard_failed, 1), 1),
-                ctx.make_binary(BVOp::And,
-                                ctx.make_unary(BVOp::Not, seg_b.trapped, 1),
-                                ctx.make_unary(BVOp::Not, seg_a.trapped, 1), 1), 1), 1);
-
-        for (size_t j = 0; j < m; ++j) {
-            std::vector<SymCapturedEdge> eb, ea;
-            for (const auto& e : seg_b.captured_edges) {
-                if (e.target == hb[j]) eb.push_back(e);
-            }
-            for (const auto& e : seg_a.captured_edges) {
-                if (e.target == ha[j]) ea.push_back(e);
-            }
-            MergedCapture mc_b = merge_captured_edges(ctx, hb[j], eb);
-            MergedCapture mc_a = merge_captured_edges(ctx, ha[j], ea);
-
-            BVNodeId cond_ne = ctx.make_binary(BVOp::Xor, mc_b.cond, mc_a.cond, 1);
-            seg_diff = ctx.make_binary(BVOp::Or, seg_diff, ctx.make_binary(BVOp::And, seg_no_abort, cond_ne, 1), 1);
-
-            BVNodeId both_j = ctx.make_binary(BVOp::And, seg_no_abort,
-                                              ctx.make_binary(BVOp::And, mc_b.cond, mc_a.cond, 1), 1);
-            for (size_t k = 0; k < hb[j]->param_count(); ++k) {
-                BVNodeId arg_ne = compare_captured_arg(ctx, hb[j]->param(k)->type(),
-                                                       mc_b.args[k], mc_a.args[k],
-                                                       mc_b.vec_args[k], mc_a.vec_args[k]);
-                seg_diff = ctx.make_binary(BVOp::Or, seg_diff, ctx.make_binary(BVOp::And, both_j, arg_ne, 1), 1);
-            }
-            if (static_cast<int>(j) > s) {
-                for (auto& e : eb) incoming_b[j].push_back(e);
-                for (auto& e : ea) incoming_a[j].push_back(e);
-                reach_cond[j] = ctx.make_binary(BVOp::Or, reach_cond[j], both_j, 1);
-            }
-        }
-        total_diff = ctx.make_binary(BVOp::Or, total_diff, seg_diff, 1);
-    }
-
-    if (solve_nonzero(ctx, total_diff, opts.max_sat_conflicts).status == SolveOutcome::Unsat) {
-        res.status = EquivStatus::ProvenEquivalent;
-        return res;
-    }
-    return validate_bounded_counterexample(before, after, opts);
-}
-
-} // namespace detail
-
-EquivResult verify_mir_loop_equivalence(
-    const Function& before,
-    const Function& after,
-    const EquivOptions& opts) {
-    using namespace detail;
+    const EquivOptions& opts,
+    const CertifiedMirEquivOptions* cert_opts,
+    CertifiedMirEquivResult* cert_out,
+    const CertifiedMirEquivResult* verify_cert = nullptr,
+    std::string* verify_err = nullptr) {
+    const bool verify_only = (verify_cert != nullptr);
+    const bool certified = (cert_opts != nullptr && (cert_out != nullptr || verify_only));
 
     EquivResult res;
     if (before.param_count() != after.param_count() || before.return_type() != after.return_type()) {
@@ -594,6 +430,7 @@ EquivResult verify_mir_loop_equivalence(
         return res;
     }
     if (headers_b.size() == 1 && headers_a.size() == 2) {
+        if (certified) { res.status = EquivStatus::Unsupported; res.diagnostic = "Coupled loop structure not supported in certified loop induction"; return res; }
         EquivResult coupled = verify_mir_coupled_loop_equivalence(before, after, opts);
         if (coupled.is_equivalent() || coupled.is_counterexample()) return coupled;
         EquivResult bcex = validate_bounded_counterexample(before, after, opts);
@@ -606,7 +443,8 @@ EquivResult verify_mir_loop_equivalence(
         return res;
     }
     if (headers_b.size() >= 2) {
-        return verify_mir_multi_loop_equivalence(before, after, headers_b, headers_a, opts);
+        return verify_mir_multi_loop_equivalence(
+            before, after, headers_b, headers_a, opts, cert_opts, cert_out, verify_cert, verify_err);
     }
 
     const BasicBlock* hb = headers_b[0];
@@ -617,6 +455,7 @@ EquivResult verify_mir_loop_equivalence(
         return res;
     }
     if (hb->param_count() != ha->param_count()) {
+        if (certified) { res.status = EquivStatus::Unsupported; res.diagnostic = "Loop header param count mismatch in certified loop induction"; return res; }
         EquivResult coupled = verify_mir_coupled_loop_equivalence(before, after, opts);
         if (coupled.is_equivalent() || coupled.is_counterexample()) return coupled;
         EquivResult bcex = validate_bounded_counterexample(before, after, opts);
@@ -624,7 +463,7 @@ EquivResult verify_mir_loop_equivalence(
         return coupled;
     }
 
-    BVContext ctx;
+    BVContext ctx(certified && cert_opts->raw_no_rewrite);
     std::vector<BVNodeId> param_vars;
     std::vector<std::vector<BVNodeId>> param_vec_vars;
     if (!init_fn_sym_params(ctx, before, param_vars, param_vec_vars)) {
@@ -645,10 +484,11 @@ EquivResult verify_mir_loop_equivalence(
     pre_cfg_b.capture_block = hb;
     pre_cfg_b.capture_on_first_visit = true;
     pre_cfg_b.param_vec_vars = param_vec_vars;
+    pre_cfg_b.forbid_solver_rewrites = certified;
     SymExecOutput pre_b = symbolically_execute_mir_region(ctx, before, param_vars, pre_mem, reg_opts, pre_cfg_b);
-    if (!pre_b.supported) {
+    if (!pre_b.supported || (certified && (pre_b.has_type_error || pre_b.hit_truncation))) {
         res.status = EquivStatus::Unsupported;
-        res.diagnostic = pre_b.error_msg;
+        res.diagnostic = pre_b.error_msg.empty() ? "Loop preheader unsupported or truncated" : pre_b.error_msg;
         return res;
     }
 
@@ -657,10 +497,11 @@ EquivResult verify_mir_loop_equivalence(
     pre_cfg_a.capture_block = ha;
     pre_cfg_a.capture_on_first_visit = true;
     pre_cfg_a.param_vec_vars = param_vec_vars;
+    pre_cfg_a.forbid_solver_rewrites = certified;
     SymExecOutput pre_a = symbolically_execute_mir_region(ctx, after, param_vars, pre_mem, reg_opts, pre_cfg_a);
-    if (!pre_a.supported) {
+    if (!pre_a.supported || (certified && (pre_a.has_type_error || pre_a.hit_truncation))) {
         res.status = EquivStatus::Unsupported;
-        res.diagnostic = pre_a.error_msg;
+        res.diagnostic = pre_a.error_msg.empty() ? "Loop preheader unsupported or truncated" : pre_a.error_msg;
         return res;
     }
 
@@ -679,17 +520,19 @@ EquivResult verify_mir_loop_equivalence(
         }
     }
     if (!types_match) {
-        EquivResult coupled = verify_mir_coupled_loop_equivalence(before, after, opts);
-        if (coupled.is_equivalent() || coupled.is_counterexample()) return coupled;
-        EquivResult bcex = validate_bounded_counterexample(before, after, opts);
-        if (bcex.is_counterexample()) return bcex;
+        if (!certified) {
+            EquivResult coupled = verify_mir_coupled_loop_equivalence(before, after, opts);
+            if (coupled.is_equivalent() || coupled.is_counterexample()) return coupled;
+            EquivResult bcex = validate_bounded_counterexample(before, after, opts);
+            if (bcex.is_counterexample()) return bcex;
+        }
         res.status = EquivStatus::Unsupported;
         res.diagnostic = "Loop header parameter types do not match";
         return res;
     }
 
     BVNodeId base_diff = build_region_obs_diff(ctx, ctx.make_const(1, 1), pre_mem, pre_b, pre_a,
-                                               before.return_type(), opts);
+                                               before.return_type(), opts, certified);
     BVNodeId pre_no_abort = ctx.make_binary(
         BVOp::And,
         ctx.make_binary(BVOp::And,
@@ -740,6 +583,7 @@ EquivResult verify_mir_loop_equivalence(
     iter_cfg_b.capture_block = hb;
     iter_cfg_b.capture_on_first_visit = false;
     iter_cfg_b.param_vec_vars = param_vec_vars;
+    iter_cfg_b.forbid_solver_rewrites = certified;
     iter_cfg_b.initial_vals = init_b.vals;
     iter_cfg_b.initial_vec_vals = init_b.vec_vals;
     for (size_t k = 0; k < num_hp; ++k) {
@@ -750,9 +594,9 @@ EquivResult verify_mir_loop_equivalence(
         }
     }
     SymExecOutput iter_b = symbolically_execute_mir_region(ctx, before, param_vars, iter_mem, reg_opts, iter_cfg_b);
-    if (!iter_b.supported) {
+    if (!iter_b.supported || (certified && (iter_b.has_type_error || iter_b.hit_truncation))) {
         res.status = EquivStatus::Unsupported;
-        res.diagnostic = iter_b.error_msg;
+        res.diagnostic = iter_b.error_msg.empty() ? "Loop body unsupported or truncated" : iter_b.error_msg;
         return res;
     }
 
@@ -761,6 +605,7 @@ EquivResult verify_mir_loop_equivalence(
     iter_cfg_a.capture_block = ha;
     iter_cfg_a.capture_on_first_visit = false;
     iter_cfg_a.param_vec_vars = param_vec_vars;
+    iter_cfg_a.forbid_solver_rewrites = certified;
     iter_cfg_a.initial_vals = init_a.vals;
     iter_cfg_a.initial_vec_vals = init_a.vec_vals;
     for (size_t k = 0; k < num_hp; ++k) {
@@ -771,9 +616,9 @@ EquivResult verify_mir_loop_equivalence(
         }
     }
     SymExecOutput iter_a = symbolically_execute_mir_region(ctx, after, param_vars, iter_mem, reg_opts, iter_cfg_a);
-    if (!iter_a.supported) {
+    if (!iter_a.supported || (certified && (iter_a.has_type_error || iter_a.hit_truncation))) {
         res.status = EquivStatus::Unsupported;
-        res.diagnostic = iter_a.error_msg;
+        res.diagnostic = iter_a.error_msg.empty() ? "Loop body unsupported or truncated" : iter_a.error_msg;
         return res;
     }
 
@@ -782,6 +627,8 @@ EquivResult verify_mir_loop_equivalence(
 
     // Check sound inductive lower-bound invariants on integer induction variables (e.g. i >= 0)
     BVNodeId ind_hyp = enter_ok;
+    std::vector<certified_vc_detail::ExpectedVcItem> cert_vcs;
+    size_t verify_vc_idx = 0;
     for (size_t k = 0; k < num_hp; ++k) {
         if (!hb->param(k)->type().is_integer()) continue;
         BVNodeId init_k = init_b.args[k];
@@ -794,13 +641,35 @@ EquivResult verify_mir_loop_equivalence(
             ctx.make_binary(BVOp::And, enter_ok, cand_hyp, 1),
             ctx.make_binary(BVOp::And, next_b.cond, ctx.make_unary(BVOp::Not, cand_step, 1), 1), 1);
         (void)cand_base;
-        if (solve_nonzero(ctx, step_viol, 2000).status == SolveOutcome::Unsat) {
+        const std::string inv_name = "loop_inv_" + std::to_string(k);
+        if (verify_only) {
+            if (verify_vc_idx < verify_cert->vcs.size() && verify_cert->vcs[verify_vc_idx].vc_name == inv_name) {
+                cert_vcs.push_back({inv_name, step_viol});
+                ++verify_vc_idx;
+                ind_hyp = ctx.make_binary(BVOp::And, ind_hyp, cand_hyp, 1);
+            }
+        } else if (certified) {
+            using namespace certified_vc_detail;
+            CertifiedSolveOptions inv_copt = make_certified_solve_opts(*cert_opts);
+            inv_copt.max_sat_conflicts = std::min<uint32_t>(inv_copt.max_sat_conflicts, 2000u);
+            CertifiedSolveOutcome inv_res = solve_nonzero_certified(ctx, step_viol, inv_copt);
+            if (inv_res.status == SolveOutcome::Unsat && inv_res.independently_verified) {
+                cert_out->used_theory_lowering = cert_out->used_theory_lowering || inv_res.used_theory_lowering;
+                MirEquivVcRecord rec = build_vc_record(
+                    ctx, inv_name, step_viol, inv_res, cert_opts->retain_sat_proof);
+                cert_out->proof_steps_checked += rec.proof_steps_checked;
+                cert_out->proof_hints_checked += rec.proof_hints_checked;
+                cert_out->vcs.push_back(std::move(rec));
+                cert_vcs.push_back({inv_name, step_viol});
+                ind_hyp = ctx.make_binary(BVOp::And, ind_hyp, cand_hyp, 1);
+            }
+        } else if (solve_nonzero(ctx, step_viol, 2000).status == SolveOutcome::Unsat) {
             ind_hyp = ctx.make_binary(BVOp::And, ind_hyp, cand_hyp, 1);
         }
     }
 
     BVNodeId step_diff = build_region_obs_diff(ctx, ind_hyp, iter_mem, iter_b, iter_a,
-                                               before.return_type(), opts);
+                                               before.return_type(), opts, certified);
     BVNodeId iter_no_abort = ctx.make_binary(
         BVOp::And, ind_hyp,
         ctx.make_binary(
@@ -828,6 +697,40 @@ EquivResult verify_mir_loop_equivalence(
     }
 
     BVNodeId total_diff = ctx.make_binary(BVOp::Or, base_diff, step_diff, 1);
+    if (verify_only) {
+        using namespace certified_vc_detail;
+        cert_vcs.push_back({"loop_induction", total_diff});
+        const bool ok = verify_vc_list_result_zero_sat(
+            ctx, cert_vcs, "MIR single-loop certified induction", *verify_cert, *cert_opts, verify_err);
+        res.status = ok ? EquivStatus::ProvenEquivalent : EquivStatus::Unknown;
+        return res;
+    }
+    if (certified) {
+        using namespace certified_vc_detail;
+        cert_vcs.push_back({"loop_induction", total_diff});
+        cert_out->query_smt2_sha256 = compute_vc_list_smt2_sha256(ctx, cert_vcs, "MIR single-loop certified induction");
+        CertifiedSolveOutcome ind_solved = solve_nonzero_certified(ctx, total_diff, make_certified_solve_opts(*cert_opts));
+        cert_out->used_theory_lowering = cert_out->used_theory_lowering || ind_solved.used_theory_lowering;
+        if (ind_solved.status == SolveOutcome::Unsat && ind_solved.independently_verified) {
+            MirEquivVcRecord rec = build_vc_record(ctx, "loop_induction", total_diff, ind_solved, cert_opts->retain_sat_proof);
+            cert_out->proof_steps_checked += rec.proof_steps_checked;
+            cert_out->proof_hints_checked += rec.proof_hints_checked;
+            cert_out->vcs.push_back(std::move(rec));
+            cert_out->cert_kind = aggregate_vc_cert_kind(cert_out->vcs);
+            cert_out->independently_verified = true;
+            res.status = EquivStatus::ProvenEquivalent;
+            return res;
+        }
+        cert_out->vcs.clear();
+        cert_out->proof_steps_checked = 0;
+        cert_out->proof_hints_checked = 0;
+        cert_out->used_theory_lowering = false;
+        cert_out->query_smt2_sha256 = Sha256Digest{};
+        res.status = EquivStatus::Unknown;
+        res.diagnostic = "Certified inductive loop equivalence check inconclusive";
+        return res;
+    }
+
     SolveOutcome ind_solved = solve_nonzero(ctx, total_diff, opts.max_sat_conflicts);
     if (ind_solved.status == SolveOutcome::Unsat) {
         res.status = EquivStatus::ProvenEquivalent;
@@ -889,6 +792,43 @@ EquivResult verify_mir_loop_equivalence(
     res.status = EquivStatus::Unknown;
     res.diagnostic = "Inductive loop equivalence check inconclusive";
     return res;
+}
+
+} // namespace detail
+
+EquivResult verify_mir_loop_equivalence(
+    const Function& before,
+    const Function& after,
+    const EquivOptions& opts) {
+    return detail::verify_mir_loop_equivalence_impl(before, after, opts, nullptr, nullptr);
+}
+
+CertifiedMirEquivResult verify_mir_loop_equivalence_certified(
+    const Function& before,
+    const Function& after,
+    const CertifiedMirEquivOptions& opts) {
+    CertifiedMirEquivResult out;
+    out.constructed_without_rewrites = opts.raw_no_rewrite;
+    out.equiv = detail::verify_mir_loop_equivalence_impl(before, after, opts.equiv_opts, &opts, &out);
+    return out;
+}
+
+bool verify_mir_loop_equivalence_certificate(
+    const Function& before,
+    const Function& after,
+    const CertifiedMirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts,
+    std::string* err_out) {
+    if (cert.equiv.status != EquivStatus::ProvenEquivalent || !cert.independently_verified) {
+        if (err_out) *err_out = "certificate does not claim a verified ProvenEquivalent verdict";
+        return false;
+    }
+    std::string local_err;
+    EquivResult r = detail::verify_mir_loop_equivalence_impl(
+        before, after, opts.equiv_opts, &opts, nullptr, &cert, &local_err);
+    if (r.status == EquivStatus::ProvenEquivalent) return true;
+    if (err_out) *err_out = !local_err.empty() ? local_err : r.diagnostic;
+    return false;
 }
 
 } // namespace brass::verify
