@@ -36,6 +36,8 @@ struct Arm64LirExecResult {
     std::array<BVNodeId, 32> ret_gprs{};
     std::array<BVNodeId, 32> ret_vec_lo{};
     std::vector<SymStore> stores;
+    // `{path_cond, addr}` for every non-local caller-memory load or store executed by LIR.
+    std::vector<std::pair<BVNodeId, BVNodeId>> caller_mem_accesses;
 };
 
 /// Symbolically execute a full AArch64 `LirFunction` (either pre-RA with VRegs or

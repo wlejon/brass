@@ -280,7 +280,11 @@ BVNodeId arm64_read_op(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st,
         auto it = st.local_slots.find(op.local_offset);
         raw64 = (it != st.local_slots.end()) ? it->second : env.get_local_init(ctx, op.local_offset);
     } else if (op.is_mem()) {
-        return read_mem_sized(ctx, env, st, eval_mem_addr(ctx, env, st, op.mem_val), width_bits / 8);
+        BVNodeId addr = eval_mem_addr(ctx, env, st, op.mem_val);
+        if (st.caller_mem_accesses && !is_arm64_local_stack_addr(ctx, addr, st.local_slot_base, st.canonical_fp)) {
+            st.caller_mem_accesses->push_back({st.path_cond ? st.path_cond : ctx.make_const(1, 1), addr});
+        }
+        return read_mem_sized(ctx, env, st, addr, width_bits / 8);
     } else {
         st.supported = false;
         st.error_msg = "Unsupported AArch64 LIR operand kind in equivalence checker";
@@ -335,8 +339,9 @@ void arm64_write_op(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st,
         }
         if (st.shared_stores != nullptr) {
             BVNodeId g = (st.path_cond != 0) ? st.path_cond : ctx.make_const(1, 1);
-            st.shared_stores->push_back(
-                {g, addr, sz, val, is_arm64_local_stack_addr(ctx, addr, st.local_slot_base, st.canonical_fp)});
+            bool is_loc = is_arm64_local_stack_addr(ctx, addr, st.local_slot_base, st.canonical_fp);
+            if (st.caller_mem_accesses && !is_loc) st.caller_mem_accesses->push_back({g, addr});
+            st.shared_stores->push_back({g, addr, sz, val, is_loc});
         } else {
             st.mem_stores.push_back({addr, sz, val});
         }
@@ -380,6 +385,9 @@ std::pair<BVNodeId, BVNodeId> arm64_read_vec128(BVContext& ctx, Arm64InitEnv& en
     if (op.is_mem()) {
         BVNodeId addr_lo = eval_mem_addr(ctx, env, st, op.mem_val);
         BVNodeId addr_hi = ctx.make_binary(BVOp::Add, addr_lo, ctx.make_const(8, 64), 64);
+        if (st.caller_mem_accesses && !is_arm64_local_stack_addr(ctx, addr_lo, st.local_slot_base, st.canonical_fp)) {
+            st.caller_mem_accesses->push_back({st.path_cond ? st.path_cond : ctx.make_const(1, 1), addr_lo});
+        }
         return {read_mem_sized(ctx, env, st, addr_lo, 8), read_mem_sized(ctx, env, st, addr_hi, 8)};
     }
     return {arm64_read_op(ctx, env, st, op, 64), ctx.make_const(0, 64)};
@@ -422,6 +430,7 @@ void arm64_write_vec128(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st,
         if (st.shared_stores != nullptr) {
             BVNodeId g = (st.path_cond != 0) ? st.path_cond : ctx.make_const(1, 1);
             bool is_local = is_arm64_local_stack_addr(ctx, addr_lo, st.local_slot_base, st.canonical_fp);
+            if (st.caller_mem_accesses && !is_local) st.caller_mem_accesses->push_back({g, addr_lo});
             st.shared_stores->push_back({g, addr_lo, 8, lo, is_local});
             st.shared_stores->push_back({g, addr_hi, 8, hi, is_local});
         } else {

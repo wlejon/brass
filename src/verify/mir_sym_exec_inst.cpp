@@ -228,7 +228,8 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
             if (t0.is_float()) {
                 set_res(ctx.make_binary(op == Opcode::sdiv ? BVOp::FDiv : BVOp::FSub, a, b, w));
             } else {
-                BVNodeId trap_cond = ctx.make_binary(BVOp::Eq, b, ctx.make_const(0, w), 1);
+                BVNodeId div_zero = ctx.make_binary(BVOp::Eq, b, ctx.make_const(0, w), 1);
+                BVNodeId trap_cond = div_zero;
                 if (op == Opcode::sdiv || op == Opcode::smod) {
                     uint64_t smin = (w == 32) ? 0x80000000ULL : 0x8000000000000000ULL;
                     uint64_t neg1 = (w == 32) ? 0xFFFFFFFFULL : ~0ULL;
@@ -236,6 +237,10 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
                         BVOp::And,
                         ctx.make_binary(BVOp::Eq, a, ctx.make_const(smin, w), 1),
                         ctx.make_binary(BVOp::Eq, b, ctx.make_const(neg1, w), 1), 1);
+                    BVNodeId ovf_only = ctx.make_binary(
+                        BVOp::And, cur_cond,
+                        ctx.make_binary(BVOp::And, ctx.make_unary(BVOp::Not, div_zero, 1), ovf, 1), 1);
+                    out.sdiv_ovf_trapped = ctx.make_binary(BVOp::Or, out.sdiv_ovf_trapped, ovf_only, 1);
                     trap_cond = ctx.make_binary(BVOp::Or, trap_cond, ovf, 1);
                 }
                 BVNodeId trap_now = ctx.make_binary(BVOp::And, cur_cond, trap_cond, 1);

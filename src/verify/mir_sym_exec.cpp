@@ -232,6 +232,7 @@ SymExecOutput symbolically_execute_mir_region(
     out.completed = ctx.make_const(0, 1);
     out.guard_failed = ctx.make_const(0, 1);
     out.trapped = ctx.make_const(0, 1);
+    out.sdiv_ovf_trapped = ctx.make_const(0, 1);
     out.returned = ctx.make_const(0, 1);
     uint32_t ret_w = type_bv_width(fn.return_type());
     out.ret_val = ret_w > 0 ? ctx.make_const(0, ret_w) : 0;

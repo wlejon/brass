@@ -45,6 +45,7 @@ struct Arm64ExecState {
     std::unordered_map<int32_t, BVNodeId> spill_slots, local_slots, local_slots_hi;
     std::vector<Arm64SymMemStore> mem_stores;
     std::vector<SymStore>* shared_stores = nullptr;
+    std::vector<std::pair<BVNodeId, BVNodeId>>* caller_mem_accesses = nullptr;
     const std::unordered_set<int32_t>* readonly_constant_slots = nullptr;
     bool hit_readonly_constant_write = false;
     BVNodeId path_cond = 0;

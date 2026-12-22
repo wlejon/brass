@@ -25,6 +25,56 @@ struct SymStore {
 constexpr uint64_t kSymAllocaRegionBase = 0x7FFF000000000000ULL;
 constexpr uint64_t kSymAllocaRegionBytes = 1ULL << 32;
 
+// Evaluate a BV node to a concrete u64 when all its leaves are constants
+// (works even under `raw_no_rewrite = true`, e.g. ZExt(Const(0, 32), 32) or
+// Add(Const(base, 64), Const(off, 64))).
+inline bool try_eval_const_u64(const BVContext& ctx, BVNodeId n, uint64_t& out, int depth = 16) {
+    if (depth < 0 || n >= ctx.nodes().size()) return false;
+    const BVNode& node = ctx.nodes()[n];
+    const auto mask_w = [](uint64_t v, uint32_t w) -> uint64_t {
+        return (w >= 64) ? v : (v & ((uint64_t{1} << w) - 1ULL));
+    };
+    if (node.width > 64) return false;
+    switch (node.op) {
+        case BVOp::Const:
+            out = mask_w(node.imm, node.width);
+            return true;
+        case BVOp::ZExt: {
+            uint64_t a = 0;
+            if (!try_eval_const_u64(ctx, node.a, a, depth - 1)) return false;
+            out = mask_w(a, node.width);
+            return true;
+        }
+        case BVOp::SExt: {
+            uint64_t a = 0;
+            if (!try_eval_const_u64(ctx, node.a, a, depth - 1)) return false;
+            uint32_t sw = ctx.width(node.a);
+            if (sw > 0 && sw < 64 && ((a >> (sw - 1)) & 1ULL)) a |= ~((uint64_t{1} << sw) - 1ULL);
+            out = mask_w(a, node.width);
+            return true;
+        }
+        case BVOp::Extract: {
+            uint64_t a = 0;
+            if (!try_eval_const_u64(ctx, node.a, a, depth - 1)) return false;
+            out = mask_w(a >> node.extra, node.width);
+            return true;
+        }
+        case BVOp::Add: case BVOp::Sub: case BVOp::And: case BVOp::Or: case BVOp::Xor: {
+            uint64_t a = 0, b = 0;
+            if (!try_eval_const_u64(ctx, node.a, a, depth - 1) ||
+                !try_eval_const_u64(ctx, node.b, b, depth - 1)) return false;
+            uint64_t r = (node.op == BVOp::Add) ? (a + b)
+                       : (node.op == BVOp::Sub) ? (a - b)
+                       : (node.op == BVOp::And) ? (a & b)
+                       : (node.op == BVOp::Or)  ? (a | b) : (a ^ b);
+            out = mask_w(r, node.width);
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
 // Whether a store's base address is an alloca of this frame: the alloca's own
 // address, or one reached from it by pointer arithmetic (`add.ptr %slot, %off`
 // executes as Add(base, off), and the context folds a constant offset into
@@ -138,6 +188,7 @@ struct SymExecOutput {
     BVNodeId completed = 0;
     BVNodeId guard_failed = 0;
     BVNodeId trapped = 0;
+    BVNodeId sdiv_ovf_trapped = 0;
     BVNodeId returned = 0;
     BVNodeId ret_val = 0;
     std::vector<BVNodeId> ret_vec;

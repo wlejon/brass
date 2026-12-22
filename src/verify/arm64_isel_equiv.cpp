@@ -235,6 +235,7 @@ Arm64LirExecResult symbolically_execute_arm64_lir(
     }
     seed.nzcv = env.nzcv_init;
     seed.shared_stores = &out.stores;
+    seed.caller_mem_accesses = &out.caller_mem_accesses;
     seed.readonly_constant_slots = &readonly_constant_slots;
     seed.local_slot_base = kArm64LocalSlotBase;
     seed.canonical_fp = kArm64CanonicalFp;

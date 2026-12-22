@@ -372,11 +372,13 @@ add_executable(brass_unit_tests
     unit/test_formal_pipeline_tv.cpp
     unit/test_formal_regalloc_stackmap_deopt.cpp
     unit/test_formal_regalloc_and_arm64_tv.cpp
+    unit/test_formal_mc_and_bytecode_tv.cpp
     unit/test_gc_protocol_model.cpp
 )
 
 # Its cases reach the CDCL core's own header.
 set_source_files_properties(unit/test_bv_solver_upgrade.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/src")
+set_source_files_properties(unit/test_formal_mc_and_bytecode_tv.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/src")
 
 add_executable(test_egraph_superopt unit/test_egraph_superopt.cpp)
 target_compile_definitions(test_egraph_superopt PRIVATE BRASS_STANDALONE_TEST)
@@ -444,6 +446,11 @@ add_executable(test_formal_regalloc_and_arm64_tv unit/test_formal_regalloc_and_a
 target_compile_definitions(test_formal_regalloc_and_arm64_tv PRIVATE BRASS_STANDALONE_TEST)
 target_link_libraries(test_formal_regalloc_and_arm64_tv PRIVATE brass)
 target_include_directories(test_formal_regalloc_and_arm64_tv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
+
+add_executable(test_formal_mc_and_bytecode_tv unit/test_formal_mc_and_bytecode_tv.cpp)
+target_compile_definitions(test_formal_mc_and_bytecode_tv PRIVATE BRASS_STANDALONE_TEST)
+target_link_libraries(test_formal_mc_and_bytecode_tv PRIVATE brass)
+target_include_directories(test_formal_mc_and_bytecode_tv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}" "${CMAKE_SOURCE_DIR}/src")
 
 add_executable(test_gc_protocol_model unit/test_gc_protocol_model.cpp)
 target_compile_definitions(test_gc_protocol_model PRIVATE BRASS_STANDALONE_TEST)

@@ -37,17 +37,9 @@ BVNodeId parity_low8(BVContext& ctx, BVNodeId v) {
     return ctx.make_unary(BVOp::Not, p, 1);
 }
 
-bool is_const_value(const BVContext& ctx, BVNodeId n, uint64_t& val_out) {
-    if (n < ctx.nodes().size() && ctx.nodes()[n].op == BVOp::Const) {
-        val_out = ctx.nodes()[n].imm;
-        return true;
-    }
-    return false;
-}
-
 bool is_local_stack_addr(const BVContext& ctx, BVNodeId addr) {
     uint64_t c = 0;
-    if (is_const_value(ctx, addr, c)) {
+    if (try_eval_const_u64(ctx, addr, c)) {
         const bool in_local = (c >= (kLirLocalSlotBase - 0x1000000ULL) && c < (kLirLocalSlotBase + 0x1000000ULL));
         const bool in_rbp   = (c >= (kLirCanonicalRbp  - 0x1000000ULL) && c < (kLirCanonicalRbp  + 0x1000000ULL));
         return in_local || in_rbp;
@@ -90,7 +82,7 @@ struct X64SymInitSlots {
 
 struct LirExecState {
     std::array<BVNodeId, 16> gprs{};
-    std::array<BVNodeId, 16> xmms{};
+    std::array<BVNodeId, 16> xmm_lo{}, xmm_hi{};
     std::unordered_map<uint32_t, BVNodeId> vregs;
     // Physical 8-byte spill slots. On x64 slots grow downward from RBP, so a
     // 16-byte spill at `slot` occupies `{slot (lo), slot - 1 (hi)}`.
@@ -130,7 +122,8 @@ struct LirExecState {
         dst.cond = ctx.make_binary(BVOp::Or, dst.cond, ec, 1);
         for (size_t i = 0; i < 16; ++i) {
             if (dst.gprs[i] != src.gprs[i]) dst.gprs[i] = ctx.make_ite(ec, src.gprs[i], dst.gprs[i]);
-            if (dst.xmms[i] != src.xmms[i]) dst.xmms[i] = ctx.make_ite(ec, src.xmms[i], dst.xmms[i]);
+            if (dst.xmm_lo[i] != src.xmm_lo[i]) dst.xmm_lo[i] = ctx.make_ite(ec, src.xmm_lo[i], dst.xmm_lo[i]);
+            if (dst.xmm_hi[i] != src.xmm_hi[i]) dst.xmm_hi[i] = ctx.make_ite(ec, src.xmm_hi[i], dst.xmm_hi[i]);
         }
         merge_keyed_map(ctx, dst.vregs, ec, src.vregs,
                         [&](uint32_t id) { return init_slots.get_vreg(ctx, id, 64); });
@@ -302,12 +295,12 @@ X64LirExecResult symbolically_execute_x64_lir(
     LirExecState seed;
     seed.cond = ctx.make_const(1, 1);
     seed.gprs = entry_env.gprs;
-    seed.xmms = entry_env.xmms;
-    seed.zf = entry_env.zf;
-    seed.cf = entry_env.cf;
-    seed.sf = entry_env.sf;
-    seed.of = entry_env.of;
-    seed.pf = entry_env.pf;
+    for (size_t i = 0; i < 16; ++i) {
+        seed.xmm_lo[i] = ctx.make_extract(entry_env.xmms[i], 63, 0);
+        seed.xmm_hi[i] = ctx.make_extract(entry_env.xmms[i], 127, 64);
+    }
+    seed.zf = entry_env.zf; seed.cf = entry_env.cf; seed.sf = entry_env.sf;
+    seed.of = entry_env.of; seed.pf = entry_env.pf;
     out.ret_gprs = entry_env.gprs;
     out.ret_xmms = entry_env.xmms;
 
@@ -327,21 +320,22 @@ X64LirExecResult symbolically_execute_x64_lir(
             out.error_msg = "Vector parameters not yet supported in x64 LIR verifier";
             return out;
         }
-        BVNodeId pv = fit_width(ctx, param_vars[i], pt.is_float() ? 128 : 64, false);
+        BVNodeId pv = fit_width(ctx, param_vars[i], 64, false);
         auto place_stack_arg = [&](int32_t disp) {
             BVNodeId saddr = ctx.make_const(kLirCanonicalRbp + static_cast<uint64_t>(static_cast<int64_t>(disp)), 64);
-            out.stores.push_back({ctx.make_const(1, 1), saddr, 8, fit_width(ctx, param_vars[i], 64, false), true, true});
+            out.stores.push_back({ctx.make_const(1, 1), saddr, 8, pv, true, true});
         };
         if (cc.kind() == CallingConvKind::Win64) {
             if (i < 4) {
-                if (pt.is_float()) seed.xmms[i] = pv;
+                if (pt.is_float()) { seed.xmm_lo[i] = pv; seed.xmm_hi[i] = ctx.make_const(0, 64); }
                 else seed.gprs[static_cast<size_t>(cc.arg_gpr(i))] = pv;
             } else {
                 place_stack_arg(static_cast<int32_t>(48 + (i - 4) * 8));
             }
         } else if (pt.is_float()) {
             if (xmm_idx < cc.num_arg_xmms()) {
-                seed.xmms[static_cast<size_t>(cc.arg_xmm(xmm_idx++))] = pv;
+                size_t xi = static_cast<size_t>(cc.arg_xmm(xmm_idx++));
+                seed.xmm_lo[xi] = pv; seed.xmm_hi[xi] = ctx.make_const(0, 64);
             } else {
                 size_t si = (xmm_idx - cc.num_arg_xmms()) + (gpr_idx > cc.num_arg_gprs() ? (gpr_idx - cc.num_arg_gprs()) : 0);
                 place_stack_arg(static_cast<int32_t>(16 + si * 8));
@@ -457,7 +451,11 @@ X64LirExecResult symbolically_execute_x64_lir(
                 }
                 if (op.is_preg()) {
                     if (op.preg_val.is_gpr()) return fit_width(ctx, st.gprs[op.preg_val.code & 15u], w, false);
-                    if (op.preg_val.is_xmm()) return fit_width(ctx, st.xmms[op.preg_val.code & 15u], w, false);
+                    if (op.preg_val.is_xmm()) {
+                        size_t xi = op.preg_val.code & 15u;
+                        return (w <= 64) ? fit_width(ctx, st.xmm_lo[xi], w, false)
+                                         : fit_width(ctx, ctx.make_concat(st.xmm_hi[xi], st.xmm_lo[xi]), w, false);
+                    }
                 }
                 if (op.is_spill_slot()) return read_spill(op.spill_slot, w);
                 if (op.is_imm_int()) return ctx.make_const(static_cast<uint64_t>(op.imm_int), w);
@@ -469,7 +467,9 @@ X64LirExecResult symbolically_execute_x64_lir(
                 }
                 if (op.is_mem()) {
                     uint32_t nb = op.size ? op.size : (w / 8);
-                    return fit_width(ctx, read_memory_bv(ctx, init_mem, out.stores, eval_mem_addr(op), nb), w, false);
+                    BVNodeId addr = eval_mem_addr(op);
+                    if (!is_local_stack_addr(ctx, addr)) out.caller_mem_accesses.push_back({cur_cond, addr});
+                    return fit_width(ctx, read_memory_bv(ctx, init_mem, out.stores, addr, nb), w, false);
                 }
                 if (op.is_local_slot()) {
                     uint32_t nb = op.size ? op.size : std::max(1u, w / 8);
@@ -504,7 +504,9 @@ X64LirExecResult symbolically_execute_x64_lir(
                         if (w == 64 || (w == 32 && zero_upper_gpr)) st.gprs[idx] = fit_width(ctx, val, 64, false);
                         else st.gprs[idx] = ctx.make_concat(ctx.make_extract(st.gprs[idx], 63, w), val);
                     } else if (op.preg_val.is_xmm()) {
-                        st.xmms[op.preg_val.code & 15u] = fit_width(ctx, val, 128, false);
+                        size_t xi = op.preg_val.code & 15u;
+                        if (w == 128) { st.xmm_lo[xi] = ctx.make_extract(val, 63, 0); st.xmm_hi[xi] = ctx.make_extract(val, 127, 64); }
+                        else { st.xmm_lo[xi] = fit_width(ctx, val, 64, false); st.xmm_hi[xi] = ctx.make_const(0, 64); }
                     }
                     return;
                 }
@@ -538,8 +540,9 @@ X64LirExecResult symbolically_execute_x64_lir(
                 if (op.is_mem()) {
                     uint32_t nb = op.size ? op.size : std::max(1u, w / 8);
                     BVNodeId addr = eval_mem_addr(op);
-                    out.stores.push_back({cur_cond, addr, nb, fit_width(ctx, val, nb * 8, false),
-                                          is_local_stack_addr(ctx, addr), false});
+                    const bool is_loc = is_local_stack_addr(ctx, addr);
+                    if (!is_loc) out.caller_mem_accesses.push_back({cur_cond, addr});
+                    out.stores.push_back({cur_cond, addr, nb, fit_width(ctx, val, nb * 8, false), is_loc, false});
                     return;
                 }
                 out.supported = false;
@@ -698,7 +701,7 @@ X64LirExecResult symbolically_execute_x64_lir(
                             st.gprs[static_cast<size_t>(GPR::RDX)] = ctx.make_zext(ctx.make_binary(BVOp::SRem, r32, dv, 32), 32);
                             break;
                         }
-                        if (!is_s && is_const_value(ctx, d32_full, rdx_c) && (rdx_c & 0xFFFFFFFFULL) == 0) {
+                        if (!is_s && try_eval_const_u64(ctx, d32_full, rdx_c) && (rdx_c & 0xFFFFFFFFULL) == 0) {
                             emit_trap(ctx.make_binary(BVOp::Eq, dv, ctx.make_const(0, 32), 1));
                             st.gprs[static_cast<size_t>(GPR::RAX)] = ctx.make_zext(ctx.make_binary(BVOp::UDiv, r32, dv, 32), 32);
                             st.gprs[static_cast<size_t>(GPR::RDX)] = ctx.make_zext(ctx.make_binary(BVOp::URem, r32, dv, 32), 32);
@@ -739,7 +742,7 @@ X64LirExecResult symbolically_execute_x64_lir(
                         BVNodeId rdx = st.gprs[static_cast<size_t>(GPR::RDX)];
                         BVNodeId dv = read_op(inst.uses.back(), 64);
                         uint64_t rdx_c = 1;
-                        if (!is_const_value(ctx, rdx, rdx_c) || rdx_c != 0) {
+                        if (!try_eval_const_u64(ctx, rdx, rdx_c) || rdx_c != 0) {
                             out.supported = false;
                             out.error_msg = "64-bit div with non-zero RDX is unsupported";
                             return out;
@@ -957,11 +960,12 @@ X64LirExecResult symbolically_execute_x64_lir(
                         out.completed = ctx.make_binary(BVOp::Or, out.completed, cur_cond, 1);
                         for (size_t i = 0; i < 16; ++i) {
                             out.ret_gprs[i] = first_ret ? st.gprs[i] : ctx.make_ite(cur_cond, st.gprs[i], out.ret_gprs[i]);
-                            out.ret_xmms[i] = first_ret ? st.xmms[i] : ctx.make_ite(cur_cond, st.xmms[i], out.ret_xmms[i]);
+                            BVNodeId x128 = ctx.make_concat(st.xmm_hi[i], st.xmm_lo[i]);
+                            out.ret_xmms[i] = first_ret ? x128 : ctx.make_ite(cur_cond, x128, out.ret_xmms[i]);
                         }
                         if (!mir_fn.return_type().is_void()) {
                             BVNodeId rv = mir_fn.return_type().is_float()
-                                ? fit_width(ctx, st.xmms[0], ret_w, false)
+                                ? fit_width(ctx, st.xmm_lo[0], ret_w, false)
                                 : fit_width(ctx, st.gprs[static_cast<size_t>(GPR::RAX)], ret_w, false);
                             out.ret_val = first_ret ? rv : ctx.make_ite(cur_cond, rv, out.ret_val);
                         }

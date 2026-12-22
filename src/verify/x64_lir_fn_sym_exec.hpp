@@ -34,6 +34,8 @@ struct X64LirExecResult {
     std::array<BVNodeId, 16> ret_gprs{};
     std::array<BVNodeId, 16> ret_xmms{};
     std::vector<SymStore> stores;
+    // `{path_cond, addr}` for every non-local caller-memory load or store executed by LIR.
+    std::vector<std::pair<BVNodeId, BVNodeId>> caller_mem_accesses;
 };
 
 uint32_t x64_mir_type_width(Type t);
