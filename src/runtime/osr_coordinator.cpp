@@ -46,14 +46,15 @@ struct OsrCoordinator::Entry {
     // reached from it (block_reaches).
     std::unordered_map<const BasicBlock*, bool> reached_from;
     // Where a frame goes on after each exit of the plan (enter): the exit
-    // block's pc and the registers of its values, worked out once, on the
-    // interpreter's thread, against the frame's bytecode. `resumable` false:
-    // some exit has no pc or a value no register, and the code is not entered.
+    // block's pc and the registers of its values, worked out against the
+    // frame's bytecode by the first thread to enter; the program's other
+    // threads wait for it. `resumable` false: some exit has no pc or a value
+    // no register, and the code is not entered.
     struct ExitResume {
         uint32_t pc = 0;
         std::vector<uint32_t> regs;
     };
-    mutable bool resumes_known = false;
+    mutable std::once_flag resumes_known;
     mutable bool resumable = false;
     mutable std::vector<ExitResume> resumes;
 };
@@ -532,9 +533,9 @@ bool OsrCoordinator::enter(const Function& fn, FastFrame& frame, const Entry& e,
         regs[i] = r;
         buffer[i] = frame.registers[r];
     }
-    if (!e.resumes_known) {
-        e.resumes_known = true;
-        e.resumable = true;
+    std::call_once(e.resumes_known, [&] {
+        bool resumable = true;
+        std::vector<Entry::ExitResume> resumes;
         for (const auto& x : e.plan.exits) {
             Entry::ExitResume res;
             const uint32_t id = x.block->id();
@@ -551,10 +552,12 @@ bool OsrCoordinator::enter(const Function& fn, FastFrame& frame, const Entry& e,
                 if (r == kNoReg || r >= frame.num_registers) found = false;
                 res.regs.push_back(r);
             }
-            if (!found) e.resumable = false;
-            e.resumes.push_back(std::move(res));
+            if (!found) resumable = false;
+            resumes.push_back(std::move(res));
         }
-    }
+        e.resumes = std::move(resumes);
+        e.resumable = resumable;
+    });
     if (!e.resumable) return false;
     if (e.plan.leave_check) buffer[e.plan.leave_flag_slot()] = reinterpret_cast<uintptr_t>(&e.leave);
     const std::vector<Type> params{Type::ptr()};

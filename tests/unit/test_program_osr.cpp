@@ -11,9 +11,13 @@
 #include <brass/runtime/multi_tier_pipeline.hpp>
 #include <brass/runtime/osr_coordinator.hpp>
 #include <brass/runtime/tiering.hpp>
+#include <algorithm>
+#include <atomic>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 using namespace brass;
 using namespace brass::runtime;
@@ -171,6 +175,78 @@ TEST_CASE("Program OSR - nested loops finish with the interpreter's result") {
     const std::vector<RuntimeValue> big{RuntimeValue::from_i64(300), RuntimeValue::from_i64(700)};
     CHECK_EQ(interp.run(fn, big).as_i64(), nested_expected(300, 700));
     CHECK(prog.osr().total_osr_migrations() > before);
+}
+
+// Threads that run one program (an app's workers, running one script) reach a
+// loop's code as it becomes ready, together: where its exits go on is worked
+// out on the first entry, once.
+TEST_CASE("Program OSR - threads enter a loop's fresh code at the same time") {
+    // Four ways out of the loop; `n` decides which is taken.
+    auto mod = parse_or_fail(R"(module @osr_ways
+func @osr_ways(%n: i64) -> i64 {
+entry:
+  %c0 = iconst.i64 0
+  br loop(%c0, %c0)
+loop(%i: i64, %acc: i64):
+  %c1 = iconst.i64 1
+  %a = add.i64 %acc, %i
+  %j = add.i64 %i, %c1
+  %m1 = iconst.i64 50001
+  %x1 = eq.i64 %j, %m1
+  br_if %x1, out1(%a), next1()
+next1():
+  %m2 = iconst.i64 50002
+  %x2 = eq.i64 %j, %m2
+  %o2 = eq.i64 %n, %m2
+  %t2 = and.i1 %x2, %o2
+  br_if %t2, out2(%a), next2()
+next2():
+  %x3 = eq.i64 %j, %n
+  br_if %x3, out3(%a), loop(%j, %a)
+out1(%r1: i64):
+  %k1 = iconst.i64 1000000
+  %s1 = add.i64 %r1, %k1
+  ret %s1
+out2(%r2: i64):
+  %k2 = iconst.i64 2000000
+  %s2 = add.i64 %r2, %k2
+  ret %s2
+out3(%r3: i64):
+  %k3 = iconst.i64 3000000
+  %s3 = add.i64 %r3, %k3
+  ret %s3
+}
+)");
+    const Function& fn = *mod->get_function("osr_ways");
+    const auto expected = [](int64_t n) {
+        const int64_t left = std::min<int64_t>(n, 50001);
+        return left * (left - 1) / 2 + (n < 50001 ? 3000000 : 1000000);
+    };
+    constexpr int kThreads = 8;
+    for (int round = 0; round < 200; ++round) {
+        FunctionDispatchTable prog;
+        init_program(prog, 100);
+        {
+            FastInterpreter interp;
+            interp.set_dispatch_table(&prog);
+            CHECK_EQ(interp.run(fn, {RuntimeValue::from_i64(130)}).as_i64(), expected(130));
+        }
+        CompilePool::shared().wait_owner(&prog.osr());
+        std::atomic<int> ready{0}, wrong{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                FastInterpreter interp;
+                interp.set_dispatch_table(&prog);
+                const int64_t n = t % 2 ? 400 : 60000;
+                ready.fetch_add(1);
+                while (ready.load() < kThreads) {}
+                if (interp.run(fn, {RuntimeValue::from_i64(n)}).as_i64() != expected(n)) wrong.fetch_add(1);
+            });
+        }
+        for (auto& t : threads) t.join();
+        CHECK_EQ(wrong.load(), 0);
+    }
 }
 
 TEST_CASE("Program OSR - a program destroyed with its OSR compile queued goes cleanly") {
