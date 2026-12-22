@@ -602,6 +602,40 @@ TEST_CASE("FormalBitblast: Exact SiToFp, FpToSi, and bounded-int FAdd/FSub bitbl
             CHECK(res.independently_verified);
         }
     }
+
+    // 4) Exact SiToFp(ZExt(u32)) roundtrip, FpToSi(FNeg(SiToFp(i32))) == -sext(i32),
+    //    and IEEE-754 -0.0 preservation: FAdd(FNeg(+0.0), -0.0) must NOT equal +0.0!
+    {
+        BVContext ctx(/*raw_no_rewrite=*/true);
+        BVNodeId u32 = ctx.make_var("u", 32);
+        BVNodeId z64 = ctx.make_zext(u32, 32);
+        BVNodeId f_u32 = ctx.make_unary(BVOp::SiToFp, z64, 64);
+        BVNodeId rt64 = ctx.make_unary(BVOp::FpToSi, f_u32, 64);
+        BVNodeId bad_zext = ctx.make_binary(BVOp::Ne, rt64, z64, 1);
+        auto rz = solve_nonzero_certified(ctx, bad_zext, copts);
+        CHECK(rz.status == SolveOutcome::Unsat);
+        CHECK(rz.independently_verified);
+        CHECK(rz.cert_kind == ProofCertificateKind::LratSatProof);
+
+        BVNodeId s32 = ctx.make_var("s", 32);
+        BVNodeId s64 = ctx.make_sext(s32, 32);
+        BVNodeId f_neg = ctx.make_unary(BVOp::FNeg, ctx.make_unary(BVOp::SiToFp, s64, 64), 64);
+        BVNodeId neg_rt = ctx.make_unary(BVOp::FpToSi, f_neg, 64);
+        BVNodeId expected_neg = ctx.make_unary(BVOp::Neg, s64, 64);
+        BVNodeId bad_fneg = ctx.make_binary(BVOp::Ne, neg_rt, expected_neg, 1);
+        auto rn = solve_nonzero_certified(ctx, bad_fneg, copts);
+        CHECK(rn.status == SolveOutcome::Unsat);
+        CHECK(rn.independently_verified);
+        CHECK(rn.cert_kind == ProofCertificateKind::LratSatProof);
+
+        // Soundness guard: FAdd(FNeg(SiToFp(0)), -0.0) == -0.0 (bit 63 == 1), so claiming == +0.0 must NOT be Unsat!
+        BVNodeId f_neg_zero = ctx.make_unary(BVOp::FNeg, ctx.make_unary(BVOp::SiToFp, ctx.make_const(0, 32), 64), 64);
+        BVNodeId neg_zero_c = ctx.make_const(0x8000000000000000ULL, 64);
+        BVNodeId sum_nz = ctx.make_binary(BVOp::FAdd, f_neg_zero, neg_zero_c, 64);
+        BVNodeId claim_pos_zero = ctx.make_binary(BVOp::Ne, sum_nz, ctx.make_const(0, 64), 1);
+        auto rnz = solve_nonzero_certified(ctx, claim_pos_zero, copts);
+        CHECK(rnz.status != SolveOutcome::Unsat);
+    }
 }
 
 #ifdef BRASS_STANDALONE_TEST

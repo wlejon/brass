@@ -270,7 +270,8 @@ bool try_extract_exact_int_from_f64(
     const std::vector<std::vector<Lit>>& bits,
     BVNodeId id,
     std::vector<Lit>& out_bits,
-    int depth = 10
+    int depth = 10,
+    bool allow_neg_zero = false
 ) {
     if (depth < 0 || id >= nodes.size()) return false;
     const BVNode& n = nodes[id];
@@ -284,14 +285,14 @@ bool try_extract_exact_int_from_f64(
         // Peel box_f64_bits: ite(FNe(x, x), _, x) or ite(FEq(x, x), x, _).
         const BVNode& cn = nodes[n.a];
         if (cn.op == BVOp::FNe && cn.a == cn.b && cn.a == n.c) {
-            return try_extract_exact_int_from_f64(sat, nodes, bits, n.c, out_bits, depth - 1);
+            return try_extract_exact_int_from_f64(sat, nodes, bits, n.c, out_bits, depth - 1, allow_neg_zero);
         }
         if (cn.op == BVOp::FEq && cn.a == cn.b && cn.a == n.b) {
-            return try_extract_exact_int_from_f64(sat, nodes, bits, n.b, out_bits, depth - 1);
+            return try_extract_exact_int_from_f64(sat, nodes, bits, n.b, out_bits, depth - 1, allow_neg_zero);
         }
         std::vector<Lit> tb, tc;
-        if (try_extract_exact_int_from_f64(sat, nodes, bits, n.b, tb, depth - 1) &&
-            try_extract_exact_int_from_f64(sat, nodes, bits, n.c, tc, depth - 1)) {
+        if (try_extract_exact_int_from_f64(sat, nodes, bits, n.b, tb, depth - 1, allow_neg_zero) &&
+            try_extract_exact_int_from_f64(sat, nodes, bits, n.c, tc, depth - 1, allow_neg_zero)) {
             const size_t mw = std::max(tb.size(), tc.size());
             tb = sext_to(tb, mw);
             tc = sext_to(tc, mw);
@@ -329,12 +330,28 @@ bool try_extract_exact_int_from_f64(
             out_bits.assign(ba.begin(), ba.begin() + nodes[ch.a].width);
             return true;
         }
+        if (ba.size() == 64 && ch.op == BVOp::ZExt &&
+            ch.a < nodes.size() && nodes[ch.a].width > 0 && nodes[ch.a].width <= 49) {
+            out_bits.assign(ba.begin(), ba.begin() + nodes[ch.a].width);
+            out_bits.push_back(sat.false_lit());
+            return true;
+        }
+        return false;
+    }
+    if (allow_neg_zero && n.op == BVOp::FNeg && n.a < nodes.size()) {
+        std::vector<Lit> ta;
+        if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ta, depth - 1, true) && ta.size() <= 50) {
+            ta = sext_to(ta, ta.size() + 1);
+            std::vector<Lit> zero(ta.size(), sat.false_lit());
+            blast_ripple_add_sub(sat, zero, ta, /*is_sub=*/true, out_bits);
+            return true;
+        }
         return false;
     }
     if (n.op == BVOp::FAdd || n.op == BVOp::FSub) {
         std::vector<Lit> ta, tb;
-        if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ta, depth - 1) &&
-            try_extract_exact_int_from_f64(sat, nodes, bits, n.b, tb, depth - 1)) {
+        if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, ta, depth - 1, allow_neg_zero) &&
+            try_extract_exact_int_from_f64(sat, nodes, bits, n.b, tb, depth - 1, allow_neg_zero)) {
             const size_t rw = std::max(ta.size(), tb.size()) + 1;
             if (rw <= 51) {
                 ta = sext_to(ta, rw);
@@ -672,6 +689,13 @@ bool blast_fp_node(
                 blast_sitofp_signed_to_f64(sat, ba, nodes[child.a].width, out);
                 return true;
             }
+            if (ba.size() == 64 && child.op == BVOp::ZExt &&
+                child.a < nodes.size() && nodes[child.a].width > 0 && nodes[child.a].width <= 51) {
+                std::vector<Lit> zbits(ba.begin(), ba.begin() + nodes[child.a].width);
+                zbits.push_back(sat.false_lit());
+                blast_sitofp_signed_to_f64(sat, zbits, nodes[child.a].width + 1u, out);
+                return true;
+            }
             return false;
         }
 
@@ -682,7 +706,7 @@ bool blast_fp_node(
             // Exact fast-path: FpToSi of any exact signed integer f64 (width <= 51)
             // fits cleanly in i64 (or clamps to [INT32_MIN, INT32_MAX] when w == 32).
             std::vector<Lit> iv;
-            if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, iv)) {
+            if (try_extract_exact_int_from_f64(sat, nodes, bits, n.a, iv, 12, /*allow_neg_zero=*/true)) {
                 out.resize(w);
                 if (w == 64 || iv.size() <= 32) {
                     for (uint32_t i = 0; i < w; ++i) {

@@ -218,8 +218,9 @@ BVNodeId BVContext::simplify_fp_unary(BVOp op, BVNodeId a, uint32_t w) {
             if (w == 32 && na.op == BVOp::SiToFp && na.width == 64 && nodes_[na.a].width == 32) {
                 return na.a;
             }
-            if (w == 64 && na.op == BVOp::SiToFp && na.width == 64 && nodes_[na.a].width == 32) {
-                return make_sext(na.a, 32);
+            if (w == 64 && na.op == BVOp::SiToFp && na.width == 64) {
+                if (nodes_[na.a].width == 32) return make_sext(na.a, 32);
+                if (nodes_[na.a].width == 64 && ia.fp_exact_int) return na.a;
             }
             break;
         }
