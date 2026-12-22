@@ -84,14 +84,20 @@ void collect_spirv_module_info(
         if (fn.id != 0) out.fn_by_id[fn.id] = &fn;
     }
     for (const auto& ann : mod.annotations) {
-        if (ann.op == spv::OpDecorate && ann.operands.size() >= 3) {
+        if (ann.op == spv::OpDecorate && ann.operands.size() >= 2) {
             spirv::Id target = ann.operands[0].value;
             uint32_t dec = ann.operands[1].value;
-            uint32_t val = ann.operands[2].value;
-            if (dec == spv::DecorationBuiltIn) out.builtin_map[target] = val;
-            else if (dec == spv::DecorationSpecId) out.spec_id_map[target] = val;
-            else if (dec == spv::DecorationLocation) out.location_map[target] = val;
-            else if (dec == spv::DecorationArrayStride) out.array_strides[target] = val;
+            if (dec == spv::DecorationBlock) {
+                out.block_structs.insert(target);
+            } else if (ann.operands.size() >= 3) {
+                uint32_t val = ann.operands[2].value;
+                if (dec == spv::DecorationBuiltIn) out.builtin_map[target] = val;
+                else if (dec == spv::DecorationSpecId) out.spec_id_map[target] = val;
+                else if (dec == spv::DecorationLocation) out.location_map[target] = val;
+                else if (dec == spv::DecorationArrayStride) out.array_strides[target] = val;
+                else if (dec == spv::DecorationDescriptorSet) out.desc_set_map[target] = val;
+                else if (dec == spv::DecorationBinding) out.desc_binding_map[target] = val;
+            }
         } else if (ann.op == spv::OpMemberDecorate && ann.operands.size() >= 4 &&
                    ann.operands[2].value == spv::DecorationOffset) {
             uint64_t key = (static_cast<uint64_t>(ann.operands[0].value) << 32) | ann.operands[1].value;
@@ -105,6 +111,37 @@ void collect_spirv_module_info(
             std::vector<spirv::Id> mems;
             for (const auto& op : g.operands) mems.push_back(op.value);
             out.struct_members[g.result] = std::move(mems);
+        } else if (g.op == spv::OpTypeImage && g.operands.size() >= 7) {
+            const spirv::Id sampled_ty = g.operands[0].value;
+            const uint32_t dim_raw = g.operands[1].value;
+            const uint32_t depth = g.operands[2].value;
+            const uint32_t arrayed = g.operands[3].value;
+            const uint32_t ms = g.operands[4].value;
+            const uint32_t sampled = g.operands[5].value;
+            const uint32_t fmt = g.operands[6].value;
+            uint32_t dim_bits = UINT32_MAX;
+            if (dim_raw == static_cast<uint32_t>(spv::Dim1D)) dim_bits = 0u;
+            else if (dim_raw == static_cast<uint32_t>(spv::Dim2D)) dim_bits = 1u;
+            else if (dim_raw == static_cast<uint32_t>(spv::Dim3D)) dim_bits = 2u;
+            else if (dim_raw == static_cast<uint32_t>(spv::DimCube)) dim_bits = 3u;
+            bool is_fl = false;
+            const uint32_t sw = spirv_type_width(mod, sampled_ty, &is_fl);
+            const spirv::TypeInfo* sti = mod.type_info(sampled_ty);
+            const bool valid_scalar = sti && ((sti->op == spv::OpTypeFloat && sw == 32u) ||
+                                              (sti->op == spv::OpTypeInt && sw == 32u));
+            if (dim_bits <= 3u && (sampled == 1u || sampled == 2u) && valid_scalar &&
+                depth <= 1u && arrayed <= 1u && ms <= 1u && fmt <= 0xFFu) {
+                const uint32_t scalar_bits = is_fl ? 0u : 1u;
+                const uint32_t dsig = dim_bits |
+                                      (arrayed ? 4u : 0u) |
+                                      (depth ? 8u : 0u) |
+                                      (scalar_bits << 4) |
+                                      (ms ? 64u : 0u) |
+                                      (sampled == 2u ? (fmt << 8) : 0u) |
+                                      (sampled << 16);
+                const uint32_t ncoords = ((dim_bits == 0u) ? 1u : (dim_bits == 1u ? 2u : 3u)) + arrayed;
+                out.img_type_info[g.result] = {0u, 0u, dsig, ncoords, sampled};
+            }
         } else if (g.op == spv::OpVariable && !g.operands.empty() &&
                    g.operands[0].value == spv::StorageClassPushConstant) {
             const spirv::TypeInfo* pti = mod.type_info(g.type);
@@ -328,6 +365,63 @@ void collect_spirv_module_info(
                 uint64_t sym_base = kGpuSharedBase0 + static_cast<uint64_t>(arr_idx) * kGpuSharedStride;
                 trace.shared_allocs.push_back({arr_idx, cnt, ebytes, sym_base});
                 out.workgroup_var_idx[g.result] = arr_idx;
+            } else if (sc == spv::StorageClassStorageBuffer || sc == spv::StorageClassUniform) {
+                const bool is_storage = (sc == spv::StorageClassStorageBuffer);
+                auto sit_d = out.desc_set_map.find(g.result);
+                auto bit_d = out.desc_binding_map.find(g.result);
+                if (sit_d != out.desc_set_map.end() && bit_d != out.desc_binding_map.end() &&
+                    sit_d->second <= 1023u && bit_d->second <= 1023u) {
+                    const spirv::TypeInfo* pti = mod.type_info(g.type);
+                    if (pti && pti->op == spv::OpTypePointer && out.block_structs.count(pti->elem)) {
+                        const spirv::Id st_id = pti->elem;
+                        auto sit = out.struct_members.find(st_id);
+                        auto moit = out.member_offsets.find((static_cast<uint64_t>(st_id) << 32) | 0u);
+                        if (sit != out.struct_members.end() && sit->second.size() == 1 &&
+                            moit != out.member_offsets.end() && moit->second == 0u) {
+                            const spirv::Id arr_ty = sit->second[0];
+                            const spirv::TypeInfo* mti = mod.type_info(arr_ty);
+                            const bool valid_arr = mti && (is_storage ? (mti->op == spv::OpTypeRuntimeArray)
+                                                                      : (mti->op == spv::OpTypeArray));
+                            if (valid_arr) {
+                                uint32_t row_bytes = 0u;
+                                const spirv::TypeInfo* eti = mod.type_info(mti->elem);
+                                if (eti && (eti->op == spv::OpTypeInt || eti->op == spv::OpTypeFloat)) {
+                                    if (eti->width == 32u) row_bytes = 4u;
+                                    else if (eti->width == 64u) row_bytes = 8u;
+                                } else if (eti && eti->op == spv::OpTypeVector && eti->width == 4u) {
+                                    const spirv::TypeInfo* cti = mod.type_info(eti->elem);
+                                    if (cti && (cti->op == spv::OpTypeInt || cti->op == spv::OpTypeFloat) &&
+                                        cti->width == 32u) {
+                                        row_bytes = 16u;
+                                    }
+                                }
+                                auto asit = out.array_strides.find(arr_ty);
+                                if (row_bytes != 0u && asit != out.array_strides.end() && asit->second == row_bytes) {
+                                    out.desc_buf_vars[g.result] = {sit_d->second, bit_d->second, row_bytes, is_storage};
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (sc == spv::StorageClassUniformConstant) {
+                auto sit_d = out.desc_set_map.find(g.result);
+                auto bit_d = out.desc_binding_map.find(g.result);
+                if (sit_d != out.desc_set_map.end() && bit_d != out.desc_binding_map.end() &&
+                    sit_d->second <= 1023u && bit_d->second <= 1023u) {
+                    const spirv::TypeInfo* pti = mod.type_info(g.type);
+                    if (pti && pti->op == spv::OpTypePointer) {
+                        spirv::Id img_ty = pti->elem;
+                        const spirv::TypeInfo* eti = mod.type_info(img_ty);
+                        if (eti && eti->op == spv::OpTypeSampledImage) img_ty = eti->elem;
+                        auto it = out.img_type_info.find(img_ty);
+                        if (it != out.img_type_info.end()) {
+                            SpirvDescImgInfo info = it->second;
+                            info.set = sit_d->second;
+                            info.binding = bit_d->second;
+                            out.desc_img_vars[g.result] = info;
+                        }
+                    }
+                }
             } else if (sc == spv::StorageClassPrivate) {
                 const spirv::TypeInfo* pti = mod.type_info(g.type);
                 spirv::Id pointee = (pti && pti->op == spv::OpTypePointer) ? pti->elem : 0;

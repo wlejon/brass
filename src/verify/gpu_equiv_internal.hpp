@@ -3,8 +3,10 @@
 #include "bv_solver.hpp"
 #include <brass/verify/gpu_equiv.hpp>
 #include <brass/verify/gpu_kernel_prover.hpp>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace brass::verify {
@@ -196,6 +198,22 @@ BVNodeId make_shared_canonical_addr(
     uint32_t array_idx,
     BVNodeId elem_index_32,
     uint32_t elem_bytes);
+
+void collect_mir_desc_buffer_row_bytes(
+    const Function& fn,
+    std::unordered_map<uint64_t, uint32_t>& out_row_bytes);
+
+bool handle_mir_desc_and_image_call(
+    BVContext& ctx,
+    GpuSymEnv& env,
+    GpuExecTrace& trace,
+    const Instruction* inst,
+    std::string_view sym,
+    BVNodeId reach_cond,
+    const std::unordered_map<uint64_t, uint32_t>& desc_row_bytes,
+    std::unordered_map<uint32_t, std::vector<BVNodeId>>& composites,
+    const std::function<BVNodeId(const Value*)>& get_v,
+    BVNodeId& out_res);
 
 GpuExecTrace execute_gpu_mir(
     BVContext& ctx,

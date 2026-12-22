@@ -137,6 +137,53 @@ void handle_spirv_access_chain(
         info.elem_idx = flat_idx;
         info.local_cur_ty = cur_ty;
         cur.chains[inst.result] = info;
+    } else if (minfo.desc_buf_vars.count(base_id)) {
+        const auto& db = minfo.desc_buf_vars[base_id];
+        BVNodeId mem_idx = get_v(inst.operands[1].value);
+        if (inst.operands.size() < 3 || bv_node(ctx, mem_idx).op != BVOp::Const || bv_node(ctx, mem_idx).imm != 0) {
+            sc.trace.supported = false;
+            sc.trace.error_msg = "Unsupported descriptor buffer OpAccessChain shape in SPIR-V tracer";
+            return;
+        }
+        // Non-overlapping injective 64-bit address encoding matching gpu_equiv_mir_desc.cpp:
+        // bits 56..63: tag 0x63 (StorageBuffer) or 0x64 (Uniform),
+        // bits 46..55: set (10b), bits 36..45: binding (10b),
+        // bits 0..35: full 64-bit byte offset (no 32-bit shift truncation).
+        const uint64_t tag = db.is_storage ? 0x6300000000000000ULL : 0x6400000000000000ULL;
+        const uint64_t base64 = tag |
+                                (static_cast<uint64_t>(db.set) << 46) |
+                                (static_cast<uint64_t>(db.binding) << 36);
+        BVNodeId byte_off64 = bv_const(ctx, 64, 0);
+        uint32_t elem_bytes = (db.row_bytes == 8u) ? 8u : 4u;
+        if (db.row_bytes == 16u && inst.operands.size() == 4) {
+            BVNodeId row32 = gpu_coerce_width(ctx, get_v(inst.operands[2].value), 32, false);
+            BVNodeId lane32 = gpu_coerce_width(ctx, get_v(inst.operands[3].value), 32, false);
+            BVNodeId lane_oob = bv_bin(ctx, BVOp::Uge, 1, lane32, bv_const(ctx, 32, 4));
+            sc.trace.trapped = bv_bin(ctx, BVOp::Or, 1, sc.trace.trapped,
+                                      bv_bin(ctx, BVOp::And, 1, cur.cond, lane_oob));
+            BVNodeId row64 = bv_bin(ctx, BVOp::Shl, 64, gpu_coerce_width(ctx, row32, 64, false), bv_const(ctx, 64, 4));
+            BVNodeId lane64 = bv_bin(ctx, BVOp::Shl, 64, gpu_coerce_width(ctx, lane32, 64, false), bv_const(ctx, 64, 2));
+            byte_off64 = gpu_add_addr64(ctx, row64, lane64);
+        } else if (db.row_bytes == 16u && inst.operands.size() == 3) {
+            BVNodeId row32 = gpu_coerce_width(ctx, get_v(inst.operands[2].value), 32, false);
+            byte_off64 = bv_bin(ctx, BVOp::Shl, 64, gpu_coerce_width(ctx, row32, 64, false), bv_const(ctx, 64, 4));
+            elem_bytes = 16u;
+        } else if ((db.row_bytes == 4u || db.row_bytes == 8u) && inst.operands.size() == 3) {
+            BVNodeId idx32 = gpu_coerce_width(ctx, get_v(inst.operands[2].value), 32, false);
+            const uint32_t sh = (db.row_bytes == 8u) ? 3u : 2u;
+            byte_off64 = bv_bin(ctx, BVOp::Shl, 64, gpu_coerce_width(ctx, idx32, 64, false), bv_const(ctx, 64, sh));
+        } else {
+            sc.trace.supported = false;
+            sc.trace.error_msg = "Unsupported descriptor buffer OpAccessChain depth in SPIR-V tracer";
+            return;
+        }
+        BVNodeId addr64 = gpu_add_addr64(ctx, bv_const(ctx, 64, base64), byte_off64);
+        SpirvAccessChainInfo info;
+        info.is_desc_buf = true;
+        info.direct_val = addr64;
+        info.desc_buf_elem_bytes = elem_bytes;
+        info.desc_buf_is_storage = db.is_storage;
+        cur.chains[inst.result] = info;
     } else if (minfo.stage_out_base.count(base_id)) {
         BVNodeId idx_v = get_v(idx_id);
         uint64_t cidx = (bv_node(ctx, idx_v).op == BVOp::Const) ? bv_node(ctx, idx_v).imm : 0;
@@ -151,6 +198,11 @@ void handle_spirv_access_chain(
             info.direct_val = comp[static_cast<size_t>(cidx)];
             cur.chains[inst.result] = info;
         }
+    } else if (rti && rti->op == spv::OpTypePointer &&
+               (rti->storage == spv::StorageClassStorageBuffer || rti->storage == spv::StorageClassUniform)) {
+        sc.trace.supported = false;
+        sc.trace.error_msg = "Unresolved descriptor buffer variable in SPIR-V OpAccessChain";
+        return;
     } else if (rti && rti->op == spv::OpTypePointer &&
                rti->storage == spv::StorageClassPhysicalStorageBuffer) {
         BVNodeId addr = gpu_coerce_width(ctx, get_v(base_id), 64, false);
@@ -215,7 +267,13 @@ void handle_spirv_load(
     BVNodeId lidx = 0;
     uint32_t leb = 4;
 
-    if (minfo.var_composites.count(ptr_id)) {
+    if (minfo.desc_img_vars.count(ptr_id)) {
+        cur.img_refs[inst.result] = minfo.desc_img_vars[ptr_id];
+    } else if (rti && (rti->op == spv::OpTypeImage || rti->op == spv::OpTypeSampledImage)) {
+        trace.supported = false;
+        trace.error_msg = "Unresolved image descriptor variable in SPIR-V OpLoad";
+        return;
+    } else if (minfo.var_composites.count(ptr_id)) {
         cur.composites[inst.result] = minfo.var_composites[ptr_id];
     } else if (minfo.var_scalars.count(ptr_id)) {
         out_res = minfo.var_scalars[ptr_id];
@@ -255,6 +313,30 @@ void handle_spirv_load(
             record_shared_access(ctx, trace, cur.cond, false, ch.index, ch.elem_idx, nb);
             BVNodeId caddr = make_shared_canonical_addr(ctx, ch.index, ch.elem_idx, nb);
             out_res = env.read_mem(ctx, true, trace.shared_stores, caddr, nb);
+        } else if (ch.is_desc_buf) {
+            if (ch.desc_buf_elem_bytes == 16u) {
+                if (!rti || rti->op != spv::OpTypeVector || rti->width != 4 ||
+                    spirv_type_width(mod, rti->elem) != 32u) {
+                    trace.supported = false;
+                    trace.error_msg = "16-byte descriptor buffer OpLoad must load a 4x32-bit vector";
+                    return;
+                }
+                std::vector<BVNodeId> lanes;
+                lanes.reserve(4);
+                for (uint32_t c = 0; c < 4; ++c) {
+                    BVNodeId la = (c == 0) ? ch.direct_val
+                                           : gpu_add_addr64(ctx, ch.direct_val, bv_const(ctx, 64, c * 4ULL));
+                    lanes.push_back(env.read_mem(ctx, false, trace.global_stores, la, 4));
+                }
+                cur.composites[inst.result] = std::move(lanes);
+            } else {
+                if (!rti || rti->op == spv::OpTypeVector || rw != ch.desc_buf_elem_bytes * 8u) {
+                    trace.supported = false;
+                    trace.error_msg = "Descriptor buffer OpLoad type width does not match element size";
+                    return;
+                }
+                out_res = env.read_mem(ctx, false, trace.global_stores, ch.direct_val, ch.desc_buf_elem_bytes);
+            }
         } else if (ch.is_direct) {
             out_res = gpu_coerce_width(ctx, ch.direct_val, rw);
         }
@@ -347,6 +429,33 @@ void handle_spirv_store(
                 ctx, 64, gpu_coerce_width(ctx, lidx, 64, false), bv_const(ctx, 64, leb));
             BVNodeId addr64 = gpu_add_addr64(ctx, bv_const(ctx, 64, lbase), byte_off);
             sc.sym_local_stores.push_back({cur.cond, addr64, nb, val});
+        }
+    } else if (cur.chains.count(ptr_id) && cur.chains[ptr_id].is_desc_buf) {
+        const auto& ch = cur.chains[ptr_id];
+        if (!ch.desc_buf_is_storage) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpStore to read-only Uniform buffer";
+            return;
+        }
+        if (ch.desc_buf_elem_bytes == 16u) {
+            if (!cur.composites.count(val_id) || cur.composites[val_id].size() != 4) {
+                trace.supported = false;
+                trace.error_msg = "16-byte descriptor buffer OpStore requires a 4-lane vector";
+                return;
+            }
+            const auto& comp = cur.composites[val_id];
+            for (uint32_t c = 0; c < 4; ++c) {
+                BVNodeId la = (c == 0) ? ch.direct_val
+                                       : gpu_add_addr64(ctx, ch.direct_val, bv_const(ctx, 64, c * 4ULL));
+                trace.global_stores.push_back({cur.cond, la, 4, gpu_coerce_width(ctx, comp[c], 32)});
+            }
+        } else {
+            if (cur.composites.count(val_id) || ctx.width(val) != ch.desc_buf_elem_bytes * 8u) {
+                trace.supported = false;
+                trace.error_msg = "Descriptor buffer OpStore value width does not match element size";
+                return;
+            }
+            trace.global_stores.push_back({cur.cond, ch.direct_val, ch.desc_buf_elem_bytes, val});
         }
     } else if (cur.chains.count(ptr_id) && cur.chains[ptr_id].is_workgroup) {
         const auto& ch = cur.chains[ptr_id];
@@ -451,6 +560,188 @@ bool handle_spirv_function_call(
     if (!c_comp.empty()) cur.composites[inst.result] = std::move(c_comp);
     else if (c_ret != 0 && rti && rti->op != spv::OpTypeVoid) out_res = c_ret;
     return true;
+}
+
+bool handle_spirv_image_and_desc_op(
+    SpirvExecContext& sc,
+    SpirvExecState& cur,
+    const spirv::Inst& inst,
+    uint32_t rw,
+    bool is_fl,
+    const spirv::TypeInfo* rti,
+    BVNodeId& out_res) {
+    (void)rw;
+    BVContext& ctx = sc.ctx;
+    const spirv::Module& mod = sc.mod;
+    GpuSymEnv& env = sc.env;
+    SpirvModuleInfo& minfo = sc.minfo;
+    GpuExecTrace& trace = sc.trace;
+    auto get_v = [&](spirv::Id id) -> BVNodeId {
+        auto it = cur.vals.find(id);
+        return (it != cur.vals.end()) ? it->second : bv_const(ctx, 32, 0);
+    };
+    auto collect_coords = [&](spirv::Id cid, std::vector<BVNodeId>& args) {
+        if (auto cit = cur.composites.find(cid); cit != cur.composites.end() && !cit->second.empty()) {
+            for (BVNodeId cv : cit->second) args.push_back(gpu_coerce_width(ctx, cv, 32));
+        } else {
+            args.push_back(gpu_coerce_width(ctx, get_v(cid), 32));
+        }
+    };
+
+    if (inst.op == spv::OpImage || inst.op == spv::OpSampledImage) {
+        if (inst.operands.empty() || !cur.img_refs.count(inst.operands[0].value)) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved image descriptor in SPIR-V OpImage/OpSampledImage";
+            return false;
+        }
+        cur.img_refs[inst.result] = cur.img_refs[inst.operands[0].value];
+        return true;
+    }
+    auto build_img_slot_base = [&](const SpirvDescImgInfo& img, const std::vector<BVNodeId>& coords) -> BVNodeId {
+        std::vector<BVNodeId> args;
+        args.reserve(3 + coords.size());
+        args.push_back(bv_const(ctx, 32, img.set));
+        args.push_back(bv_const(ctx, 32, img.binding));
+        args.push_back(bv_const(ctx, 32, img.desc_sig));
+        for (BVNodeId c : coords) args.push_back(c);
+        BVNodeId coord_key = env.eval_uf(ctx, "spirv_img_coord", args, 32, false);
+        const uint64_t base64 = 0x6200000000000000ULL |
+                                (static_cast<uint64_t>(img.set) << 46) |
+                                (static_cast<uint64_t>(img.binding) << 36);
+        return gpu_add_addr64(
+            ctx, bv_const(ctx, 64, base64),
+            bv_bin(ctx, BVOp::Shl, 64, gpu_coerce_width(ctx, coord_key, 64, false), bv_const(ctx, 64, 4)));
+    };
+    if (inst.op == spv::OpImageFetch) {
+        if (inst.operands.size() != 4 || !cur.img_refs.count(inst.operands[0].value) ||
+            inst.operands[2].value != static_cast<uint32_t>(spv::ImageOperandsLodMask)) {
+            trace.supported = false;
+            trace.error_msg = "Unsupported or unresolved SPIR-V OpImageFetch";
+            return false;
+        }
+        if (!rti || rti->op != spv::OpTypeVector || rti->width != 4 || spirv_type_width(mod, rti->elem) != 32u) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageFetch result must be a 4x32-bit vector";
+            return false;
+        }
+        const auto& img = cur.img_refs[inst.operands[0].value];
+        if (img.sampled != 1u) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageFetch requires a sampled image (Sampled=1)";
+            return false;
+        }
+        std::vector<BVNodeId> coords;
+        collect_coords(inst.operands[1].value, coords);
+        if (coords.size() != img.n_coords) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageFetch coordinate count mismatches image dimension";
+            return false;
+        }
+        std::vector<BVNodeId> args = {bv_const(ctx, 32, img.set), bv_const(ctx, 32, img.binding),
+                                      bv_const(ctx, 32, img.desc_sig)};
+        for (BVNodeId c : coords) args.push_back(c);
+        args.push_back(gpu_coerce_width(ctx, get_v(inst.operands[3].value), 32));
+        bool elem_fl = is_fl;
+        spirv_type_width(mod, rti->elem, &elem_fl);
+        std::vector<BVNodeId> lanes;
+        lanes.reserve(4);
+        for (uint32_t c = 0; c < 4; ++c) {
+            lanes.push_back(env.eval_uf(ctx, "spirv_tex_fetch_" + std::to_string(c), args, 32, elem_fl));
+        }
+        cur.composites[inst.result] = std::move(lanes);
+        return true;
+    }
+    if (inst.op == spv::OpImageRead) {
+        if (inst.operands.size() < 2 || inst.operands.size() > 3 ||
+            (inst.operands.size() == 3 && inst.operands[2].value != 0u) ||
+            !cur.img_refs.count(inst.operands[0].value)) {
+            trace.supported = false;
+            trace.error_msg = "Unsupported or unresolved SPIR-V OpImageRead";
+            return false;
+        }
+        if (!rti || rti->op != spv::OpTypeVector || rti->width != 4 || spirv_type_width(mod, rti->elem) != 32u) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageRead result must be a 4x32-bit vector";
+            return false;
+        }
+        const auto& img = cur.img_refs[inst.operands[0].value];
+        if (img.sampled != 2u) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageRead requires a storage image (Sampled=2)";
+            return false;
+        }
+        std::vector<BVNodeId> coords;
+        collect_coords(inst.operands[1].value, coords);
+        if (coords.size() != img.n_coords) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageRead coordinate count mismatches image dimension";
+            return false;
+        }
+        BVNodeId slot_base = build_img_slot_base(img, coords);
+        std::vector<BVNodeId> lanes;
+        lanes.reserve(4);
+        for (uint32_t c = 0; c < 4; ++c) {
+            BVNodeId lane_addr = gpu_add_addr64(ctx, slot_base, bv_const(ctx, 64, static_cast<uint64_t>(c) * 4ULL));
+            lanes.push_back(env.read_mem(ctx, false, trace.global_stores, lane_addr, 4));
+        }
+        cur.composites[inst.result] = std::move(lanes);
+        return true;
+    }
+    if (inst.op == spv::OpImageWrite) {
+        if (inst.operands.size() < 3 || inst.operands.size() > 4 ||
+            (inst.operands.size() == 4 && inst.operands[3].value != 0u) ||
+            !cur.img_refs.count(inst.operands[0].value)) {
+            trace.supported = false;
+            trace.error_msg = "Unsupported or unresolved SPIR-V OpImageWrite";
+            return false;
+        }
+        const auto& img = cur.img_refs[inst.operands[0].value];
+        if (img.sampled != 2u) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageWrite requires a storage image (Sampled=2)";
+            return false;
+        }
+        std::vector<BVNodeId> coords;
+        collect_coords(inst.operands[1].value, coords);
+        if (coords.size() != img.n_coords) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageWrite coordinate count mismatches image dimension";
+            return false;
+        }
+        BVNodeId slot_base = build_img_slot_base(img, coords);
+        spirv::Id texel_id = inst.operands[2].value;
+        auto tit = cur.composites.find(texel_id);
+        if (tit == cur.composites.end() || tit->second.size() != 4) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageWrite texel must be a 4-lane vector";
+            return false;
+        }
+        for (size_t c = 0; c < 4; ++c) {
+            BVNodeId lane_addr = gpu_add_addr64(ctx, slot_base, bv_const(ctx, 64, static_cast<uint64_t>(c) * 4ULL));
+            trace.global_stores.push_back({cur.cond, lane_addr, 4, gpu_coerce_width(ctx, tit->second[c], 32)});
+        }
+        return true;
+    }
+    if (inst.op == spv::OpArrayLength) {
+        if (inst.operands.size() < 2 || inst.operands[1].value != 0u ||
+            !minfo.desc_buf_vars.count(inst.operands[0].value)) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved storage buffer or non-zero member in SPIR-V OpArrayLength";
+            return false;
+        }
+        const auto& db = minfo.desc_buf_vars[inst.operands[0].value];
+        if (!db.is_storage) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpArrayLength requires a StorageBuffer variable";
+            return false;
+        }
+        out_res = env.eval_uf(
+            ctx, "spirv_array_length",
+            {bv_const(ctx, 32, db.set), bv_const(ctx, 32, db.binding), bv_const(ctx, 32, db.row_bytes)},
+            32, false);
+        return true;
+    }
+    return false;
 }
 
 } // namespace brass::verify::spirv_detail

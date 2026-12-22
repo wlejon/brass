@@ -15,6 +15,7 @@ struct SpirvAccessChainInfo {
     bool is_push_const = false;
     bool is_workgroup = false;
     bool is_local = false;
+    bool is_desc_buf = false;
     uint32_t index = 0;       // push-constant member index or workgroup array index
     BVNodeId elem_idx = 0;
     bool is_direct = false;
@@ -23,6 +24,23 @@ struct SpirvAccessChainInfo {
     uint64_t local_base = 0;
     uint32_t local_elem_bytes = 4;
     spirv::Id local_cur_ty = 0;
+    uint32_t desc_buf_elem_bytes = 4;
+    bool desc_buf_is_storage = false;
+};
+
+struct SpirvDescBufInfo {
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint32_t row_bytes = 4;
+    bool is_storage = false;
+};
+
+struct SpirvDescImgInfo {
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint32_t desc_sig = 0;
+    uint32_t n_coords = 2;
+    uint32_t sampled = 0;
 };
 
 struct SpirvLocalVarInfo {
@@ -35,6 +53,12 @@ struct SpirvModuleInfo {
     std::unordered_map<spirv::Id, uint32_t> builtin_map;
     std::unordered_map<spirv::Id, uint32_t> spec_id_map;
     std::unordered_map<spirv::Id, uint32_t> location_map;
+    std::unordered_map<spirv::Id, uint32_t> desc_set_map;
+    std::unordered_map<spirv::Id, uint32_t> desc_binding_map;
+    std::unordered_set<spirv::Id> block_structs;
+    std::unordered_map<spirv::Id, SpirvDescImgInfo> img_type_info;
+    std::unordered_map<spirv::Id, SpirvDescBufInfo> desc_buf_vars;
+    std::unordered_map<spirv::Id, SpirvDescImgInfo> desc_img_vars;
     std::unordered_map<spirv::Id, uint32_t> array_strides;
     std::unordered_map<uint64_t, uint32_t> member_offsets;
     std::unordered_map<spirv::Id, std::vector<spirv::Id>> struct_members;
@@ -64,6 +88,7 @@ struct SpirvExecState {
     std::unordered_map<spirv::Id, BVNodeId> vals = {};
     std::unordered_map<spirv::Id, std::vector<BVNodeId>> composites = {};
     std::unordered_map<spirv::Id, SpirvAccessChainInfo> chains = {};
+    std::unordered_map<spirv::Id, SpirvDescImgInfo> img_refs = {};
     std::unordered_map<spirv::Id, SpirvLocalVarInfo> local_vars = {};
     std::unordered_map<uint64_t, BVNodeId> local_slots = {};
 };
@@ -142,6 +167,15 @@ void handle_spirv_store(
     SpirvExecContext& sc,
     SpirvExecState& cur,
     const spirv::Inst& inst);
+
+bool handle_spirv_image_and_desc_op(
+    SpirvExecContext& sc,
+    SpirvExecState& cur,
+    const spirv::Inst& inst,
+    uint32_t rw,
+    bool is_fl,
+    const spirv::TypeInfo* rti,
+    BVNodeId& out_res);
 
 bool handle_spirv_function_call(
     SpirvExecContext& sc,

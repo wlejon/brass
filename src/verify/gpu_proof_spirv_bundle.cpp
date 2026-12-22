@@ -367,7 +367,10 @@ GpuCertifiedBundle issue_gpu_mir_spirv_proof_bundle(
         if (cso.status != SolveOutcome::Unsat || !cso.independently_verified) {
             bundle.proven = false;
             bundle.spirv_equiv_proven = false;
-            bundle.diagnostic = "MIR<->SPIR-V VC '" + vc.name + "' was not certified Unsat";
+            const char* st_str = (cso.status == SolveOutcome::Sat) ? "Sat"
+                               : (cso.status == SolveOutcome::Unsat) ? "Unsat(unverified)"
+                               : "Unknown/budget";
+            bundle.diagnostic = "MIR<->SPIR-V VC '" + vc.name + "' was not certified Unsat (" + st_str + ")";
             return bundle;
         }
         rec.cert_kind = cso.cert_kind;

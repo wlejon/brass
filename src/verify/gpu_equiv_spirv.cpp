@@ -202,6 +202,7 @@ bool execute_spirv_function_body(
                     }
                 }
                 for (const auto& [aid, ainfo] : cur_st.chains) st.chains[aid] = ainfo;
+                for (const auto& [iid, iinfo] : cur_st.img_refs) st.img_refs[iid] = iinfo;
                 for (const auto& [lid, linfo] : cur_st.local_vars) st.local_vars[lid] = linfo;
                 st.cond = merged;
                 return;
@@ -213,6 +214,7 @@ bool execute_spirv_function_body(
         ns.vals = std::move(next_vals);
         ns.composites = std::move(next_comps);
         ns.chains = cur_st.chains;
+        ns.img_refs = cur_st.img_refs;
         ns.local_vars = cur_st.local_vars;
         ns.local_slots = cur_st.local_slots;
         worklist.push_back(std::move(ns));
@@ -309,6 +311,7 @@ bool execute_spirv_function_body(
             case spv::OpAccessChain:
             case spv::OpInBoundsAccessChain:
                 handle_spirv_access_chain(sc, cur, inst, rti, res);
+                if (!trace.supported) return false;
                 break;
             case spv::OpConvertUToPtr:
                 res = gpu_coerce_width(ctx, get_v(inst.operands[0].value), 64, false);
@@ -318,9 +321,19 @@ bool execute_spirv_function_body(
                 break;
             case spv::OpLoad:
                 handle_spirv_load(sc, cur, inst, rw, rti, res);
+                if (!trace.supported) return false;
                 break;
             case spv::OpStore:
                 handle_spirv_store(sc, cur, inst);
+                if (!trace.supported) return false;
+                break;
+            case spv::OpImage:
+            case spv::OpSampledImage:
+            case spv::OpImageFetch:
+            case spv::OpImageRead:
+            case spv::OpImageWrite:
+            case spv::OpArrayLength:
+                if (!handle_spirv_image_and_desc_op(sc, cur, inst, rw, is_fl, rti, res)) return false;
                 break;
             case spv::OpCompositeExtract: {
                 spirv::Id comp_id = inst.operands[0].value;
@@ -595,7 +608,12 @@ bool execute_spirv_function_body(
                             break;
                         }
                     }
-                    res = bv_ite(ctx, rw, c, tv, fv);
+                    if (rw > 1 && bv_node(ctx, tv).op == BVOp::Const && bv_node(ctx, fv).op == BVOp::Const &&
+                        bv_node(ctx, tv).imm == 1 && bv_node(ctx, fv).imm == 0) {
+                        res = bv_ext(ctx, false, rw, c);
+                    } else {
+                        res = bv_ite(ctx, rw, c, tv, fv);
+                    }
                 }
                 break;
             }
@@ -607,7 +625,23 @@ bool execute_spirv_function_body(
                 break;
             case spv::OpBitcast: {
                 spirv::Id src_id = inst.operands[0].value;
-                if ((!rti || rti->op != spv::OpTypeVector) && rw == 32 &&
+                if (rti && rti->op == spv::OpTypeVector) {
+                    auto cit = cur.composites.find(src_id);
+                    const uint32_t dst_ew = spirv_type_width(mod, rti->elem);
+                    bool lanes_ok = (cit != cur.composites.end() && cit->second.size() == rti->width);
+                    if (lanes_ok) {
+                        for (BVNodeId el : cit->second) {
+                            if (ctx.width(el) != dst_ew) { lanes_ok = false; break; }
+                        }
+                    }
+                    if (lanes_ok) {
+                        cur.composites[inst.result] = cit->second;
+                    } else {
+                        trace.supported = false;
+                        trace.error_msg = "Unsupported vector OpBitcast lane layout in SPIR-V tracer";
+                        return false;
+                    }
+                } else if ((!rti || rti->op != spv::OpTypeVector) && rw == 32 &&
                     cur.composites.count(src_id) && cur.composites[src_id].size() == 2) {
                     const auto& sv = cur.composites[src_id];
                     BVNodeId lo = gpu_coerce_width(ctx, sv[0], 32);

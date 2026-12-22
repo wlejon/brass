@@ -47,11 +47,14 @@ GpuExecTrace execute_gpu_mir(
     GpuCfgLoops cfg_loops = analyze_gpu_cfg_loops(cfg_succs);
     std::unordered_map<size_t, GpuActiveLoopCutset> active_cutsets;
     uint32_t cutset_seq = 0;
+    std::unordered_map<uint64_t, uint32_t> desc_row_bytes;
+    collect_mir_desc_buffer_row_bytes(fn, desc_row_bytes);
 
     struct ActiveState {
         const BasicBlock* bb = nullptr;
         BVNodeId cond = 0;
         std::unordered_map<uint32_t, BVNodeId> vals;
+        std::unordered_map<uint32_t, std::vector<BVNodeId>> composites;
     };
     std::vector<ActiveState> worklist;
     ActiveState init;
@@ -70,16 +73,20 @@ GpuExecTrace execute_gpu_mir(
     uint32_t barrier_seq = 0;
 
     auto route_edge = [&](size_t from_idx, const BranchTarget& target, BVNodeId edge_cond,
-                          const std::unordered_map<uint32_t, BVNodeId>& cur_vals) {
+                          const std::unordered_map<uint32_t, BVNodeId>& cur_vals,
+                          const std::unordered_map<uint32_t, std::vector<BVNodeId>>& cur_comps) {
         if (bv_node(ctx, edge_cond).op == BVOp::Const && bv_node(ctx, edge_cond).imm == 0) return;
         if (!target.block) return;
         std::unordered_map<uint32_t, BVNodeId> next_vals = cur_vals;
+        std::unordered_map<uint32_t, std::vector<BVNodeId>> next_comps = cur_comps;
         const auto& params = target.block->params();
         for (size_t i = 0; i < params.size() && i < target.args.size(); ++i) {
             if (params[i] && target.args[i]) {
                 auto it = cur_vals.find(target.args[i]->id());
                 if (it != cur_vals.end()) {
                     next_vals[params[i]->id()] = it->second;
+                } else if (auto cit = cur_comps.find(target.args[i]->id()); cit != cur_comps.end()) {
+                    next_comps[params[i]->id()] = cit->second;
                 } else if (target.args[i]->is_instruction() && target.args[i]->defining_instruction()) {
                     const Instruction* d = target.args[i]->defining_instruction();
                     if (d->opcode() == Opcode::iconst_i32) {
@@ -112,11 +119,23 @@ GpuExecTrace execute_gpu_mir(
                         it->second = bv_ite(ctx, ctx.width(vnode), edge_cond, vnode, it->second);
                     }
                 }
+                for (auto& [cid, cvec] : next_comps) {
+                    auto it = st.composites.find(cid);
+                    if (it == st.composites.end() || it->second.size() != cvec.size()) {
+                        st.composites[cid] = cvec;
+                    } else {
+                        for (size_t e = 0; e < cvec.size(); ++e) {
+                            if (it->second[e] != cvec[e] && ctx.width(it->second[e]) == ctx.width(cvec[e])) {
+                                it->second[e] = bv_ite(ctx, ctx.width(cvec[e]), edge_cond, cvec[e], it->second[e]);
+                            }
+                        }
+                    }
+                }
                 st.cond = merged_cond;
                 return;
             }
         }
-        worklist.push_back({target.block, edge_cond, std::move(next_vals)});
+        worklist.push_back({target.block, edge_cond, std::move(next_vals), std::move(next_comps)});
     };
 
     while (!worklist.empty()) {
@@ -151,8 +170,8 @@ GpuExecTrace execute_gpu_mir(
                 if (try_prepare_mir_loop_cutset(ctx, fn, env, trace, lit->second, bb_to_idx,
                                                 cur.bb, cur.cond, cur.vals, cutset_seq, cutset, fork)) {
                     active_cutsets[cur_idx] = std::move(cutset);
-                    route_edge(cur_idx, fork.body_target, fork.body_cond, fork.body_vals);
-                    route_edge(cur_idx, fork.exit_target, fork.exit_cond, fork.exit_vals);
+                    route_edge(cur_idx, fork.body_target, fork.body_cond, fork.body_vals, cur.composites);
+                    route_edge(cur_idx, fork.exit_target, fork.exit_cond, fork.exit_vals, cur.composites);
                     continue;
                 }
             }
@@ -196,6 +215,8 @@ GpuExecTrace execute_gpu_mir(
         auto as_cond1 = [&](const Value* v) -> BVNodeId {
             BVNodeId b = get_v(v);
             if (ctx.width(b) == 1) return b;
+            const BVNode& bn = bv_node(ctx, b);
+            if (bn.op == BVOp::ZExt && ctx.width(bn.a) == 1) return bn.a;
             return bv_bin(ctx, BVOp::Ne, 1, b, bv_const(ctx, ctx.width(b), 0));
         };
 
@@ -768,6 +789,10 @@ GpuExecTrace execute_gpu_mir(
                         BVNodeId cv = gpu_coerce_width(ctx, get_v(inst->operand(2 + c)), 32);
                         trace.global_stores.push_back({cur.cond, bv_const(ctx, 64, 0x6000000000001000ULL + loc * 16 + c * 4), 4, cv});
                     }
+                } else if (handle_mir_desc_and_image_call(
+                               ctx, env, trace, inst, sym, cur.cond, desc_row_bytes,
+                               cur.composites, get_v, res)) {
+                    if (!trace.supported) return trace;
                 } else {
                     std::vector<BVNodeId> args;
                     for (size_t i = 0; i < inst->operand_count(); ++i) args.push_back(get_v(inst->operand(i)));
@@ -775,15 +800,68 @@ GpuExecTrace execute_gpu_mir(
                 }
                 break;
             }
+            case Opcode::vbroadcast: {
+                if (inst->result() && inst->operand_count() >= 1 && inst->type().is_vector()) {
+                    const uint32_t lanes = std::max(1u, inst->type().vector_lanes());
+                    const uint32_t ew = gpu_type_bv_width(inst->type().element_type());
+                    BVNodeId sv = gpu_coerce_width(ctx, get_v(inst->operand(0)), ew ? ew : 32u);
+                    cur.composites[inst->result()->id()] = std::vector<BVNodeId>(lanes, sv);
+                } else {
+                    trace.supported = false;
+                    trace.error_msg = "Malformed vbroadcast in GPU tracer";
+                    return trace;
+                }
+                break;
+            }
+            case Opcode::vinsert_lane: {
+                if (inst->result() && inst->operand_count() >= 2) {
+                    const Value* vec_op = inst->operand(0);
+                    auto vit = vec_op ? cur.composites.find(vec_op->id()) : cur.composites.end();
+                    const uint32_t lane = inst->lane();
+                    if (vit == cur.composites.end() || lane >= vit->second.size()) {
+                        trace.supported = false;
+                        trace.error_msg = "vinsert_lane operand missing composite vector or out-of-range lane in GPU tracer";
+                        return trace;
+                    }
+                    std::vector<BVNodeId> elems = vit->second;
+                    const uint32_t ew = inst->type().is_vector() ? gpu_type_bv_width(inst->type().element_type()) : 32u;
+                    elems[lane] = gpu_coerce_width(ctx, get_v(inst->operand(1)), ew ? ew : 32u);
+                    cur.composites[inst->result()->id()] = std::move(elems);
+                } else {
+                    trace.supported = false;
+                    trace.error_msg = "Malformed vinsert_lane in GPU tracer";
+                    return trace;
+                }
+                break;
+            }
+            case Opcode::vextract_lane: {
+                if (inst->operand_count() >= 1) {
+                    const Value* vec_op = inst->operand(0);
+                    const uint32_t lane = inst->lane();
+                    auto vit = vec_op ? cur.composites.find(vec_op->id()) : cur.composites.end();
+                    if (vit != cur.composites.end() && lane < vit->second.size()) {
+                        res = gpu_coerce_width(ctx, vit->second[lane], rw, false);
+                    } else {
+                        trace.supported = false;
+                        trace.error_msg = "vextract_lane operand missing composite vector in GPU tracer";
+                        return trace;
+                    }
+                } else {
+                    trace.supported = false;
+                    trace.error_msg = "Malformed vextract_lane in GPU tracer";
+                    return trace;
+                }
+                break;
+            }
             case Opcode::br:
-                route_edge(cur_idx, inst->branch_target(), cur.cond, cur.vals);
+                route_edge(cur_idx, inst->branch_target(), cur.cond, cur.vals, cur.composites);
                 break;
             case Opcode::br_if: {
                 BVNodeId c1 = as_cond1(inst->operand(0));
                 BVNodeId t_cond = bv_bin(ctx, BVOp::And, 1, cur.cond, c1);
                 BVNodeId f_cond = bv_bin(ctx, BVOp::And, 1, cur.cond, bv_un(ctx, BVOp::Not, 1, c1));
-                route_edge(cur_idx, inst->true_target(), t_cond, cur.vals);
-                route_edge(cur_idx, inst->false_target(), f_cond, cur.vals);
+                route_edge(cur_idx, inst->true_target(), t_cond, cur.vals, cur.composites);
+                route_edge(cur_idx, inst->false_target(), f_cond, cur.vals, cur.composites);
                 break;
             }
             case Opcode::ret:
