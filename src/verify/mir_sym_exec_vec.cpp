@@ -14,22 +14,6 @@ BVNodeId vec_coerce(BVContext& ctx, BVNodeId node, uint32_t target_w) {
     return ctx.make_zext(node, target_w - w);
 }
 
-BVNodeId vec_eval_addr(BVContext& ctx, const Instruction* inst,
-                       const std::unordered_map<const Value*, BVNodeId>& vals,
-                       bool& ok) {
-    const Value* ptr = inst->operand(0);
-    if (!ptr || !vals.count(ptr)) {
-        ok = false;
-        return ctx.make_const(0, 64);
-    }
-    BVNodeId addr = vec_coerce(ctx, vals.at(ptr), 64);
-    if (inst->offset() != 0) {
-        addr = ctx.make_binary(BVOp::Add, addr,
-            ctx.make_const(static_cast<uint64_t>(static_cast<int64_t>(inst->offset())), 64), 64);
-    }
-    return addr;
-}
-
 bool get_vec_operand(const Instruction* inst, size_t idx, const SymVecMap& vec_vals,
                      SymExecOutput& out, std::vector<BVNodeId>& lanes_out) {
     const Value* v = inst->operand(idx);
@@ -135,26 +119,25 @@ bool symbolically_execute_vec_inst(
 
         case Opcode::vload: {
             if (!rt.is_vector() || res_ew == 0) { out.has_type_error = true; return true; }
-            bool ok = true;
-            BVNodeId addr = vec_eval_addr(ctx, inst, vals, ok);
-            if (!ok) { out.has_type_error = true; out.error_msg = "Undefined pointer in vload"; return true; }
-            uint32_t eb = res_ew / 8;
+            const Value* ptr = inst->operand(0);
+            if (!ptr || !vals.count(ptr)) { out.has_type_error = true; out.error_msg = "Undefined pointer in vload"; return true; }
+            BVNodeId base = vec_coerce(ctx, vals.at(ptr), 64);
+            const uint32_t eb = res_ew / 8;
+            const int64_t base_off = inst->offset();
             std::vector<BVNodeId> loaded;
             loaded.reserve(res_lanes);
             for (uint32_t i = 0; i < res_lanes; ++i) {
-                BVNodeId la = (i == 0) ? addr
-                    : ctx.make_binary(BVOp::Add, addr, ctx.make_const(static_cast<uint64_t>(i) * eb, 64), 64);
-                loaded.push_back(read_memory_bv(ctx, init_mem, out.stores, la, eb));
+                loaded.push_back(read_memory_bv_offset(
+                    ctx, init_mem, out.stores, base, base_off + static_cast<int64_t>(i) * eb, eb));
             }
             set_vec(std::move(loaded));
             return true;
         }
 
         case Opcode::vstore: {
-            bool ok = true;
-            BVNodeId base = vec_eval_addr(ctx, inst, vals, ok);
+            const Value* ptr_val = inst->operand(0);
             std::vector<BVNodeId> src;
-            if (!ok || !get_vec_operand(inst, 1, vec_vals, out, src)) {
+            if (!ptr_val || !vals.count(ptr_val) || !get_vec_operand(inst, 1, vec_vals, out, src)) {
                 out.has_type_error = true;
                 return true;
             }
@@ -165,13 +148,14 @@ bool symbolically_execute_vec_inst(
                 out.has_type_error = true;
                 return true;
             }
-            const Value* ptr_val = inst->operand(0);
             BVNodeId raw_base = vals.at(ptr_val);
+            BVNodeId base = vec_coerce(ctx, raw_base, 64);
             bool is_local = is_alloca_address(ctx, raw_base, alloca_bases);
+            const int64_t base_off = inst->offset();
             for (uint32_t i = 0; i < lanes; ++i) {
-                BVNodeId la = (i == 0) ? base
-                    : ctx.make_binary(BVOp::Add, base, ctx.make_const(static_cast<uint64_t>(i) * eb, 64), 64);
-                out.stores.push_back({cur_cond, la, eb, vec_coerce(ctx, src[i], eb * 8), is_local});
+                push_store_bytes_offset(ctx, out.stores, cur_cond, base,
+                                        base_off + static_cast<int64_t>(i) * eb, eb,
+                                        vec_coerce(ctx, src[i], eb * 8), is_local);
             }
             return true;
         }

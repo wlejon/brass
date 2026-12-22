@@ -638,6 +638,138 @@ TEST_CASE("FormalBitblast: Exact SiToFp, FpToSi, and bounded-int FAdd/FSub bitbl
     }
 }
 
+TEST_CASE("Formal BV - Wide (>64-bit) Concrete Evaluation & Raw-No-Rewrite Certified Solving") {
+    CertifiedSolveOptions copts;
+    copts.require_checked_proof = true;
+    copts.prefer_lrat_only = true;
+    copts.retain_sat_proof = true;
+    copts.max_sat_conflicts = 50000;
+
+    // 1) Raw 128-bit Concat + Extract(127, 64) roundtrip must NOT trigger spurious SAT in concrete search
+    //    and must certify UNSAT with an LRAT proof!
+    {
+        BVContext ctx(/*raw_no_rewrite=*/true);
+        BVNodeId lo = ctx.make_var("lo", 64);
+        BVNodeId hi = ctx.make_var("hi", 64);
+        BVNodeId c128 = ctx.make_concat(hi, lo);
+        BVNodeId ex_hi = ctx.make_extract(c128, 127, 64);
+        BVNodeId ex_lo = ctx.make_extract(c128, 63, 0);
+        BVNodeId diff_hi = ctx.make_binary(BVOp::Ne, ex_hi, hi, 1);
+        BVNodeId diff_lo = ctx.make_binary(BVOp::Ne, ex_lo, lo, 1);
+        BVNodeId bad = ctx.make_binary(BVOp::Or, diff_hi, diff_lo, 1);
+
+        // Concrete evaluation must be exact on nonzero hi/lo (never truncate hi to 0!).
+        std::vector<uint64_t> sample = {0x1122334455667788ULL, 0x99AABBCCDDEEFF01ULL};
+        CHECK_EQ(ctx.eval_concrete(ex_lo, sample), sample[0]);
+        CHECK_EQ(ctx.eval_concrete(ex_hi, sample), sample[1]);
+        CHECK_EQ(ctx.eval_concrete(bad, sample), 0ULL);
+
+        auto res = solve_nonzero_certified(ctx, bad, copts);
+        CHECK(res.status == SolveOutcome::Unsat);
+        CHECK(res.independently_verified);
+        CHECK(res.cert_kind == ProofCertificateKind::LratSatProof);
+    }
+
+    // 2) Negative: 128-bit Var whose difference lives strictly in bits [64..127] must return Sat
+    //    and verify via eval_concrete_wide (no UB shifting >=64, no dropped upper-limb model)!
+    {
+        BVContext ctx(/*raw_no_rewrite=*/true);
+        BVNodeId v128 = ctx.make_var("xmm0", 128);
+        BVNodeId hi = ctx.make_extract(v128, 127, 64);
+        BVNodeId bad = ctx.make_binary(BVOp::Eq, hi, ctx.make_const(0xCAFEBABE12345678ULL, 64), 1);
+
+        uint64_t out_val = 0;
+        std::vector<std::vector<uint64_t>> wide_ok = {{0ULL, 0xCAFEBABE12345678ULL}};
+        std::vector<std::vector<uint64_t>> wide_no = {{0xCAFEBABE12345678ULL, 0ULL}};
+        CHECK(ctx.eval_concrete_wide(bad, wide_ok, out_val));
+        CHECK_EQ(out_val, 1ULL);
+        CHECK(ctx.eval_concrete_wide(bad, wide_no, out_val));
+        CHECK_EQ(out_val, 0ULL);
+
+        auto res = solve_nonzero_certified(ctx, bad, copts);
+        CHECK(res.status == SolveOutcome::Sat);
+        CHECK(res.independently_verified);
+    }
+
+    // 3) 256-bit Concat + Xor + Extract(255, 192) self-cancellation under raw_no_rewrite=true!
+    {
+        BVContext ctx(/*raw_no_rewrite=*/true);
+        BVNodeId q0 = ctx.make_var("q0", 64);
+        BVNodeId q1 = ctx.make_var("q1", 64);
+        BVNodeId q2 = ctx.make_var("q2", 64);
+        BVNodeId q3 = ctx.make_var("q3", 64);
+        BVNodeId lo128 = ctx.make_concat(q1, q0);
+        BVNodeId hi128 = ctx.make_concat(q3, q2);
+        BVNodeId v256 = ctx.make_concat(hi128, lo128);
+        BVNodeId x256 = ctx.make_binary(BVOp::Xor, v256, v256, 256);
+        BVNodeId top64 = ctx.make_extract(x256, 255, 192);
+        BVNodeId bad = ctx.make_binary(BVOp::Ne, top64, ctx.make_const(0, 64), 1);
+
+        auto res = solve_nonzero_certified(ctx, bad, copts);
+        CHECK(res.status == SolveOutcome::Unsat);
+        CHECK(res.independently_verified);
+        CHECK(res.cert_kind == ProofCertificateKind::LratSatProof);
+    }
+
+    // 4) Wide Ite condition (nonzero ONLY in upper limb [64..127]) MUST pick true branch!
+    {
+        BVContext ctx(/*raw_no_rewrite=*/true);
+        BVNodeId cond128 = ctx.make_concat(ctx.make_const(1, 64), ctx.make_const(0, 64));
+        BVNodeId picked = ctx.make_ite(cond128, ctx.make_const(1, 64), ctx.make_const(2, 64));
+        BVNodeId bad = ctx.make_binary(BVOp::Ne, picked, ctx.make_const(1, 64), 1);
+
+        bool root_nz = true;
+        CHECK(ctx.eval_concrete_nonzero_exact(bad, {}, root_nz));
+        CHECK(!root_nz);
+
+        auto res = solve_nonzero_certified(ctx, bad, copts);
+        CHECK(res.status == SolveOutcome::Unsat);
+        CHECK(res.independently_verified);
+        CHECK(res.cert_kind == ProofCertificateKind::LratSatProof);
+    }
+
+    // 5) Wide bad_cond root (>64-bit) with low64 == 0 and high64 != 0 must be Sat & verified!
+    {
+        BVContext ctx(/*raw_no_rewrite=*/true);
+        BVNodeId wide_root = ctx.make_concat(ctx.make_const(1, 64), ctx.make_const(0, 64));
+        bool root_nz = false;
+        CHECK(ctx.eval_concrete_nonzero_exact(wide_root, {}, root_nz));
+        CHECK(root_nz);
+
+        auto res = solve_nonzero_certified(ctx, wide_root, copts);
+        CHECK(res.status == SolveOutcome::Sat);
+        CHECK(res.independently_verified);
+    }
+
+    // 6) Wide Const(w=128) must zero-extend bits [64..127] without shift-wrap UB!
+    {
+        BVContext ctx(/*raw_no_rewrite=*/true);
+        BVNodeId c128 = ctx.make_const(0xFFULL, 128);
+        BVNodeId hi64 = ctx.make_extract(c128, 127, 64);
+        BVNodeId bad = ctx.make_binary(BVOp::Ne, hi64, ctx.make_const(0, 64), 1);
+        auto res = solve_nonzero_certified(ctx, bad, copts);
+        CHECK(res.status == SolveOutcome::Unsat);
+        CHECK(res.independently_verified);
+    }
+
+    // 7) Unmodeled wide op (128-bit Add) must NEVER falsely claim SatModelVerified or abort!
+    {
+        BVContext ctx(/*raw_no_rewrite=*/true);
+        BVNodeId x = ctx.make_var("x", 128);
+        BVNodeId y = ctx.make_var("y", 128);
+        BVNodeId sum = ctx.make_binary(BVOp::Add, x, y, 128);
+        BVNodeId five = ctx.make_concat(ctx.make_const(0, 64), ctx.make_const(5, 64));
+        BVNodeId eq5 = ctx.make_binary(BVOp::Eq, sum, five, 1);
+
+        bool root_nz = false;
+        CHECK(!ctx.eval_concrete_nonzero_exact(eq5, {0ULL, 0ULL}, root_nz));
+
+        auto res = solve_nonzero_certified(ctx, eq5, copts);
+        CHECK(res.status == SolveOutcome::Unknown);
+        CHECK(!res.independently_verified);
+    }
+}
+
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif

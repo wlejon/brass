@@ -181,15 +181,40 @@ BVNodeId read_byte_at(BVContext& ctx, InitMemEnv& init_mem,
     return val;
 }
 
+BVNodeId make_byte_addr_offset(BVContext& ctx, BVNodeId base, int64_t off) {
+    if (off == 0) return base;
+    return ctx.make_binary(BVOp::Add, base, ctx.make_const(static_cast<uint64_t>(off), 64), 64);
+}
+
 BVNodeId read_memory_bv(BVContext& ctx, InitMemEnv& init_mem,
                         const std::vector<SymStore>& stores, BVNodeId addr, uint32_t num_bytes) {
+    return read_memory_bv_offset(ctx, init_mem, stores, addr, 0, num_bytes);
+}
+
+BVNodeId read_memory_bv_offset(BVContext& ctx, InitMemEnv& init_mem,
+                               const std::vector<SymStore>& stores,
+                               BVNodeId base, int64_t base_off, uint32_t num_bytes) {
     BVNodeId cur = 0;
+    const uint64_t ubase = static_cast<uint64_t>(base_off);
     for (uint32_t b = 0; b < num_bytes; ++b) {
-        BVNodeId b_addr = (b == 0) ? addr : ctx.make_binary(BVOp::Add, addr, ctx.make_const(b, 64), 64);
+        const uint64_t uoff = ubase + static_cast<uint64_t>(b);
+        BVNodeId b_addr = (uoff == 0) ? base : ctx.make_binary(BVOp::Add, base, ctx.make_const(uoff, 64), 64);
         BVNodeId byte_val = read_byte_at(ctx, init_mem, stores, b_addr);
         cur = (b == 0) ? byte_val : ctx.make_concat(byte_val, cur);
     }
     return cur;
+}
+
+void push_store_bytes_offset(BVContext& ctx, std::vector<SymStore>& stores,
+                             BVNodeId guard, BVNodeId base, int64_t base_off,
+                             uint32_t num_bytes, BVNodeId val, bool is_local) {
+    const uint64_t ubase = static_cast<uint64_t>(base_off);
+    for (uint32_t b = 0; b < num_bytes; ++b) {
+        const uint64_t uoff = ubase + static_cast<uint64_t>(b);
+        BVNodeId b_addr = (uoff == 0) ? base : ctx.make_binary(BVOp::Add, base, ctx.make_const(uoff, 64), 64);
+        BVNodeId b_val = (num_bytes == 1) ? val : ctx.make_extract(val, b * 8 + 7, b * 8);
+        stores.push_back({guard, b_addr, 1, b_val, is_local, false});
+    }
 }
 
 BVNodeId coerce_width(BVContext& ctx, BVNodeId node, uint32_t target_w, bool sign_ext) {

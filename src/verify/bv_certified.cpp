@@ -242,9 +242,15 @@ SolveOutcome solve_bitblasted_cdcl(
         return out;
     };
 
-    auto try_accept_sat = [&]() -> bool {
+    enum class SatVerifyStatus : uint8_t { VerifiedSat, Mismatch, UnverifiableWide };
+    auto try_accept_sat = [&]() -> SatVerifyStatus {
         std::vector<uint64_t> model = blaster.extract_model();
-        if (ctx.eval_concrete(bad_cond, model) != 0) {
+        uint64_t root_val = 0;
+        bool root_nonzero = false;
+        if (!ctx.eval_concrete_wide(bad_cond, blaster.extract_wide_model(), root_val, &root_nonzero)) {
+            return SatVerifyStatus::UnverifiableWide;
+        }
+        if (root_nonzero) {
             out.status = SolveOutcome::Sat;
             out.model = std::move(model);
             if (cert_out) {
@@ -253,9 +259,9 @@ SolveOutcome solve_bitblasted_cdcl(
                 cert_out->cert_kind = ProofCertificateKind::SatModelVerified;
                 cert_out->independently_verified = true;
             }
-            return true;
+            return SatVerifyStatus::VerifiedSat;
         }
-        return false;
+        return SatVerifyStatus::Mismatch;
     };
 
     EmittedVcCnf emitted = emit_vc_cnf_into_blaster(
@@ -274,7 +280,12 @@ SolveOutcome solve_bitblasted_cdcl(
             uint32_t used = blaster.sat.last_conflicts();
             rem_conflicts = (used >= rem_conflicts) ? 0u : (rem_conflicts - used);
             if (bst == SolveOutcome::Sat) {
-                if (try_accept_sat()) {
+                const SatVerifyStatus sv = try_accept_sat();
+                if (sv == SatVerifyStatus::VerifiedSat) {
+                    return out;
+                }
+                if (sv == SatVerifyStatus::UnverifiableWide) {
+                    out.status = SolveOutcome::Unknown;
                     return out;
                 }
                 all_bits_unsat = false;
@@ -353,7 +364,12 @@ SolveOutcome solve_bitblasted_cdcl(
         return accept_unsat();
     }
     if (st == SolveOutcome::Sat) {
-        if (try_accept_sat()) {
+        const SatVerifyStatus sv = try_accept_sat();
+        if (sv == SatVerifyStatus::VerifiedSat) {
+            return out;
+        }
+        if (sv == SatVerifyStatus::UnverifiableWide) {
+            out.status = SolveOutcome::Unknown;
             return out;
         }
         if (!blaster.has_unsupported_op) {
@@ -422,8 +438,10 @@ CertifiedSolveOutcome solve_nonzero_certified(
         res.model = std::move(fast.model);
         if (res.status == SolveOutcome::Sat) {
             res.cert_kind = ProofCertificateKind::SatModelVerified;
+            bool root_nz = false;
             res.independently_verified = !cone_has_arrays_or_uf(ctx, bad_cond) &&
-                                         (ctx.eval_concrete(bad_cond, res.model) != 0);
+                                         ctx.eval_concrete_nonzero_exact(bad_cond, res.model, root_nz) &&
+                                         root_nz;
         } else if (res.status == SolveOutcome::Unsat) {
             res.cert_kind = ProofCertificateKind::HeuristicUnchecked;
             res.independently_verified = false;
@@ -431,10 +449,12 @@ CertifiedSolveOutcome solve_nonzero_certified(
         return res;
     }
 
-    // 1) Fast concrete search (self-certifying via eval_concrete on pure BV).
+    // 1) Fast concrete search (self-certifying via exact concrete evaluation on pure BV).
     if (!cone_has_arrays_or_uf(ctx, bad_cond)) {
         std::vector<uint64_t> model;
-        if (try_concrete_search(ctx, bad_cond, model) && ctx.eval_concrete(bad_cond, model) != 0) {
+        bool root_nz = false;
+        if (try_concrete_search(ctx, bad_cond, model) &&
+            ctx.eval_concrete_nonzero_exact(bad_cond, model, root_nz) && root_nz) {
             res.status = SolveOutcome::Sat;
             res.model = std::move(model);
             res.cert_kind = ProofCertificateKind::SatModelVerified;

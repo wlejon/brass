@@ -42,6 +42,7 @@ struct BitBlaster {
     void blast_all(BVNodeId root);
 
     std::vector<uint64_t> extract_model() const;
+    std::vector<std::vector<uint64_t>> extract_wide_model() const;
 
     void add_adder(const std::vector<Lit>& a, const std::vector<Lit>& b,
                    Lit cin, std::vector<Lit>& sum,

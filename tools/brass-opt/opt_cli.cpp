@@ -22,8 +22,9 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  --verify-isel         Run certified x64 + ARM64 ISel and x64 peephole verification\n"
        << "  --tv-strict           Fail --tv / --verify-passes / --verify-isel on Unknown or Unsupported\n"
        << "  --emit-smt2[=<file>]  Emit SMT-LIB2 QF_BV equivalence queries to <file> (or stdout)\n"
-       << "  --emit-proof-bundle=<dir>  Export MIR end-to-end LRAT proof bundle (.cnf/.lrat/manifest.json)\n"
-       << "  --emit-full-proof-bundle=<dir> Export 8-tier LRAT proof bundle (MIR, x64/ARM64 ISel/RA/MC, Bytecode)\n"
+       << "  --emit-proof-bundle=<dir>       Export MIR end-to-end LRAT proof bundle (.cnf/.lrat/manifest.json)\n"
+       << "  --emit-isel-proof-bundle=<dir>  Export 5-tier LRAT proof bundle (MIR, x64/ARM64 ISel/RA + GC stack maps)\n"
+       << "  --emit-full-proof-bundle=<dir>  Export 8-tier LRAT proof bundle (MIR, x64/ARM64 ISel/RA/MC + stack maps, Bytecode)\n"
        << "  --smt-guard-elim      Run SMT-backed path-sensitive guard & bounds elimination\n"
        << "  --superopt            Run solver-guided peephole superoptimizer\n"
        << "  -c, --compile         Compile MIR module to relocatable object file (.obj/.o)\n"
@@ -264,48 +265,39 @@ ParseOutcome parse_command_line(int argc, char** argv, OptCli& cli, std::ostream
                 } else {
                     cli.emit_smt2_file = "-";
                 }
-            } else if (arg == "--emit-proof-bundle" || arg.rfind("--emit-proof-bundle=", 0) == 0) {
-                if (arg.rfind("--emit-proof-bundle=", 0) == 0) {
-                    v = arg.substr(20);
+            } else if (arg == "--emit-proof-bundle" || arg.rfind("--emit-proof-bundle=", 0) == 0 ||
+                       arg == "--emit-isel-proof-bundle" || arg.rfind("--emit-isel-proof-bundle=", 0) == 0 ||
+                       arg == "--emit-full-proof-bundle" || arg.rfind("--emit-full-proof-bundle=", 0) == 0) {
+                OptCli::ProofBundleMode mode = OptCli::ProofBundleMode::MirOnly;
+                std::string_view flag_name = "--emit-proof-bundle";
+                if (arg == "--emit-isel-proof-bundle" || arg.rfind("--emit-isel-proof-bundle=", 0) == 0) {
+                    mode = OptCli::ProofBundleMode::IselRa;
+                    flag_name = "--emit-isel-proof-bundle";
+                } else if (arg == "--emit-full-proof-bundle" || arg.rfind("--emit-full-proof-bundle=", 0) == 0) {
+                    mode = OptCli::ProofBundleMode::Full;
+                    flag_name = "--emit-full-proof-bundle";
+                }
+                const size_t eq_pos = flag_name.size();
+                if (arg.size() > eq_pos && arg[eq_pos] == '=') {
+                    v = arg.substr(eq_pos + 1);
                 } else if (i + 1 < argc && argv[i + 1][0] != '-') {
                     v = argv[++i];
                 } else {
-                    err << "Error: --emit-proof-bundle requires a non-empty output directory\n";
+                    err << "Error: " << flag_name << " requires a non-empty output directory\n";
                     return ParseOutcome::ExitError;
                 }
                 if (v.empty()) {
-                    err << "Error: --emit-proof-bundle requires a non-empty output directory\n";
+                    err << "Error: " << flag_name << " requires a non-empty output directory\n";
                     return ParseOutcome::ExitError;
                 }
                 if (!cli.emit_proof_bundle_dir.empty()) {
-                    err << (cli.emit_proof_bundle_full
-                                ? "Error: --emit-proof-bundle and --emit-full-proof-bundle cannot be combined\n"
-                                : "Error: --emit-proof-bundle specified more than once\n");
+                    err << (cli.emit_proof_bundle_mode == mode
+                                ? "Error: " + std::string(flag_name) + " specified more than once\n"
+                                : "Error: proof bundle export flags cannot be combined\n");
                     return ParseOutcome::ExitError;
                 }
                 cli.emit_proof_bundle_dir = v;
-                cli.emit_proof_bundle_full = false;
-            } else if (arg == "--emit-full-proof-bundle" || arg.rfind("--emit-full-proof-bundle=", 0) == 0) {
-                if (arg.rfind("--emit-full-proof-bundle=", 0) == 0) {
-                    v = arg.substr(25);
-                } else if (i + 1 < argc && argv[i + 1][0] != '-') {
-                    v = argv[++i];
-                } else {
-                    err << "Error: --emit-full-proof-bundle requires a non-empty output directory\n";
-                    return ParseOutcome::ExitError;
-                }
-                if (v.empty()) {
-                    err << "Error: --emit-full-proof-bundle requires a non-empty output directory\n";
-                    return ParseOutcome::ExitError;
-                }
-                if (!cli.emit_proof_bundle_dir.empty()) {
-                    err << (cli.emit_proof_bundle_full
-                                ? "Error: --emit-full-proof-bundle specified more than once\n"
-                                : "Error: --emit-proof-bundle and --emit-full-proof-bundle cannot be combined\n");
-                    return ParseOutcome::ExitError;
-                }
-                cli.emit_proof_bundle_dir = v;
-                cli.emit_proof_bundle_full = true;
+                cli.emit_proof_bundle_mode = mode;
             } else if (take_value("--symbolize-offset", arg, argc, argv, i, v)) {
                 cli.symbolize_offset_arg = v;
             } else if (arg == "-r" || arg == "--run") {

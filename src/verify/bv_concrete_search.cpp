@@ -181,9 +181,14 @@ bool try_concrete_search(const BVContext& ctx, BVNodeId bad_cond, std::vector<ui
     auto& model = sc.model;
     auto& node_vals = sc.node_vals;
 
+    bool eval_exact = true;
     auto check = [&](const std::vector<uint64_t>& m) -> bool {
-        ctx.evaluate_cone(cone_nodes, m, node_vals);
-        if (node_vals[bad_cond] != 0) {
+        bool root_nz = false;
+        if (!ctx.evaluate_cone_exact(cone_nodes, m, node_vals, bad_cond, &root_nz)) {
+            eval_exact = false;
+            return false;
+        }
+        if (root_nz) {
             out_model = m;
             return true;
         }
@@ -191,7 +196,7 @@ bool try_concrete_search(const BVContext& ctx, BVNodeId bad_cond, std::vector<ui
     };
 
     if (check(model)) return true;
-    if (nvars == 0) return false;
+    if (!eval_exact || nvars == 0) return false;
 
     // Models of earlier Sat answers on this context (see BVCone::recent_models):
     // vars made since read 0.
@@ -426,16 +431,21 @@ void debug_verify_unsat_samples(const BVContext& ctx, BVNodeId bad_cond) {
     auto& model = sc.model;
     auto& node_vals = sc.node_vals;
 
+    bool eval_exact = true;
     auto check_unsat = [&]() {
-        ctx.evaluate_cone(cone_nodes, model, node_vals);
-        if (node_vals[bad_cond] != 0) {
+        bool root_nz = false;
+        if (!ctx.evaluate_cone_exact(cone_nodes, model, node_vals, bad_cond, &root_nz)) {
+            eval_exact = false;
+            return;
+        }
+        if (root_nz) {
             assert(false && "Unsat soundness check failed: concrete sample satisfied bad_cond!");
             std::abort();
         }
     };
 
     check_unsat();
-    if (cone_vars.empty()) return;
+    if (!eval_exact || cone_vars.empty()) return;
 
     static constexpr uint64_t kSamples[] = {
         0ULL, 1ULL, 2ULL, 3ULL, 4ULL, 7ULL, 8ULL, 15ULL, 16ULL, 31ULL, 32ULL, 63ULL, 64ULL,
@@ -683,11 +693,14 @@ void BVContext::compute_cone(BVNodeId root, std::vector<BVNodeId>& out_nodes, st
 }
 
 namespace {
-uint64_t eval_math_uf_node(const BVContext& ctx, BVNodeId id, const std::vector<uint64_t>& node_vals) {
+uint64_t eval_math_uf_node(const BVContext& ctx, BVNodeId id, const std::vector<uint64_t>& node_vals, bool* exact_out = nullptr) {
     const BVNode& n = ctx.nodes()[id];
-    if (n.width != 64) return 0;
+    if (n.width != 64) { if (exact_out) *exact_out = false; return 0; }
     std::string_view sym = ctx.uf_symbol_name(n.imm);
     const auto& args = ctx.uf_args(id);
+    for (BVNodeId a : args) {
+        if (a < ctx.nodes().size() && ctx.nodes()[a].width != 64) { if (exact_out) *exact_out = false; return 0; }
+    }
     auto arg_d = [&](size_t i) -> double {
         if (i >= args.size() || args[i] >= node_vals.size()) return 0.0;
         double d = 0.0;
@@ -706,46 +719,253 @@ uint64_t eval_math_uf_node(const BVContext& ctx, BVNodeId id, const std::vector<
     if (sym == "Math.log" && !args.empty()) return d2b(std::log(arg_d(0)));
     if (sym == "Math.hypot" && args.size() >= 2) return d2b(std::hypot(arg_d(0), arg_d(1)));
     if (sym == "Math.atan2" && args.size() >= 2) return d2b(std::atan2(arg_d(0), arg_d(1)));
+    if (exact_out) *exact_out = false;
     return 0;
+}
+
+struct WideBits {
+    uint32_t width = 0;
+    std::vector<uint64_t> limbs;
+
+    static WideBits from_u64(uint64_t v, uint32_t w) {
+        WideBits r; r.width = w;
+        r.limbs.assign(std::max<size_t>(1u, (w + 63u) / 64u), 0ULL);
+        r.limbs[0] = v & width_mask(std::min<uint32_t>(w, 64u));
+        return r;
+    }
+    static WideBits from_limbs(const std::vector<uint64_t>& src, uint32_t w) {
+        WideBits r; r.width = w;
+        const size_t n = std::max<size_t>(1u, (w + 63u) / 64u);
+        r.limbs.assign(n, 0ULL);
+        for (size_t i = 0; i < std::min(n, src.size()); ++i) r.limbs[i] = src[i];
+        r.mask_top();
+        return r;
+    }
+    uint64_t low64() const noexcept { return limbs.empty() ? 0ULL : limbs[0]; }
+    bool is_nonzero() const noexcept {
+        for (uint64_t l : limbs) if (l != 0ULL) return true;
+        return false;
+    }
+    bool get_bit(uint32_t bit) const noexcept {
+        const size_t li = bit / 64u;
+        return li < limbs.size() && ((limbs[li] >> (bit % 64u)) & 1ULL) != 0ULL;
+    }
+    void set_bit(uint32_t bit, bool v) noexcept {
+        const size_t li = bit / 64u;
+        if (v && li < limbs.size()) limbs[li] |= (1ULL << (bit % 64u));
+    }
+    void mask_top() noexcept {
+        const uint32_t rem = width % 64u;
+        if (!limbs.empty() && rem != 0) limbs.back() &= (1ULL << rem) - 1ULL;
+    }
+};
+
+bool eval_wide_op(const BVNode& n, const std::vector<BVNode>& nodes,
+                  const std::vector<WideBits>& wide_vals, WideBits& out) {
+    const uint32_t w = n.width;
+    out = WideBits::from_u64(0ULL, w);
+    switch (n.op) {
+        case BVOp::Extract: {
+            const WideBits& a = wide_vals[n.a];
+            for (uint32_t i = 0; i < w; ++i) out.set_bit(i, a.get_bit(n.extra + i));
+            return true;
+        }
+        case BVOp::Concat: {
+            const WideBits& hi = wide_vals[n.a];
+            const WideBits& lo = wide_vals[n.b];
+            const uint32_t lo_w = nodes[n.b].width;
+            for (uint32_t i = 0; i < lo_w && i < w; ++i) out.set_bit(i, lo.get_bit(i));
+            for (uint32_t i = 0; lo_w + i < w; ++i) out.set_bit(lo_w + i, hi.get_bit(i));
+            return true;
+        }
+        case BVOp::ZExt: {
+            const WideBits& a = wide_vals[n.a];
+            for (uint32_t i = 0; i < a.width && i < w; ++i) out.set_bit(i, a.get_bit(i));
+            return true;
+        }
+        case BVOp::SExt: {
+            const WideBits& a = wide_vals[n.a];
+            const bool sb = a.width > 0 && a.get_bit(a.width - 1u);
+            for (uint32_t i = 0; i < a.width && i < w; ++i) out.set_bit(i, a.get_bit(i));
+            for (uint32_t i = a.width; i < w; ++i) out.set_bit(i, sb);
+            return true;
+        }
+        case BVOp::Not: {
+            const WideBits& a = wide_vals[n.a];
+            for (size_t i = 0; i < out.limbs.size(); ++i) out.limbs[i] = ~(i < a.limbs.size() ? a.limbs[i] : 0ULL);
+            out.mask_top();
+            return true;
+        }
+        case BVOp::And: case BVOp::Or: case BVOp::Xor: {
+            const WideBits& a = wide_vals[n.a];
+            const WideBits& b = wide_vals[n.b];
+            for (size_t i = 0; i < out.limbs.size(); ++i) {
+                const uint64_t la = i < a.limbs.size() ? a.limbs[i] : 0ULL;
+                const uint64_t lb = i < b.limbs.size() ? b.limbs[i] : 0ULL;
+                out.limbs[i] = (n.op == BVOp::And) ? (la & lb) : (n.op == BVOp::Or ? (la | lb) : (la ^ lb));
+            }
+            out.mask_top();
+            return true;
+        }
+        case BVOp::Ite: {
+            const WideBits& src = wide_vals[n.a].is_nonzero() ? wide_vals[n.b] : wide_vals[n.c];
+            out = WideBits::from_limbs(src.limbs, w);
+            return true;
+        }
+        case BVOp::Eq: case BVOp::Ne: {
+            const WideBits& a = wide_vals[n.a];
+            const WideBits& b = wide_vals[n.b];
+            const size_t nlimbs = std::max(a.limbs.size(), b.limbs.size());
+            bool eq = true;
+            for (size_t i = 0; i < nlimbs; ++i) {
+                if ((i < a.limbs.size() ? a.limbs[i] : 0ULL) != (i < b.limbs.size() ? b.limbs[i] : 0ULL)) { eq = false; break; }
+            }
+            out.limbs[0] = ((n.op == BVOp::Eq) ? eq : !eq) ? 1ULL : 0ULL;
+            return true;
+        }
+        default: return false;
+    }
+}
+
+bool node_needs_wide(const BVNode& n, const std::vector<BVNode>& nodes) noexcept {
+    if (n.width > 64) return true;
+    const auto wide = [&](BVNodeId id) { return id < nodes.size() && nodes[id].width > 64; };
+    switch (n.op) {
+        case BVOp::Const: case BVOp::Var: case BVOp::UF:
+        case BVOp::ArrayVar: case BVOp::Select: case BVOp::Store: return false;
+        case BVOp::Extract: case BVOp::ZExt: case BVOp::SExt: case BVOp::Not: case BVOp::Neg:
+        case BVOp::Clz: case BVOp::Ctz: case BVOp::Popcnt:
+        case BVOp::FSqrt: case BVOp::FAbs: case BVOp::FNeg: case BVOp::FFloor: case BVOp::FCeil:
+        case BVOp::FRound: case BVOp::FTrunc: case BVOp::FNearbyInt:
+        case BVOp::SiToFp: case BVOp::FpToSi: case BVOp::FpExt: case BVOp::FpTrunc: return wide(n.a);
+        case BVOp::Ite: case BVOp::FFma: return wide(n.a) || wide(n.b) || wide(n.c);
+        default: return wide(n.a) || wide(n.b);
+    }
+}
+
+template <typename EvalNarrowFn>
+bool eval_nodes_wide_impl(
+    const BVContext& ctx, const std::vector<BVNodeId>* subset,
+    const std::vector<uint64_t>* var_u64, const std::vector<std::vector<uint64_t>>* var_wide,
+    std::vector<uint64_t>& node_vals, EvalNarrowFn&& eval_narrow,
+    BVNodeId check_root = UINT32_MAX, bool* out_root_nonzero = nullptr
+) {
+    const auto& nodes = ctx.nodes();
+    std::vector<WideBits> wide_vals(nodes.size());
+    bool exact = true;
+    auto eval_one = [&](BVNodeId id) {
+        const BVNode& n = nodes[id];
+        if (n.op == BVOp::Var) {
+            const size_t vi = static_cast<size_t>(n.imm);
+            if (var_wide && vi < var_wide->size()) wide_vals[id] = WideBits::from_limbs((*var_wide)[vi], n.width);
+            else wide_vals[id] = WideBits::from_u64((var_u64 && vi < var_u64->size()) ? (*var_u64)[vi] : 0ULL, n.width);
+        } else if (n.op == BVOp::Const) {
+            wide_vals[id] = WideBits::from_u64(n.imm, n.width);
+        } else if (n.op == BVOp::UF) {
+            wide_vals[id] = WideBits::from_u64(eval_math_uf_node(ctx, id, node_vals, &exact), n.width);
+        } else if (n.op == BVOp::ArrayVar || n.op == BVOp::Select || n.op == BVOp::Store) {
+            exact = false;
+            wide_vals[id] = WideBits::from_u64(0ULL, n.width);
+        } else if (!node_needs_wide(n, nodes)) {
+            wide_vals[id] = WideBits::from_u64(eval_narrow(n, node_vals[n.a], node_vals[n.b], node_vals[n.c]), n.width);
+        } else if (!eval_wide_op(n, nodes, wide_vals, wide_vals[id])) {
+            exact = false;
+            wide_vals[id] = WideBits::from_u64(0ULL, n.width);
+        }
+        node_vals[id] = wide_vals[id].low64();
+    };
+    if (subset) for (BVNodeId id : *subset) eval_one(id);
+    else for (size_t i = 0; i < nodes.size(); ++i) eval_one(static_cast<BVNodeId>(i));
+    if (out_root_nonzero && check_root < wide_vals.size()) *out_root_nonzero = wide_vals[check_root].is_nonzero();
+    return exact;
 }
 } // namespace
 
-void BVContext::evaluate_cone(const std::vector<BVNodeId>& cone_nodes, const std::vector<uint64_t>& var_values, std::vector<uint64_t>& node_vals) const {
+bool BVContext::evaluate_cone_exact(
+    const std::vector<BVNodeId>& cone_nodes, const std::vector<uint64_t>& var_values,
+    std::vector<uint64_t>& node_vals, BVNodeId root, bool* out_root_nonzero
+) const {
     if (node_vals.size() < nodes_.size()) node_vals.resize(nodes_.size(), 0);
-    for (BVNodeId id : cone_nodes) {
-        const BVNode& n = nodes_[id];
-        if (n.op == BVOp::Var) {
-            node_vals[id] = ((n.imm < var_values.size()) ? var_values[static_cast<size_t>(n.imm)] : 0) & width_mask(n.width);
-        } else if (n.op == BVOp::Const) {
-            node_vals[id] = n.imm & width_mask(n.width);
-        } else if (n.op == BVOp::UF) {
-            node_vals[id] = eval_math_uf_node(*this, id, node_vals);
-        } else {
-            node_vals[id] = eval_node_concrete(n, node_vals[n.a], node_vals[n.b], node_vals[n.c]);
+    bool any_wide = false;
+    for (BVNodeId id : cone_nodes) if (nodes_[id].width > 64) { any_wide = true; break; }
+    if (!any_wide) {
+        bool exact = true;
+        for (BVNodeId id : cone_nodes) {
+            const BVNode& n = nodes_[id];
+            if (n.op == BVOp::Var) {
+                node_vals[id] = ((n.imm < var_values.size()) ? var_values[static_cast<size_t>(n.imm)] : 0) & width_mask(n.width);
+            } else if (n.op == BVOp::Const) {
+                node_vals[id] = n.imm & width_mask(n.width);
+            } else if (n.op == BVOp::UF) {
+                node_vals[id] = eval_math_uf_node(*this, id, node_vals, &exact);
+            } else if (n.op == BVOp::ArrayVar || n.op == BVOp::Select || n.op == BVOp::Store) {
+                exact = false; node_vals[id] = 0;
+            } else {
+                node_vals[id] = eval_node_concrete(n, node_vals[n.a], node_vals[n.b], node_vals[n.c]);
+            }
         }
+        if (out_root_nonzero && root < node_vals.size()) *out_root_nonzero = (node_vals[root] != 0ULL);
+        return exact;
     }
+    return eval_nodes_wide_impl(
+        *this, &cone_nodes, &var_values, nullptr, node_vals,
+        [this](const BVNode& n, uint64_t a, uint64_t b, uint64_t c) { return eval_node_concrete(n, a, b, c); },
+        root, out_root_nonzero);
+}
+
+void BVContext::evaluate_cone(const std::vector<BVNodeId>& cone_nodes, const std::vector<uint64_t>& var_values, std::vector<uint64_t>& node_vals) const {
+    (void)evaluate_cone_exact(cone_nodes, var_values, node_vals);
 }
 
 void BVContext::evaluate_all(const std::vector<uint64_t>& var_values, std::vector<uint64_t>& node_vals) const {
     node_vals.resize(nodes_.size(), 0);
-    for (size_t i = 0; i < nodes_.size(); ++i) {
-        const BVNode& n = nodes_[i];
-        if (n.op == BVOp::Var) {
-            node_vals[i] = ((n.imm < var_values.size()) ? var_values[static_cast<size_t>(n.imm)] : 0) & width_mask(n.width);
-        } else if (n.op == BVOp::Const) {
-            node_vals[i] = n.imm & width_mask(n.width);
-        } else if (n.op == BVOp::UF) {
-            node_vals[i] = eval_math_uf_node(*this, static_cast<BVNodeId>(i), node_vals);
-        } else {
-            node_vals[i] = eval_node_concrete(n, node_vals[n.a], node_vals[n.b], node_vals[n.c]);
+    bool any_wide = false;
+    for (const auto& n : nodes_) if (n.width > 64) { any_wide = true; break; }
+    if (!any_wide) {
+        for (size_t i = 0; i < nodes_.size(); ++i) {
+            const BVNode& n = nodes_[i];
+            if (n.op == BVOp::Var) node_vals[i] = ((n.imm < var_values.size()) ? var_values[static_cast<size_t>(n.imm)] : 0) & width_mask(n.width);
+            else if (n.op == BVOp::Const) node_vals[i] = n.imm & width_mask(n.width);
+            else if (n.op == BVOp::UF) node_vals[i] = eval_math_uf_node(*this, static_cast<BVNodeId>(i), node_vals);
+            else node_vals[i] = eval_node_concrete(n, node_vals[n.a], node_vals[n.b], node_vals[n.c]);
         }
+        return;
     }
+    (void)eval_nodes_wide_impl(
+        *this, nullptr, &var_values, nullptr, node_vals,
+        [this](const BVNode& n, uint64_t a, uint64_t b, uint64_t c) { return eval_node_concrete(n, a, b, c); });
 }
 
 uint64_t BVContext::eval_concrete(BVNodeId root, const std::vector<uint64_t>& var_values) const {
     std::vector<uint64_t> node_vals;
     evaluate_all(var_values, node_vals);
     return (root < node_vals.size()) ? node_vals[root] : 0;
+}
+
+bool BVContext::eval_concrete_nonzero_exact(
+    BVNodeId root, const std::vector<uint64_t>& var_values, bool& out_nonzero
+) const {
+    if (root >= nodes_.size()) { out_nonzero = false; return false; }
+    BVCone& sc = scratch_cone();
+    compute_cone(root, sc.nodes, sc.vars);
+    std::vector<uint64_t> node_vals(nodes_.size(), 0);
+    return evaluate_cone_exact(sc.nodes, var_values, node_vals, root, &out_nonzero);
+}
+
+bool BVContext::eval_concrete_wide(
+    BVNodeId root, const std::vector<std::vector<uint64_t>>& wide_var_values,
+    uint64_t& out_val, bool* out_nonzero
+) const {
+    if (root >= nodes_.size()) { out_val = 0; if (out_nonzero) *out_nonzero = false; return false; }
+    BVCone& sc = scratch_cone();
+    compute_cone(root, sc.nodes, sc.vars);
+    std::vector<uint64_t> node_vals(nodes_.size(), 0);
+    const bool exact = eval_nodes_wide_impl(
+        *this, &sc.nodes, nullptr, &wide_var_values, node_vals,
+        [this](const BVNode& n, uint64_t a, uint64_t b, uint64_t c) { return eval_node_concrete(n, a, b, c); },
+        root, out_nonzero);
+    out_val = node_vals[root];
+    return exact;
 }
 
 } // namespace brass::verify

@@ -384,10 +384,14 @@ std::pair<BVNodeId, BVNodeId> arm64_read_vec128(BVContext& ctx, Arm64InitEnv& en
     }
     if (op.is_mem()) {
         BVNodeId addr_lo = eval_mem_addr(ctx, env, st, op.mem_val);
-        BVNodeId addr_hi = ctx.make_binary(BVOp::Add, addr_lo, ctx.make_const(8, 64), 64);
         if (st.caller_mem_accesses && !is_arm64_local_stack_addr(ctx, addr_lo, st.local_slot_base, st.canonical_fp)) {
             st.caller_mem_accesses->push_back({st.path_cond ? st.path_cond : ctx.make_const(1, 1), addr_lo});
         }
+        if (env.shared_mem != nullptr && st.shared_stores != nullptr) {
+            return {read_memory_bv_offset(ctx, *env.shared_mem, *st.shared_stores, addr_lo, 0, 8),
+                    read_memory_bv_offset(ctx, *env.shared_mem, *st.shared_stores, addr_lo, 8, 8)};
+        }
+        BVNodeId addr_hi = ctx.make_binary(BVOp::Add, addr_lo, ctx.make_const(8, 64), 64);
         return {read_mem_sized(ctx, env, st, addr_lo, 8), read_mem_sized(ctx, env, st, addr_hi, 8)};
     }
     return {arm64_read_op(ctx, env, st, op, 64), ctx.make_const(0, 64)};
@@ -426,14 +430,14 @@ void arm64_write_vec128(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st,
         st.local_slots_hi[dst.local_offset] = hi;
     } else if (dst.is_mem()) {
         BVNodeId addr_lo = eval_mem_addr(ctx, env, st, dst.mem_val);
-        BVNodeId addr_hi = ctx.make_binary(BVOp::Add, addr_lo, ctx.make_const(8, 64), 64);
         if (st.shared_stores != nullptr) {
             BVNodeId g = (st.path_cond != 0) ? st.path_cond : ctx.make_const(1, 1);
             bool is_local = is_arm64_local_stack_addr(ctx, addr_lo, st.local_slot_base, st.canonical_fp);
             if (st.caller_mem_accesses && !is_local) st.caller_mem_accesses->push_back({g, addr_lo});
-            st.shared_stores->push_back({g, addr_lo, 8, lo, is_local});
-            st.shared_stores->push_back({g, addr_hi, 8, hi, is_local});
+            push_store_bytes_offset(ctx, *st.shared_stores, g, addr_lo, 0, 8, lo, is_local);
+            push_store_bytes_offset(ctx, *st.shared_stores, g, addr_lo, 8, 8, hi, is_local);
         } else {
+            BVNodeId addr_hi = ctx.make_binary(BVOp::Add, addr_lo, ctx.make_const(8, 64), 64);
             st.mem_stores.push_back({addr_lo, 8, lo});
             st.mem_stores.push_back({addr_hi, 8, hi});
         }

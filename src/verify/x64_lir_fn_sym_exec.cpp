@@ -426,9 +426,9 @@ X64LirExecResult symbolically_execute_x64_lir(
                     const bool is_loc = op.is_local_slot() || is_local_stack_addr(ctx, base);
                     const uint32_t nq = std::min<uint32_t>(4u, std::max<uint32_t>(1u, nbytes / 8u));
                     for (uint32_t qi = 0; qi < nq; ++qi) {
-                        BVNodeId qa = (qi == 0) ? base : ctx.make_binary(BVOp::Add, base, ctx.make_const(qi * 8ULL, 64), 64);
-                        if (!is_loc) out.caller_mem_accesses.push_back({cur_cond, qa});
-                        v.q[qi] = read_memory_bv(ctx, init_mem, out.stores, qa, 8);
+                        const int64_t qoff = static_cast<int64_t>(qi) * 8;
+                        if (!is_loc) out.caller_mem_accesses.push_back({cur_cond, make_byte_addr_offset(ctx, base, qoff)});
+                        v.q[qi] = read_memory_bv_offset(ctx, init_mem, out.stores, base, qoff, 8);
                     }
                     return v;
                 }
@@ -482,9 +482,9 @@ X64LirExecResult symbolically_execute_x64_lir(
                     const bool is_loc = op.is_local_slot() || is_local_stack_addr(ctx, base);
                     const uint32_t nq = std::min<uint32_t>(4u, std::max<uint32_t>(1u, nbytes / 8u));
                     for (uint32_t qi = 0; qi < nq; ++qi) {
-                        BVNodeId qa = (qi == 0) ? base : ctx.make_binary(BVOp::Add, base, ctx.make_const(qi * 8ULL, 64), 64);
-                        if (!is_loc) out.caller_mem_accesses.push_back({cur_cond, qa});
-                        out.stores.push_back({cur_cond, qa, 8, fit_width(ctx, v.q[qi], 64), is_loc, false});
+                        const int64_t qoff = static_cast<int64_t>(qi) * 8;
+                        if (!is_loc) out.caller_mem_accesses.push_back({cur_cond, make_byte_addr_offset(ctx, base, qoff)});
+                        push_store_bytes_offset(ctx, out.stores, cur_cond, base, qoff, 8, fit_width(ctx, v.q[qi], 64), is_loc);
                     }
                     return;
                 }

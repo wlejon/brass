@@ -207,8 +207,14 @@ public:
     uint32_t width(BVNodeId id) const noexcept { return nodes_[id].width; }
 
     uint64_t eval_concrete(BVNodeId root, const std::vector<uint64_t>& var_values) const;
+    bool eval_concrete_nonzero_exact(BVNodeId root, const std::vector<uint64_t>& var_values, bool& out_nonzero) const;
+    bool eval_concrete_wide(BVNodeId root, const std::vector<std::vector<uint64_t>>& wide_var_values,
+                            uint64_t& out_val, bool* out_nonzero = nullptr) const;
     void evaluate_all(const std::vector<uint64_t>& var_values, std::vector<uint64_t>& node_vals) const;
     void evaluate_cone(const std::vector<BVNodeId>& cone_nodes, const std::vector<uint64_t>& var_values, std::vector<uint64_t>& node_vals) const;
+    bool evaluate_cone_exact(const std::vector<BVNodeId>& cone_nodes, const std::vector<uint64_t>& var_values,
+                             std::vector<uint64_t>& node_vals,
+                             BVNodeId root = UINT32_MAX, bool* out_root_nonzero = nullptr) const;
     void compute_cone(BVNodeId root, std::vector<BVNodeId>& out_nodes, std::vector<uint32_t>& out_vars) const;
     BVCone& scratch_cone() const noexcept { return scratch_cone_; }
 

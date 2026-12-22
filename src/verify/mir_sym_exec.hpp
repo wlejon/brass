@@ -241,11 +241,21 @@ struct SymScalarExecState {
 // became false (caller must return `out` immediately).
 bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction* inst);
 
+BVNodeId make_byte_addr_offset(BVContext& ctx, BVNodeId base, int64_t off);
+
 BVNodeId read_byte_at(BVContext& ctx, InitMemEnv& init_mem,
                       const std::vector<SymStore>& stores, BVNodeId byte_addr);
 
 BVNodeId read_memory_bv(BVContext& ctx, InitMemEnv& init_mem,
                         const std::vector<SymStore>& stores, BVNodeId addr, uint32_t num_bytes);
+
+BVNodeId read_memory_bv_offset(BVContext& ctx, InitMemEnv& init_mem,
+                               const std::vector<SymStore>& stores,
+                               BVNodeId base, int64_t base_off, uint32_t num_bytes);
+
+void push_store_bytes_offset(BVContext& ctx, std::vector<SymStore>& stores,
+                             BVNodeId guard, BVNodeId base, int64_t base_off,
+                             uint32_t num_bytes, BVNodeId val, bool is_local);
 
 SymExecOutput symbolically_execute_mir(
     BVContext& ctx,

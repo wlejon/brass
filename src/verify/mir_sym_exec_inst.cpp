@@ -467,16 +467,13 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
                     idx64 = ctx.make_binary(BVOp::Mul, idx64, ctx.make_const(inst->scale(), 64), 64);
                 addr = ctx.make_binary(BVOp::Add, addr, idx64, 64);
             }
-            if (inst->offset() != 0)
-                addr = ctx.make_binary(BVOp::Add, addr,
-                    ctx.make_const(static_cast<uint64_t>(static_cast<int64_t>(inst->offset())), 64), 64);
             uint32_t num_bytes = static_cast<uint32_t>(inst->type().size_in_bytes());
             if (num_bytes == 0 || num_bytes > 8) {
                 out.supported = false;
                 out.error_msg = "Unsupported load width";
                 return false;
             }
-            set_res(read_memory_bv(ctx, init_mem, out.stores, addr, num_bytes));
+            set_res(read_memory_bv_offset(ctx, init_mem, out.stores, addr, inst->offset(), num_bytes));
             break;
         }
 
@@ -492,9 +489,6 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
                     idx64 = ctx.make_binary(BVOp::Mul, idx64, ctx.make_const(inst->scale(), 64), 64);
                 addr = ctx.make_binary(BVOp::Add, addr, idx64, 64);
             }
-            if (inst->offset() != 0)
-                addr = ctx.make_binary(BVOp::Add, addr,
-                    ctx.make_const(static_cast<uint64_t>(static_cast<int64_t>(inst->offset())), 64), 64);
             uint32_t num_bytes = static_cast<uint32_t>(inst->memory_type().size_in_bytes());
             if (num_bytes == 0 || num_bytes > 8) {
                 out.supported = false;
@@ -502,7 +496,8 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
                 return false;
             }
             bool is_local = is_alloca_address(ctx, base, alloca_bases);
-            out.stores.push_back({cur_cond, addr, num_bytes, coerce_width(ctx, val, num_bytes * 8, false), is_local});
+            push_store_bytes_offset(ctx, out.stores, cur_cond, addr, inst->offset(), num_bytes,
+                                    coerce_width(ctx, val, num_bytes * 8, false), is_local);
             break;
         }
 

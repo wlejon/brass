@@ -26,15 +26,20 @@ struct ProofBundleEntry {
 };
 
 /// Options controlling multi-tier end-to-end proof bundle export across MIR,
-/// x64/ARM64 ISel, register allocation, machine-code emission, and bytecode.
+/// inductive loops, deopt/OSR guards, x64/ARM64 ISel, register allocation,
+/// GC stack maps, machine-code emission, and bytecode.
 struct FullPipelineProofBundleOptions {
     bool include_mir_end_to_end = true;
+    bool try_loop_induction = true;
+    bool include_deopt_guard = false;
     bool include_x64_isel = true;
     bool include_x64_regalloc = true;
     bool include_x64_emit = true;
+    bool include_x64_stack_map = true;
     bool include_arm64_isel = true;
     bool include_arm64_regalloc = true;
     bool include_arm64_emit = true;
+    bool include_arm64_stack_map = true;
     bool include_bytecode_emit = true;
     bool x64_avx = false;
     bool verify_zero_sat_certificates = true;
@@ -47,6 +52,9 @@ struct FullPipelineProofBundleReport {
     std::vector<ProofBundleEntry> entries;
     size_t functions_certified = 0;
     size_t tiers_certified = 0;
+    size_t loop_inductive_certified = 0;
+    size_t deopt_guards_certified = 0;
+    size_t stack_maps_verified = 0;
     size_t lrat_vcs_exported = 0;
     uint64_t total_proof_steps = 0;
     uint64_t total_proof_hints = 0;

@@ -27,8 +27,9 @@ struct OptCli {
     bool verify_isel = false;
     bool tv_strict = false;
     std::string emit_smt2_file;
+    enum class ProofBundleMode : uint8_t { None = 0, MirOnly, IselRa, Full };
     std::string emit_proof_bundle_dir;
-    bool emit_proof_bundle_full = false;
+    ProofBundleMode emit_proof_bundle_mode = ProofBundleMode::None;
     bool compile_object = false;
     bool emit_shared = false;
     bool use_jit = false;

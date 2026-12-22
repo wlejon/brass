@@ -273,15 +273,21 @@ int main(int argc, char** argv) {
             std::cerr << "Error: internal error: missing pre-optimization module snapshot for proof bundle\n";
             return 1;
         }
+        const bool want_isel_ra = (cli.emit_proof_bundle_mode == OptCli::ProofBundleMode::IselRa ||
+                                   cli.emit_proof_bundle_mode == OptCli::ProofBundleMode::Full);
+        const bool want_full = (cli.emit_proof_bundle_mode == OptCli::ProofBundleMode::Full);
         brass::verify::FullPipelineProofBundleOptions bopts;
         bopts.include_mir_end_to_end = true;
-        bopts.include_x64_isel = cli.emit_proof_bundle_full;
-        bopts.include_x64_regalloc = cli.emit_proof_bundle_full;
-        bopts.include_x64_emit = cli.emit_proof_bundle_full;
-        bopts.include_arm64_isel = cli.emit_proof_bundle_full;
-        bopts.include_arm64_regalloc = cli.emit_proof_bundle_full;
-        bopts.include_arm64_emit = cli.emit_proof_bundle_full;
-        bopts.include_bytecode_emit = cli.emit_proof_bundle_full;
+        bopts.try_loop_induction = true;
+        bopts.include_x64_isel = want_isel_ra;
+        bopts.include_x64_regalloc = want_isel_ra;
+        bopts.include_x64_emit = want_full;
+        bopts.include_x64_stack_map = want_isel_ra;
+        bopts.include_arm64_isel = want_isel_ra;
+        bopts.include_arm64_regalloc = want_isel_ra;
+        bopts.include_arm64_emit = want_full;
+        bopts.include_arm64_stack_map = want_isel_ra;
+        bopts.include_bytecode_emit = want_full;
         bopts.x64_avx = cli.x64_avx;
         bopts.verify_zero_sat_certificates = true;
         brass::verify::FullPipelineProofBundleReport brep =
@@ -293,7 +299,8 @@ int main(int argc, char** argv) {
         std::cerr << "[proof-bundle] EXPORTED: " << brep.functions_certified << " function(s), "
                   << brep.tiers_certified << " tier(s), " << brep.entries.size() << " VC(s) ("
                   << brep.lrat_vcs_exported << " LRAT, " << brep.total_proof_steps
-                  << " proof step(s)) -> " << cli.emit_proof_bundle_dir << "\n";
+                  << " proof step(s), " << brep.stack_maps_verified << " stack-map check(s)) -> "
+                  << cli.emit_proof_bundle_dir << "\n";
     }
 
     if (cli.verify_isel) {

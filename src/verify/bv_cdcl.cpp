@@ -297,10 +297,25 @@ std::vector<uint64_t> BitBlaster::extract_model() const {
         BVNodeId vid = ctx.vars()[vi].node_id;
         uint64_t val = 0;
         const auto& vbits = bits[vid];
-        for (size_t bi = 0; bi < vbits.size(); ++bi) {
+        const size_t lim = std::min<size_t>(vbits.size(), 64u);
+        for (size_t bi = 0; bi < lim; ++bi) {
             if (sat.value_lit(vbits[bi]) == 1) val |= (1ULL << bi);
         }
         model[vi] = val;
+    }
+    return model;
+}
+
+std::vector<std::vector<uint64_t>> BitBlaster::extract_wide_model() const {
+    std::vector<std::vector<uint64_t>> model(ctx.vars().size());
+    for (size_t vi = 0; vi < ctx.vars().size(); ++vi) {
+        BVNodeId vid = ctx.vars()[vi].node_id;
+        const auto& vbits = bits[vid];
+        const size_t nlimbs = std::max<size_t>(1u, (vbits.size() + 63u) / 64u);
+        model[vi].assign(nlimbs, 0ULL);
+        for (size_t bi = 0; bi < vbits.size(); ++bi) {
+            if (sat.value_lit(vbits[bi]) == 1) model[vi][bi / 64u] |= (1ULL << (bi % 64u));
+        }
     }
     return model;
 }
@@ -317,7 +332,7 @@ void BitBlaster::blast_node(size_t id) {
     switch (n.op) {
         case BVOp::Const:
             for (uint32_t i = 0; i < w; ++i) {
-                out[i] = ((n.imm >> i) & 1ULL) ? sat.true_lit() : sat.false_lit();
+                out[i] = (i < 64u && ((n.imm >> i) & 1ULL)) ? sat.true_lit() : sat.false_lit();
             }
             break;
 
@@ -325,7 +340,7 @@ void BitBlaster::blast_node(size_t id) {
             const BVInterval& iv = local_iv[id];
             const bool is_fp = (n.imm < ctx.vars().size()) && ctx.vars()[n.imm].is_float;
             uint32_t sig_hi = (w > 0) ? (w - 1u) : 0u;
-            if (!is_fp && w > 1) {
+            if (!is_fp && w > 1 && w <= 64u) {
                 for (uint32_t k = 0; k < w - 1u && k < 63u; ++k) {
                     int64_t lo = -(1LL << k);
                     int64_t hi = (1LL << k) - 1LL;
@@ -336,9 +351,9 @@ void BitBlaster::blast_node(size_t id) {
                 }
             }
             for (uint32_t i = 0; i <= sig_hi && i < w; ++i) {
-                if ((iv.known_zeros >> i) & 1ULL) {
+                if (w <= 64u && i < 64u && ((iv.known_zeros >> i) & 1ULL)) {
                     out[i] = sat.false_lit();
-                } else if ((iv.known_ones >> i) & 1ULL) {
+                } else if (w <= 64u && i < 64u && ((iv.known_ones >> i) & 1ULL)) {
                     out[i] = sat.true_lit();
                 } else {
                     out[i] = CDCLSolver::mk_lit(sat.new_var());
@@ -532,13 +547,13 @@ void BitBlaster::blast_node(size_t id) {
             const auto& ba = bits[n.a];
             std::vector<Lit> cur(w);
             for (uint32_t j = 0; j < w; ++j) {
-                cur[j] = ((static_cast<uint64_t>(w) >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
+                cur[j] = (j < 64u && ((static_cast<uint64_t>(w) >> j) & 1ULL)) ? sat.true_lit() : sat.false_lit();
             }
             for (uint32_t bit = 0; bit < w; ++bit) {
                 uint64_t lz = static_cast<uint64_t>(w - 1u - bit);
                 Lit b_lit = bit_at(ba, bit);
                 for (uint32_t j = 0; j < w; ++j) {
-                    Lit lz_j = ((lz >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
+                    Lit lz_j = (j < 64u && ((lz >> j) & 1ULL)) ? sat.true_lit() : sat.false_lit();
                     cur[j] = sat.mk_ite(b_lit, lz_j, cur[j]);
                 }
             }
@@ -550,13 +565,13 @@ void BitBlaster::blast_node(size_t id) {
             const auto& ba = bits[n.a];
             std::vector<Lit> cur(w);
             for (uint32_t j = 0; j < w; ++j) {
-                cur[j] = ((static_cast<uint64_t>(w) >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
+                cur[j] = (j < 64u && ((static_cast<uint64_t>(w) >> j) & 1ULL)) ? sat.true_lit() : sat.false_lit();
             }
             for (uint32_t rev = 0; rev < w; ++rev) {
                 uint64_t bit = static_cast<uint64_t>(w - 1u - rev);
                 Lit b_lit = bit_at(ba, static_cast<size_t>(bit));
                 for (uint32_t j = 0; j < w; ++j) {
-                    Lit tz_j = ((bit >> j) & 1ULL) ? sat.true_lit() : sat.false_lit();
+                    Lit tz_j = (j < 64u && ((bit >> j) & 1ULL)) ? sat.true_lit() : sat.false_lit();
                     cur[j] = sat.mk_ite(b_lit, tz_j, cur[j]);
                 }
             }

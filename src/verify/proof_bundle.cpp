@@ -9,6 +9,7 @@
 #include <brass/target/x64/x64_isel.hpp>
 #include <brass/verify/bytecode_equiv.hpp>
 #include <brass/verify/mc_equiv.hpp>
+#include <brass/verify/regalloc_verify.hpp>
 #include <brass/verify/sat_proof.hpp>
 #include <brass/verify/verify_sha256.hpp>
 #include <brass/vm/bytecode.hpp>
@@ -477,6 +478,58 @@ std::unique_ptr<codegen::LirFunction> clone_lir_for_bundle(const codegen::LirFun
     return copy;
 }
 
+bool has_loop_backedge(const Function& fn) {
+    const auto& blocks = fn.blocks();
+    const size_t n = blocks.size();
+    if (n == 0) return false;
+    std::unordered_map<const BasicBlock*, size_t> idx;
+    idx.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (blocks[i]) idx.emplace(blocks[i], i);
+    }
+    std::vector<uint8_t> color(n, 0);
+    struct Frame {
+        size_t node = 0;
+        SuccessorList succs;
+        size_t next = 0;
+    };
+    std::vector<Frame> stack;
+    for (size_t start = 0; start < n; ++start) {
+        if (color[start] != 0 || !blocks[start]) continue;
+        color[start] = 1;
+        stack.push_back(Frame{start, blocks[start]->successors(), 0});
+        while (!stack.empty()) {
+            Frame& top = stack.back();
+            if (top.next >= top.succs.size()) {
+                color[top.node] = 2;
+                stack.pop_back();
+                continue;
+            }
+            BasicBlock* succ = top.succs[top.next++];
+            if (!succ) continue;
+            auto it = idx.find(succ);
+            if (it == idx.end()) continue;
+            const size_t v = it->second;
+            if (color[v] == 1) return true;
+            if (color[v] == 0) {
+                color[v] = 1;
+                stack.push_back(Frame{v, blocks[v]->successors(), 0});
+            }
+        }
+    }
+    return false;
+}
+
+bool has_mir_guard(const Function& fn) {
+    for (const BasicBlock* bb : fn.blocks()) {
+        if (!bb) continue;
+        for (const Instruction* inst = bb->head(); inst; inst = inst->next()) {
+            if (inst->opcode() == Opcode::guard) return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 FullPipelineProofBundleReport export_full_pipeline_proof_bundle(
@@ -498,10 +551,16 @@ FullPipelineProofBundleReport export_full_pipeline_proof_bundle(
         std::filesystem::remove(std::filesystem::path(bundle_dir) / "manifest.json", rm_ec);
     }
 
-    const bool any_x64 = opts.include_x64_isel || opts.include_x64_regalloc || opts.include_x64_emit;
-    const bool any_arm64 = opts.include_arm64_isel || opts.include_arm64_regalloc || opts.include_arm64_emit;
-    if (!opts.include_mir_end_to_end && !any_x64 && !any_arm64 && !opts.include_bytecode_emit) {
-        rep.error = "no proof bundle tiers enabled";
+    const bool any_x64 = opts.include_x64_isel || opts.include_x64_regalloc || opts.include_x64_emit ||
+                         opts.include_x64_stack_map;
+    const bool any_arm64 = opts.include_arm64_isel || opts.include_arm64_regalloc || opts.include_arm64_emit ||
+                           opts.include_arm64_stack_map;
+    const bool any_vc_tier = opts.include_mir_end_to_end || opts.include_deopt_guard ||
+                             opts.include_x64_isel || opts.include_x64_regalloc || opts.include_x64_emit ||
+                             opts.include_arm64_isel || opts.include_arm64_regalloc || opts.include_arm64_emit ||
+                             opts.include_bytecode_emit;
+    if (!any_vc_tier) {
+        rep.error = "no proof bundle verification tiers enabled";
         return rep;
     }
 
@@ -543,7 +602,8 @@ FullPipelineProofBundleReport export_full_pipeline_proof_bundle(
     };
 
     std::vector<std::pair<const Function*, const Function*>> fn_pairs;
-    if (opts.include_mir_end_to_end) {
+    const bool need_before_pairs = opts.include_mir_end_to_end || opts.include_deopt_guard;
+    if (need_before_pairs) {
         for (const Function* fb : before_mod.functions()) {
             if (!fb || fb->blocks().empty()) continue;
             const Function* fa = after_mod.get_function(fb->name());
@@ -581,17 +641,49 @@ FullPipelineProofBundleReport export_full_pipeline_proof_bundle(
         for (const auto& [fb, fa] : fn_pairs) {
             const std::string fname(fa->name());
 
-            if (opts.include_mir_end_to_end) {
-                CertifiedMirEquivResult cert = verify_mir_equivalence_certified(*fb, *fa, bopts);
+            const bool use_deopt_guard = opts.include_deopt_guard && fb != nullptr &&
+                                         has_mir_guard(*fa) && !has_mir_guard(*fb);
+            if (use_deopt_guard) {
+                CertifiedMirEquivResult cert = verify_deopt_guard_equivalence_certified(*fa, *fb, bopts);
                 std::string zerr;
                 const bool zok = !opts.verify_zero_sat_certificates ||
                                  (cert.is_equivalent() &&
-                                  verify_mir_equivalence_certificate(*fb, *fa, cert, bopts, &zerr));
+                                  verify_deopt_guard_certificate(*fa, *fb, cert, bopts, &zerr));
+                if (!stage_tier("deopt_guard", fname, cert, zok, zerr)) return fail(rep.error);
+                rep.deopt_guards_certified += 1;
+            } else if (opts.include_mir_end_to_end) {
+                CertifiedMirEquivResult cert = verify_mir_equivalence_certified(*fb, *fa, bopts);
+                bool used_loop_induction = false;
+                if (!cert.is_equivalent() && !cert.equiv.is_counterexample() &&
+                    opts.try_loop_induction && (has_loop_backedge(*fb) || has_loop_backedge(*fa))) {
+                    CertifiedMirEquivResult lcert = verify_mir_loop_equivalence_certified(*fb, *fa, bopts);
+                    if (lcert.is_equivalent() || lcert.equiv.is_counterexample()) {
+                        cert = std::move(lcert);
+                        used_loop_induction = cert.is_equivalent();
+                    }
+                }
+                std::string zerr;
+                const bool zok = !opts.verify_zero_sat_certificates ||
+                                 (cert.is_equivalent() &&
+                                  (used_loop_induction
+                                       ? verify_mir_loop_equivalence_certificate(*fb, *fa, cert, bopts, &zerr)
+                                       : verify_mir_equivalence_certificate(*fb, *fa, cert, bopts, &zerr)));
                 if (!stage_tier("mir_end_to_end", fname, cert, zok, zerr)) return fail(rep.error);
+                if (used_loop_induction) rep.loop_inductive_certified += 1;
+            } else if (opts.include_deopt_guard) {
+                if (fb == nullptr) {
+                    return fail("deopt_guard tier requires pre-optimization baseline for @" + fname);
+                }
+                if (!has_mir_guard(*fa)) {
+                    return fail("deopt_guard tier expected guard instruction in @" + fname);
+                }
+                return fail("deopt_guard tier cannot certify doubly-guarded @" + fname +
+                            " when include_mir_end_to_end=false");
             }
 
             if (any_x64) {
-                x64::X64ISel isel(Target::x64_linux(), CallingConvention::sysv64());
+                const CallingConvention cc = CallingConvention::sysv64();
+                x64::X64ISel isel(Target::x64_linux(), cc);
                 isel.set_callee_module(&after_mod);
                 isel.set_avx(opts.x64_avx);
                 auto lir_fn = isel.lower(*fa);
@@ -607,13 +699,25 @@ FullPipelineProofBundleReport export_full_pipeline_proof_bundle(
                     if (!stage_tier("x64_isel", fname, cert, zok, zerr)) return fail(rep.error);
                 }
 
-                if (opts.include_x64_regalloc || opts.include_x64_emit) {
+                const bool need_x64_ra = opts.include_x64_regalloc || opts.include_x64_emit ||
+                                         opts.include_x64_stack_map;
+                if (need_x64_ra) {
                     std::unique_ptr<codegen::LirFunction> pre_ra;
-                    if (opts.include_x64_regalloc) pre_ra = clone_lir_for_bundle(*lir_fn);
+                    if (opts.include_x64_regalloc || opts.include_x64_stack_map) {
+                        pre_ra = clone_lir_for_bundle(*lir_fn);
+                    }
                     codegen::LivenessAnalysis live(*lir_fn);
                     live.run();
-                    codegen::run_linear_scan_regalloc(*lir_fn, live, CallingConvention::sysv64());
+                    codegen::run_linear_scan_regalloc(*lir_fn, live, cc);
 
+                    if (opts.include_x64_stack_map) {
+                        RegallocVerifyReport gc_rep = verify_gc_root_liveness_independent(*pre_ra, *lir_fn, cc);
+                        if (!gc_rep.ok) {
+                            return fail("x64 GC root liveness check failed for @" + fname + ": " +
+                                        gc_rep.format_summary());
+                        }
+                        rep.stack_maps_verified += 1;
+                    }
                     if (opts.include_x64_regalloc) {
                         CertifiedMirEquivResult cert =
                             verify_x64_regalloc_equivalence_certified(*fa, *pre_ra, *lir_fn, bopts);
@@ -623,22 +727,35 @@ FullPipelineProofBundleReport export_full_pipeline_proof_bundle(
                                           verify_x64_regalloc_certificate(*fa, *pre_ra, *lir_fn, cert, bopts, &zerr));
                         if (!stage_tier("x64_regalloc", fname, cert, zok, zerr)) return fail(rep.error);
                     }
-                    if (opts.include_x64_emit) {
+                    if (opts.include_x64_emit || opts.include_x64_stack_map) {
                         codegen::CompilationResult cr = codegen::compile_lir_to_x64(*lir_fn, Target::x64_linux());
                         const auto& bytes = cr.code_buffer.bytes();
                         if (bytes.empty()) return fail("x64 machine-code emitter returned empty bytes for @" + fname);
-                        CertifiedMirEquivResult cert = verify_x64_mc_equivalence_certified(*fa, *lir_fn, bytes, bopts);
-                        std::string zerr;
-                        const bool zok = !opts.verify_zero_sat_certificates ||
-                                         (cert.is_equivalent() &&
-                                          verify_x64_mc_certificate(*fa, *lir_fn, bytes, cert, bopts, &zerr));
-                        if (!stage_tier("x64_emit", fname, cert, zok, zerr)) return fail(rep.error);
+                        if (opts.include_x64_stack_map) {
+                            RegallocVerifyReport sm_rep =
+                                verify_emitted_stack_map(*lir_fn, cr.stack_map, cc, &cr.frame_info);
+                            if (!sm_rep.ok) {
+                                return fail("x64 emitted stack map verification failed for @" + fname + ": " +
+                                            sm_rep.format_summary());
+                            }
+                            rep.stack_maps_verified += 1;
+                        }
+                        if (opts.include_x64_emit) {
+                            CertifiedMirEquivResult cert =
+                                verify_x64_mc_equivalence_certified(*fa, *lir_fn, bytes, bopts);
+                            std::string zerr;
+                            const bool zok = !opts.verify_zero_sat_certificates ||
+                                             (cert.is_equivalent() &&
+                                              verify_x64_mc_certificate(*fa, *lir_fn, bytes, cert, bopts, &zerr));
+                            if (!stage_tier("x64_emit", fname, cert, zok, zerr)) return fail(rep.error);
+                        }
                     }
                 }
             }
 
             if (any_arm64) {
-                aarch64::AArch64ISel isel(Target::aarch64_macos(), CallingConvention::apple_aapcs64());
+                const CallingConvention cc = CallingConvention::apple_aapcs64();
+                aarch64::AArch64ISel isel(Target::aarch64_macos(), cc);
                 isel.set_callee_module(&after_mod);
                 auto lir_fn = isel.lower(*fa);
                 if (!lir_fn) return fail("AArch64 ISel returned null for @" + fname);
@@ -653,13 +770,25 @@ FullPipelineProofBundleReport export_full_pipeline_proof_bundle(
                     if (!stage_tier("arm64_isel", fname, cert, zok, zerr)) return fail(rep.error);
                 }
 
-                if (opts.include_arm64_regalloc || opts.include_arm64_emit) {
+                const bool need_arm64_ra = opts.include_arm64_regalloc || opts.include_arm64_emit ||
+                                           opts.include_arm64_stack_map;
+                if (need_arm64_ra) {
                     std::unique_ptr<codegen::LirFunction> pre_ra;
-                    if (opts.include_arm64_regalloc) pre_ra = clone_lir_for_bundle(*lir_fn);
+                    if (opts.include_arm64_regalloc || opts.include_arm64_stack_map) {
+                        pre_ra = clone_lir_for_bundle(*lir_fn);
+                    }
                     codegen::LivenessAnalysis live(*lir_fn);
                     live.run();
-                    codegen::run_linear_scan_regalloc(*lir_fn, live, CallingConvention::apple_aapcs64());
+                    codegen::run_linear_scan_regalloc(*lir_fn, live, cc);
 
+                    if (opts.include_arm64_stack_map) {
+                        RegallocVerifyReport gc_rep = verify_gc_root_liveness_independent(*pre_ra, *lir_fn, cc);
+                        if (!gc_rep.ok) {
+                            return fail("AArch64 GC root liveness check failed for @" + fname + ": " +
+                                        gc_rep.format_summary());
+                        }
+                        rep.stack_maps_verified += 1;
+                    }
                     if (opts.include_arm64_regalloc) {
                         CertifiedMirEquivResult cert =
                             verify_arm64_regalloc_equivalence_certified(*fa, *pre_ra, *lir_fn, bopts);
@@ -669,20 +798,31 @@ FullPipelineProofBundleReport export_full_pipeline_proof_bundle(
                                           verify_arm64_regalloc_certificate(*fa, *pre_ra, *lir_fn, cert, bopts, &zerr));
                         if (!stage_tier("arm64_regalloc", fname, cert, zok, zerr)) return fail(rep.error);
                     }
-                    if (opts.include_arm64_emit) {
+                    if (opts.include_arm64_emit || opts.include_arm64_stack_map) {
                         aarch64::AArch64CompilationResult cr =
                             aarch64::compile_lir_to_aarch64(*lir_fn, Target::aarch64_macos());
                         const auto& bytes = cr.code_buffer.bytes();
                         if (bytes.empty()) {
                             return fail("AArch64 machine-code emitter returned empty bytes for @" + fname);
                         }
-                        CertifiedMirEquivResult cert =
-                            verify_arm64_mc_equivalence_certified(*fa, *lir_fn, bytes, bopts);
-                        std::string zerr;
-                        const bool zok = !opts.verify_zero_sat_certificates ||
-                                         (cert.is_equivalent() &&
-                                          verify_arm64_mc_certificate(*fa, *lir_fn, bytes, cert, bopts, &zerr));
-                        if (!stage_tier("arm64_emit", fname, cert, zok, zerr)) return fail(rep.error);
+                        if (opts.include_arm64_stack_map) {
+                            RegallocVerifyReport sm_rep =
+                                verify_emitted_stack_map(*lir_fn, cr.stack_map, cc, nullptr);
+                            if (!sm_rep.ok) {
+                                return fail("AArch64 emitted stack map verification failed for @" + fname + ": " +
+                                            sm_rep.format_summary());
+                            }
+                            rep.stack_maps_verified += 1;
+                        }
+                        if (opts.include_arm64_emit) {
+                            CertifiedMirEquivResult cert =
+                                verify_arm64_mc_equivalence_certified(*fa, *lir_fn, bytes, bopts);
+                            std::string zerr;
+                            const bool zok = !opts.verify_zero_sat_certificates ||
+                                             (cert.is_equivalent() &&
+                                              verify_arm64_mc_certificate(*fa, *lir_fn, bytes, cert, bopts, &zerr));
+                            if (!stage_tier("arm64_emit", fname, cert, zok, zerr)) return fail(rep.error);
+                        }
                     }
                 }
             }

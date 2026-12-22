@@ -731,6 +731,8 @@ bb3:
 #endif
 }
 
+#include "test_formal_proof_bundle_ext.hpp"
+
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif
