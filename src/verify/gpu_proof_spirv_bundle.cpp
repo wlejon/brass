@@ -235,6 +235,7 @@ bool extract_mir_spirv_equiv_vcs(
     env.abstract_uf = false;
     env.inductive_loops = false;
     env.forbid_solver_rewrites = true;
+    env.record_shared_atomics = true;
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = eff.loop_unroll_bound;
@@ -297,21 +298,49 @@ bool extract_mir_spirv_equiv_vcs(
         bar_diff = bv_bin(ctx, BVOp::Or, 1, bar_diff, spv_trace.barriers[i].reach_cond);
     }
 
-    BVNodeId gmem_diff = bv_false(ctx);
-    if (!stores_identically_equal(mir_trace.global_stores, spv_trace.global_stores)) {
-        BVNodeId probe_gaddr = ctx.make_var("gpu_probe_gaddr", 64);
-        BVNodeId ga = env.read_mem(ctx, false, mir_trace.global_stores, probe_gaddr, 1);
-        BVNodeId gb = env.read_mem(ctx, false, spv_trace.global_stores, probe_gaddr, 1);
-        gmem_diff = bv_bin(ctx, BVOp::Ne, 1, ga, gb);
-    }
+    auto build_stores_diff = [&](bool is_shared,
+                                 const std::vector<GpuSymStore>& a,
+                                 const std::vector<GpuSymStore>& b,
+                                 const char* probe_name) -> BVNodeId {
+        if (stores_identically_equal(a, b)) return bv_false(ctx);
+        // When both traces emit the exact same number of stores with matching
+        // widths, lockstep (guard, addr, val) equality strictly implies final
+        // memory equality at every address (100% sound) and avoids bit-blasting
+        // complex store-address arithmetic (e.g. div/mul) when addr nodes match.
+        bool same_widths = (a.size() == b.size());
+        for (size_t i = 0; same_widths && i < a.size(); ++i) {
+            if (a[i].num_bytes != b[i].num_bytes ||
+                ctx.width(a[i].val) != ctx.width(b[i].val) ||
+                ctx.width(a[i].addr) != ctx.width(b[i].addr)) {
+                same_widths = false;
+            }
+        }
+        if (same_widths) {
+            BVNodeId diff = bv_false(ctx);
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].guard == b[i].guard && a[i].addr == b[i].addr && a[i].val == b[i].val) continue;
+                BVNodeId gdiff = (a[i].guard == b[i].guard)
+                    ? bv_false(ctx)
+                    : bv_bin(ctx, BVOp::Xor, 1, a[i].guard, b[i].guard);
+                BVNodeId adiff = (a[i].addr == b[i].addr)
+                    ? bv_false(ctx)
+                    : bv_bin(ctx, BVOp::Ne, 1, a[i].addr, b[i].addr);
+                BVNodeId vdiff = (a[i].val == b[i].val)
+                    ? bv_false(ctx)
+                    : bv_bin(ctx, BVOp::Ne, 1, a[i].val, b[i].val);
+                BVNodeId payload_diff = bv_bin(ctx, BVOp::And, 1, a[i].guard, bv_bin(ctx, BVOp::Or, 1, adiff, vdiff));
+                diff = bv_bin(ctx, BVOp::Or, 1, diff, bv_bin(ctx, BVOp::Or, 1, gdiff, payload_diff));
+            }
+            return diff;
+        }
+        BVNodeId probe_addr = ctx.make_var(probe_name, 64);
+        BVNodeId ra = env.read_mem(ctx, is_shared, a, probe_addr, 1);
+        BVNodeId rb = env.read_mem(ctx, is_shared, b, probe_addr, 1);
+        return bv_bin(ctx, BVOp::Ne, 1, ra, rb);
+    };
 
-    BVNodeId smem_diff = bv_false(ctx);
-    if (!stores_identically_equal(mir_trace.shared_stores, spv_trace.shared_stores)) {
-        BVNodeId probe_saddr = ctx.make_var("gpu_probe_saddr", 64);
-        BVNodeId sa = env.read_mem(ctx, true, mir_trace.shared_stores, probe_saddr, 1);
-        BVNodeId sb = env.read_mem(ctx, true, spv_trace.shared_stores, probe_saddr, 1);
-        smem_diff = bv_bin(ctx, BVOp::Ne, 1, sa, sb);
-    }
+    BVNodeId gmem_diff = build_stores_diff(false, mir_trace.global_stores, spv_trace.global_stores, "gpu_probe_gaddr");
+    BVNodeId smem_diff = build_stores_diff(true, mir_trace.shared_stores, spv_trace.shared_stores, "gpu_probe_saddr");
 
     BVNodeId atom_diff = build_gpu_atomics_diff(ctx, mir_trace.atomics, spv_trace.atomics);
 

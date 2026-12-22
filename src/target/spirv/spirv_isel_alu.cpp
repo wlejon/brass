@@ -151,8 +151,41 @@ void SpirvISel::lower_add_ptr(const brass::Instruction& inst) {
     if (const_int(off, &c)) {
         r.const_off += c;
     } else {
-        Id o = as_u32(off, "shared pointer offset");
-        r.dyn_off = r.dyn_off ? op(spv::OpIAdd, t_u32(), {r.dyn_off, o}) : o;
+        // Recognize scaled element-index offsets `mul(sext/zext(idx32), esz)` or
+        // `shl(sext/zext(idx32), log2(esz))`: record `idx32` directly in `r.dyn_idx`
+        // to avoid 32-bit `(idx * esz) >> shift` top-bit wraparound and eliminate
+        // two redundant GPU shift/mul instructions.
+        const uint32_t esz = static_cast<uint32_t>(r.elem.size_in_bytes());
+        const bool esz_pow2 = esz != 0u && (esz & (esz - 1u)) == 0u;
+        uint32_t shift = 0u;
+        for (uint32_t tmp = esz; tmp > 1u; tmp >>= 1u) ++shift;
+        const Value* scaled_idx32 = nullptr;
+        if (esz_pow2 && off->is_instruction() && off->defining_instruction()) {
+            const brass::Instruction* od = off->defining_instruction();
+            const Value* base_op = nullptr;
+            int64_t k = 0;
+            if (od->opcode() == Opcode::mul && od->operand_count() == 2) {
+                if (const_int(od->operand(1), &k) && k == static_cast<int64_t>(esz)) base_op = od->operand(0);
+                else if (const_int(od->operand(0), &k) && k == static_cast<int64_t>(esz)) base_op = od->operand(1);
+            } else if (od->opcode() == Opcode::shl && od->operand_count() == 2) {
+                if (const_int(od->operand(1), &k) && k == static_cast<int64_t>(shift)) base_op = od->operand(0);
+            }
+            if (base_op && base_op->is_instruction() && base_op->defining_instruction()) {
+                const brass::Instruction* bd = base_op->defining_instruction();
+                if ((bd->opcode() == Opcode::sext_i64 || bd->opcode() == Opcode::zext_i64) &&
+                    bd->operand_count() == 1 && bd->operand(0) &&
+                    bd->operand(0)->type().is_i32()) {
+                    scaled_idx32 = bd->operand(0);
+                }
+            }
+        }
+        if (scaled_idx32) {
+            Id idx_u32 = as_u32(scaled_idx32, "shared element index");
+            r.dyn_idx = r.dyn_idx ? op(spv::OpIAdd, t_u32(), {r.dyn_idx, idx_u32}) : idx_u32;
+        } else {
+            Id o = as_u32(off, "shared pointer offset");
+            r.dyn_off = r.dyn_off ? op(spv::OpIAdd, t_u32(), {r.dyn_off, o}) : o;
+        }
     }
     shared_[inst.result()] = r;
 }

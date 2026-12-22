@@ -81,6 +81,7 @@ private:
         Type elem;            // f32, i32, f64 or i64
         int64_t const_off = 0; // byte offset, constant part
         Id dyn_off = 0;        // byte offset, dynamic part (u32), 0 for none
+        Id dyn_idx = 0;        // element index, dynamic part (u32), 0 for none
     };
 
     // A pointer into a Function-storage array (the result of Opcode::alloca_,

@@ -67,8 +67,19 @@ GpuExecTrace execute_gpu_mir(
     }
     worklist.push_back(std::move(init));
 
-    std::unordered_map<const BasicBlock*, uint32_t> visits;
-    uint32_t max_visits = opts.loop_unroll_bound + 2;
+    std::vector<uint32_t> total_visits(fn_blocks.size(), 0);
+    std::vector<uint32_t> sym_visits(fn_blocks.size(), 0);
+    std::vector<bool> is_loop_branch_block(fn_blocks.size(), false);
+    for (size_t i = 0; i < fn_blocks.size(); ++i) {
+        if (cfg_loops.by_header.count(i)) is_loop_branch_block[i] = true;
+        for (size_t succ : cfg_succs[i]) {
+            if (cfg_loops.by_header.count(succ) || succ <= i) is_loop_branch_block[i] = true;
+        }
+    }
+    const uint32_t max_sym_visits = opts.loop_unroll_bound + 2u;
+    const uint32_t max_const_visits = (opts.loop_unroll_bound >= 4u)
+        ? std::max<uint32_t>(max_sym_visits, 64u)
+        : std::max<uint32_t>(max_sym_visits, 16u);
     uint32_t total_steps = 0;
     uint32_t barrier_seq = 0;
 
@@ -110,7 +121,7 @@ GpuExecTrace execute_gpu_mir(
         }
         for (auto& st : worklist) {
             if (st.bb == target.block) {
-                BVNodeId merged_cond = bv_bin(ctx, BVOp::Or, 1, st.cond, edge_cond);
+                BVNodeId merged_cond = gpu_merge_path_cond(ctx, st.cond, edge_cond);
                 for (auto& [vid, vnode] : next_vals) {
                     auto it = st.vals.find(vid);
                     if (it == st.vals.end()) {
@@ -177,7 +188,8 @@ GpuExecTrace execute_gpu_mir(
             }
         }
 
-        if (++visits[cur.bb] > max_visits) {
+        if (++total_visits[cur_idx] > max_const_visits ||
+            sym_visits[cur_idx] >= max_sym_visits) {
             BVNodeId not_c = bv_un(ctx, BVOp::Not, 1, cur.cond);
             trace.completed = bv_bin(ctx, BVOp::And, 1, trace.completed, not_c);
             continue;
@@ -644,10 +656,18 @@ GpuExecTrace execute_gpu_mir(
                     record_global_access(ctx, trace, env, cur.cond, true, addr, nb, 0, inst);
                     trace.global_stores.push_back({cur.cond, addr, nb, val});
                 } else if (sym.starts_with("ptx_atom_")) {
-                    bool is_sh = sym.find("_shared_") != std::string_view::npos;
+                    const bool is_sh = sym.find("_shared_") != std::string_view::npos;
+                    const bool is_cas = sym.find("_cas_") != std::string_view::npos;
+                    if (inst->operand_count() < (is_cas ? 3u : 2u)) {
+                        trace.supported = false;
+                        trace.error_msg = "Malformed ptx_atom_* operand count in GPU MIR tracer";
+                        return trace;
+                    }
                     BVNodeId ptr = gpu_coerce_width(ctx, get_v(inst->operand(0)), 64);
-                    BVNodeId arg = gpu_coerce_width(ctx, get_v(inst->operand(1)), rw);
-                    uint32_t nb = rw / 8;
+                    // Note: MIR ptx_atom_*_cas_* operand order is (ptr, cmp, val).
+                    BVNodeId cmp = is_cas ? gpu_coerce_width(ctx, get_v(inst->operand(1)), rw) : 0;
+                    BVNodeId arg = gpu_coerce_width(ctx, get_v(inst->operand(is_cas ? 2 : 1)), rw);
+                    const uint32_t nb = rw / 8u;
                     BVNodeId caddr = ptr;
                     if (is_sh) {
                         uint32_t arr_idx = 0;
@@ -667,18 +687,54 @@ GpuExecTrace execute_gpu_mir(
                     auto& st_vec = is_sh ? trace.shared_stores : trace.global_stores;
                     BVNodeId old_v = env.read_mem(ctx, is_sh, st_vec, caddr, nb);
                     BVNodeId new_v = arg;
+                    uint32_t op_tag = 0;
+                    const bool is_u = sym.ends_with("u32") || sym.ends_with("u64");
                     if (sym.find("_add_") != std::string_view::npos) {
-                        new_v = sym.ends_with("f32")
-                            ? env.eval_uf(ctx, "fp_add", {old_v, arg}, rw, true)
-                            : bv_bin(ctx, BVOp::Add, rw, old_v, arg);
+                        if (sym.ends_with("f32")) {
+                            op_tag = 11u;
+                            new_v = env.eval_uf(ctx, "fp_add", {old_v, arg}, rw, true);
+                        } else if (sym.ends_with("i32") || sym.ends_with("u32") ||
+                                   sym.ends_with("i64") || sym.ends_with("u64")) {
+                            op_tag = 1u;
+                            new_v = bv_bin(ctx, BVOp::Add, rw, old_v, arg);
+                        } else {
+                            trace.supported = false;
+                            trace.error_msg = "Unsupported ptx_atom_*_add_* suffix in GPU MIR tracer: " + std::string(sym);
+                            return trace;
+                        }
                     } else if (sym.find("_min_") != std::string_view::npos) {
-                        BVOp cmp = sym.ends_with("u32") ? BVOp::Ult : BVOp::Slt;
-                        new_v = bv_ite(ctx, rw, bv_bin(ctx, cmp, 1, old_v, arg), old_v, arg);
+                        op_tag = is_u ? 3u : 2u;
+                        BVOp cop = is_u ? BVOp::Ult : BVOp::Slt;
+                        new_v = bv_ite(ctx, rw, bv_bin(ctx, cop, 1, old_v, arg), old_v, arg);
                     } else if (sym.find("_max_") != std::string_view::npos) {
-                        BVOp cmp = sym.ends_with("u32") ? BVOp::Ugt : BVOp::Sgt;
-                        new_v = bv_ite(ctx, rw, bv_bin(ctx, cmp, 1, old_v, arg), old_v, arg);
+                        op_tag = is_u ? 5u : 4u;
+                        BVOp cop = is_u ? BVOp::Ugt : BVOp::Sgt;
+                        new_v = bv_ite(ctx, rw, bv_bin(ctx, cop, 1, old_v, arg), old_v, arg);
+                    } else if (sym.find("_exch_") != std::string_view::npos) {
+                        op_tag = 6u;
+                        new_v = arg;
+                    } else if (sym.find("_and_") != std::string_view::npos) {
+                        op_tag = 7u;
+                        new_v = bv_bin(ctx, BVOp::And, rw, old_v, arg);
+                    } else if (sym.find("_or_") != std::string_view::npos) {
+                        op_tag = 8u;
+                        new_v = bv_bin(ctx, BVOp::Or, rw, old_v, arg);
+                    } else if (sym.find("_xor_") != std::string_view::npos) {
+                        op_tag = 9u;
+                        new_v = bv_bin(ctx, BVOp::Xor, rw, old_v, arg);
+                    } else if (is_cas) {
+                        op_tag = 10u;
+                        new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Eq, 1, old_v, cmp), arg, old_v);
+                    } else {
+                        trace.supported = false;
+                        trace.error_msg = "Unsupported ptx_atom_* intrinsic in GPU MIR tracer: " + std::string(sym);
+                        return trace;
                     }
                     st_vec.push_back({cur.cond, caddr, nb, new_v});
+                    if (is_sh && env.record_shared_atomics) {
+                        constexpr uint32_t kScopeWorkgroup = 2u;
+                        trace.atomics.push_back({cur.cond, caddr, nb, op_tag, kScopeWorkgroup, 0ULL, arg, cmp});
+                    }
                     res = old_v;
                 } else if (sym == "ptx_rcp" || sym == "ptx_rcp_approx") {
                     res = env.eval_uf(ctx, "fp_div", {bv_const(ctx, 32, 0x3F800000u), gpu_coerce_width(ctx, get_v(inst->operand(0)), 32)}, 32, true);
@@ -860,6 +916,11 @@ GpuExecTrace execute_gpu_mir(
                 BVNodeId c1 = as_cond1(inst->operand(0));
                 BVNodeId t_cond = bv_bin(ctx, BVOp::And, 1, cur.cond, c1);
                 BVNodeId f_cond = bv_bin(ctx, BVOp::And, 1, cur.cond, bv_un(ctx, BVOp::Not, 1, c1));
+                const bool t_zero = (bv_node(ctx, t_cond).op == BVOp::Const && bv_node(ctx, t_cond).imm == 0);
+                const bool f_zero = (bv_node(ctx, f_cond).op == BVOp::Const && bv_node(ctx, f_cond).imm == 0);
+                if (!t_zero && !f_zero && is_loop_branch_block[cur_idx]) {
+                    ++sym_visits[cur_idx];
+                }
                 route_edge(cur_idx, inst->true_target(), t_cond, cur.vals, cur.composites);
                 route_edge(cur_idx, inst->false_target(), f_cond, cur.vals, cur.composites);
                 break;

@@ -881,11 +881,11 @@ bool handle_spirv_atomic(
     const uint32_t nb = std::max(1u, rw / 8u);
     const bool is_sh = cur.chains.count(ptr_id) && cur.chains[ptr_id].is_workgroup;
     const bool is_desc = cur.chains.count(ptr_id) && cur.chains[ptr_id].is_desc_buf;
-    if (is_desc) {
+    if (is_desc || (is_sh && env.record_shared_atomics)) {
         if (!lookup_scalar(inst.operands[is_cas ? 4 : 3].value, rw, arg) ||
             (is_cas && !lookup_scalar(inst.operands[5].value, rw, cmp))) {
             trace.supported = false;
-            trace.error_msg = "Unresolved or mismatched-width operand in descriptor buffer SPIR-V OpAtomic";
+            trace.error_msg = "Unresolved or mismatched-width operand in SPIR-V OpAtomic";
             return false;
         }
     } else {
@@ -925,7 +925,7 @@ bool handle_spirv_atomic(
     BVNodeId new_v = arg;
     uint32_t op_tag = 0;
     if (inst.op == spv::OpAtomicIAdd) { op_tag = 1u; new_v = bv_bin(ctx, BVOp::Add, rw, old_v, arg); }
-    else if (inst.op == spv::OpAtomicFAddEXT) { new_v = env.eval_uf(ctx, "fp_add", {old_v, arg}, rw, true); }
+    else if (inst.op == spv::OpAtomicFAddEXT) { op_tag = 11u; new_v = env.eval_uf(ctx, "fp_add", {old_v, arg}, rw, true); }
     else if (inst.op == spv::OpAtomicSMin) { op_tag = 2u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Slt, 1, old_v, arg), old_v, arg); }
     else if (inst.op == spv::OpAtomicUMin) { op_tag = 3u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ult, 1, old_v, arg), old_v, arg); }
     else if (inst.op == spv::OpAtomicSMax) { op_tag = 4u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Sgt, 1, old_v, arg), old_v, arg); }
@@ -936,14 +936,14 @@ bool handle_spirv_atomic(
     else if (inst.op == spv::OpAtomicXor) { op_tag = 9u; new_v = bv_bin(ctx, BVOp::Xor, rw, old_v, arg); }
     else if (is_cas) { op_tag = 10u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Eq, 1, old_v, cmp), arg, old_v); }
     st_vec.push_back({cur.cond, caddr, nb, new_v});
-    if (is_desc) {
+    if (is_desc || (is_sh && env.record_shared_atomics)) {
         BVNodeId sc_id = 0, sem_id = 0, nsem_id = 0;
         if (op_tag == 0u ||
             !lookup_scalar(inst.operands[1].value, 32u, sc_id) ||
             !lookup_scalar(inst.operands[2].value, 32u, sem_id) ||
             (is_cas && !lookup_scalar(inst.operands[3].value, 32u, nsem_id))) {
             trace.supported = false;
-            trace.error_msg = "Unresolved or non-32-bit scope/semantics in descriptor buffer SPIR-V OpAtomic";
+            trace.error_msg = "Unresolved or non-32-bit scope/semantics in SPIR-V OpAtomic";
             return false;
         }
         const BVNode sc_n = bv_node(ctx, sc_id);
@@ -952,7 +952,7 @@ bool handle_spirv_atomic(
         if (sc_n.op != BVOp::Const || sem_n.op != BVOp::Const ||
             (is_cas && nsem_n.op != BVOp::Const)) {
             trace.supported = false;
-            trace.error_msg = "Non-constant scope/semantics in descriptor buffer SPIR-V OpAtomic";
+            trace.error_msg = "Non-constant scope/semantics in SPIR-V OpAtomic";
             return false;
         }
         const uint32_t scope_c = static_cast<uint32_t>(sc_n.imm);

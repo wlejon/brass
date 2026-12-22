@@ -494,6 +494,9 @@ Id SpirvISel::shared_element_pointer(const SharedRef& ref, const Value* extra, b
     int64_t const_index = ref.const_off / esz;
     Id dyn = 0;
     auto add_dyn = [&](Id x) { dyn = dyn ? op(spv::OpIAdd, t_u32(), {dyn, x}) : x; };
+    if (ref.dyn_idx) {
+        add_dyn(ref.dyn_idx);
+    }
     if (ref.dyn_off) {
         const Id u32 = t_u32();
         add_dyn(op(spv::OpShiftRightLogical, u32, {ref.dyn_off, m_.c_u32(shift)}));
@@ -564,6 +567,9 @@ Id SpirvISel::shared_load_f32_from_v4(const SharedRef& ref, const Value* f32_ind
         idx = op(spv::OpIAdd, u32, {idx, d4});
     }
     Id v4_idx = op(spv::OpShiftRightLogical, u32, {idx, m_.c_u32(2)});
+    if (ref.dyn_idx) {
+        v4_idx = op(spv::OpIAdd, u32, {v4_idx, ref.dyn_idx});
+    }
     Id lane = op(spv::OpBitwiseAnd, u32, {idx, m_.c_u32(3)});
     Id p = op(spv::OpAccessChain, m_.t_pointer(spv::StorageClassWorkgroup, u32), {ref.var, v4_idx, lane});
     Id bits = op(spv::OpLoad, u32, {p});

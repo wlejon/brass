@@ -306,6 +306,66 @@ BVNodeId extract_shared_elem_index_32(BVContext& ctx, BVNodeId byte_off_64, uint
 
 namespace {
 
+void collect_and_conjuncts_gpu(const BVContext& ctx, BVNodeId node, std::vector<BVNodeId>& out, int depth = 0) {
+    if (depth > 16 || node >= ctx.nodes().size()) {
+        if (std::find(out.begin(), out.end(), node) == out.end()) out.push_back(node);
+        return;
+    }
+    const BVNode& n = bv_node(ctx, node);
+    if (n.op == BVOp::And) {
+        collect_and_conjuncts_gpu(ctx, n.a, out, depth + 1);
+        collect_and_conjuncts_gpu(ctx, n.b, out, depth + 1);
+        return;
+    }
+    if (n.op == BVOp::Const && n.imm == 1) return;
+    if (std::find(out.begin(), out.end(), node) == out.end()) out.push_back(node);
+}
+
+bool are_complements_gpu(const BVContext& ctx, BVNodeId a, BVNodeId b) noexcept {
+    if (a >= ctx.nodes().size() || b >= ctx.nodes().size()) return false;
+    const BVNode& na = bv_node(ctx, a);
+    const BVNode& nb = bv_node(ctx, b);
+    return (na.op == BVOp::Not && na.a == b) || (nb.op == BVOp::Not && nb.a == a);
+}
+
+BVNodeId build_conjunction_gpu(BVContext& ctx, const std::vector<BVNodeId>& items) {
+    if (items.empty()) return bv_true(ctx);
+    BVNodeId acc = items[0];
+    for (size_t i = 1; i < items.size(); ++i) acc = bv_bin(ctx, BVOp::And, 1, acc, items[i]);
+    return acc;
+}
+
+} // namespace
+
+BVNodeId gpu_merge_path_cond(BVContext& ctx, BVNodeId a, BVNodeId b) {
+    if (a == b) return a;
+    if (bv_node(ctx, a).op == BVOp::Const) return bv_node(ctx, a).imm ? a : b;
+    if (bv_node(ctx, b).op == BVOp::Const) return bv_node(ctx, b).imm ? b : a;
+
+    std::vector<BVNodeId> ca, cb;
+    collect_and_conjuncts_gpu(ctx, a, ca);
+    collect_and_conjuncts_gpu(ctx, b, cb);
+
+    std::vector<BVNodeId> common, rem_a, rem_b;
+    for (BVNodeId x : ca) {
+        if (std::find(cb.begin(), cb.end(), x) != cb.end()) common.push_back(x);
+        else rem_a.push_back(x);
+    }
+    for (BVNodeId y : cb) {
+        if (std::find(common.begin(), common.end(), y) == common.end()) rem_b.push_back(y);
+    }
+    if (rem_a.empty() || rem_b.empty()) return build_conjunction_gpu(ctx, common);
+    if (rem_a.size() == 1 && rem_b.size() == 1 && are_complements_gpu(ctx, rem_a[0], rem_b[0])) {
+        return build_conjunction_gpu(ctx, common);
+    }
+    if (common.empty()) return bv_bin(ctx, BVOp::Or, 1, a, b);
+    BVNodeId rem_or = bv_bin(ctx, BVOp::Or, 1, build_conjunction_gpu(ctx, rem_a), build_conjunction_gpu(ctx, rem_b));
+    common.push_back(rem_or);
+    return build_conjunction_gpu(ctx, common);
+}
+
+namespace {
+
 bool split_base_from_expr(
     BVContext& ctx,
     BVNodeId expr,

@@ -64,7 +64,7 @@ struct GpuSymAtomic {
     BVNodeId reach_cond = 0;
     BVNodeId addr = 0;
     uint32_t num_bytes = 0;
-    uint32_t op_tag = 0;      // 1=add,2=smin,3=umin,4=smax,5=umax,6=exch,7=and,8=or,9=xor,10=cas
+    uint32_t op_tag = 0;      // 1=add,2=smin,3=umin,4=smax,5=umax,6=exch,7=and,8=or,9=xor,10=cas,11=fadd
     uint32_t scope = 0;
     uint64_t semantics = 0;   // low 32b: main/equal semantics; high 32b: unequal semantics (CAS)
     BVNodeId arg = 0;
@@ -122,6 +122,7 @@ struct GpuSymEnv {
     bool inductive_loops = false;
     bool exact_loop_exit_reachability = false;
     bool forbid_solver_rewrites = false;
+    bool record_shared_atomics = false;
     uint32_t global_loop_epoch = 0;
 
     BVNodeId read_init_byte(BVContext& ctx, std::vector<ByteEntry>& table, std::string_view prefix, BVNodeId byte_addr);
@@ -136,6 +137,7 @@ uint32_t shift_for_elem_bytes(uint32_t elem_bytes) noexcept;
 BVNodeId extract_shared_elem_index_32(BVContext& ctx, BVNodeId byte_off_64, uint32_t shift);
 BVNodeId gpu_add_addr64(BVContext& ctx, BVNodeId a, BVNodeId b);
 BVNodeId gpu_mul_or_shl(BVContext& ctx, uint32_t w, BVNodeId a, BVNodeId b);
+BVNodeId gpu_merge_path_cond(BVContext& ctx, BVNodeId a, BVNodeId b);
 
 // A copy, not a reference into the node table: callers hold it across calls
 // that add nodes, and a reference dies when the table grows.
