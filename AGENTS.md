@@ -24,21 +24,22 @@ bash scripts/z3-oracle-gate.sh
 
 ## Formal Verification Gates (Agent Inner Loop)
 
-All formal tests run in ~3 s total with zero external solver dependencies; always export `BRASS_VERIFY_SAT_PROOFS=1` so every LRAT/Farkas certificate is independently re-checked. See [docs/formalization.md](docs/formalization.md).
+All formal tests run in ~15 s total with zero external solver dependencies; always rebuild after edits (`--build` or `cmake --build build --target ... -j4`) and export `BRASS_VERIFY_SAT_PROOFS=1` so every LRAT/Farkas certificate is independently re-checked. See [docs/formalization.md](docs/formalization.md).
 
 | If you touched... | Run immediately |
 |---|---|
-| `src/verify/` (CDCL, bitblaster, theories, FP, proofs, GPU receipt) | `(export BRASS_VERIFY_SAT_PROOFS=1; ./build/tests/test_formal_proof_core && ./build/tests/test_formal_vc_and_raw_bv && ./build/tests/test_formal_mir_and_bitblast && ./build/tests/test_formal_lowering_soundness)` |
-| `src/mir/` optimization passes (`gvn`, `sccp`, `cfg_simplify`, `scalar_opt`, loops, `autodiff`) | `BRASS_VERIFY_SAT_PROOFS=1 ./build/tests/test_formal_pipeline_tv` or `BRASS_VERIFY_SAT_PROOFS=1 ./build/tools/brass-opt <in.mir> --gvn --sccp --cfg-simplify --verify-passes --tv --tv-strict -o /dev/null` |
-| `src/target/x64/`, `src/target/aarch64/` ISel or x64 peephole | `(export BRASS_VERIFY_SAT_PROOFS=1; ./build/tests/test_formal_backend_and_lrat_text && ./build/tests/test_formal_pipeline_tv)` or `BRASS_VERIFY_SAT_PROOFS=1 ./build/tools/brass-opt <in.mir> --verify-isel --tv-strict -o /dev/null` |
-| `src/codegen/linear_scan*`, `live_range*`, `emit_*`, `src/gc/`, `src/runtime/*deopt*` | `(export BRASS_VERIFY_SAT_PROOFS=1; ./build/tests/test_formal_regalloc_stackmap_deopt && ./build/tests/test_gc_protocol_model)` |
+| `src/verify/` (CDCL, bitblaster, theories, FP, proofs, GPU receipt, proof bundles) | `cmake --build build --target test_formal_proof_core test_formal_vc_and_raw_bv test_formal_mir_and_bitblast test_formal_lowering_soundness test_formal_tcb_and_encoder_conformance -j4 && (export BRASS_VERIFY_SAT_PROOFS=1; ./build/tests/test_formal_proof_core && ./build/tests/test_formal_vc_and_raw_bv && ./build/tests/test_formal_mir_and_bitblast && ./build/tests/test_formal_lowering_soundness && ./build/tests/test_formal_tcb_and_encoder_conformance)` |
+| `src/mir/` optimization passes (`gvn`, `sccp`, `cfg_simplify`, `scalar_opt`, loops, `autodiff`) | `cmake --build build --target test_formal_pipeline_tv brass-opt brass-lrat-check -j4 && BRASS_VERIFY_SAT_PROOFS=1 ./build/tests/test_formal_pipeline_tv` |
+| `src/target/x64/`, `src/target/aarch64/` ISel, peephole, or MC encoders | `cmake --build build --target test_formal_backend_and_lrat_text test_formal_regalloc_and_arm64_tv test_formal_mc_and_bytecode_tv test_formal_pipeline_tv -j4 && (export BRASS_VERIFY_SAT_PROOFS=1; ./build/tests/test_formal_backend_and_lrat_text && ./build/tests/test_formal_regalloc_and_arm64_tv && ./build/tests/test_formal_mc_and_bytecode_tv && ./build/tests/test_formal_pipeline_tv)` |
+| `src/vm/` (bytecode lowering / `FastInterpreter`) or `tools/brass-lrat-check/` | `cmake --build build --target test_formal_mc_and_bytecode_tv test_formal_tcb_and_encoder_conformance brass-lrat-check -j4 && (export BRASS_VERIFY_SAT_PROOFS=1; ./build/tests/test_formal_mc_and_bytecode_tv && ./build/tests/test_formal_tcb_and_encoder_conformance)` |
+| `src/codegen/linear_scan*`, `live_range*`, `emit_*`, `src/gc/`, `src/runtime/*deopt*` | `cmake --build build --target test_formal_regalloc_stackmap_deopt test_formal_regalloc_and_arm64_tv test_gc_protocol_model -j4 && (export BRASS_VERIFY_SAT_PROOFS=1; ./build/tests/test_formal_regalloc_stackmap_deopt && ./build/tests/test_formal_regalloc_and_arm64_tv && ./build/tests/test_gc_protocol_model)` |
 | Any public header under `include/brass/` | `cmake --build build --target brass_public_headers_check brass_c_headers_check -j4` |
-| Ecosystem-wide fast gate (brass + bronze + bro) | `../bro/scripts/verify-formal.sh --repo brass` (or `--repo all`) |
+| Ecosystem-wide fast gate (`brass` + `bronze` + `bro` + `htmlayout` + `broaudio`) | `../bro/scripts/verify-formal.sh --build --repo brass` (or `--repo all`) |
 
 ## CMake Options & Targets
 
 - **Options:** `BRASS_BUILD_DOMAIN_BUILDERS` (ON), `BRASS_BUILD_FUZZ` (ON at top-level), `BRASS_BUILD_SHARED` (ON at top-level), `BRASS_BUILD_TOOLS` (ON at top-level), `BRASS_BUILD_TESTS` (ON at top-level), `BRASS_INSTALL` (ON at top-level), `BRASS_SPIRV_HEADERS_DIR` (defaults to `third_party/spirv-headers/include`), `BRASS_VULKAN_INCLUDE_DIR` (auto-detected via `VULKAN_SDK`).
-- **Libraries & tools:** `brass` (`brass::brass`, static), `brass_shared` (`brass::shared`, shared C API + exported symbols), `brass-opt`, `brass-fuzz`, `brass-superopt`, `brass_unit_tests`, `brass_benchmarks`, `brass_gc_pause_bench`, `brass_public_headers_check`, `brass_c_headers_check`.
+- **Libraries & tools:** `brass` (`brass::brass`, static), `brass_shared` (`brass::shared`, shared C API + exported symbols), `brass-opt`, `brass-lrat-check`, `brass-fuzz`, `brass-superopt`, `brass_unit_tests`, `brass_benchmarks`, `brass_gc_pause_bench`, `brass_public_headers_check`, `brass_c_headers_check`.
 
 ## Architecture & Directory Map
 
