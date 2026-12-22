@@ -41,6 +41,9 @@ struct SpirvDescImgInfo {
     uint32_t desc_sig = 0;
     uint32_t n_coords = 2;
     uint32_t sampled = 0;
+    int32_t sampler_set = -1;
+    int32_t sampler_binding = -1;
+    bool is_combined = false;
 };
 
 struct SpirvLocalVarInfo {
@@ -59,6 +62,7 @@ struct SpirvModuleInfo {
     std::unordered_map<spirv::Id, SpirvDescImgInfo> img_type_info;
     std::unordered_map<spirv::Id, SpirvDescBufInfo> desc_buf_vars;
     std::unordered_map<spirv::Id, SpirvDescImgInfo> desc_img_vars;
+    std::unordered_map<spirv::Id, std::pair<uint32_t, uint32_t>> desc_sampler_vars;
     std::unordered_map<spirv::Id, uint32_t> array_strides;
     std::unordered_map<uint64_t, uint32_t> member_offsets;
     std::unordered_map<spirv::Id, std::vector<spirv::Id>> struct_members;
@@ -89,6 +93,7 @@ struct SpirvExecState {
     std::unordered_map<spirv::Id, std::vector<BVNodeId>> composites = {};
     std::unordered_map<spirv::Id, SpirvAccessChainInfo> chains = {};
     std::unordered_map<spirv::Id, SpirvDescImgInfo> img_refs = {};
+    std::unordered_map<spirv::Id, std::pair<uint32_t, uint32_t>> sampler_refs = {};
     std::unordered_map<spirv::Id, SpirvLocalVarInfo> local_vars = {};
     std::unordered_map<uint64_t, BVNodeId> local_slots = {};
 };
@@ -174,6 +179,14 @@ bool handle_spirv_image_and_desc_op(
     const spirv::Inst& inst,
     uint32_t rw,
     bool is_fl,
+    const spirv::TypeInfo* rti,
+    BVNodeId& out_res);
+
+bool handle_spirv_atomic(
+    SpirvExecContext& sc,
+    SpirvExecState& cur,
+    const spirv::Inst& inst,
+    uint32_t rw,
     const spirv::TypeInfo* rti,
     BVNodeId& out_res);
 

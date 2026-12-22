@@ -219,12 +219,16 @@ bool try_prepare_mir_loop_cutset(
                      sym.starts_with("spirv_subgroup_") || sym.starts_with("spirv_coop_"))) {
                     return false;
                 }
+                if (sym.starts_with("spirv_buffer_atomic_")) {
+                    return false;
+                }
                 if (sym.starts_with("ptx_shared_store_") ||
                     (sym.starts_with("ptx_atom_") && sym.find("_shared_") != std::string_view::npos)) {
                     writes_shared = true;
                 } else if (sym == "ptx_store_u8" || sym == "ptx_store_u16" ||
                            sym.starts_with("ptx_atom_") || sym == "spirv_set_vertex_position" ||
-                           sym == "spirv_stage_out") {
+                           sym == "spirv_stage_out" || sym == "spirv_buffer_store" ||
+                           sym == "spirv_buffer_store_i64" || sym == "spirv_img_store") {
                     writes_global = true;
                 } else if (sym.starts_with("ptx_shared_alloc_")) {
                     return false;

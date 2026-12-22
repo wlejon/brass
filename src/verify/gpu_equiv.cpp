@@ -489,6 +489,35 @@ bool stores_identically_equal(const std::vector<GpuSymStore>& a, const std::vect
 
 } // namespace
 
+BVNodeId build_gpu_atomics_diff(
+    BVContext& ctx,
+    const std::vector<GpuSymAtomic>& a,
+    const std::vector<GpuSymAtomic>& b) {
+    BVNodeId diff = bv_false(ctx);
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const auto& aa = a[i];
+        const auto& bb = b[i];
+        diff = bv_bin(ctx, BVOp::Or, 1, diff, bv_bin(ctx, BVOp::Xor, 1, aa.reach_cond, bb.reach_cond));
+        if (aa.num_bytes != bb.num_bytes || aa.op_tag != bb.op_tag ||
+            aa.scope != bb.scope || aa.semantics != bb.semantics) {
+            diff = bv_bin(ctx, BVOp::Or, 1, diff, bv_bin(ctx, BVOp::Or, 1, aa.reach_cond, bb.reach_cond));
+        } else {
+            BVNodeId both = bv_bin(ctx, BVOp::And, 1, aa.reach_cond, bb.reach_cond);
+            BVNodeId payload_ne = bv_bin(ctx, BVOp::Or, 1,
+                bv_bin(ctx, BVOp::Ne, 1, aa.addr, bb.addr),
+                bv_bin(ctx, BVOp::Ne, 1, aa.arg, bb.arg));
+            if (aa.op_tag == 10u) {
+                payload_ne = bv_bin(ctx, BVOp::Or, 1, payload_ne, bv_bin(ctx, BVOp::Ne, 1, aa.cmp, bb.cmp));
+            }
+            diff = bv_bin(ctx, BVOp::Or, 1, diff, bv_bin(ctx, BVOp::And, 1, both, payload_ne));
+        }
+    }
+    for (size_t i = n; i < a.size(); ++i) diff = bv_bin(ctx, BVOp::Or, 1, diff, a[i].reach_cond);
+    for (size_t i = n; i < b.size(); ++i) diff = bv_bin(ctx, BVOp::Or, 1, diff, b[i].reach_cond);
+    return diff;
+}
+
 EquivResult compare_gpu_traces(
     BVContext& ctx,
     GpuSymEnv& env,
@@ -563,9 +592,11 @@ EquivResult compare_gpu_traces(
         smem_diff = bv_bin(ctx, BVOp::Ne, 1, sa, sb);
     }
 
+    BVNodeId atom_diff = build_gpu_atomics_diff(ctx, trace_a.atomics, trace_b.atomics);
+
     BVNodeId div_ub_introduced = bv_un(ctx, BVOp::Not, 1, trace_b.div_zero_safe);
     BVNodeId post_trap_diff = bv_bin(ctx, BVOp::And, 1, no_trap,
-        bv_bin(ctx, BVOp::Or, 1, bar_diff,
+        bv_bin(ctx, BVOp::Or, 1, bv_bin(ctx, BVOp::Or, 1, bar_diff, atom_diff),
             bv_bin(ctx, BVOp::Or, 1, gmem_diff, smem_diff)));
     BVNodeId any_diff = bv_bin(ctx, BVOp::And, 1, domain,
         bv_bin(ctx, BVOp::Or, 1, div_ub_introduced,
@@ -618,6 +649,8 @@ EquivResult compare_gpu_traces(
             << " vs " << label_b << "=" << mval(trace_b.trapped) << "]";
     } else if (mval(bar_diff) != 0) {
         oss << " [barrier/collective divergence]";
+    } else if (mval(atom_diff) != 0) {
+        oss << " [atomic divergence]";
     } else if (probe_gaddr && mval(gmem_diff) != 0) {
         oss << " [global mem mismatch at 0x" << std::hex << mval(probe_gaddr) << std::dec << "]";
     } else if (probe_saddr && mval(smem_diff) != 0) {

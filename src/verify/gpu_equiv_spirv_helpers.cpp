@@ -412,13 +412,22 @@ void collect_spirv_module_info(
                     if (pti && pti->op == spv::OpTypePointer) {
                         spirv::Id img_ty = pti->elem;
                         const spirv::TypeInfo* eti = mod.type_info(img_ty);
-                        if (eti && eti->op == spv::OpTypeSampledImage) img_ty = eti->elem;
-                        auto it = out.img_type_info.find(img_ty);
-                        if (it != out.img_type_info.end()) {
-                            SpirvDescImgInfo info = it->second;
-                            info.set = sit_d->second;
-                            info.binding = bit_d->second;
-                            out.desc_img_vars[g.result] = info;
+                        if (eti && eti->op == spv::OpTypeSampler) {
+                            out.desc_sampler_vars[g.result] = {sit_d->second, bit_d->second};
+                        } else {
+                            const bool is_sampled_img = (eti && eti->op == spv::OpTypeSampledImage);
+                            if (is_sampled_img) img_ty = eti->elem;
+                            auto it = out.img_type_info.find(img_ty);
+                            if (it != out.img_type_info.end() &&
+                                (!is_sampled_img || it->second.sampled == 1u)) {
+                                SpirvDescImgInfo info = it->second;
+                                info.set = sit_d->second;
+                                info.binding = bit_d->second;
+                                info.is_combined = is_sampled_img;
+                                info.sampler_set = is_sampled_img ? -1 : -2;
+                                info.sampler_binding = is_sampled_img ? -1 : -2;
+                                out.desc_img_vars[g.result] = info;
+                            }
                         }
                     }
                 }
@@ -455,7 +464,10 @@ bool callee_is_pure_scalar(
                 inst.op == spv::OpAtomicIAdd || inst.op == spv::OpAtomicFAddEXT ||
                 inst.op == spv::OpAtomicSMin || inst.op == spv::OpAtomicUMin ||
                 inst.op == spv::OpAtomicSMax || inst.op == spv::OpAtomicUMax ||
-                inst.op == spv::OpAtomicExchange || inst.op == spv::OpConvertUToPtr ||
+                inst.op == spv::OpAtomicExchange || inst.op == spv::OpAtomicAnd ||
+                inst.op == spv::OpAtomicOr || inst.op == spv::OpAtomicXor ||
+                inst.op == spv::OpAtomicCompareExchange || inst.op == spv::OpImageRead ||
+                inst.op == spv::OpImageWrite || inst.op == spv::OpConvertUToPtr ||
                 inst.op == spv::OpCooperativeMatrixLoadKHR || inst.op == spv::OpCooperativeMatrixStoreKHR) {
                 visiting.erase(fn.id);
                 return false;

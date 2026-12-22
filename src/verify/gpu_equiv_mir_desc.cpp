@@ -3,6 +3,7 @@
 #include <brass/mir/function.hpp>
 #include <brass/mir/instruction.hpp>
 #include <brass/mir/opcodes.hpp>
+#include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <unordered_map>
@@ -149,6 +150,69 @@ bool handle_mir_desc_and_image_call(
     std::unordered_map<uint32_t, std::vector<BVNodeId>>& composites,
     const std::function<BVNodeId(const Value*)>& get_v,
     BVNodeId& out_res) {
+    if (sym == "spirv_tex_sample_lod") {
+        if (inst->operand_count() < 7) {
+            trace.supported = false;
+            trace.error_msg = "Malformed spirv_tex_sample_lod arity in GPU MIR tracer";
+            return true;
+        }
+        uint64_t set_c = 0, bind_c = 0, desc_c = 0;
+        if (!extract_const_desc_triple(ctx,
+                                       gpu_coerce_width(ctx, get_v(inst->operand(0)), 32),
+                                       gpu_coerce_width(ctx, get_v(inst->operand(1)), 32),
+                                       gpu_coerce_width(ctx, get_v(inst->operand(2)), 32),
+                                       set_c, bind_c, desc_c)) {
+            trace.supported = false;
+            trace.error_msg = "spirv_tex_sample_lod requires constant in-range descriptor set/binding/desc";
+            return true;
+        }
+        const BVNode sset_n = bv_node(ctx, gpu_coerce_width(ctx, get_v(inst->operand(3)), 32));
+        const BVNode sbind_n = bv_node(ctx, gpu_coerce_width(ctx, get_v(inst->operand(4)), 32));
+        if (sset_n.op != BVOp::Const || sbind_n.op != BVOp::Const) {
+            trace.supported = false;
+            trace.error_msg = "spirv_tex_sample_lod requires constant sampler set/binding";
+            return true;
+        }
+        const int32_t sset = static_cast<int32_t>(static_cast<uint32_t>(sset_n.imm));
+        const int32_t sbind = static_cast<int32_t>(static_cast<uint32_t>(sbind_n.imm));
+        const bool combined = (sset == -1 && sbind == -1);
+        const bool separate = (sset >= 0 && static_cast<uint64_t>(sset) <= kMaxDescSet &&
+                               sbind >= 0 && static_cast<uint64_t>(sbind) <= kMaxDescBinding);
+        if ((!combined && !separate) || (desc_c & 8ULL) != 0ULL || (desc_c & 64ULL) != 0ULL) {
+            trace.supported = false;
+            trace.error_msg = "spirv_tex_sample_lod requires valid sampler binding and non-depth/non-MS image";
+            return true;
+        }
+        const uint32_t ncoords = image_desc_coord_count(static_cast<uint32_t>(desc_c));
+        if (inst->operand_count() != 5u + ncoords + 1u) {
+            trace.supported = false;
+            trace.error_msg = "spirv_tex_sample_lod operand count does not match image dimensionality";
+            return true;
+        }
+        if (!inst->type().is_vector() || inst->type().vector_lanes() != 4 ||
+            gpu_type_bv_width(inst->type().element_type()) != 32u) {
+            trace.supported = false;
+            trace.error_msg = "spirv_tex_sample_lod result must be a 4x32-bit vector";
+            return true;
+        }
+        const uint32_t dsig = canonical_image_desc_sig(static_cast<uint32_t>(desc_c), false);
+        std::vector<BVNodeId> args = {
+            bv_const(ctx, 32, set_c), bv_const(ctx, 32, bind_c), bv_const(ctx, 32, dsig),
+            bv_const(ctx, 32, static_cast<uint32_t>(sset)),
+            bv_const(ctx, 32, static_cast<uint32_t>(sbind))
+        };
+        for (size_t k = 5; k < inst->operand_count(); ++k) {
+            args.push_back(gpu_coerce_width(ctx, get_v(inst->operand(k)), 32));
+        }
+        const bool elem_fl = inst->type().element_type().is_float();
+        std::vector<BVNodeId> lanes;
+        lanes.reserve(4);
+        for (uint32_t c = 0; c < 4; ++c) {
+            lanes.push_back(env.eval_uf(ctx, "spirv_tex_sample_lod_" + std::to_string(c), args, 32, elem_fl));
+        }
+        if (inst->result()) composites[inst->result()->id()] = std::move(lanes);
+        return true;
+    }
     if (sym == "spirv_tex_fetch") {
         if (inst->operand_count() < 7) {
             trace.supported = false;
@@ -166,9 +230,9 @@ bool handle_mir_desc_and_image_call(
             return true;
         }
         const uint32_t ncoords = image_desc_coord_count(static_cast<uint32_t>(desc_c));
-        if (inst->operand_count() != 5u + ncoords + 1u) {
+        if (inst->operand_count() != 5u + ncoords + 1u || (desc_c & 64ULL) != 0ULL) {
             trace.supported = false;
-            trace.error_msg = "spirv_tex_fetch operand count does not match image dimensionality";
+            trace.error_msg = "spirv_tex_fetch operand count or multisampled image unsupported";
             return true;
         }
         const uint32_t dsig = canonical_image_desc_sig(static_cast<uint32_t>(desc_c), false);
@@ -392,6 +456,92 @@ bool handle_mir_desc_and_image_call(
         } else {
             out_res = raw;
         }
+        return true;
+    }
+    if (sym.rfind("spirv_buffer_atomic_", 0) == 0) {
+        const std::string_view rest = sym.substr(20);
+        uint32_t op_tag = 0;
+        bool is_cas = false;
+        bool wide = false;
+        bool is_f32 = false;
+        if (rest == "add_i32" || rest == "add_u32") { op_tag = 1u; }
+        else if (rest == "add_i64") { op_tag = 1u; wide = true; }
+        else if (rest == "min_i32") { op_tag = 2u; }
+        else if (rest == "min_u32") { op_tag = 3u; }
+        else if (rest == "min_i64") { op_tag = 2u; wide = true; }
+        else if (rest == "min_u64") { op_tag = 3u; wide = true; }
+        else if (rest == "max_i32") { op_tag = 4u; }
+        else if (rest == "max_u32") { op_tag = 5u; }
+        else if (rest == "max_i64") { op_tag = 4u; wide = true; }
+        else if (rest == "max_u64") { op_tag = 5u; wide = true; }
+        else if (rest == "exch_i32" || rest == "exch_u32") { op_tag = 6u; }
+        else if (rest == "exch_f32") { op_tag = 6u; is_f32 = true; }
+        else if (rest == "exch_i64") { op_tag = 6u; wide = true; }
+        else if (rest == "and_i32" || rest == "and_u32") { op_tag = 7u; }
+        else if (rest == "and_i64") { op_tag = 7u; wide = true; }
+        else if (rest == "or_i32" || rest == "or_u32") { op_tag = 8u; }
+        else if (rest == "or_i64") { op_tag = 8u; wide = true; }
+        else if (rest == "xor_i32" || rest == "xor_u32") { op_tag = 9u; }
+        else if (rest == "xor_i64") { op_tag = 9u; wide = true; }
+        else if (rest == "cas_i32" || rest == "cas_u32") { op_tag = 10u; is_cas = true; }
+        else if (rest == "cas_i64") { op_tag = 10u; is_cas = true; wide = true; }
+        else {
+            trace.supported = false;
+            trace.error_msg = "Unsupported descriptor buffer atomic intrinsic: " + std::string(sym);
+            return true;
+        }
+        const size_t expected_ops = is_cas ? 6u : 5u;
+        if (inst->operand_count() != expected_ops) {
+            trace.supported = false;
+            trace.error_msg = "Malformed spirv_buffer_atomic arity in GPU MIR tracer";
+            return true;
+        }
+        const Type expect_ty = wide ? Type::i64() : (is_f32 ? Type::f32() : Type::i32());
+        const Value* cmp_op = is_cas ? inst->operand(4) : nullptr;
+        const Value* val_op = inst->operand(is_cas ? 5 : 4);
+        if (inst->type() != expect_ty || !val_op || val_op->type() != expect_ty ||
+            (is_cas && (!cmp_op || cmp_op->type() != expect_ty))) {
+            trace.supported = false;
+            trace.error_msg = "spirv_buffer_atomic operand/result type mismatch";
+            return true;
+        }
+        uint64_t set_c = 0, bind_c = 0, desc_c = 0;
+        if (!extract_const_desc_triple(ctx,
+                                       gpu_coerce_width(ctx, get_v(inst->operand(0)), 32),
+                                       gpu_coerce_width(ctx, get_v(inst->operand(1)), 32),
+                                       gpu_coerce_width(ctx, get_v(inst->operand(2)), 32),
+                                       set_c, bind_c, desc_c)) {
+            trace.supported = false;
+            trace.error_msg = "spirv_buffer_atomic requires constant in-range descriptor set/binding/desc";
+            return true;
+        }
+        if ((desc_c & 1ULL) == 0ULL) {
+            trace.supported = false;
+            trace.error_msg = "spirv_buffer_atomic requires a StorageBuffer descriptor";
+            return true;
+        }
+        const uint32_t nb = wide ? 8u : 4u;
+        const uint32_t rw = nb * 8u;
+        const uint32_t sh = wide ? 3u : 2u;
+        BVNodeId off32 = gpu_coerce_width(ctx, get_v(inst->operand(3)), 32, false);
+        BVNodeId addr64 = make_desc_buf_addr64(ctx, true, set_c, bind_c, off32, sh);
+        BVNodeId arg_v = gpu_coerce_width(ctx, get_v(val_op), rw);
+        BVNodeId cmp_v = is_cas ? gpu_coerce_width(ctx, get_v(cmp_op), rw) : 0;
+        BVNodeId old_v = env.read_mem(ctx, false, trace.global_stores, addr64, nb);
+        BVNodeId new_v = arg_v;
+        if (op_tag == 1u) new_v = bv_bin(ctx, BVOp::Add, rw, old_v, arg_v);
+        else if (op_tag == 2u) new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Slt, 1, old_v, arg_v), old_v, arg_v);
+        else if (op_tag == 3u) new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ult, 1, old_v, arg_v), old_v, arg_v);
+        else if (op_tag == 4u) new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Sgt, 1, old_v, arg_v), old_v, arg_v);
+        else if (op_tag == 5u) new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ugt, 1, old_v, arg_v), old_v, arg_v);
+        else if (op_tag == 7u) new_v = bv_bin(ctx, BVOp::And, rw, old_v, arg_v);
+        else if (op_tag == 8u) new_v = bv_bin(ctx, BVOp::Or, rw, old_v, arg_v);
+        else if (op_tag == 9u) new_v = bv_bin(ctx, BVOp::Xor, rw, old_v, arg_v);
+        else if (op_tag == 10u) new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Eq, 1, old_v, cmp_v), arg_v, old_v);
+        trace.global_stores.push_back({reach_cond, addr64, nb, new_v});
+        trace.atomics.push_back({reach_cond, addr64, nb, op_tag,
+                                 static_cast<uint32_t>(spv::ScopeDevice), 0u, arg_v, cmp_v});
+        out_res = old_v;
         return true;
     }
     if (sym.rfind("spirv_buffer_", 0) == 0 || sym.rfind("spirv_img_", 0) == 0 || sym.rfind("spirv_tex_", 0) == 0) {

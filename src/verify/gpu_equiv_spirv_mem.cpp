@@ -269,9 +269,12 @@ void handle_spirv_load(
 
     if (minfo.desc_img_vars.count(ptr_id)) {
         cur.img_refs[inst.result] = minfo.desc_img_vars[ptr_id];
-    } else if (rti && (rti->op == spv::OpTypeImage || rti->op == spv::OpTypeSampledImage)) {
+    } else if (minfo.desc_sampler_vars.count(ptr_id)) {
+        cur.sampler_refs[inst.result] = minfo.desc_sampler_vars[ptr_id];
+    } else if (rti && (rti->op == spv::OpTypeImage || rti->op == spv::OpTypeSampledImage ||
+                       rti->op == spv::OpTypeSampler)) {
         trace.supported = false;
-        trace.error_msg = "Unresolved image descriptor variable in SPIR-V OpLoad";
+        trace.error_msg = "Unresolved image/sampler descriptor variable in SPIR-V OpLoad";
         return;
     } else if (minfo.var_composites.count(ptr_id)) {
         cur.composites[inst.result] = minfo.var_composites[ptr_id];
@@ -540,6 +543,8 @@ bool handle_spirv_function_call(
     sub_st.cond = cur.cond;
     sub_st.vals = minfo.global_vals;
     sub_st.composites = minfo.global_composites;
+    sub_st.img_refs = cur.img_refs;
+    sub_st.sampler_refs = cur.sampler_refs;
     sub_st.local_vars = cur.local_vars;
     sub_st.local_slots = cur.local_slots;
     for (size_t k = 0; k < callee.params.size() && (k + 1) < inst.operands.size(); ++k) {
@@ -588,13 +593,111 @@ bool handle_spirv_image_and_desc_op(
         }
     };
 
-    if (inst.op == spv::OpImage || inst.op == spv::OpSampledImage) {
-        if (inst.operands.empty() || !cur.img_refs.count(inst.operands[0].value)) {
+    if (inst.op == spv::OpImage) {
+        if (inst.operands.size() != 1 || !cur.img_refs.count(inst.operands[0].value)) {
             trace.supported = false;
-            trace.error_msg = "Unresolved image descriptor in SPIR-V OpImage/OpSampledImage";
+            trace.error_msg = "Unresolved image descriptor in SPIR-V OpImage";
             return false;
         }
-        cur.img_refs[inst.result] = cur.img_refs[inst.operands[0].value];
+        SpirvDescImgInfo info = cur.img_refs[inst.operands[0].value];
+        if (!info.is_combined || info.sampled != 1u) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImage requires a combined OpTypeSampledImage operand";
+            return false;
+        }
+        info.is_combined = false;
+        info.sampler_set = -2;
+        info.sampler_binding = -2;
+        cur.img_refs[inst.result] = info;
+        return true;
+    }
+    if (inst.op == spv::OpSampledImage) {
+        if (inst.operands.size() != 2 || !cur.img_refs.count(inst.operands[0].value) ||
+            !cur.sampler_refs.count(inst.operands[1].value)) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved image or sampler descriptor in SPIR-V OpSampledImage";
+            return false;
+        }
+        SpirvDescImgInfo info = cur.img_refs[inst.operands[0].value];
+        if (info.sampled != 1u || info.is_combined) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpSampledImage requires a separate sampled OpTypeImage";
+            return false;
+        }
+        const auto [sset, sbind] = cur.sampler_refs[inst.operands[1].value];
+        info.sampler_set = static_cast<int32_t>(sset);
+        info.sampler_binding = static_cast<int32_t>(sbind);
+        info.is_combined = true;
+        cur.img_refs[inst.result] = info;
+        return true;
+    }
+    if (inst.op == spv::OpImageSampleExplicitLod) {
+        if (inst.operands.size() != 4 || !cur.img_refs.count(inst.operands[0].value) ||
+            inst.operands[2].value != static_cast<uint32_t>(spv::ImageOperandsLodMask)) {
+            trace.supported = false;
+            trace.error_msg = "Unsupported or unresolved SPIR-V OpImageSampleExplicitLod";
+            return false;
+        }
+        if (!rti || rti->op != spv::OpTypeVector || rti->width != 4 || spirv_type_width(mod, rti->elem) != 32u) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageSampleExplicitLod result must be a 4x32-bit vector";
+            return false;
+        }
+        const auto& img = cur.img_refs[inst.operands[0].value];
+        if (img.sampled != 1u || !img.is_combined || (img.desc_sig & 8u) != 0u || (img.desc_sig & 64u) != 0u) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageSampleExplicitLod requires a non-depth/non-MS sampled image with sampler";
+            return false;
+        }
+        const spirv::Id coord_id = inst.operands[1].value;
+        const spirv::Id lod_id = inst.operands[3].value;
+        auto is_f32_scalar_or_vec = [&](spirv::Id vid, bool allow_vec) -> bool {
+            auto tit = minfo.value_types.find(vid);
+            if (tit == minfo.value_types.end()) return false;
+            const spirv::TypeInfo* vti = mod.type_info(tit->second);
+            if (!vti) return false;
+            if (vti->op == spv::OpTypeFloat && vti->width == 32u) return true;
+            if (allow_vec && vti->op == spv::OpTypeVector) {
+                const spirv::TypeInfo* eti = mod.type_info(vti->elem);
+                return eti && eti->op == spv::OpTypeFloat && eti->width == 32u;
+            }
+            return false;
+        };
+        auto lod_it = cur.vals.find(lod_id);
+        if (lod_it == cur.vals.end() || !is_f32_scalar_or_vec(lod_id, false) ||
+            !is_f32_scalar_or_vec(coord_id, true) ||
+            (!cur.composites.count(coord_id) && !cur.vals.count(coord_id))) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageSampleExplicitLod requires resolved f32 coord and f32 lod";
+            return false;
+        }
+        std::vector<BVNodeId> coords;
+        collect_coords(coord_id, coords);
+        if (coords.size() != img.n_coords) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageSampleExplicitLod coordinate count mismatches image dimension";
+            return false;
+        }
+        bool elem_fl = is_fl;
+        spirv_type_width(mod, rti->elem, &elem_fl);
+        if (elem_fl != ((img.desc_sig & 0x30u) == 0u)) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpImageSampleExplicitLod result scalar kind mismatches image type";
+            return false;
+        }
+        std::vector<BVNodeId> args = {
+            bv_const(ctx, 32, img.set), bv_const(ctx, 32, img.binding), bv_const(ctx, 32, img.desc_sig),
+            bv_const(ctx, 32, static_cast<uint32_t>(img.sampler_set)),
+            bv_const(ctx, 32, static_cast<uint32_t>(img.sampler_binding))
+        };
+        for (BVNodeId c : coords) args.push_back(c);
+        args.push_back(gpu_coerce_width(ctx, lod_it->second, 32));
+        std::vector<BVNodeId> lanes;
+        lanes.reserve(4);
+        for (uint32_t c = 0; c < 4; ++c) {
+            lanes.push_back(env.eval_uf(ctx, "spirv_tex_sample_lod_" + std::to_string(c), args, 32, elem_fl));
+        }
+        cur.composites[inst.result] = std::move(lanes);
         return true;
     }
     auto build_img_slot_base = [&](const SpirvDescImgInfo& img, const std::vector<BVNodeId>& coords) -> BVNodeId {
@@ -625,9 +728,9 @@ bool handle_spirv_image_and_desc_op(
             return false;
         }
         const auto& img = cur.img_refs[inst.operands[0].value];
-        if (img.sampled != 1u) {
+        if (img.sampled != 1u || img.is_combined || (img.desc_sig & 64u) != 0u) {
             trace.supported = false;
-            trace.error_msg = "SPIR-V OpImageFetch requires a sampled image (Sampled=1)";
+            trace.error_msg = "SPIR-V OpImageFetch requires an unwrapped non-MS sampled image (Sampled=1)";
             return false;
         }
         std::vector<BVNodeId> coords;
@@ -742,6 +845,123 @@ bool handle_spirv_image_and_desc_op(
         return true;
     }
     return false;
+}
+
+bool handle_spirv_atomic(
+    SpirvExecContext& sc,
+    SpirvExecState& cur,
+    const spirv::Inst& inst,
+    uint32_t rw,
+    const spirv::TypeInfo* rti,
+    BVNodeId& out_res) {
+    BVContext& ctx = sc.ctx;
+    const spirv::Module& mod = sc.mod;
+    GpuSymEnv& env = sc.env;
+    SpirvModuleInfo& minfo = sc.minfo;
+    GpuExecTrace& trace = sc.trace;
+    auto get_v = [&](spirv::Id id) -> BVNodeId {
+        auto it = cur.vals.find(id);
+        return (it != cur.vals.end()) ? it->second : bv_const(ctx, 32, 0);
+    };
+    const bool is_cas = (inst.op == spv::OpAtomicCompareExchange);
+    if (inst.operands.size() != (is_cas ? 6u : 4u)) {
+        trace.supported = false;
+        trace.error_msg = "Malformed SPIR-V OpAtomic operand count";
+        return false;
+    }
+    const spirv::Id ptr_id = inst.operands[0].value;
+    auto lookup_scalar = [&](spirv::Id id, uint32_t expect_w, BVNodeId& out_v) -> bool {
+        auto it = cur.vals.find(id);
+        if (it == cur.vals.end() || ctx.width(it->second) != expect_w) return false;
+        out_v = it->second;
+        return true;
+    };
+    BVNodeId arg = 0;
+    BVNodeId cmp = 0;
+    const uint32_t nb = std::max(1u, rw / 8u);
+    const bool is_sh = cur.chains.count(ptr_id) && cur.chains[ptr_id].is_workgroup;
+    const bool is_desc = cur.chains.count(ptr_id) && cur.chains[ptr_id].is_desc_buf;
+    if (is_desc) {
+        if (!lookup_scalar(inst.operands[is_cas ? 4 : 3].value, rw, arg) ||
+            (is_cas && !lookup_scalar(inst.operands[5].value, rw, cmp))) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved or mismatched-width operand in descriptor buffer SPIR-V OpAtomic";
+            return false;
+        }
+    } else {
+        arg = gpu_coerce_width(ctx, get_v(inst.operands[is_cas ? 4 : 3].value), rw);
+        cmp = is_cas ? gpu_coerce_width(ctx, get_v(inst.operands[5].value), rw) : 0;
+    }
+    BVNodeId caddr = 0;
+    if (is_sh) {
+        const auto& ch = cur.chains[ptr_id];
+        record_shared_access(ctx, trace, cur.cond, false, ch.index, ch.elem_idx, nb);
+        record_shared_access(ctx, trace, cur.cond, true, ch.index, ch.elem_idx, nb);
+        caddr = make_shared_canonical_addr(ctx, ch.index, ch.elem_idx, nb);
+    } else if (is_desc) {
+        const auto& ch = cur.chains[ptr_id];
+        if (!ch.desc_buf_is_storage || ch.desc_buf_elem_bytes != nb || (nb != 4u && nb != 8u) ||
+            !rti || rti->op != spv::OpTypeInt || (rw != 32u && rw != 64u)) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpAtomic on read-only Uniform or mismatched descriptor buffer element";
+            return false;
+        }
+        caddr = ch.direct_val;
+    } else {
+        auto ptit = minfo.value_types.find(ptr_id);
+        const spirv::TypeInfo* pti = (ptit != minfo.value_types.end()) ? mod.type_info(ptit->second) : nullptr;
+        if (!pti || pti->op != spv::OpTypePointer ||
+            pti->storage != spv::StorageClassPhysicalStorageBuffer) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved non-physical pointer in SPIR-V OpAtomic";
+            return false;
+        }
+        caddr = gpu_coerce_width(ctx, get_v(ptr_id), 64);
+        record_global_access(ctx, trace, env, cur.cond, false, caddr, nb);
+        record_global_access(ctx, trace, env, cur.cond, true, caddr, nb);
+    }
+    auto& st_vec = is_sh ? trace.shared_stores : trace.global_stores;
+    BVNodeId old_v = env.read_mem(ctx, is_sh, st_vec, caddr, nb);
+    BVNodeId new_v = arg;
+    uint32_t op_tag = 0;
+    if (inst.op == spv::OpAtomicIAdd) { op_tag = 1u; new_v = bv_bin(ctx, BVOp::Add, rw, old_v, arg); }
+    else if (inst.op == spv::OpAtomicFAddEXT) { new_v = env.eval_uf(ctx, "fp_add", {old_v, arg}, rw, true); }
+    else if (inst.op == spv::OpAtomicSMin) { op_tag = 2u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Slt, 1, old_v, arg), old_v, arg); }
+    else if (inst.op == spv::OpAtomicUMin) { op_tag = 3u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ult, 1, old_v, arg), old_v, arg); }
+    else if (inst.op == spv::OpAtomicSMax) { op_tag = 4u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Sgt, 1, old_v, arg), old_v, arg); }
+    else if (inst.op == spv::OpAtomicUMax) { op_tag = 5u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ugt, 1, old_v, arg), old_v, arg); }
+    else if (inst.op == spv::OpAtomicExchange) { op_tag = 6u; }
+    else if (inst.op == spv::OpAtomicAnd) { op_tag = 7u; new_v = bv_bin(ctx, BVOp::And, rw, old_v, arg); }
+    else if (inst.op == spv::OpAtomicOr) { op_tag = 8u; new_v = bv_bin(ctx, BVOp::Or, rw, old_v, arg); }
+    else if (inst.op == spv::OpAtomicXor) { op_tag = 9u; new_v = bv_bin(ctx, BVOp::Xor, rw, old_v, arg); }
+    else if (is_cas) { op_tag = 10u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Eq, 1, old_v, cmp), arg, old_v); }
+    st_vec.push_back({cur.cond, caddr, nb, new_v});
+    if (is_desc) {
+        BVNodeId sc_id = 0, sem_id = 0, nsem_id = 0;
+        if (op_tag == 0u ||
+            !lookup_scalar(inst.operands[1].value, 32u, sc_id) ||
+            !lookup_scalar(inst.operands[2].value, 32u, sem_id) ||
+            (is_cas && !lookup_scalar(inst.operands[3].value, 32u, nsem_id))) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved or non-32-bit scope/semantics in descriptor buffer SPIR-V OpAtomic";
+            return false;
+        }
+        const BVNode sc_n = bv_node(ctx, sc_id);
+        const BVNode sem_n = bv_node(ctx, sem_id);
+        const BVNode nsem_n = is_cas ? bv_node(ctx, nsem_id) : BVNode{};
+        if (sc_n.op != BVOp::Const || sem_n.op != BVOp::Const ||
+            (is_cas && nsem_n.op != BVOp::Const)) {
+            trace.supported = false;
+            trace.error_msg = "Non-constant scope/semantics in descriptor buffer SPIR-V OpAtomic";
+            return false;
+        }
+        const uint32_t scope_c = static_cast<uint32_t>(sc_n.imm);
+        const uint64_t sem_c = static_cast<uint64_t>(static_cast<uint32_t>(sem_n.imm)) |
+                               (is_cas ? (static_cast<uint64_t>(static_cast<uint32_t>(nsem_n.imm)) << 32) : 0ULL);
+        trace.atomics.push_back({cur.cond, caddr, nb, op_tag, scope_c, sem_c, arg, cmp});
+    }
+    out_res = old_v;
+    return true;
 }
 
 } // namespace brass::verify::spirv_detail

@@ -346,11 +346,17 @@ bool try_prepare_spirv_loop_cutset(
                 }
             } else if (inst.op == spv::OpFunctionCall) {
                 return false;
-            } else if (inst.op == spv::OpStore ||
+            } else if (inst.op == spv::OpImageWrite) {
+                writes_global = true;
+            } else if (inst.op == spv::OpStore || inst.op == spv::OpAtomicFAddEXT ||
                        (inst.op >= spv::OpAtomicLoad && inst.op <= spv::OpAtomicXor)) {
                 if (inst.op == spv::OpAtomicLoad || inst.operands.empty()) continue;
                 spirv::Id ptr_id = inst.operands[0].value;
                 spirv::Id root = ptr_root.count(ptr_id) ? ptr_root[ptr_id] : ptr_id;
+                const bool is_desc = sc.minfo.desc_buf_vars.count(root) > 0 ||
+                                     (cur.chains.count(ptr_id) && cur.chains.at(ptr_id).is_desc_buf) ||
+                                     (cur.chains.count(root) && cur.chains.at(root).is_desc_buf);
+                if (is_desc && inst.op != spv::OpStore) return false;
                 bool is_wg = sc.minfo.workgroup_var_idx.count(root) > 0 ||
                              (cur.chains.count(ptr_id) && cur.chains.at(ptr_id).is_workgroup) ||
                              (cur.chains.count(root) && cur.chains.at(root).is_workgroup);

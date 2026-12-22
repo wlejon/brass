@@ -60,6 +60,17 @@ struct GpuLoopObligation {
     std::string label;
 };
 
+struct GpuSymAtomic {
+    BVNodeId reach_cond = 0;
+    BVNodeId addr = 0;
+    uint32_t num_bytes = 0;
+    uint32_t op_tag = 0;      // 1=add,2=smin,3=umin,4=smax,5=umax,6=exch,7=and,8=or,9=xor,10=cas
+    uint32_t scope = 0;
+    uint64_t semantics = 0;   // low 32b: main/equal semantics; high 32b: unequal semantics (CAS)
+    BVNodeId arg = 0;
+    BVNodeId cmp = 0;         // non-zero only for CAS
+};
+
 struct GpuExecTrace {
     bool supported = true;
     std::string error_msg;
@@ -71,6 +82,7 @@ struct GpuExecTrace {
     std::vector<GpuSharedAllocInfo> shared_allocs;
     std::vector<GpuSymStore> global_stores;
     std::vector<GpuSymStore> shared_stores;
+    std::vector<GpuSymAtomic> atomics;
     std::vector<GpuSymAccess> accesses;
     std::vector<GpuSymBarrier> barriers;
     std::vector<GpuLoopObligation> loop_obligations;
@@ -232,6 +244,11 @@ GpuExecTrace execute_gpu_ptx(
     const ptx::Function& fn,
     GpuSymEnv& env,
     const EquivOptions& opts);
+
+BVNodeId build_gpu_atomics_diff(
+    BVContext& ctx,
+    const std::vector<GpuSymAtomic>& a,
+    const std::vector<GpuSymAtomic>& b);
 
 EquivResult compare_gpu_traces(
     BVContext& ctx,

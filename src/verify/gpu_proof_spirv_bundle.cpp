@@ -313,8 +313,11 @@ bool extract_mir_spirv_equiv_vcs(
         smem_diff = bv_bin(ctx, BVOp::Ne, 1, sa, sb);
     }
 
+    BVNodeId atom_diff = build_gpu_atomics_diff(ctx, mir_trace.atomics, spv_trace.atomics);
+
     BVNodeId post_trap_diff = bv_bin(ctx, BVOp::And, 1, no_trap,
-        bv_bin(ctx, BVOp::Or, 1, bar_diff, bv_bin(ctx, BVOp::Or, 1, gmem_diff, smem_diff)));
+        bv_bin(ctx, BVOp::Or, 1, bv_bin(ctx, BVOp::Or, 1, bar_diff, atom_diff),
+            bv_bin(ctx, BVOp::Or, 1, gmem_diff, smem_diff)));
     BVNodeId any_diff = bv_bin(ctx, BVOp::And, 1, domain,
         bv_bin(ctx, BVOp::Or, 1, trap_diff, post_trap_diff));
     out_vcs.push_back(SpirvEquivVc{"spirv_equiv.trace_diff", any_diff});

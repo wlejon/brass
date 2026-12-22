@@ -203,6 +203,7 @@ bool execute_spirv_function_body(
                 }
                 for (const auto& [aid, ainfo] : cur_st.chains) st.chains[aid] = ainfo;
                 for (const auto& [iid, iinfo] : cur_st.img_refs) st.img_refs[iid] = iinfo;
+                for (const auto& [sid, sinfo] : cur_st.sampler_refs) st.sampler_refs[sid] = sinfo;
                 for (const auto& [lid, linfo] : cur_st.local_vars) st.local_vars[lid] = linfo;
                 st.cond = merged;
                 return;
@@ -215,6 +216,7 @@ bool execute_spirv_function_body(
         ns.composites = std::move(next_comps);
         ns.chains = cur_st.chains;
         ns.img_refs = cur_st.img_refs;
+        ns.sampler_refs = cur_st.sampler_refs;
         ns.local_vars = cur_st.local_vars;
         ns.local_slots = cur_st.local_slots;
         worklist.push_back(std::move(ns));
@@ -329,6 +331,7 @@ bool execute_spirv_function_body(
                 break;
             case spv::OpImage:
             case spv::OpSampledImage:
+            case spv::OpImageSampleExplicitLod:
             case spv::OpImageFetch:
             case spv::OpImageRead:
             case spv::OpImageWrite:
@@ -779,35 +782,13 @@ bool execute_spirv_function_body(
             case spv::OpAtomicUMin:
             case spv::OpAtomicSMax:
             case spv::OpAtomicUMax:
-            case spv::OpAtomicExchange: {
-                spirv::Id ptr_id = inst.operands[0].value;
-                BVNodeId arg = gpu_coerce_width(ctx, get_v(inst.operands[3].value), rw);
-                uint32_t nb = std::max(1u, rw / 8u);
-                bool is_sh = cur.chains.count(ptr_id) && cur.chains[ptr_id].is_workgroup;
-                BVNodeId caddr = 0;
-                if (is_sh) {
-                    const auto& ch = cur.chains[ptr_id];
-                    record_shared_access(ctx, trace, cur.cond, false, ch.index, ch.elem_idx, nb);
-                    record_shared_access(ctx, trace, cur.cond, true, ch.index, ch.elem_idx, nb);
-                    caddr = make_shared_canonical_addr(ctx, ch.index, ch.elem_idx, nb);
-                } else {
-                    caddr = gpu_coerce_width(ctx, get_v(ptr_id), 64);
-                    record_global_access(ctx, trace, env, cur.cond, false, caddr, nb);
-                    record_global_access(ctx, trace, env, cur.cond, true, caddr, nb);
-                }
-                auto& st_vec = is_sh ? trace.shared_stores : trace.global_stores;
-                BVNodeId old_v = env.read_mem(ctx, is_sh, st_vec, caddr, nb);
-                BVNodeId new_v = arg;
-                if (inst.op == spv::OpAtomicIAdd) new_v = bv_bin(ctx, BVOp::Add, rw, old_v, arg);
-                else if (inst.op == spv::OpAtomicFAddEXT) new_v = env.eval_uf(ctx, "fp_add", {old_v, arg}, rw, true);
-                else if (inst.op == spv::OpAtomicSMin) new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Slt, 1, old_v, arg), old_v, arg);
-                else if (inst.op == spv::OpAtomicUMin) new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ult, 1, old_v, arg), old_v, arg);
-                else if (inst.op == spv::OpAtomicSMax) new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Sgt, 1, old_v, arg), old_v, arg);
-                else if (inst.op == spv::OpAtomicUMax) new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ugt, 1, old_v, arg), old_v, arg);
-                st_vec.push_back({cur.cond, caddr, nb, new_v});
-                res = old_v;
+            case spv::OpAtomicExchange:
+            case spv::OpAtomicAnd:
+            case spv::OpAtomicOr:
+            case spv::OpAtomicXor:
+            case spv::OpAtomicCompareExchange:
+                if (!handle_spirv_atomic(sc, cur, inst, rw, rti, res)) return false;
                 break;
-            }
             case spv::OpFunctionCall:
                 if (!handle_spirv_function_call(sc, cur, inst, call_depth, rw, is_fl, rti, res)) return false;
                 break;
