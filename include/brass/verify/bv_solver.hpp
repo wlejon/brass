@@ -1,5 +1,6 @@
 #pragma once
 
+#include <brass/verify/sat_proof.hpp>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -271,6 +272,54 @@ SolveOutcome solve_nonzero(
 void set_strict_solver_check(bool enabled) noexcept;
 bool strict_solver_check_enabled() noexcept;
 uint64_t unsat_sample_checks_performed() noexcept;
+
+/// Enable or query live LRAT proof verification for CDCL SAT UNSAT results
+/// (also enabled automatically when BRASS_VERIFY_SAT_PROOFS=1 is set).
+void set_verify_sat_proofs(bool enabled) noexcept;
+bool verify_sat_proofs_enabled() noexcept;
+uint64_t sat_proofs_verified_count() noexcept;
+
+enum class ProofCertificateKind : uint8_t {
+    None = 0,
+    SatModelVerified,       // Concrete model verified by eval_concrete(bad_cond, model) != 0
+    ConstantFalse,          // bad_cond is statically constant 0
+    LratSatProof,           // Bit-blasted CDCL UNSAT with independently verified LRAT proof
+    SimplexFarkasProof,     // Linear integer arithmetic UNSAT with independently verified Farkas/B&B proof
+    HeuristicUnchecked      // Fast tier verdict when checked proof was not required
+};
+
+struct CertifiedSolveOptions {
+    uint32_t max_sat_conflicts = 10000;
+    /// When true, never return Unsat without an independently verified certificate
+    /// (ConstantFalse, SimplexFarkasProof, or LratSatProof). Heuristic UNSAT shortcuts
+    /// are bypassed in favor of proof-producing solving.
+    bool require_checked_proof = true;
+    /// Retain the full SatProof object in CertifiedSolveOutcome when LratSatProof is used.
+    bool retain_sat_proof = true;
+};
+
+struct CertifiedSolveOutcome {
+    SolveOutcome::Status status = SolveOutcome::Unknown;
+    std::vector<uint64_t> model;
+    ProofCertificateKind cert_kind = ProofCertificateKind::None;
+    bool independently_verified = false;
+    /// True when Array/UF Ackermann/McCarthy elimination lowered the query to
+    /// pure BV before proof generation (so the proof certifies the lowered BV
+    /// formula, and Sat models cannot be replayed directly via ctx.eval_concrete).
+    bool used_theory_lowering = false;
+    uint64_t proof_steps_checked = 0;
+    uint64_t proof_hints_checked = 0;
+    std::pair<uint64_t, uint64_t> proof_hash{0, 0};
+    SatProof sat_proof;
+    std::string diagnostic;
+};
+
+/// Solve `bad_cond != 0` with an independently verified proof certificate.
+CertifiedSolveOutcome solve_nonzero_certified(
+    const BVContext& ctx,
+    BVNodeId bad_cond,
+    const CertifiedSolveOptions& opts = {}
+);
 
 struct MagicConstU32 {
     uint32_t multiplier = 0;

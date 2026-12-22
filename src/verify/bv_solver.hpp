@@ -55,4 +55,14 @@ SolveOutcome solve_nonzero_internal(
     bool allow_substitution
 );
 
+SolveOutcome solve_bitblasted_cdcl(
+    const BVContext& ctx,
+    BVNodeId bad_cond,
+    uint32_t max_sat_conflicts,
+    bool record_and_verify_proof,
+    bool allow_bound_narrowing,
+    bool allow_fp_icp_fallback,
+    CertifiedSolveOutcome* cert_out = nullptr
+);
+
 } // namespace brass::verify

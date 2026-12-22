@@ -12,8 +12,10 @@ namespace brass::verify {
 
 namespace {
 
-constexpr uint32_t kReceiptSchemaVersion = 1;
-constexpr size_t kSerializedReceiptBytes = 71;
+constexpr uint32_t kReceiptSchemaVersionV1 = 1;
+constexpr uint32_t kReceiptSchemaVersionV2 = 2;
+constexpr size_t kSerializedReceiptBytesV1 = 71;
+constexpr size_t kSerializedReceiptBytesV2 = 95;
 
 class Hash128 {
 public:
@@ -111,6 +113,18 @@ std::pair<uint64_t, uint64_t> hash_gpu_contract(const GpuKernelContract& contrac
     return h.finish();
 }
 
+std::pair<uint64_t, uint64_t> hash_gpu_proof_bundle(std::span<const SatProof> proofs) noexcept {
+    Hash128 h;
+    h.mix_u64(0x47505550524F4F46ULL); // "GPUPROOF"
+    h.mix_u64(proofs.size());
+    for (const SatProof& p : proofs) {
+        const auto [plo, phi] = hash_sat_proof(p);
+        h.mix_u64(plo);
+        h.mix_u64(phi);
+    }
+    return h.finish();
+}
+
 uint64_t current_codegen_fingerprint_hash() noexcept {
     const std::string_view fp = brass::gpu_codegen_fingerprint();
     Hash128 h;
@@ -127,7 +141,7 @@ GpuProofReceipt issue_gpu_proof_receipt(
     HardeningTier tier,
     uint32_t clamped_accesses) noexcept {
     GpuProofReceipt r;
-    r.schema_version = kReceiptSchemaVersion;
+    r.schema_version = kReceiptSchemaVersionV1;
     const auto [spv_lo, spv_hi] = hash_spirv_words(spirv_words);
     const auto [ctr_lo, ctr_hi] = hash_gpu_contract(contract);
     r.spirv_hash_lo = spv_lo;
@@ -146,13 +160,39 @@ GpuProofReceipt issue_gpu_proof_receipt(
     return r;
 }
 
+GpuProofBundle issue_gpu_proof_bundle(
+    std::span<const uint32_t> spirv_words,
+    const GpuKernelContract& contract,
+    const GpuMemorySafetyResult& mem,
+    const BarrierUniformityResult& bar,
+    std::vector<SatProof> sat_proofs,
+    HardeningTier tier,
+    uint32_t clamped_accesses) {
+    GpuProofBundle bundle;
+    bundle.receipt = issue_gpu_proof_receipt(spirv_words, contract, mem, bar, tier, clamped_accesses);
+    bundle.receipt.schema_version = kReceiptSchemaVersionV2;
+    const auto [blo, bhi] = hash_gpu_proof_bundle(sat_proofs);
+    bundle.receipt.proof_bundle_hash_lo = blo;
+    bundle.receipt.proof_bundle_hash_hi = bhi;
+    bundle.receipt.proof_count = static_cast<uint32_t>(sat_proofs.size());
+    uint64_t total_steps = 0;
+    for (const SatProof& p : sat_proofs) {
+        total_steps += p.steps.size();
+    }
+    bundle.receipt.checked_proof_steps = static_cast<uint32_t>(
+        total_steps > UINT32_MAX ? UINT32_MAX : total_steps);
+    bundle.sat_proofs = std::move(sat_proofs);
+    return bundle;
+}
+
 bool verify_gpu_proof_receipt(
     const GpuProofReceipt& receipt,
     std::span<const uint32_t> spirv_words,
     const GpuKernelContract& contract,
     std::string* err_out,
     bool require_pure_smt) {
-    if (receipt.schema_version != kReceiptSchemaVersion) {
+    if (receipt.schema_version != kReceiptSchemaVersionV1 &&
+        receipt.schema_version != kReceiptSchemaVersionV2) {
         return fail_receipt(err_out, "GPU proof receipt schema_version mismatch");
     }
     if (receipt.codegen_fp_hash != current_codegen_fingerprint_hash()) {
@@ -179,12 +219,56 @@ bool verify_gpu_proof_receipt(
     if (!mem_proven && !hybrid_ok) {
         return fail_receipt(err_out, "GPU proof receipt memory safety not proven");
     }
+    if (receipt.schema_version >= kReceiptSchemaVersionV2 &&
+        (receipt.proof_count == 0 || receipt.checked_proof_steps == 0)) {
+        return fail_receipt(err_out, "GPU proof receipt v2 requires non-empty proof bundle metadata");
+    }
+    return true;
+}
+
+bool verify_gpu_proof_bundle(
+    const GpuProofBundle& bundle,
+    std::span<const uint32_t> spirv_words,
+    const GpuKernelContract& contract,
+    std::string* err_out,
+    bool require_pure_smt) {
+    if (!verify_gpu_proof_receipt(bundle.receipt, spirv_words, contract, err_out, require_pure_smt)) {
+        return false;
+    }
+    if (bundle.receipt.schema_version < kReceiptSchemaVersionV2) {
+        return fail_receipt(err_out, "GPU proof bundle requires schema_version >= 2");
+    }
+    if (bundle.sat_proofs.empty() || bundle.sat_proofs.size() != bundle.receipt.proof_count) {
+        return fail_receipt(err_out, "GPU proof bundle SAT proof count mismatch");
+    }
+    const auto [blo, bhi] = hash_gpu_proof_bundle(bundle.sat_proofs);
+    if (bundle.receipt.proof_bundle_hash_lo != blo || bundle.receipt.proof_bundle_hash_hi != bhi) {
+        return fail_receipt(err_out, "GPU proof bundle SAT proof digest mismatch");
+    }
+    uint64_t total_steps = 0;
+    for (size_t i = 0; i < bundle.sat_proofs.size(); ++i) {
+        const SatProofCheckResult chk = verify_lrat_proof(bundle.sat_proofs[i]);
+        if (!chk.valid) {
+            if (err_out) {
+                *err_out = "GPU proof bundle LRAT proof[" + std::to_string(i) +
+                           "] failed verification: " + chk.diagnostic;
+            }
+            return false;
+        }
+        total_steps += chk.steps_checked;
+    }
+    const uint32_t clamped_steps = static_cast<uint32_t>(
+        total_steps > UINT32_MAX ? UINT32_MAX : total_steps);
+    if (clamped_steps != bundle.receipt.checked_proof_steps) {
+        return fail_receipt(err_out, "GPU proof bundle checked step count mismatch");
+    }
     return true;
 }
 
 std::vector<uint8_t> serialize_gpu_proof_receipt(const GpuProofReceipt& r) {
+    const bool is_v2 = (r.schema_version >= kReceiptSchemaVersionV2);
     std::vector<uint8_t> out;
-    out.reserve(kSerializedReceiptBytes);
+    out.reserve(is_v2 ? kSerializedReceiptBytesV2 : kSerializedReceiptBytesV1);
     out.push_back('B');
     out.push_back('G');
     out.push_back('P');
@@ -203,11 +287,19 @@ std::vector<uint8_t> serialize_gpu_proof_receipt(const GpuProofReceipt& r) {
     write_u32_le(out, r.alignments_proven);
     write_u32_le(out, r.barriers_proven);
     write_u32_le(out, r.clamped_accesses);
+    if (is_v2) {
+        write_u64_le(out, r.proof_bundle_hash_lo);
+        write_u64_le(out, r.proof_bundle_hash_hi);
+        write_u32_le(out, r.proof_count);
+        write_u32_le(out, r.checked_proof_steps);
+    }
     return out;
 }
 
 bool deserialize_gpu_proof_receipt(std::span<const uint8_t> bytes, GpuProofReceipt& out) {
-    if (bytes.size() != kSerializedReceiptBytes) return false;
+    if (bytes.size() != kSerializedReceiptBytesV1 && bytes.size() != kSerializedReceiptBytesV2) {
+        return false;
+    }
     if (bytes[0] != 'B' || bytes[1] != 'G' || bytes[2] != 'P' || bytes[3] != 'R') return false;
     size_t pos = 4;
     GpuProofReceipt r;
@@ -230,7 +322,19 @@ bool deserialize_gpu_proof_receipt(std::span<const uint8_t> bytes, GpuProofRecei
         !read_u32_le(bytes, pos, r.clamped_accesses)) {
         return false;
     }
-    if (pos != bytes.size()) return false;
+    if (r.schema_version == kReceiptSchemaVersionV1) {
+        if (pos != bytes.size()) return false;
+    } else if (r.schema_version == kReceiptSchemaVersionV2) {
+        if (!read_u64_le(bytes, pos, r.proof_bundle_hash_lo) ||
+            !read_u64_le(bytes, pos, r.proof_bundle_hash_hi) ||
+            !read_u32_le(bytes, pos, r.proof_count) ||
+            !read_u32_le(bytes, pos, r.checked_proof_steps) ||
+            pos != bytes.size()) {
+            return false;
+        }
+    } else {
+        return false;
+    }
     out = r;
     return true;
 }

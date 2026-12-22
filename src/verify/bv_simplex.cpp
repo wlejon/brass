@@ -1,128 +1,56 @@
-#include <brass/verify/bv_simplex.hpp>
+#include "bv_simplex_internal.hpp"
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
-#include <limits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace brass::verify {
 
-namespace {
-
-// Cap numerator and denominator at 2^62 so a.num * b.den in rat_cmp() stays
-// strictly within signed i128 (2^124 < 2^127 - 1) without overflow UB.
-constexpr i128 kMaxRatMag = (static_cast<i128>(1) << 62);
-
-i128 abs128(i128 x) noexcept { return x < 0 ? -x : x; }
-
-i128 gcd128(i128 a, i128 b) noexcept {
-    a = abs128(a);
-    b = abs128(b);
-    while (b != 0) {
-        i128 t = a % b;
-        a = b;
-        b = t;
-    }
-    return a == 0 ? 1 : a;
-}
-
-template <typename Rat>
-bool rat_norm(Rat& r, i128 n, i128 d) noexcept {
-    if (d == 0) return false;
-    if (d < 0) {
-        n = -n;
-        d = -d;
-    }
-    if (n == 0) {
-        r.num = 0;
-        r.den = 1;
-        return true;
-    }
-    i128 g = gcd128(n, d);
-    n /= g;
-    d /= g;
-    if (abs128(n) > kMaxRatMag || d > kMaxRatMag) return false;
-    r.num = n;
-    r.den = d;
-    return true;
-}
-
-template <typename Rat>
-bool rat_add(const Rat& a, const Rat& b, Rat& out) noexcept {
-    if (a.num == 0) { out = b; return true; }
-    if (b.num == 0) { out = a; return true; }
-    i128 g = gcd128(a.den, b.den);
-    i128 ad = a.den / g;
-    i128 bd = b.den / g;
-    if (abs128(a.num) > kMaxRatMag / std::max<i128>(1, bd) ||
-        abs128(b.num) > kMaxRatMag / std::max<i128>(1, ad) ||
-        ad > kMaxRatMag / std::max<i128>(1, b.den)) {
-        return false;
-    }
-    return rat_norm(out, a.num * bd + b.num * ad, ad * b.den);
-}
-
-template <typename Rat>
-bool rat_sub(const Rat& a, const Rat& b, Rat& out) noexcept {
-    Rat nb{-b.num, b.den};
-    return rat_add(a, nb, out);
-}
-
-template <typename Rat>
-bool rat_mul(const Rat& a, const Rat& b, Rat& out) noexcept {
-    if (a.num == 0 || b.num == 0) { out = {0, 1}; return true; }
-    i128 g1 = gcd128(a.num, b.den);
-    i128 g2 = gcd128(b.num, a.den);
-    i128 na = a.num / g1;
-    i128 db = b.den / g1;
-    i128 nb = b.num / g2;
-    i128 da = a.den / g2;
-    if (abs128(na) > kMaxRatMag / std::max<i128>(1, abs128(nb)) ||
-        da > kMaxRatMag / std::max<i128>(1, db)) {
-        return false;
-    }
-    return rat_norm(out, na * nb, da * db);
-}
-
-template <typename Rat>
-bool rat_div(const Rat& a, const Rat& b, Rat& out) noexcept {
-    if (b.num == 0) return false;
-    Rat inv{b.den, b.num};
-    return rat_mul(a, inv, out);
-}
-
-template <typename Rat>
-int rat_cmp(const Rat& a, const Rat& b) noexcept {
-    if (a.num == b.num && a.den == b.den) return 0;
-    // Both den > 0
-    i128 lhs = a.num * b.den;
-    i128 rhs = b.num * a.den;
-    if (lhs < rhs) return -1;
-    if (lhs > rhs) return 1;
-    return 0;
-}
-
-template <typename Rat>
-i128 rat_floor(const Rat& a) noexcept {
-    if (a.den == 1) return a.num;
-    i128 q = a.num / a.den;
-    i128 r = a.num % a.den;
-    if (r < 0) q -= 1;
-    return q;
-}
-
-} // namespace
+using namespace simplex_detail;
 
 uint32_t LraSimplex::add_var(bool is_int, int64_t lo, bool has_lo, int64_t hi, bool has_hi) {
     uint32_t id = static_cast<uint32_t>(state_.is_int.size());
     state_.is_int.push_back(is_int);
     state_.is_basic.push_back(false);
-    state_.lo.push_back(Bound{has_lo, {lo, 1}});
-    state_.hi.push_back(Bound{has_hi, {hi, 1}});
+    state_.is_slack.push_back(false);
+    spec_.is_int.push_back(is_int);
+
+    if ((has_lo && !in_mag_bound(static_cast<i128>(lo), kMaxRatMag)) ||
+        (has_hi && !in_mag_bound(static_cast<i128>(hi), kMaxRatMag))) {
+        state_.overflow = true;
+    }
+
+    Bound lo_b{false, {lo, 1}, UINT32_MAX, {1, 1}};
+    Bound hi_b{false, {hi, 1}, UINT32_MAX, {1, 1}};
+    if (has_lo) {
+        uint32_t idx = static_cast<uint32_t>(spec_.inequalities.size());
+        LinearInequality li;
+        li.terms.push_back({id, -1});
+        li.rhs = -static_cast<i128>(lo);
+        spec_.inequalities.push_back(std::move(li));
+        lo_b = Bound{true, {lo, 1}, idx, {1, 1}};
+    }
+    if (has_hi) {
+        uint32_t idx = static_cast<uint32_t>(spec_.inequalities.size());
+        LinearInequality li;
+        li.terms.push_back({id, 1});
+        li.rhs = static_cast<i128>(hi);
+        spec_.inequalities.push_back(std::move(li));
+        hi_b = Bound{true, {hi, 1}, idx, {1, 1}};
+    }
+    state_.lo.push_back(lo_b);
+    state_.hi.push_back(hi_b);
+
     Rational init{0, 1};
-    if (has_lo && has_hi && lo > hi) state_.trivial_unsat = true;
+    if (!state_.overflow && has_lo && has_hi && lo > hi && !state_.trivial_unsat) {
+        state_.trivial_unsat = true;
+        state_.trivial_kind = LiaProofNode::Kind::Farkas;
+        state_.trivial_ineq_a = hi_b.ineq_idx;
+        state_.trivial_scale_a = {1, 1};
+        state_.trivial_ineq_b = lo_b.ineq_idx;
+        state_.trivial_scale_b = {1, 1};
+    }
     if (has_lo && init.num < lo) init = {lo, 1};
     if (has_hi && rat_cmp(init, Rational{hi, 1}) > 0) init = {hi, 1};
     state_.val.push_back(init);
@@ -130,6 +58,10 @@ uint32_t LraSimplex::add_var(bool is_int, int64_t lo, bool has_lo, int64_t hi, b
 }
 
 bool LraSimplex::add_linear_le(const std::vector<std::pair<uint32_t, int64_t>>& terms, int64_t rhs) {
+    if (!in_mag_bound(static_cast<i128>(rhs), kMaxRatMag)) {
+        state_.overflow = true;
+        return false;
+    }
     std::vector<std::pair<uint32_t, i128>> comb;
     for (auto [v, c] : terms) {
         if (v >= state_.is_int.size()) return false;
@@ -137,33 +69,62 @@ bool LraSimplex::add_linear_le(const std::vector<std::pair<uint32_t, int64_t>>& 
         bool merged = false;
         for (auto& kv : comb) {
             if (kv.first == v) {
-                kv.second += c;
+                kv.second += static_cast<i128>(c);
                 merged = true;
                 break;
             }
         }
-        if (!merged) comb.push_back({v, c});
+        if (!merged) comb.push_back({v, static_cast<i128>(c)});
     }
     comb.erase(std::remove_if(comb.begin(), comb.end(),
                               [](const auto& kv) { return kv.second == 0; }),
                comb.end());
 
-    if (comb.empty()) {
-        if (0 > rhs) state_.trivial_unsat = true;
-        return true;
+    for (const auto& [v, c] : comb) {
+        (void)v;
+        if (!in_mag_bound(c, kMaxRatMag)) {
+            state_.overflow = true;
+            return false;
+        }
     }
 
     // GCD tightening for pure integer rows: sum((c_i/g) * x_i) <= floor(rhs / g)
-    bool all_int = true;
+    bool all_int = !comb.empty();
     i128 row_gcd = 0;
     for (const auto& [v, c] : comb) {
         if (!state_.is_int[v]) { all_int = false; break; }
-        row_gcd = (row_gcd == 0) ? abs128(c) : gcd128(row_gcd, c);
+        row_gcd = (row_gcd == 0) ? abs128_safe(c) : gcd128_safe(row_gcd, c);
     }
+    const i128 applied_gcd = (all_int && row_gcd > 1) ? row_gcd : 1;
+
+    const uint32_t ineq_idx = static_cast<uint32_t>(spec_.inequalities.size());
+    {
+        LinearInequality li;
+        li.terms = comb;
+        li.rhs = rhs;
+        li.gcd_divisor = applied_gcd;
+        spec_.inequalities.push_back(std::move(li));
+    }
+
+    if (comb.empty()) {
+        if (0 > rhs && !state_.trivial_unsat) {
+            state_.trivial_unsat = true;
+            state_.trivial_kind = LiaProofNode::Kind::Farkas;
+            state_.trivial_ineq_a = ineq_idx;
+            state_.trivial_scale_a = {1, 1};
+            state_.trivial_ineq_b = UINT32_MAX;
+        }
+        return true;
+    }
+
     i128 eff_rhs = rhs;
-    if (all_int && row_gcd > 1) {
-        for (auto& kv : comb) kv.second /= row_gcd;
-        eff_rhs = rat_floor(Rational{rhs, row_gcd});
+    if (applied_gcd > 1) {
+        for (auto& kv : comb) kv.second /= applied_gcd;
+        eff_rhs = rat_floor(Rational{rhs, applied_gcd});
+    }
+    if (!in_mag_bound(eff_rhs, kMaxRatMag)) {
+        state_.overflow = true;
+        return false;
     }
 
     if (comb.size() == 1) {
@@ -174,19 +135,30 @@ bool LraSimplex::add_linear_le(const std::vector<std::pair<uint32_t, int64_t>>& 
             state_.overflow = true;
             return false;
         }
+        Rational scale;
+        if (!rat_norm(scale, 1, abs128_safe(c))) {
+            state_.overflow = true;
+            return false;
+        }
         if (c > 0) {
             if (!state_.hi[v].has || rat_cmp(bnd, state_.hi[v].val) < 0) {
-                state_.hi[v] = {true, bnd};
+                state_.hi[v] = {true, bnd, ineq_idx, scale};
                 if (!state_.is_basic[v] && rat_cmp(state_.val[v], bnd) > 0) state_.val[v] = bnd;
             }
         } else {
             if (!state_.lo[v].has || rat_cmp(bnd, state_.lo[v].val) > 0) {
-                state_.lo[v] = {true, bnd};
+                state_.lo[v] = {true, bnd, ineq_idx, scale};
                 if (!state_.is_basic[v] && rat_cmp(state_.val[v], bnd) < 0) state_.val[v] = bnd;
             }
         }
-        if (state_.lo[v].has && state_.hi[v].has && rat_cmp(state_.lo[v].val, state_.hi[v].val) > 0) {
+        if (state_.lo[v].has && state_.hi[v].has &&
+            rat_cmp(state_.lo[v].val, state_.hi[v].val) > 0 && !state_.trivial_unsat) {
             state_.trivial_unsat = true;
+            state_.trivial_kind = LiaProofNode::Kind::Farkas;
+            state_.trivial_ineq_a = state_.hi[v].ineq_idx;
+            state_.trivial_scale_a = state_.hi[v].scale;
+            state_.trivial_ineq_b = state_.lo[v].ineq_idx;
+            state_.trivial_scale_b = state_.lo[v].scale;
         }
         return true;
     }
@@ -195,8 +167,9 @@ bool LraSimplex::add_linear_le(const std::vector<std::pair<uint32_t, int64_t>>& 
     uint32_t s = static_cast<uint32_t>(state_.is_int.size());
     state_.is_int.push_back(false);
     state_.is_basic.push_back(true);
-    state_.lo.push_back(Bound{false, {0, 1}});
-    state_.hi.push_back(Bound{true, {eff_rhs, 1}});
+    state_.is_slack.push_back(true);
+    state_.lo.push_back(Bound{false, {0, 1}, UINT32_MAX, {1, 1}});
+    state_.hi.push_back(Bound{true, {eff_rhs, 1}, ineq_idx, {1, 1}});
 
     // Expand basic variables in comb in terms of non-basic variables
     std::unordered_map<uint32_t, Rational> row_map;
@@ -253,26 +226,85 @@ bool LraSimplex::add_linear_ge(const std::vector<std::pair<uint32_t, int64_t>>& 
 }
 
 bool LraSimplex::add_linear_eq(const std::vector<std::pair<uint32_t, int64_t>>& terms, int64_t rhs) {
-    bool all_int = !terms.empty();
-    i128 g = 0;
-    for (auto [v, c] : terms) {
-        if (v < state_.is_int.size() && !state_.is_int[v]) { all_int = false; break; }
-        if (c != 0) g = (g == 0) ? abs128(c) : gcd128(g, c);
+    if (!in_mag_bound(static_cast<i128>(rhs), kMaxRatMag)) {
+        state_.overflow = true;
+        return false;
     }
-    if (all_int && g > 1 && (abs128(rhs) % g) != 0) {
-        state_.trivial_unsat = true;
+    std::vector<std::pair<uint32_t, i128>> comb;
+    for (auto [v, c] : terms) {
+        if (v >= state_.is_int.size()) return false;
+        if (c == 0) continue;
+        bool merged = false;
+        for (auto& kv : comb) {
+            if (kv.first == v) { kv.second += static_cast<i128>(c); merged = true; break; }
+        }
+        if (!merged) comb.push_back({v, static_cast<i128>(c)});
+    }
+    comb.erase(std::remove_if(comb.begin(), comb.end(),
+                              [](const auto& kv) { return kv.second == 0; }),
+               comb.end());
+
+    for (const auto& [v, c] : comb) {
+        (void)v;
+        if (!in_mag_bound(c, kMaxRatMag)) {
+            state_.overflow = true;
+            return false;
+        }
+    }
+
+    bool all_int = !comb.empty();
+    i128 g = 0;
+    for (const auto& [v, c] : comb) {
+        if (!state_.is_int[v]) { all_int = false; break; }
+        g = (g == 0) ? abs128_safe(c) : gcd128_safe(g, c);
+    }
+    if (all_int && g > 1 && (abs128_safe(rhs) % g) != 0) {
+        const uint32_t eq_idx = static_cast<uint32_t>(spec_.inequalities.size());
+        LinearInequality eq_li;
+        eq_li.terms = std::move(comb);
+        eq_li.rhs = rhs;
+        eq_li.gcd_divisor = 1;
+        eq_li.is_equality = true;
+        spec_.inequalities.push_back(std::move(eq_li));
+        if (!state_.trivial_unsat) {
+            state_.trivial_unsat = true;
+            state_.trivial_kind = LiaProofNode::Kind::GcdEq;
+            state_.trivial_ineq_a = eq_idx;
+        }
         return true;
     }
     return add_linear_le(terms, rhs) && add_linear_ge(terms, rhs);
 }
 
-SimplexStatus LraSimplex::solve_lra_state(State& st, uint32_t max_pivots) {
+SimplexStatus LraSimplex::solve_lra_state(State& st, uint32_t max_pivots, LiaProofNode* out_proof) {
     if (st.overflow) return SimplexStatus::Unknown;
-    if (st.trivial_unsat) return SimplexStatus::Unsat;
+    if (st.trivial_unsat) {
+        if (out_proof) {
+            out_proof->kind = st.trivial_kind;
+            if (st.trivial_kind == LiaProofNode::Kind::GcdEq) {
+                out_proof->gcd_ineq_index = st.trivial_ineq_a;
+            } else if (st.trivial_kind == LiaProofNode::Kind::Farkas) {
+                out_proof->farkas.multipliers.clear();
+                if (st.trivial_ineq_a != UINT32_MAX) {
+                    out_proof->farkas.multipliers.push_back({st.trivial_ineq_a, st.trivial_scale_a});
+                }
+                if (st.trivial_ineq_b != UINT32_MAX) {
+                    out_proof->farkas.multipliers.push_back({st.trivial_ineq_b, st.trivial_scale_b});
+                }
+            }
+        }
+        return SimplexStatus::Unsat;
+    }
 
     const size_t nvars = st.is_int.size();
     for (size_t v = 0; v < nvars; ++v) {
         if (st.lo[v].has && st.hi[v].has && rat_cmp(st.lo[v].val, st.hi[v].val) > 0) {
+            if (out_proof) {
+                out_proof->kind = LiaProofNode::Kind::Farkas;
+                out_proof->farkas.multipliers.clear();
+                out_proof->farkas.multipliers.push_back({st.hi[v].ineq_idx, st.hi[v].scale});
+                out_proof->farkas.multipliers.push_back({st.lo[v].ineq_idx, st.lo[v].scale});
+            }
             return SimplexStatus::Unsat;
         }
         if (!st.is_basic[v]) {
@@ -299,7 +331,6 @@ SimplexStatus LraSimplex::solve_lra_state(State& st, uint32_t max_pivots) {
     if (!recompute_basic_vals()) return SimplexStatus::Unknown;
 
     for (uint32_t iter = 0; iter < max_pivots; ++iter) {
-        // Bland's rule: pick smallest basic_var index whose value violates its bounds
         size_t best_row = SIZE_MAX;
         uint32_t best_bvar = UINT32_MAX;
         bool need_up = false;
@@ -319,7 +350,6 @@ SimplexStatus LraSimplex::solve_lra_state(State& st, uint32_t max_pivots) {
             return SimplexStatus::Sat;
         }
 
-        // Pick smallest non-basic variable j in row that can move in needed direction
         uint32_t enter_var = UINT32_MAX;
         Rational enter_coeff{0, 1};
         for (const auto& [nb, coeff] : st.rows[best_row].coeffs) {
@@ -335,10 +365,48 @@ SimplexStatus LraSimplex::solve_lra_state(State& st, uint32_t max_pivots) {
         }
 
         if (enter_var == UINT32_MAX) {
+            if (out_proof) {
+                std::unordered_map<uint32_t, Rational> mults;
+                auto add_var_term = [&](uint32_t v, const Rational& alpha) -> bool {
+                    if (alpha.num == 0) return true;
+                    const Bound& bnd = (alpha.num > 0) ? st.hi[v] : st.lo[v];
+                    if (!bnd.has || bnd.ineq_idx == UINT32_MAX) return false;
+                    if (!in_mag_bound(alpha.num, kMaxRatMag)) return false;
+                    Rational mag{abs128_safe(alpha.num), alpha.den};
+                    Rational lam;
+                    if (!rat_mul(mag, bnd.scale, lam)) return false;
+                    auto it = mults.find(bnd.ineq_idx);
+                    if (it == mults.end()) {
+                        mults.emplace(bnd.ineq_idx, lam);
+                    } else {
+                        Rational sum;
+                        if (!rat_add(it->second, lam, sum)) return false;
+                        it->second = sum;
+                    }
+                    return true;
+                };
+
+                bool cert_ok = add_var_term(best_bvar, need_up ? Rational{-1, 1} : Rational{1, 1});
+                for (const auto& [nb, coeff] : st.rows[best_row].coeffs) {
+                    if (!cert_ok) break;
+                    if (!in_mag_bound(coeff.num, kMaxRatMag)) { cert_ok = false; break; }
+                    Rational alpha = need_up ? coeff : Rational{-coeff.num, coeff.den};
+                    cert_ok = add_var_term(nb, alpha);
+                }
+                if (!cert_ok) return SimplexStatus::Unknown;
+
+                out_proof->kind = LiaProofNode::Kind::Farkas;
+                out_proof->farkas.multipliers.clear();
+                out_proof->farkas.multipliers.reserve(mults.size());
+                for (const auto& [idx, lam] : mults) {
+                    out_proof->farkas.multipliers.push_back({idx, lam});
+                }
+                std::sort(out_proof->farkas.multipliers.begin(), out_proof->farkas.multipliers.end(),
+                          [](const auto& a, const auto& b) { return a.first < b.first; });
+            }
             return SimplexStatus::Unsat;
         }
 
-        // Pivot: swap basic_var (best_bvar) and enter_var
         Rational target_bval = need_up ? st.lo[best_bvar].val : st.hi[best_bvar].val;
         Rational delta_b;
         if (!rat_sub(target_bval, st.val[best_bvar], delta_b)) return SimplexStatus::Unknown;
@@ -347,7 +415,6 @@ SimplexStatus LraSimplex::solve_lra_state(State& st, uint32_t max_pivots) {
         Rational new_enter_val;
         if (!rat_add(st.val[enter_var], theta, new_enter_val)) return SimplexStatus::Unknown;
 
-        // Update row best_row: enter_var = (1/enter_coeff) * best_bvar - sum_{k != enter} (c_k / enter_coeff) * x_k
         std::vector<std::pair<uint32_t, Rational>> new_pivot_coeffs;
         Rational inv_ec;
         if (!rat_div(Rational{1, 1}, enter_coeff, inv_ec)) return SimplexStatus::Unknown;
@@ -362,7 +429,6 @@ SimplexStatus LraSimplex::solve_lra_state(State& st, uint32_t max_pivots) {
         std::sort(new_pivot_coeffs.begin(), new_pivot_coeffs.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
 
-        // Substitute enter_var out of every other row
         for (size_t ri = 0; ri < st.rows.size(); ++ri) {
             if (ri == best_row) continue;
             auto& rc = st.rows[ri].coeffs;
@@ -408,12 +474,19 @@ SimplexStatus LraSimplex::solve_lra_state(State& st, uint32_t max_pivots) {
     return SimplexStatus::Unknown;
 }
 
-SimplexStatus LraSimplex::solve_lia_state(State& st, uint32_t max_bb_nodes) {
+SimplexStatus LraSimplex::solve_lia_state(
+    State& st,
+    uint32_t max_bb_nodes,
+    uint32_t base_ineq_count,
+    LiaProofNode* out_proof
+) {
     struct Frame {
         State st;
+        uint32_t ineq_count = 0;
+        LiaProofNode* proof_dst = nullptr;
     };
     std::vector<Frame> stack;
-    stack.push_back(Frame{st});
+    stack.push_back(Frame{st, base_ineq_count, out_proof});
     uint32_t explored = 0;
     bool saw_unknown = false;
 
@@ -422,18 +495,18 @@ SimplexStatus LraSimplex::solve_lia_state(State& st, uint32_t max_bb_nodes) {
             saw_unknown = true;
             break;
         }
-        State cur = std::move(stack.back().st);
+        Frame frame = std::move(stack.back());
         stack.pop_back();
+        State cur = std::move(frame.st);
         ++explored;
 
-        SimplexStatus lra = solve_lra_state(cur);
+        SimplexStatus lra = solve_lra_state(cur, 4096, frame.proof_dst);
         if (lra == SimplexStatus::Unsat) continue;
         if (lra == SimplexStatus::Unknown) {
             saw_unknown = true;
             continue;
         }
 
-        // Tighten integer variable bounds and pick first non-integer variable
         uint32_t frac_var = UINT32_MAX;
         for (uint32_t v = 0; v < static_cast<uint32_t>(cur.is_int.size()); ++v) {
             if (!cur.is_int[v]) continue;
@@ -448,37 +521,61 @@ SimplexStatus LraSimplex::solve_lia_state(State& st, uint32_t max_bb_nodes) {
         }
 
         i128 fl = rat_floor(cur.val[frac_var]);
-        if (abs128(fl) > kMaxRatMag / 2) {
+        if (!in_mag_bound(fl, kMaxRatMag / 2)) {
             saw_unknown = true;
             continue;
         }
+
+        const uint32_t split_ineq_idx = frame.ineq_count;
+        LiaProofNode* left_dst = nullptr;
+        LiaProofNode* right_dst = nullptr;
+        if (frame.proof_dst) {
+            frame.proof_dst->kind = LiaProofNode::Kind::Branch;
+            frame.proof_dst->split_var = frac_var;
+            frame.proof_dst->split_floor = fl;
+            frame.proof_dst->left = std::make_unique<LiaProofNode>();
+            frame.proof_dst->right = std::make_unique<LiaProofNode>();
+            left_dst = frame.proof_dst->left.get();
+            right_dst = frame.proof_dst->right.get();
+        }
+
         State left_st = cur;
         Rational fl_r{fl, 1};
         if (!left_st.hi[frac_var].has || rat_cmp(fl_r, left_st.hi[frac_var].val) < 0) {
-            left_st.hi[frac_var] = {true, fl_r};
+            left_st.hi[frac_var] = {true, fl_r, split_ineq_idx, {1, 1}};
             if (!left_st.is_basic[frac_var]) left_st.val[frac_var] = fl_r;
         }
 
         State right_st = std::move(cur);
         Rational cl_r{fl + 1, 1};
         if (!right_st.lo[frac_var].has || rat_cmp(cl_r, right_st.lo[frac_var].val) > 0) {
-            right_st.lo[frac_var] = {true, cl_r};
+            right_st.lo[frac_var] = {true, cl_r, split_ineq_idx, {1, 1}};
             if (!right_st.is_basic[frac_var]) right_st.val[frac_var] = cl_r;
         }
 
-        stack.push_back(Frame{std::move(right_st)});
-        stack.push_back(Frame{std::move(left_st)});
+        stack.push_back(Frame{std::move(right_st), split_ineq_idx + 1u, right_dst});
+        stack.push_back(Frame{std::move(left_st), split_ineq_idx + 1u, left_dst});
     }
 
     return saw_unknown ? SimplexStatus::Unknown : SimplexStatus::Unsat;
 }
 
 SimplexStatus LraSimplex::check_lra() {
-    return solve_lra_state(state_);
+    return solve_lra_state(state_, 4096, nullptr);
 }
 
 SimplexStatus LraSimplex::check_lia(uint32_t max_bb_nodes) {
-    return solve_lia_state(state_, max_bb_nodes);
+    return solve_lia_state(state_, max_bb_nodes, static_cast<uint32_t>(spec_.inequalities.size()), nullptr);
+}
+
+SimplexStatus LraSimplex::check_lra_certified(LiaProofNode& out_proof) {
+    out_proof = LiaProofNode{};
+    return solve_lra_state(state_, 4096, &out_proof);
+}
+
+SimplexStatus LraSimplex::check_lia_certified(LiaProofNode& out_proof, uint32_t max_bb_nodes) {
+    out_proof = LiaProofNode{};
+    return solve_lia_state(state_, max_bb_nodes, static_cast<uint32_t>(spec_.inequalities.size()), &out_proof);
 }
 
 int64_t LraSimplex::get_int_value(uint32_t var) const noexcept {
@@ -494,347 +591,6 @@ double LraSimplex::get_double_value(uint32_t var) const noexcept {
     if (var >= state_.val.size()) return 0.0;
     const auto& r = state_.val[var];
     return i128_to_double(r.num) / i128_to_double(r.den);
-}
-
-namespace {
-
-struct AffineExpr {
-    i128 constant = 0;
-    std::vector<std::pair<uint32_t, i128>> coeffs; // var_idx -> coeff
-    i128 smin = 0;
-    i128 smax = 0;
-};
-
-bool add_affine(const AffineExpr& a, const AffineExpr& b, bool sub, AffineExpr& out) {
-    out.constant = sub ? (a.constant - b.constant) : (a.constant + b.constant);
-    if (abs128(out.constant) > kMaxRatMag / 8) return false;
-    out.coeffs = a.coeffs;
-    for (auto [v, c] : b.coeffs) {
-        i128 sc = sub ? -c : c;
-        bool merged = false;
-        for (auto& kv : out.coeffs) {
-            if (kv.first == v) {
-                kv.second += sc;
-                if (abs128(kv.second) > kMaxRatMag / 8) return false;
-                merged = true;
-                break;
-            }
-        }
-        if (!merged) out.coeffs.push_back({v, sc});
-    }
-    out.coeffs.erase(std::remove_if(out.coeffs.begin(), out.coeffs.end(),
-                                    [](const auto& kv) { return kv.second == 0; }),
-                     out.coeffs.end());
-    out.smin = sub ? (a.smin - b.smax) : (a.smin + b.smin);
-    out.smax = sub ? (a.smax - b.smin) : (a.smax + b.smax);
-    return true;
-}
-
-bool bv_bounds_for_width(uint32_t w, bool is_unsigned, i128& out_lo, i128& out_hi) noexcept {
-    if (w == 0 || w > 62) return false; // leave 63/64-bit full wraparound to CDCL unless proven bounded
-    if (is_unsigned) {
-        out_lo = 0;
-        out_hi = (static_cast<i128>(1) << w) - 1;
-    } else {
-        out_lo = -(static_cast<i128>(1) << (w - 1));
-        out_hi = (static_cast<i128>(1) << (w - 1)) - 1;
-    }
-    return true;
-}
-
-} // namespace
-
-SolveOutcome solve_linear_bv_simplex(const BVContext& ctx, BVNodeId bad_cond) {
-    SolveOutcome out;
-    const auto& nodes = ctx.nodes();
-    if (bad_cond >= nodes.size() || nodes[bad_cond].width != 1) return out;
-    if (ctx.vars().empty()) return out;
-
-    for (const auto& v : ctx.vars()) {
-        if (v.is_float || v.width == 0) return out;
-    }
-
-    // Track per-var representation mode (signed if extended via SExt, unsigned if ZExt or U*-compared)
-    // Require consistent bounds and <= 62-bit arithmetic range so Add/Sub never wraps silently.
-    std::vector<bool> var_seen(ctx.vars().size(), false);
-    std::vector<bool> var_unsigned(ctx.vars().size(), false);
-    std::vector<bool> var_signed(ctx.vars().size(), false);
-    std::vector<uint32_t> var_width(ctx.vars().size(), 0);
-
-    std::unordered_map<BVNodeId, AffineExpr> memo;
-    auto extract_affine = [&](auto& self, BVNodeId id, AffineExpr& out_af) -> bool {
-        if (id >= nodes.size()) return false;
-        auto it = memo.find(id);
-        if (it != memo.end()) { out_af = it->second; return true; }
-
-        const BVNode& n = nodes[id];
-        if (n.op == BVOp::Var) {
-            uint32_t vi = static_cast<uint32_t>(n.imm);
-            if (n.width > 62) return false;
-            var_seen[vi] = true;
-            var_signed[vi] = true;
-            var_width[vi] = n.width;
-            i128 smin_w = -(static_cast<i128>(1) << (n.width - 1));
-            i128 smax_w = (static_cast<i128>(1) << (n.width - 1)) - 1;
-            out_af = {0, {{vi, 1}}, smin_w, smax_w};
-            memo.emplace(id, out_af);
-            return true;
-        }
-        if (n.op == BVOp::Const) {
-            if (n.width > 62) {
-                int64_t sv = static_cast<int64_t>(n.imm);
-                if (sv < -(1LL << 61) || sv > (1LL << 61)) return false;
-                out_af = {sv, {}, sv, sv};
-            } else {
-                int64_t sv = sign_extend_bits(n.imm, n.width);
-                out_af = {sv, {}, sv, sv};
-            }
-            memo.emplace(id, out_af);
-            return true;
-        }
-        if (n.op == BVOp::SExt) {
-            if (!self(self, n.a, out_af)) return false;
-            if (nodes[n.a].op == BVOp::Var) {
-                var_signed[static_cast<size_t>(nodes[n.a].imm)] = true;
-            }
-            memo.emplace(id, out_af);
-            return true;
-        }
-        if (n.op == BVOp::ZExt) {
-            if (nodes[n.a].op == BVOp::Var) {
-                uint32_t vi = static_cast<uint32_t>(nodes[n.a].imm);
-                if (nodes[n.a].width > 61) return false;
-                var_seen[vi] = true;
-                var_unsigned[vi] = true;
-                var_width[vi] = nodes[n.a].width;
-                i128 uhi = (static_cast<i128>(1) << nodes[n.a].width) - 1;
-                out_af = {0, {{vi, 1}}, 0, uhi};
-                memo.emplace(id, out_af);
-                return true;
-            }
-            return false;
-        }
-        if (n.op == BVOp::Neg) {
-            AffineExpr a;
-            if (!self(self, n.a, a)) return false;
-            i128 wlo = -(static_cast<i128>(1) << (std::min<uint32_t>(n.width, 63) - 1));
-            if (a.smin <= wlo) return false; // INT_MIN negation wraps
-            AffineExpr zero{0, {}, 0, 0};
-            if (!add_affine(zero, a, true, out_af)) return false;
-            memo.emplace(id, out_af);
-            return true;
-        }
-        if (n.op == BVOp::Add || n.op == BVOp::Sub) {
-            AffineExpr a, b;
-            if (!self(self, n.a, a) || !self(self, n.b, b)) return false;
-            if (!add_affine(a, b, n.op == BVOp::Sub, out_af)) return false;
-            if (n.width >= 64) {
-                i128 lim = static_cast<i128>(1) << 62;
-                if (out_af.smin < -lim || out_af.smax > lim) return false;
-            } else {
-                i128 wlo = -(static_cast<i128>(1) << (n.width - 1));
-                i128 whi = (static_cast<i128>(1) << (n.width - 1)) - 1;
-                if (out_af.smin < wlo || out_af.smax > whi) return false;
-            }
-            memo.emplace(id, out_af);
-            return true;
-        }
-        if (n.op == BVOp::Mul) {
-            AffineExpr a, b;
-            if (!self(self, n.a, a) || !self(self, n.b, b)) return false;
-            if (!a.coeffs.empty() && !b.coeffs.empty()) return false;
-            const AffineExpr& cst = a.coeffs.empty() ? a : b;
-            const AffineExpr& lin = a.coeffs.empty() ? b : a;
-            i128 k = cst.constant;
-            out_af.constant = lin.constant * k;
-            if (abs128(out_af.constant) > kMaxRatMag / 8) return false;
-            for (auto [v, c] : lin.coeffs) {
-                i128 nc = c * k;
-                if (abs128(nc) > kMaxRatMag / 8) return false;
-                out_af.coeffs.push_back({v, nc});
-            }
-            if (k >= 0) {
-                out_af.smin = lin.smin * k;
-                out_af.smax = lin.smax * k;
-            } else {
-                out_af.smin = lin.smax * k;
-                out_af.smax = lin.smin * k;
-            }
-            if (n.width >= 64) {
-                i128 lim = static_cast<i128>(1) << 62;
-                if (out_af.smin < -lim || out_af.smax > lim) return false;
-            } else {
-                i128 wlo = -(static_cast<i128>(1) << (n.width - 1));
-                i128 whi = (static_cast<i128>(1) << (n.width - 1)) - 1;
-                if (out_af.smin < wlo || out_af.smax > whi) return false;
-            }
-            memo.emplace(id, out_af);
-            return true;
-        }
-        if (n.op == BVOp::Shl && nodes[n.b].op == BVOp::Const) {
-            uint64_t sh = nodes[n.b].imm;
-            if (sh < 32 && sh < n.width) {
-                AffineExpr a;
-                if (!self(self, n.a, a)) return false;
-                i128 k = static_cast<i128>(1) << sh;
-                out_af.constant = a.constant * k;
-                if (abs128(out_af.constant) > kMaxRatMag / 8) return false;
-                for (auto [v, c] : a.coeffs) {
-                    i128 nc = c * k;
-                    if (abs128(nc) > kMaxRatMag / 8) return false;
-                    out_af.coeffs.push_back({v, nc});
-                }
-                out_af.smin = a.smin * k;
-                out_af.smax = a.smax * k;
-                if (n.width >= 64) {
-                    i128 lim = static_cast<i128>(1) << 62;
-                    if (out_af.smin < -lim || out_af.smax > lim) return false;
-                } else {
-                    i128 wlo = -(static_cast<i128>(1) << (n.width - 1));
-                    i128 whi = (static_cast<i128>(1) << (n.width - 1)) - 1;
-                    if (out_af.smin < wlo || out_af.smax > whi) return false;
-                }
-                memo.emplace(id, out_af);
-                return true;
-            }
-            return false;
-        }
-        return false;
-    };
-
-    struct LinearConstraint {
-        bool is_eq = false;
-        std::vector<std::pair<uint32_t, int64_t>> terms; // <= rhs
-        int64_t rhs = 0;
-    };
-    std::vector<LinearConstraint> lcs;
-
-    std::vector<BVNodeId> stk = {bad_cond};
-    while (!stk.empty()) {
-        BVNodeId u = stk.back();
-        stk.pop_back();
-        const BVNode& n = nodes[u];
-        if (n.op == BVOp::And && n.width == 1) {
-            stk.push_back(n.a);
-            stk.push_back(n.b);
-            continue;
-        }
-
-        BVOp cmp_op = n.op;
-        BVNodeId lhs_id = n.a, rhs_id = n.b;
-        bool negated = false;
-        if (n.op == BVOp::Not && nodes[n.a].width == 1) {
-            const BVNode& inner = nodes[n.a];
-            if (inner.op == BVOp::Eq || inner.op == BVOp::Ne ||
-                inner.op == BVOp::Slt || inner.op == BVOp::Sle ||
-                inner.op == BVOp::Sgt || inner.op == BVOp::Sge) {
-                negated = true;
-                cmp_op = inner.op;
-                lhs_id = inner.a;
-                rhs_id = inner.b;
-            } else {
-                return out;
-            }
-        }
-        if (negated) {
-            switch (cmp_op) {
-                case BVOp::Ne: cmp_op = BVOp::Eq; break;
-                case BVOp::Slt: cmp_op = BVOp::Sge; break;
-                case BVOp::Sle: cmp_op = BVOp::Sgt; break;
-                case BVOp::Sgt: cmp_op = BVOp::Sle; break;
-                case BVOp::Sge: cmp_op = BVOp::Slt; break;
-                default: return out; // Not(Eq) = Ne is disjunctive
-            }
-        }
-
-        if (cmp_op != BVOp::Eq && cmp_op != BVOp::Slt && cmp_op != BVOp::Sle &&
-            cmp_op != BVOp::Sgt && cmp_op != BVOp::Sge) {
-            return out;
-        }
-
-        AffineExpr la, ra, diff;
-        if (!extract_affine(extract_affine, lhs_id, la) ||
-            !extract_affine(extract_affine, rhs_id, ra) ||
-            !add_affine(la, ra, true, diff)) {
-            return out;
-        }
-
-        // Reject if any var was forced both signed and unsigned inconsistently
-        LinearConstraint lc;
-        auto to_i64 = [](i128 x, int64_t& dst) {
-            if (x < INT64_MIN + 2 || x > INT64_MAX - 2) return false;
-            dst = static_cast<int64_t>(x);
-            return true;
-        };
-        if (cmp_op == BVOp::Eq) {
-            lc.is_eq = true;
-            if (!to_i64(-diff.constant, lc.rhs)) return out;
-            for (auto [v, c] : diff.coeffs) {
-                int64_t ic = 0;
-                if (!to_i64(c, ic)) return out;
-                lc.terms.push_back({v, ic});
-            }
-        } else if (cmp_op == BVOp::Sle || cmp_op == BVOp::Slt) {
-            i128 r = -diff.constant - (cmp_op == BVOp::Slt ? 1 : 0);
-            if (!to_i64(r, lc.rhs)) return out;
-            for (auto [v, c] : diff.coeffs) {
-                int64_t ic = 0;
-                if (!to_i64(c, ic)) return out;
-                lc.terms.push_back({v, ic});
-            }
-        } else {
-            // lhs >= rhs  <=> rhs - lhs <= 0 ; lhs > rhs <=> rhs - lhs <= -1
-            i128 r = diff.constant - (cmp_op == BVOp::Sgt ? 1 : 0);
-            if (!to_i64(r, lc.rhs)) return out;
-            for (auto [v, c] : diff.coeffs) {
-                int64_t ic = 0;
-                if (!to_i64(-c, ic)) return out;
-                lc.terms.push_back({v, ic});
-            }
-        }
-        lcs.push_back(std::move(lc));
-    }
-
-    if (lcs.empty()) return out;
-
-    LraSimplex simp;
-    std::vector<uint32_t> svars(ctx.vars().size(), UINT32_MAX);
-    for (size_t vi = 0; vi < ctx.vars().size(); ++vi) {
-        if (!var_seen[vi]) continue;
-        if (var_unsigned[vi] && var_signed[vi]) return out;
-        i128 vlo = 0, vhi = 0;
-        if (!bv_bounds_for_width(var_width[vi], var_unsigned[vi], vlo, vhi)) return out;
-        if (vlo < INT64_MIN + 2 || vhi > INT64_MAX - 2) return out;
-        svars[vi] = simp.add_var(true, static_cast<int64_t>(vlo), true, static_cast<int64_t>(vhi), true);
-    }
-
-    for (const auto& lc : lcs) {
-        std::vector<std::pair<uint32_t, int64_t>> mapped;
-        mapped.reserve(lc.terms.size());
-        for (auto [v, c] : lc.terms) mapped.push_back({svars[v], c});
-        bool ok = lc.is_eq ? simp.add_linear_eq(mapped, lc.rhs) : simp.add_linear_le(mapped, lc.rhs);
-        if (!ok) return out;
-    }
-
-    SimplexStatus st = simp.check_lia(512);
-    if (st == SimplexStatus::Unsat) {
-        out.status = SolveOutcome::Unsat;
-        return out;
-    }
-    if (st == SimplexStatus::Sat) {
-        std::vector<uint64_t> model(ctx.vars().size(), 0);
-        for (size_t vi = 0; vi < ctx.vars().size(); ++vi) {
-            if (svars[vi] == UINT32_MAX) continue;
-            model[vi] = static_cast<uint64_t>(simp.get_int_value(svars[vi])) &
-                        width_mask(ctx.vars()[vi].width);
-        }
-        if (ctx.eval_concrete(bad_cond, model) != 0) {
-            out.status = SolveOutcome::Sat;
-            out.model = std::move(model);
-            return out;
-        }
-    }
-    return out;
 }
 
 } // namespace brass::verify

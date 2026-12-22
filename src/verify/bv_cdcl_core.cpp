@@ -4,10 +4,24 @@
 
 namespace brass::verify {
 
-CDCLSolver::CDCLSolver() {
+namespace {
+
+void push_unique_u64(std::vector<uint64_t>& vec, uint64_t v) {
+    if (v == 0) return;
+    if (std::find(vec.begin(), vec.end(), v) == vec.end()) {
+        vec.push_back(v);
+    }
+}
+
+} // namespace
+
+CDCLSolver::CDCLSolver(bool record_proof) {
     // var 0 = constant FALSE (mk_lit(0, true) is TRUE, mk_lit(0, false) is FALSE)
     new_var();
     assign(mk_lit(0, true), kReasonDecision);
+    if (record_proof) {
+        enable_proof_recording();
+    }
 }
 
 void CDCLSolver::reset_to_root() {
@@ -22,6 +36,7 @@ uint32_t CDCLSolver::new_var() {
     assigns_.push_back(-1);
     level_.push_back(0);
     reason_.push_back(kReasonDecision);
+    trail_pos_.push_back(UINT32_MAX);
     seen_.push_back(0);
     activity_.push_back(0.0);
     phase_.push_back(false);
@@ -30,11 +45,19 @@ uint32_t CDCLSolver::new_var() {
     watches_.emplace_back();
     watches_.emplace_back();
     heap_pos_.push_back(-1);
+    if (record_proof_) {
+        root_unit_proof_id_.push_back(0);
+    }
     if (v > 0) heap_insert(v);
     return v;
 }
 
-uint32_t CDCLSolver::alloc_clause(std::span<const Lit> lits, bool learnt, uint32_t lbd) {
+uint32_t CDCLSolver::alloc_clause(
+    std::span<const Lit> lits,
+    bool learnt,
+    uint32_t lbd,
+    uint64_t proof_id
+) {
     uint32_t cid = static_cast<uint32_t>(clauses_.size());
     ClauseHeader hdr;
     hdr.offset = static_cast<uint32_t>(arena_.size());
@@ -43,6 +66,7 @@ uint32_t CDCLSolver::alloc_clause(std::span<const Lit> lits, bool learnt, uint32
     hdr.activity = learnt ? cla_inc_ : 0.0f;
     hdr.learnt = learnt ? 1u : 0u;
     hdr.deleted = 0u;
+    hdr.proof_id = proof_id;
     arena_.insert(arena_.end(), lits.begin(), lits.end());
     clauses_.push_back(hdr);
     if (learnt) ++num_learnts_;
@@ -53,11 +77,28 @@ bool CDCLSolver::add_clause(std::vector<Lit> lits) {
     if (!ok_) return false;
     reset_to_root();
 
+    const size_t raw_size = lits.size();
+    uint64_t orig_pid = 0;
+    if (record_proof_) {
+        orig_pid = next_proof_id_++;
+        SatClause sc;
+        sc.id = orig_pid;
+        sc.lits.reserve(lits.size());
+        for (Lit l : lits) sc.lits.push_back(to_dimacs_lit(l));
+        proof_.original_clauses.push_back(std::move(sc));
+    }
+
+    std::vector<uint64_t> dropped_l0_hints;
     size_t j = 0;
     for (size_t i = 0; i < lits.size(); ++i) {
         int8_t val = value_lit(lits[i]);
         if (val == 1) return true;
-        if (val == 0) continue;
+        if (val == 0) {
+            if (record_proof_) {
+                push_unique_u64(dropped_l0_hints, root_unit_proof_id_[var(lits[i])]);
+            }
+            continue;
+        }
         lits[j++] = lits[i];
     }
     lits.resize(j);
@@ -70,28 +111,54 @@ bool CDCLSolver::add_clause(std::vector<Lit> lits) {
     }
     lits.resize(j);
 
+    const bool simplified = (!dropped_l0_hints.empty()) || (lits.size() != raw_size);
+
     if (lits.empty()) {
+        if (record_proof_ && !proof_has_empty_) {
+            dropped_l0_hints.push_back(orig_pid);
+            emit_proof_add(std::span<const Lit>{}, std::move(dropped_l0_hints));
+            proof_has_empty_ = true;
+        }
         ok_ = false;
         return false;
     }
     if (lits.size() == 1) {
+        uint64_t unit_pid = orig_pid;
+        if (record_proof_ && simplified) {
+            dropped_l0_hints.push_back(orig_pid);
+            unit_pid = emit_proof_add(lits, std::move(dropped_l0_hints));
+        }
         int8_t v = value_lit(lits[0]);
         if (v == 0) {
+            if (record_proof_ && !proof_has_empty_) {
+                emit_proof_add(std::span<const Lit>{}, {root_unit_proof_id_[var(lits[0])], unit_pid});
+                proof_has_empty_ = true;
+            }
             ok_ = false;
             return false;
         }
         if (v < 0) {
+            if (record_proof_) {
+                root_unit_proof_id_[var(lits[0])] = unit_pid;
+            }
             assign(lits[0], kReasonDecision);
-            if (propagate() != UINT32_MAX) {
+            uint32_t confl = propagate();
+            if (confl != UINT32_MAX) {
+                if (record_proof_) record_level0_conflict_proof(confl);
                 ok_ = false;
                 return false;
             }
         }
         return true;
     }
+    uint64_t clause_pid = orig_pid;
+    if (record_proof_ && simplified) {
+        dropped_l0_hints.push_back(orig_pid);
+        clause_pid = emit_proof_add(lits, std::move(dropped_l0_hints));
+    }
     Lit l0 = lits[0];
     Lit l1 = lits[1];
-    uint32_t cid = alloc_clause(lits, false, 0);
+    uint32_t cid = alloc_clause(lits, false, 0, clause_pid);
     watches_[neg(l0)].push_back({cid, l1});
     watches_[neg(l1)].push_back({cid, l0});
     return true;
@@ -184,11 +251,17 @@ SolveOutcome::Status CDCLSolver::solve_assuming(
     props_ = 0;
     last_conflicts_ = 0;
     conflict_core_.clear();
+    last_core_proof_id_ = 0;
+    last_core_direct_contradiction_ = false;
     if (!ok_) return SolveOutcome::Unsat;
     backtrack(0);
-    if (propagate() != UINT32_MAX) {
-        ok_ = false;
-        return SolveOutcome::Unsat;
+    {
+        uint32_t confl = propagate();
+        if (confl != UINT32_MAX) {
+            if (record_proof_) record_level0_conflict_proof(confl);
+            ok_ = false;
+            return SolveOutcome::Unsat;
+        }
     }
 
     const uint64_t max_props = std::max<uint64_t>(
@@ -216,6 +289,7 @@ SolveOutcome::Status CDCLSolver::solve_assuming(
     };
     uint32_t next_restart = 64u * luby(0);
     std::vector<Lit> learnt;
+    std::vector<uint64_t> learnt_hints;
     const uint32_t assump_count = static_cast<uint32_t>(assumptions.size());
 
     while (true) {
@@ -224,6 +298,7 @@ SolveOutcome::Status CDCLSolver::solve_assuming(
             ++conflicts;
             ++conflicts_since_restart;
             if (decision_level() == 0) {
+                if (record_proof_) record_level0_conflict_proof(confl);
                 ok_ = false;
                 last_conflicts_ = conflicts;
                 return SolveOutcome::Unsat;
@@ -231,15 +306,23 @@ SolveOutcome::Status CDCLSolver::solve_assuming(
             uint32_t bt_level = 0;
             uint32_t lbd = 0;
             learnt.clear();
-            analyze(confl, learnt, bt_level, lbd);
+            learnt_hints.clear();
+            analyze(confl, learnt, bt_level, lbd, record_proof_ ? &learnt_hints : nullptr);
+            uint64_t learnt_pid = 0;
+            if (record_proof_) {
+                learnt_pid = emit_proof_add(learnt, std::move(learnt_hints));
+            }
             backtrack(bt_level);
 
             if (learnt.size() == 1) {
+                if (record_proof_) {
+                    root_unit_proof_id_[var(learnt[0])] = learnt_pid;
+                }
                 assign(learnt[0], kReasonDecision);
             } else {
                 Lit l0 = learnt[0];
                 Lit l1 = learnt[1];
-                uint32_t cid = alloc_clause(learnt, true, lbd);
+                uint32_t cid = alloc_clause(learnt, true, lbd, learnt_pid);
                 watches_[neg(l0)].push_back({cid, l1});
                 watches_[neg(l1)].push_back({cid, l0});
                 assign(l0, cid);
@@ -328,6 +411,7 @@ void CDCLSolver::assign(Lit l, uint32_t reason_cid) {
     phase_[v] = (assigns_[v] == 1);
     level_[v] = decision_level();
     reason_[v] = reason_cid;
+    trail_pos_[v] = static_cast<uint32_t>(trail_.size());
     trail_.push_back(l);
 }
 
@@ -337,6 +421,7 @@ void CDCLSolver::backtrack(uint32_t lvl) {
     for (size_t i = trail_.size(); i > target; --i) {
         uint32_t v = var(trail_[i - 1]);
         assigns_[v] = -1;
+        trail_pos_[v] = UINT32_MAX;
         heap_insert(v);
     }
     trail_.resize(target);
@@ -394,6 +479,9 @@ uint32_t CDCLSolver::propagate() {
                 qhead_ = static_cast<uint32_t>(trail_.size());
                 while (i < ws.size()) ws[j++] = ws[i++];
             } else {
+                if (record_proof_ && decision_level() == 0) {
+                    record_level0_unit_proof(first, w.cid);
+                }
                 assign(first, w.cid);
             }
         }
@@ -403,10 +491,15 @@ uint32_t CDCLSolver::propagate() {
     return UINT32_MAX;
 }
 
-bool CDCLSolver::lit_redundant(Lit p, uint64_t abstract_levels) {
+bool CDCLSolver::lit_redundant(
+    Lit p,
+    uint64_t abstract_levels,
+    std::vector<uint32_t>* out_reason_vars
+) {
     analyze_stack_.clear();
     analyze_stack_.push_back(var(p));
     const size_t top = analyze_to_clear_.size();
+    std::vector<uint32_t> local_vars;
     while (!analyze_stack_.empty()) {
         uint32_t v = analyze_stack_.back();
         analyze_stack_.pop_back();
@@ -417,6 +510,9 @@ bool CDCLSolver::lit_redundant(Lit p, uint64_t abstract_levels) {
             }
             analyze_to_clear_.resize(top);
             return false;
+        }
+        if (out_reason_vars) {
+            local_vars.push_back(v);
         }
         const ClauseHeader& hdr = clauses_[r_cid];
         const Lit* c = arena_.data() + hdr.offset;
@@ -438,6 +534,9 @@ bool CDCLSolver::lit_redundant(Lit p, uint64_t abstract_levels) {
                 }
             }
         }
+    }
+    if (out_reason_vars) {
+        out_reason_vars->insert(out_reason_vars->end(), local_vars.begin(), local_vars.end());
     }
     return true;
 }
@@ -462,12 +561,20 @@ uint32_t CDCLSolver::compute_lbd(std::span<const Lit> lits) {
     return lbd;
 }
 
-void CDCLSolver::analyze(uint32_t confl_cid, std::vector<Lit>& out_learnt, uint32_t& out_btlevel, uint32_t& out_lbd) {
+void CDCLSolver::analyze(
+    uint32_t confl_cid,
+    std::vector<Lit>& out_learnt,
+    uint32_t& out_btlevel,
+    uint32_t& out_lbd,
+    std::vector<uint64_t>* out_hints
+) {
     int path_c = 0;
     Lit p = kLitUndef;
     out_learnt.push_back(kLitUndef);
     size_t index = trail_.size();
     const uint32_t cur_lvl = decision_level();
+
+    std::vector<uint32_t> resolved_vars;
 
     uint32_t cid = confl_cid;
     do {
@@ -492,6 +599,9 @@ void CDCLSolver::analyze(uint32_t confl_cid, std::vector<Lit>& out_learnt, uint3
         cid = reason_[var(p)];
         seen_[var(p)] = 0;
         --path_c;
+        if (out_hints && path_c > 0) {
+            resolved_vars.push_back(var(p));
+        }
     } while (path_c > 0);
 
     out_learnt[0] = neg(p);
@@ -508,7 +618,8 @@ void CDCLSolver::analyze(uint32_t confl_cid, std::vector<Lit>& out_learnt, uint3
     size_t keep = 1;
     for (size_t i = 1; i < out_learnt.size(); ++i) {
         Lit q = out_learnt[i];
-        if (reason_[var(q)] == kReasonDecision || !lit_redundant(q, abstract_levels)) {
+        if (reason_[var(q)] == kReasonDecision ||
+            !lit_redundant(q, abstract_levels, out_hints ? &resolved_vars : nullptr)) {
             out_learnt[keep++] = q;
         }
     }
@@ -516,6 +627,38 @@ void CDCLSolver::analyze(uint32_t confl_cid, std::vector<Lit>& out_learnt, uint3
 
     for (uint32_t v : analyze_to_clear_) seen_[v] = 0;
     analyze_to_clear_.clear();
+
+    if (out_hints) {
+        // Order all resolved reason clauses by ascending trail position so every
+        // hint is strictly unit under the negation of out_learnt, ending in confl_cid.
+        std::sort(resolved_vars.begin(), resolved_vars.end(), [&](uint32_t a, uint32_t b) {
+            return trail_pos_[a] < trail_pos_[b];
+        });
+        resolved_vars.erase(std::unique(resolved_vars.begin(), resolved_vars.end()), resolved_vars.end());
+
+        std::vector<uint64_t> l0_hints;
+        auto collect_l0 = [&](uint32_t clause_id, uint32_t start_idx) {
+            const ClauseHeader& ch = clauses_[clause_id];
+            const Lit* cl = arena_.data() + ch.offset;
+            for (uint32_t k = start_idx; k < ch.size; ++k) {
+                uint32_t lv = var(cl[k]);
+                if (level_[lv] == 0) {
+                    push_unique_u64(l0_hints, root_unit_proof_id_[lv]);
+                }
+            }
+        };
+        collect_l0(confl_cid, 0u);
+        for (uint32_t rv : resolved_vars) {
+            collect_l0(reason_[rv], 1u);
+        }
+
+        out_hints->reserve(l0_hints.size() + resolved_vars.size() + 1u);
+        out_hints->insert(out_hints->end(), l0_hints.begin(), l0_hints.end());
+        for (uint32_t rv : resolved_vars) {
+            out_hints->push_back(clauses_[reason_[rv]].proof_id);
+        }
+        out_hints->push_back(clauses_[confl_cid].proof_id);
+    }
 
     out_lbd = compute_lbd(out_learnt);
 
@@ -536,9 +679,17 @@ void CDCLSolver::analyze(uint32_t confl_cid, std::vector<Lit>& out_learnt, uint3
 void CDCLSolver::analyze_final(Lit p, std::vector<Lit>& out_conflict) {
     out_conflict.clear();
     out_conflict.push_back(p);
-    if (level_[var(p)] == 0) return;
+    last_core_proof_id_ = 0;
+    last_core_direct_contradiction_ = false;
+    if (level_[var(p)] == 0) {
+        if (record_proof_) {
+            last_core_proof_id_ = root_unit_proof_id_[var(p)];
+        }
+        return;
+    }
     if (trail_lim_.empty()) return;
 
+    std::vector<uint32_t> resolved_vars;
     seen_[var(p)] = 1;
     const size_t lim0 = trail_lim_[0];
     for (size_t i = trail_.size(); i > lim0; --i) {
@@ -548,8 +699,14 @@ void CDCLSolver::analyze_final(Lit p, std::vector<Lit>& out_conflict) {
             seen_[vx] = 0;
             uint32_t r_cid = reason_[vx];
             if (r_cid == kReasonDecision) {
+                if (x == neg(p)) {
+                    last_core_direct_contradiction_ = true;
+                }
                 out_conflict.push_back(x);
             } else {
+                if (record_proof_) {
+                    resolved_vars.push_back(vx);
+                }
                 const ClauseHeader& hdr = clauses_[r_cid];
                 const Lit* c = arena_.data() + hdr.offset;
                 for (uint32_t j = 1; j < hdr.size; ++j) {
@@ -560,6 +717,38 @@ void CDCLSolver::analyze_final(Lit p, std::vector<Lit>& out_conflict) {
         }
     }
     seen_[var(p)] = 0;
+
+    if (record_proof_ && !last_core_direct_contradiction_ && !resolved_vars.empty()) {
+        std::sort(resolved_vars.begin(), resolved_vars.end(), [&](uint32_t a, uint32_t b) {
+            return trail_pos_[a] < trail_pos_[b];
+        });
+        resolved_vars.erase(std::unique(resolved_vars.begin(), resolved_vars.end()), resolved_vars.end());
+
+        std::vector<uint64_t> hints;
+        for (uint32_t rv : resolved_vars) {
+            const ClauseHeader& hdr = clauses_[reason_[rv]];
+            const Lit* c = arena_.data() + hdr.offset;
+            for (uint32_t j = 1; j < hdr.size; ++j) {
+                uint32_t qv = var(c[j]);
+                if (level_[qv] == 0) {
+                    push_unique_u64(hints, root_unit_proof_id_[qv]);
+                }
+            }
+        }
+        for (uint32_t rv : resolved_vars) {
+            hints.push_back(clauses_[reason_[rv]].proof_id);
+        }
+
+        std::vector<Lit> core_clause;
+        core_clause.reserve(out_conflict.size());
+        for (Lit a : out_conflict) {
+            Lit nl = neg(a);
+            if (std::find(core_clause.begin(), core_clause.end(), nl) == core_clause.end()) {
+                core_clause.push_back(nl);
+            }
+        }
+        last_core_proof_id_ = emit_proof_add(core_clause, std::move(hints));
+    }
 }
 
 void CDCLSolver::reduce_db() {
@@ -582,11 +771,19 @@ void CDCLSolver::reduce_db() {
     });
 
     const size_t remove_cnt = candidates.size() / 2;
+    std::vector<uint64_t> deleted_pids;
+    if (record_proof_) deleted_pids.reserve(remove_cnt);
     for (size_t i = 0; i < remove_cnt; ++i) {
         ClauseHeader& hdr = clauses_[candidates[i]];
         hdr.deleted = 1u;
+        if (record_proof_ && hdr.proof_id != 0) {
+            deleted_pids.push_back(hdr.proof_id);
+        }
         if (num_learnts_ > 0) --num_learnts_;
         dead_arena_lits_ += hdr.size;
+    }
+    if (record_proof_ && !deleted_pids.empty()) {
+        emit_proof_delete(std::move(deleted_pids));
     }
 
     for (auto& ws : watches_) {

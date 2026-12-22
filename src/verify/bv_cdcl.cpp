@@ -799,7 +799,9 @@ SolveOutcome solve_nonzero_impl(
 
     // Stage 1.75: Exact Dual-Simplex Linear Integer Arithmetic
     {
-        SolveOutcome simp = solve_linear_bv_simplex(ctx, bad_cond);
+        SolveOutcome simp = verify_sat_proofs_enabled()
+            ? solve_linear_bv_simplex_certified(ctx, bad_cond)
+            : solve_linear_bv_simplex(ctx, bad_cond);
         if (simp.status != SolveOutcome::Unknown) return simp;
     }
 
@@ -815,147 +817,13 @@ SolveOutcome solve_nonzero_impl(
         return out;
     }
 
-    // Stage 2: Exact Bit-Blasted CDCL SAT with domain narrowing
-    BitBlaster blaster(ctx);
-    if (!blaster.propagate_conjunct_bounds(bad_cond)) {
-        out.status = SolveOutcome::Unsat;
-        return out;
-    }
-
-    if (root.width == 1) {
-        BVNodeId neq_eq_node = UINT32_MAX;
-        std::vector<BVNodeId> dom_nodes, stack = {bad_cond};
-        while (!stack.empty()) {
-            BVNodeId u = stack.back();
-            stack.pop_back();
-            const BVNode& n = nodes[u];
-            if (n.op == BVOp::And && n.width == 1) {
-                stack.push_back(n.a);
-                stack.push_back(n.b);
-            } else if (neq_eq_node == UINT32_MAX && n.op == BVOp::Not && n.width == 1 &&
-                       nodes[n.a].op == BVOp::Eq && nodes[nodes[n.a].a].width > 1) {
-                neq_eq_node = n.a;
-            } else {
-                dom_nodes.push_back(u);
-            }
-        }
-        if (neq_eq_node != UINT32_MAX) {
-            blaster.blast_cone(bad_cond);
-            for (BVNodeId d : dom_nodes) {
-                if (!blaster.sat.add_clause(blaster.bits[d][0])) {
-                    out.status = SolveOutcome::Unsat;
-                    return out;
-                }
-            }
-            const auto& ba = blaster.bits[nodes[neq_eq_node].a];
-            const auto& bb = blaster.bits[nodes[neq_eq_node].b];
-            bool all_bits_unsat = true;
-            uint32_t rem_conflicts = max_sat_conflicts;
-            const size_t bw = std::max(ba.size(), bb.size());
-            for (size_t bi = 0; bi < bw; ++bi) {
-                CDCLSolver::Lit diff_i = blaster.sat.mk_xor(blaster.bit_at(ba, bi), blaster.bit_at(bb, bi));
-                SolveOutcome::Status bst = blaster.sat.solve_assuming(diff_i, rem_conflicts);
-                uint32_t used = blaster.sat.last_conflicts();
-                rem_conflicts = (used >= rem_conflicts) ? 0u : (rem_conflicts - used);
-                if (bst == SolveOutcome::Unsat) {
-                    if (!blaster.sat.add_clause(CDCLSolver::neg(diff_i))) {
-                        out.status = SolveOutcome::Unsat;
-                        return out;
-                    }
-                } else {
-                    all_bits_unsat = false;
-                    break;
-                }
-                if (rem_conflicts == 0) {
-                    all_bits_unsat = false;
-                    break;
-                }
-            }
-            if (all_bits_unsat) {
-                out.status = SolveOutcome::Unsat;
-                return out;
-            }
-            if (rem_conflicts == 0) {
-                out.status = SolveOutcome::Unknown;
-                return out;
-            }
-        }
-    }
-
-    if (root.width == 1) {
-        std::vector<BVNodeId> conjuncts, stack = {bad_cond};
-        while (!stack.empty()) {
-            BVNodeId u = stack.back();
-            stack.pop_back();
-            const BVNode& n = nodes[u];
-            if (n.op == BVOp::And && n.width == 1) {
-                stack.push_back(n.a);
-                stack.push_back(n.b);
-            } else {
-                conjuncts.push_back(u);
-            }
-        }
-        for (BVNodeId c : conjuncts) {
-            blaster.blast_cone(c);
-            if (!blaster.sat.add_clause(blaster.bits[c][0])) {
-                out.status = SolveOutcome::Unsat;
-                return out;
-            }
-        }
-    } else {
-        blaster.blast_cone(bad_cond);
-        CDCLSolver::Lit root_lit = blaster.sat.false_lit();
-        for (CDCLSolver::Lit b : blaster.bits[bad_cond]) {
-            root_lit = blaster.sat.mk_or(root_lit, b);
-        }
-        if (!blaster.sat.add_clause(root_lit)) {
-            out.status = SolveOutcome::Unsat;
-            return out;
-        }
-    }
-
-    SolveOutcome::Status st = blaster.sat.solve(max_sat_conflicts);
-    if (st == SolveOutcome::Unsat) {
-        out.status = SolveOutcome::Unsat;
-        return out;
-    }
-    if (st == SolveOutcome::Sat) {
-        std::vector<uint64_t> model = blaster.extract_model();
-        if (ctx.eval_concrete(bad_cond, model) != 0) {
-            out.status = SolveOutcome::Sat;
-            out.model = std::move(model);
-            return out;
-        }
-        if (!blaster.has_unsupported_op) {
-            if (strict_solver_check_enabled()) {
-                assert(false && "BVSolver soundness bug: SAT model from bit-blaster failed concrete evaluation");
-                std::abort();
-            }
-            static std::atomic<bool> s_logged_mismatch{false};
-            if (!s_logged_mismatch.exchange(true, std::memory_order_relaxed)) {
-                std::fprintf(stderr,
-                    "[brass::verify] warning: BVSolver bit-blaster SAT model failed concrete evaluation; "
-                    "falling back to SolveOutcome::Unknown\n");
-            }
-        }
-        if (blaster.has_unsupported_op) {
-            FloatIcpOptions fopts;
-            fopts.allow_special_values = true;
-            SolveOutcome fp_out = solve_fp_icp_unchecked(ctx, bad_cond, fopts);
-            if (fp_out.status != SolveOutcome::Unknown) return fp_out;
-        }
-        out.status = SolveOutcome::Unknown;
-        return out;
-    }
-
-    if (blaster.has_unsupported_op) {
-        FloatIcpOptions fopts;
-        fopts.allow_special_values = true;
-        SolveOutcome fp_out = solve_fp_icp_unchecked(ctx, bad_cond, fopts);
-        if (fp_out.status != SolveOutcome::Unknown) return fp_out;
-    }
-    out.status = SolveOutcome::Unknown;
-    return out;
+    // Stage 2: Exact Bit-Blasted CDCL SAT with domain narrowing (and optional live LRAT check)
+    return solve_bitblasted_cdcl(
+        ctx, bad_cond, max_sat_conflicts,
+        /*record_and_verify_proof=*/verify_sat_proofs_enabled(),
+        /*allow_bound_narrowing=*/true,
+        /*allow_fp_icp_fallback=*/true,
+        nullptr);
 }
 
 } // namespace

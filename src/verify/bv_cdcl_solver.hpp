@@ -1,6 +1,7 @@
 #pragma once
 
 #include <brass/verify/bv_solver.hpp>
+#include <brass/verify/sat_proof.hpp>
 #include <cstdint>
 #include <span>
 #include <unordered_map>
@@ -11,7 +12,8 @@ namespace brass::verify {
 // ---------------------------------------------------------------------------
 // High-Performance Zero-Dependency CDCL SAT Solver
 // (Flat Clause Arena + Watch Blockers + 1-UIP + Recursive Minimization +
-//  LBD Clause DB Reduction + Multi-Assumption Unsat Cores + Timeout)
+//  LBD Clause DB Reduction + Multi-Assumption Unsat Cores + Timeout +
+//  Optional Exact LRAT Proof Recording)
 // ---------------------------------------------------------------------------
 class CDCLSolver {
 public:
@@ -26,7 +28,12 @@ public:
     static constexpr uint32_t var(Lit l) noexcept { return l >> 1; }
     static constexpr bool sign(Lit l) noexcept { return (l & 1u) != 0; }
 
-    CDCLSolver();
+    static constexpr int32_t to_dimacs_lit(Lit l) noexcept {
+        const int32_t dv = static_cast<int32_t>(var(l)) + 1;
+        return sign(l) ? -dv : dv;
+    }
+
+    explicit CDCLSolver(bool record_proof = false);
 
     Lit true_lit() const noexcept { return mk_lit(0, true); }
     Lit false_lit() const noexcept { return mk_lit(0, false); }
@@ -35,6 +42,20 @@ public:
     uint32_t num_vars() const noexcept { return static_cast<uint32_t>(assigns_.size()); }
     uint32_t last_conflicts() const noexcept { return last_conflicts_; }
     const std::vector<Lit>& unsat_core() const noexcept { return conflict_core_; }
+
+    /// Enable LRAT proof recording before any clauses are added.
+    /// Returns false without modifying state if clauses were already added or
+    /// the solver is no longer at its initial state.
+    bool enable_proof_recording();
+    bool proof_recording_enabled() const noexcept { return record_proof_; }
+    uint64_t last_core_proof_id() const noexcept { return last_core_proof_id_; }
+
+    /// Extract the recorded LRAT proof (for unconditional UNSAT).
+    SatProof extract_proof() const;
+
+    /// Extract a self-contained LRAT proof of UNSAT under `assumptions`
+    /// immediately after `solve_assuming(assumptions, ...)` returned Unsat.
+    SatProof extract_assumption_proof(std::span<const Lit> assumptions) const;
 
     void reset_to_root();
     uint32_t new_var();
@@ -50,6 +71,11 @@ public:
     bool add_clause(Lit a) { return add_clause(std::vector<Lit>{a}); }
     bool add_clause(Lit a, Lit b) { return add_clause(std::vector<Lit>{a, b}); }
     bool add_clause(Lit a, Lit b, Lit c) { return add_clause(std::vector<Lit>{a, b, c}); }
+
+    /// Assert a unit literal at level 0 whose LRAT proof ID already exists in
+    /// the current proof trace (e.g. derived by a preceding `solve_assuming`).
+    /// Does not add an extra original clause.
+    bool assert_derived_unit(Lit l, uint64_t derived_proof_id);
 
     Lit mk_and(Lit a, Lit b);
     Lit mk_or(Lit a, Lit b) { return neg(mk_and(neg(a), neg(b))); }
@@ -83,6 +109,7 @@ private:
         float activity = 0.0f;
         uint8_t learnt = 0;
         uint8_t deleted = 0;
+        uint64_t proof_id = 0;
     };
 
     struct Watch {
@@ -109,16 +136,27 @@ private:
         return static_cast<uint32_t>(trail_lim_.size());
     }
 
-    uint32_t alloc_clause(std::span<const Lit> lits, bool learnt, uint32_t lbd);
+    uint32_t alloc_clause(std::span<const Lit> lits, bool learnt, uint32_t lbd, uint64_t proof_id);
     void assign(Lit l, uint32_t reason_cid);
     void backtrack(uint32_t lvl);
     uint32_t propagate();
-    void analyze(uint32_t confl_cid, std::vector<Lit>& out_learnt, uint32_t& out_btlevel, uint32_t& out_lbd);
-    bool lit_redundant(Lit p, uint64_t abstract_levels);
+    void analyze(
+        uint32_t confl_cid,
+        std::vector<Lit>& out_learnt,
+        uint32_t& out_btlevel,
+        uint32_t& out_lbd,
+        std::vector<uint64_t>* out_hints);
+    bool lit_redundant(Lit p, uint64_t abstract_levels, std::vector<uint32_t>* out_reason_vars);
     void analyze_final(Lit p, std::vector<Lit>& out_conflict);
     uint32_t compute_lbd(std::span<const Lit> lits);
     void reduce_db();
     void compact_arena();
+
+    void init_proof_root();
+    uint64_t emit_proof_add(std::span<const Lit> lits, std::vector<uint64_t> hints);
+    void emit_proof_delete(std::vector<uint64_t> ids);
+    void record_level0_conflict_proof(uint32_t confl_cid);
+    void record_level0_unit_proof(Lit unit_lit, uint32_t reason_cid);
 
     void heap_swap(size_t i, size_t j) noexcept;
     void heap_sift_up(size_t i) noexcept;
@@ -134,6 +172,7 @@ private:
     std::vector<int8_t> assigns_;
     std::vector<uint32_t> level_;
     std::vector<uint32_t> reason_;
+    std::vector<uint32_t> trail_pos_;
     std::vector<uint8_t> seen_;
     std::vector<double> activity_;
     std::vector<bool> phase_;
@@ -158,6 +197,15 @@ private:
     uint32_t num_learnts_ = 0;
     uint32_t max_learnts_ = 2000;
     uint32_t dead_arena_lits_ = 0;
+
+    // Exact LRAT proof recording state (inactive when record_proof_ == false)
+    bool record_proof_ = false;
+    bool proof_has_empty_ = false;
+    bool last_core_direct_contradiction_ = false;
+    uint64_t next_proof_id_ = 1;
+    uint64_t last_core_proof_id_ = 0;
+    std::vector<uint64_t> root_unit_proof_id_;
+    SatProof proof_;
 };
 
 } // namespace brass::verify

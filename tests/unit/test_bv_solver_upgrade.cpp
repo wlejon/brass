@@ -459,6 +459,116 @@ TEST_CASE("MaxSMT - Weighted Core-Guided Solving, Hard Unsat Core, and Exhaustiv
     }
 }
 
+TEST_CASE("CDCLSolver - Exact LRAT Proof Recording Across PHP, Tseitin, ReduceDB, and Assumptions") {
+    // 1. PHP(5, 4) and PHP(6, 5) (exercises 1-UIP, minimization, restarts, reduce_db deletions)
+    for (size_t holes : {3u, 4u, 5u}) {
+        const size_t pigeons = holes + 1;
+        CDCLSolver sat(/*record_proof=*/true);
+        std::vector<std::vector<CDCLSolver::Lit>> x(pigeons, std::vector<CDCLSolver::Lit>(holes));
+        for (size_t p = 0; p < pigeons; ++p) {
+            std::vector<CDCLSolver::Lit> row;
+            for (size_t h = 0; h < holes; ++h) {
+                x[p][h] = CDCLSolver::mk_lit(sat.new_var());
+                row.push_back(x[p][h]);
+            }
+            CHECK(sat.add_clause(std::move(row)));
+        }
+        for (size_t h = 0; h < holes; ++h) {
+            for (size_t p1 = 0; p1 < pigeons; ++p1) {
+                for (size_t p2 = p1 + 1; p2 < pigeons; ++p2) {
+                    CHECK(sat.add_clause(CDCLSolver::neg(x[p1][h]), CDCLSolver::neg(x[p2][h])));
+                }
+            }
+        }
+        CHECK_EQ(sat.solve(200000), SolveOutcome::Unsat);
+        SatProof proof = sat.extract_proof();
+        SatProofCheckResult lrat = verify_lrat_proof(proof);
+        CHECK(lrat.valid);
+        CHECK(lrat.steps_checked > 0u);
+        if (holes <= 4u) {
+            CHECK(verify_rup_proof(proof).valid);
+        }
+    }
+
+    // 2. Tseitin XOR-chain parity UNSAT via mk_xor / mk_and / mk_ite gates
+    {
+        CDCLSolver sat(/*record_proof=*/true);
+        std::vector<CDCLSolver::Lit> v(10);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = CDCLSolver::mk_lit(sat.new_var());
+        CDCLSolver::Lit acc1 = v[0];
+        for (size_t i = 1; i < v.size(); ++i) acc1 = sat.mk_xor(acc1, v[i]);
+        CDCLSolver::Lit acc2 = v[v.size() - 1];
+        for (size_t i = v.size() - 1; i-- > 0;) acc2 = sat.mk_xor(acc2, v[i]);
+        CHECK(sat.add_clause(sat.mk_xor(acc1, acc2)));
+        CHECK_EQ(sat.solve(50000), SolveOutcome::Unsat);
+        SatProof proof = sat.extract_proof();
+        CHECK(verify_lrat_proof(proof).valid);
+        CHECK(verify_rup_proof(proof).valid);
+    }
+
+    // 3. Multi-assumption solve_assuming UNSAT core & direct complementary assumptions
+    {
+        CDCLSolver sat(/*record_proof=*/true);
+        auto a0 = CDCLSolver::mk_lit(sat.new_var());
+        auto a1 = CDCLSolver::mk_lit(sat.new_var());
+        auto a2 = CDCLSolver::mk_lit(sat.new_var());
+        auto m  = CDCLSolver::mk_lit(sat.new_var());
+        // a0 -> m, m -> !a2
+        CHECK(sat.add_clause(CDCLSolver::neg(a0), m));
+        CHECK(sat.add_clause(CDCLSolver::neg(m), CDCLSolver::neg(a2)));
+        CDCLSolver::Lit assumps[3] = {a0, a1, a2};
+        CHECK_EQ(sat.solve_assuming(assumps, 10000), SolveOutcome::Unsat);
+        SatProof aproof = sat.extract_assumption_proof(assumps);
+        CHECK(verify_lrat_proof(aproof).valid);
+        CHECK(verify_rup_proof(aproof).valid);
+
+        // Complementary assumptions: [a1, !a1]
+        CDCLSolver::Lit comp[2] = {a1, CDCLSolver::neg(a1)};
+        CHECK_EQ(sat.solve_assuming(comp, 10000), SolveOutcome::Unsat);
+        SatProof cproof = sat.extract_assumption_proof(comp);
+        CHECK(verify_lrat_proof(cproof).valid);
+    }
+
+    // 4. Sequential solve_assuming + assert_derived_unit closing a disjunction clause
+    {
+        CDCLSolver sat(/*record_proof=*/true);
+        auto x = CDCLSolver::mk_lit(sat.new_var());
+        auto y = CDCLSolver::mk_lit(sat.new_var());
+        auto d0 = sat.mk_xor(x, x); // false
+        auto d1 = sat.mk_xor(y, sat.mk_and(y, y)); // false via CNF
+        // Force x == y, and try to prove (x^y) | (y^x) is impossible
+        auto z = CDCLSolver::mk_lit(sat.new_var());
+        CHECK(sat.add_clause(CDCLSolver::neg(x), z));
+        CHECK(sat.add_clause(x, CDCLSolver::neg(z)));
+        auto diff0 = sat.mk_xor(x, z);
+        auto diff1 = sat.mk_xor(z, x);
+        (void)d0;
+        (void)d1;
+        CHECK(sat.add_clause(std::vector<CDCLSolver::Lit>{diff0, diff1}));
+        CHECK_EQ(sat.solve_assuming(diff0, 10000), SolveOutcome::Unsat);
+        if (sat.is_ok()) {
+            CHECK(sat.assert_derived_unit(CDCLSolver::neg(diff0), sat.last_core_proof_id()) == false ||
+                  sat.solve_assuming(diff1, 10000) == SolveOutcome::Unsat);
+            if (sat.is_ok()) {
+                sat.assert_derived_unit(CDCLSolver::neg(diff1), sat.last_core_proof_id());
+            }
+        }
+        CHECK(!sat.is_ok());
+        SatProof proof = sat.extract_proof();
+        CHECK(verify_lrat_proof(proof).valid);
+        CHECK(verify_rup_proof(proof).valid);
+        CHECK(verify_lrat_proof(canonicalize_sat_proof(proof)).valid);
+    }
+
+    // 5. enable_proof_recording() refuses to corrupt state after clauses are added
+    {
+        CDCLSolver sat(/*record_proof=*/false);
+        auto a = CDCLSolver::mk_lit(sat.new_var());
+        CHECK(sat.add_clause(a));
+        CHECK(!sat.enable_proof_recording());
+    }
+}
+
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif
