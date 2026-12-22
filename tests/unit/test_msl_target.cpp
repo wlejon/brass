@@ -505,6 +505,9 @@ TEST_CASE("MSL Target - Exhaustive Intrinsic Parity (Math, Sync Shuffle, Shared 
     CHECK(has(k.source, "atomic_fetch_add_explicit("));
     CHECK(has(k.source, "atomic_fetch_min_explicit("));
     CHECK(has(k.source, "_brass_atom_add_f32("));
+    // Metal's own float add in device memory; threadgroup memory has none.
+    CHECK(has(k.source, "reinterpret_cast<device atomic_float*>(p)"));
+    CHECK(!has(k.source, "threadgroup atomic_float"));
     CHECK(has(k.source, "_brass_atom_cas_i32("));
 
     // 64-bit atomics are rejected cleanly on MSL rather than emitting invalid syntax.

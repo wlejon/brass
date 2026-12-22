@@ -1,6 +1,7 @@
 #include "msl_isel.hpp"
 #include <brass/mir/module.hpp>
 #include <sstream>
+#include <string_view>
 
 namespace brass::target {
 
@@ -33,11 +34,22 @@ std::string msl_preamble(bool needs_bf16, bool needs_sdot4, bool needs_atom_f32,
     }
     if (needs_atom_f32) {
         for (const char* sp : {"device", "threadgroup"}) {
-            ss << "inline float _brass_atom_add_f32(" << sp << " atomic_uint* p, float val) {\n"
-               << "    uint32_t old = atomic_load_explicit(p, memory_order_relaxed);\n"
+            // Metal 3 adds floats in device memory itself. Retrying a
+            // compare-exchange, thousands of threads adding to one cell mostly
+            // undo each other, which is over ten times slower.
+            const bool native = std::string_view(sp) == "device";
+            ss << "inline float _brass_atom_add_f32(" << sp << " atomic_uint* p, float val) {\n";
+            if (native) {
+                ss << "#if __METAL_VERSION__ >= 300\n"
+                   << "    return atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(p), val, "
+                   << "memory_order_relaxed);\n"
+                   << "#else\n";
+            }
+            ss << "    uint32_t old = atomic_load_explicit(p, memory_order_relaxed);\n"
                << "    while (!atomic_compare_exchange_weak_explicit(p, &old, "
                << "as_type<uint32_t>(as_type<float>(old) + val), memory_order_relaxed, memory_order_relaxed)) {}\n"
                << "    return as_type<float>(old);\n"
+               << (native ? "#endif\n" : "")
                << "}\n\n";
         }
     }
