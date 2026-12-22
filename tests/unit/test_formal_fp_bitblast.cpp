@@ -662,6 +662,77 @@ TEST_CASE("FormalFpBitblast: Exact Bounded-Integer FMul (<=26-bit & i32*const) A
             BVNodeId diff_fc = ctx.make_binary(BVOp::And, not_nan, ctx.make_binary(BVOp::Ne, fl, cl, 1), 1);
             CHECK(solve_nonzero_certified(ctx, diff_fc, copts).status == SolveOutcome::Sat);
         }
+
+        // 8. Exhaustive all-65,536 f16 IEEE-754 verification of blast_fp_trunc and blast_fp_round
+        //    plus symbolic f32/f64 LRAT identities (`FTrunc(x) == Ite(sign(x), FCeil(x), FFloor(x))`,
+        //    odd symmetry, idempotence, and negative counterexample checks).
+        for (bool is_round : {false, true}) {
+            CDCLSolver sat;
+            std::vector<Lit> x_tr(16), out_tr;
+            for (uint32_t i = 0; i < 16; ++i) x_tr[i] = sat.mk_lit(sat.new_var());
+            if (is_round) blast_fp_round(sat, x_tr, kFp16Spec, out_tr);
+            else blast_fp_trunc(sat, x_tr, kFp16Spec, out_tr);
+            REQUIRE_EQ(out_tr.size(), size_t{16});
+
+            uint32_t mismatches = 0;
+            for (uint32_t raw = 0; raw < 65536u; ++raw) {
+                const uint16_t h = static_cast<uint16_t>(raw);
+                const uint16_t exp = static_cast<uint16_t>((h >> 10) & 0x1Fu);
+                const uint16_t mant = static_cast<uint16_t>(h & 0x3FFu);
+                uint16_t expected = 0;
+                if (exp == 0x1Fu && mant != 0) {
+                    expected = static_cast<uint16_t>(h | 0x0200u);
+                } else {
+                    const double dv = f16_bits_to_double(h);
+                    const double rv = is_round ? std::round(dv) : std::trunc(dv);
+                    expected = encode_f16_exact_double(rv, ((h >> 15) & 1u) != 0);
+                }
+                const uint16_t got = eval_sat_u16(sat, x_tr, out_tr, h);
+                if (got != expected) ++mismatches;
+            }
+            CHECK(mismatches == 0u);
+        }
+
+        for (uint32_t fw : {32u, 64u}) {
+            BVContext ctx;
+            BVNodeId x = ctx.make_var("x_tr", fw, false);
+            BVNodeId sign = ctx.make_extract(x, fw - 1u, fw - 1u);
+            BVNodeId tr = ctx.make_unary(BVOp::FTrunc, x, fw);
+            BVNodeId rd = ctx.make_unary(BVOp::FRound, x, fw);
+            BVNodeId fl = ctx.make_unary(BVOp::FFloor, x, fw);
+            BVNodeId cl = ctx.make_unary(BVOp::FCeil, x, fw);
+            BVNodeId not_nan = ctx.make_binary(BVOp::FEq, x, x, 1);
+
+            // Exact equivalence: FTrunc(x) == Ite(sign(x), FCeil(x), FFloor(x)) for ALL bit patterns!
+            BVNodeId tr_via_fc = ctx.make_ite(sign, cl, fl);
+            auto r_eq = solve_nonzero_certified(ctx, ctx.make_binary(BVOp::Ne, tr, tr_via_fc, 1), copts);
+            CHECK(r_eq.status == SolveOutcome::Unsat);
+            CHECK(r_eq.independently_verified);
+
+            // Odd symmetry: FTrunc(-x) == -FTrunc(x) and FRound(-x) == -FRound(x) (exact bits, incl. -0.0 & NaNs!).
+            BVNodeId neg_x = ctx.make_unary(BVOp::FNeg, x, fw);
+            BVNodeId bad_odd = ctx.make_binary(
+                BVOp::Or,
+                ctx.make_binary(BVOp::Ne, ctx.make_unary(BVOp::FTrunc, neg_x, fw), ctx.make_unary(BVOp::FNeg, tr, fw), 1),
+                ctx.make_binary(BVOp::Ne, ctx.make_unary(BVOp::FRound, neg_x, fw), ctx.make_unary(BVOp::FNeg, rd, fw), 1), 1);
+            auto r_odd = solve_nonzero_certified(ctx, bad_odd, copts);
+            CHECK(r_odd.status == SolveOutcome::Unsat);
+            CHECK(r_odd.independently_verified);
+
+            // Idempotence: FTrunc(FTrunc(x)) == FTrunc(x) and FRound(FRound(x)) == FRound(x).
+            BVNodeId bad_id = ctx.make_binary(
+                BVOp::And, not_nan,
+                ctx.make_binary(BVOp::Or,
+                    ctx.make_binary(BVOp::Ne, ctx.make_unary(BVOp::FTrunc, tr, fw), tr, 1),
+                    ctx.make_binary(BVOp::Ne, ctx.make_unary(BVOp::FRound, rd, fw), rd, 1), 1), 1);
+            auto r_id = solve_nonzero_certified(ctx, bad_id, copts);
+            CHECK(r_id.status == SolveOutcome::Unsat);
+            CHECK(r_id.independently_verified);
+
+            // Negative checks: FTrunc(x) != FFloor(x) (SAT on -0.5) and FRound(x) != FTrunc(x) (SAT on 0.5).
+            CHECK(solve_nonzero_certified(ctx, ctx.make_binary(BVOp::And, not_nan, ctx.make_binary(BVOp::Ne, tr, fl, 1), 1), copts).status == SolveOutcome::Sat);
+            CHECK(solve_nonzero_certified(ctx, ctx.make_binary(BVOp::And, not_nan, ctx.make_binary(BVOp::Ne, rd, tr, 1), 1), copts).status == SolveOutcome::Sat);
+        }
     }
 }
 

@@ -57,6 +57,24 @@ void blast_fp_floor_ceil(
     std::vector<CDCLSolver::Lit>& out
 );
 
+/// Exact IEEE-754 roundTowardZero (`BVOp::FTrunc` / `std::trunc` / `Math.trunc`),
+/// preserving signed zeros (-0.0), NaNs (quieted), infinities, and integers.
+void blast_fp_trunc(
+    CDCLSolver& sat,
+    const std::vector<CDCLSolver::Lit>& ba,
+    FpSpec spec,
+    std::vector<CDCLSolver::Lit>& out
+);
+
+/// Exact IEEE-754 roundTiesToAway (`BVOp::FRound` / `std::round` / SMT2 RNA),
+/// preserving signed zeros (-0.0), NaNs (quieted), infinities, and integers.
+void blast_fp_round(
+    CDCLSolver& sat,
+    const std::vector<CDCLSolver::Lit>& ba,
+    FpSpec spec,
+    std::vector<CDCLSolver::Lit>& out
+);
+
 /// Exact IEEE-754 ordered strict less-than (`a < b`, false if either is NaN or both are ±0).
 CDCLSolver::Lit blast_fp_compare_lt(
     CDCLSolver& sat,

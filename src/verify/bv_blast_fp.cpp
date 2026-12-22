@@ -401,6 +401,141 @@ void blast_fp_floor_ceil(
     }
 }
 
+void blast_fp_trunc(
+    CDCLSolver& sat,
+    const std::vector<Lit>& ba,
+    FpSpec spec,
+    std::vector<Lit>& out
+) {
+    const uint32_t w = spec.width;
+    const uint32_t m = spec.mant_bits;
+    const uint32_t exp_bits = w - 1u - m;
+    const uint32_t bias = spec.exp_bias;
+    out.resize(w);
+
+    auto exp_ult_const = [&](uint32_t c) -> Lit {
+        Lit carry = sat.true_lit();
+        for (uint32_t j = 0; j < exp_bits; ++j) {
+            Lit ai = ba[m + j];
+            Lit nci = (((c >> j) & 1u) != 0u) ? sat.false_lit() : sat.true_lit();
+            Lit axb = sat.mk_xor(ai, nci);
+            Lit ab = sat.mk_and(ai, nci);
+            carry = sat.mk_or(ab, sat.mk_and(carry, axb));
+        }
+        return CDCLSolver::neg(carry);
+    };
+
+    const Lit sign = ba[w - 1u];
+    const Lit nan_a = is_nan(sat, ba, spec);
+    const Lit zero_a = is_zero(sat, ba, spec);
+    const Lit exp_lt_bias = exp_ult_const(bias);
+    const Lit exp_ge_int = CDCLSolver::neg(exp_ult_const(bias + m));
+    const Lit passthrough = sat.mk_or(zero_a, exp_ge_int);
+
+    const uint32_t qbit = m - 1u;
+    for (uint32_t i = 0; i < w; ++i) {
+        Lit mid_i = ba[i];
+        if (i < m) {
+            Lit is_frac = exp_ult_const(bias + m - i);
+            mid_i = sat.mk_and(CDCLSolver::neg(is_frac), ba[i]);
+        }
+        Lit sub_i = (i == w - 1u) ? sign : sat.false_lit();
+        Lit non_nan = sat.mk_ite(passthrough, ba[i], sat.mk_ite(exp_lt_bias, sub_i, mid_i));
+        Lit qnan_i = (i == qbit) ? sat.true_lit() : ba[i];
+        out[i] = sat.mk_ite(nan_a, qnan_i, non_nan);
+    }
+}
+
+void blast_fp_round(
+    CDCLSolver& sat,
+    const std::vector<Lit>& ba,
+    FpSpec spec,
+    std::vector<Lit>& out
+) {
+    const uint32_t w = spec.width;
+    const uint32_t m = spec.mant_bits;
+    const uint32_t exp_bits = w - 1u - m;
+    const uint32_t bias = spec.exp_bias;
+    out.resize(w);
+
+    auto exp_ult_const = [&](uint32_t c) -> Lit {
+        Lit carry = sat.true_lit();
+        for (uint32_t j = 0; j < exp_bits; ++j) {
+            Lit ai = ba[m + j];
+            Lit nci = (((c >> j) & 1u) != 0u) ? sat.false_lit() : sat.true_lit();
+            Lit axb = sat.mk_xor(ai, nci);
+            Lit ab = sat.mk_and(ai, nci);
+            carry = sat.mk_or(ab, sat.mk_and(carry, axb));
+        }
+        return CDCLSolver::neg(carry);
+    };
+    auto exp_eq_const = [&](uint32_t c) -> Lit {
+        Lit acc = sat.true_lit();
+        for (uint32_t j = 0; j < exp_bits; ++j) {
+            Lit ai = ba[m + j];
+            Lit match = (((c >> j) & 1u) != 0u) ? ai : CDCLSolver::neg(ai);
+            acc = sat.mk_and(acc, match);
+        }
+        return acc;
+    };
+
+    const Lit sign = ba[w - 1u];
+    const Lit nan_a = is_nan(sat, ba, spec);
+    const Lit zero_a = is_zero(sat, ba, spec);
+    const Lit exp_lt_half = exp_ult_const(bias - 1u);
+    const Lit exp_eq_half = exp_eq_const(bias - 1u);
+    const Lit exp_ge_int = CDCLSolver::neg(exp_ult_const(bias + m));
+    const Lit passthrough = sat.mk_or(zero_a, exp_ge_int);
+
+    // Mid-range (bias <= exp < bias + m): round away from zero iff the half-ULP
+    // bit at index k - 1 = (bias + m - 1) - exp is 1.
+    Lit inc = sat.false_lit();
+    std::vector<Lit> trunc_m(m);
+    std::vector<Lit> exp_eq_thresh(m);
+    for (uint32_t i = 0; i < m; ++i) {
+        const uint32_t thresh = bias + m - i;
+        Lit is_frac = exp_ult_const(thresh);
+        trunc_m[i] = sat.mk_and(CDCLSolver::neg(is_frac), ba[i]);
+        exp_eq_thresh[i] = exp_eq_const(thresh);
+        Lit is_half_bit = exp_eq_const(thresh - 1u);
+        inc = sat.mk_or(inc, sat.mk_and(is_half_bit, ba[i]));
+    }
+
+    std::vector<Lit> mid(w);
+    Lit carry = sat.false_lit();
+    for (uint32_t i = 0; i < m; ++i) {
+        Lit add_bit = sat.mk_and(inc, exp_eq_thresh[i]);
+        Lit axb = sat.mk_xor(trunc_m[i], add_bit);
+        mid[i] = sat.mk_xor(axb, carry);
+        carry = sat.mk_or(sat.mk_and(trunc_m[i], add_bit), sat.mk_and(carry, axb));
+    }
+    const Lit exp_eq_bias = exp_eq_const(bias);
+    for (uint32_t j = 0; j < exp_bits; ++j) {
+        Lit ai = ba[m + j];
+        Lit add_bit = (j == 0u) ? sat.mk_and(inc, exp_eq_bias) : sat.false_lit();
+        Lit axb = sat.mk_xor(ai, add_bit);
+        mid[m + j] = sat.mk_xor(axb, carry);
+        carry = sat.mk_or(sat.mk_and(ai, add_bit), sat.mk_and(carry, axb));
+    }
+    mid[w - 1u] = sign;
+
+    const uint32_t qbit = m - 1u;
+    for (uint32_t i = 0; i < w; ++i) {
+        Lit sub_zero_i = (i == w - 1u) ? sign : sat.false_lit();
+        Lit sub_one_i = sat.false_lit();
+        if (i == w - 1u) {
+            sub_one_i = sign;
+        } else if (i >= m) {
+            const uint32_t j = i - m;
+            sub_one_i = (((bias >> j) & 1u) != 0u) ? sat.true_lit() : sat.false_lit();
+        }
+        Lit sub_or_mid = sat.mk_ite(exp_lt_half, sub_zero_i, sat.mk_ite(exp_eq_half, sub_one_i, mid[i]));
+        Lit non_nan = sat.mk_ite(passthrough, ba[i], sub_or_mid);
+        Lit qnan_i = (i == qbit) ? sat.true_lit() : ba[i];
+        out[i] = sat.mk_ite(nan_a, qnan_i, non_nan);
+    }
+}
+
 Lit blast_fp_compare_lt(
     CDCLSolver& sat,
     const std::vector<Lit>& a,
@@ -447,6 +582,22 @@ bool blast_fp_node(
             const auto& ba = bits[n.a];
             if (ba.size() != w) return false;
             blast_fp_floor_ceil(sat, ba, spec_for_width(w), n.op == BVOp::FCeil, out);
+            return true;
+        }
+
+        case BVOp::FTrunc: {
+            if (w != 32 && w != 64) return false;
+            const auto& ba = bits[n.a];
+            if (ba.size() != w) return false;
+            blast_fp_trunc(sat, ba, spec_for_width(w), out);
+            return true;
+        }
+
+        case BVOp::FRound: {
+            if (w != 32 && w != 64) return false;
+            const auto& ba = bits[n.a];
+            if (ba.size() != w) return false;
+            blast_fp_round(sat, ba, spec_for_width(w), out);
             return true;
         }
 
