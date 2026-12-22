@@ -65,4 +65,52 @@ SolveOutcome solve_bitblasted_cdcl(
     CertifiedSolveOutcome* cert_out = nullptr
 );
 
+inline bool bv_is_eq_const(const BVContext& ctx, BVNodeId nid, BVNodeId tgt, uint64_t val) noexcept {
+    const auto& ns = ctx.nodes();
+    const BVNode& en = ns[nid];
+    return en.op == BVOp::Eq &&
+           ((en.a == tgt && ns[en.b].op == BVOp::Const && ns[en.b].imm == val) ||
+            (en.b == tgt && ns[en.a].op == BVOp::Const && ns[en.a].imm == val));
+}
+
+inline BVNodeId simplify_sub_div_mul_bv(BVContext& ctx, BVNodeId a, BVNodeId div_id, BVNodeId fac, uint32_t w) {
+    const auto& ns = ctx.nodes();
+    BVNodeId cur = div_id;
+    if (ns[cur].op == BVOp::Ite && ns[ns[cur].b].op == BVOp::Const &&
+        ns[ns[cur].b].imm == 0 && bv_is_eq_const(ctx, ns[cur].a, fac, 0)) {
+        cur = ns[cur].c;
+    }
+    if (ns[cur].op == BVOp::Ite && ns[ns[cur].c].op == BVOp::SDiv) {
+        const uint64_t smin = (w == 64) ? 0x8000000000000000ULL : (uint64_t{1} << (w - 1));
+        const uint64_t neg1 = (w == 64) ? ~0ULL : ((uint64_t{1} << w) - 1ULL);
+        const BVNode& cc = ns[ns[cur].a];
+        if (ns[ns[cur].b].op == BVOp::Const && ns[ns[cur].b].imm == smin && cc.op == BVOp::And &&
+            ((bv_is_eq_const(ctx, cc.a, a, smin) && bv_is_eq_const(ctx, cc.b, fac, neg1)) ||
+             (bv_is_eq_const(ctx, cc.b, a, smin) && bv_is_eq_const(ctx, cc.a, fac, neg1)))) {
+            cur = ns[cur].c;
+        }
+    }
+    const BVNode& dn = ns[cur];
+    if ((dn.op == BVOp::UDiv || dn.op == BVOp::SDiv) && dn.width == w && dn.a == a && dn.b == fac) {
+        return ctx.make_ite(ctx.make_binary(BVOp::Eq, fac, ctx.make_const(0, w), 1), a,
+                            ctx.make_binary(dn.op == BVOp::UDiv ? BVOp::URem : BVOp::SRem, a, fac, w));
+    }
+    return UINT32_MAX;
+}
+
+inline BVNodeId simplify_sdiv_neg1_ite_bv(const BVContext& ctx, BVNodeId cond,
+                                          BVNodeId t_val, BVNodeId f_val, uint32_t w) noexcept {
+    const auto& ns = ctx.nodes();
+    if (w <= 1 || (ns[f_val].op != BVOp::SDiv && ns[f_val].op != BVOp::SRem)) return UINT32_MAX;
+    const uint64_t neg1 = (w >= 64) ? ~0ULL : ((uint64_t{1} << w) - 1ULL);
+    const BVNode& nf = ns[f_val];
+    if (!bv_is_eq_const(ctx, cond, nf.b, neg1)) return UINT32_MAX;
+    const BVNode& nt = ns[t_val];
+    const bool is_neg_a = (nt.op == BVOp::Neg && nt.a == nf.a) ||
+                          (nt.op == BVOp::Sub && ns[nt.a].op == BVOp::Const && ns[nt.a].imm == 0 && nt.b == nf.a);
+    if (nf.op == BVOp::SDiv && is_neg_a) return f_val;
+    if (nf.op == BVOp::SRem && nt.op == BVOp::Const && nt.imm == 0) return f_val;
+    return UINT32_MAX;
+}
+
 } // namespace brass::verify

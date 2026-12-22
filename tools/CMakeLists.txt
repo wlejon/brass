@@ -52,7 +52,25 @@ target_link_libraries(brass-superopt
         brass
 )
 
+add_executable(brass-lrat-check
+    brass-lrat-check/main.c
+)
+set_target_properties(brass-lrat-check PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+if(MSVC)
+    target_compile_options(brass-lrat-check PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(brass-lrat-check PRIVATE -Wall -Wextra -Wpedantic -Werror -Wconversion)
+endif()
+
 if(APPLE)
+    add_custom_command(TARGET brass-lrat-check POST_BUILD
+        COMMAND codesign -s - -f $<TARGET_FILE:brass-lrat-check>
+        COMMENT "Ad-hoc code signing brass-lrat-check"
+    )
     add_custom_command(TARGET brass-opt POST_BUILD
         COMMAND codesign -s - -f $<TARGET_FILE:brass-opt>
         COMMENT "Ad-hoc code signing brass-opt"
@@ -68,7 +86,7 @@ if(APPLE)
 endif()
 
 if(BRASS_INSTALL)
-    install(TARGETS brass-opt brass-fuzz brass-superopt
+    install(TARGETS brass-opt brass-fuzz brass-superopt brass-lrat-check
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
 endif()

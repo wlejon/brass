@@ -63,7 +63,15 @@ BuiltX64IselQuery build_x64_isel_query(
         return q;
     }
 
-    q.trap_diff = q.ctx.make_binary(BVOp::Xor, q.out_mir.trapped, q.out_lir.trapped, 1);
+    // x64 `idiv_wrapping` traps on zero divisor and refines MIR signed INT_MIN / -1
+    // UB (`sdiv_ovf_trapped`) into wrapping; all other MIR traps must still trap.
+    BVNodeId lir_extra_trap = q.ctx.make_binary(
+        BVOp::And, q.out_lir.trapped, q.ctx.make_unary(BVOp::Not, q.out_mir.trapped, 1), 1);
+    BVNodeId mir_missed_trap = q.ctx.make_binary(
+        BVOp::And, q.out_mir.trapped,
+        q.ctx.make_binary(BVOp::And, q.ctx.make_unary(BVOp::Not, q.out_lir.trapped, 1),
+                          q.ctx.make_unary(BVOp::Not, q.out_mir.sdiv_ovf_trapped, 1), 1), 1);
+    q.trap_diff = q.ctx.make_binary(BVOp::Or, lir_extra_trap, mir_missed_trap, 1);
     BVNodeId no_trap = q.ctx.make_binary(
         BVOp::And, q.ctx.make_unary(BVOp::Not, q.out_mir.trapped, 1),
         q.ctx.make_unary(BVOp::Not, q.out_lir.trapped, 1), 1);

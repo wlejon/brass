@@ -245,6 +245,7 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
                 }
                 BVNodeId trap_now = ctx.make_binary(BVOp::And, cur_cond, trap_cond, 1);
                 out.trapped = ctx.make_binary(BVOp::Or, out.trapped, trap_now, 1);
+                out.div_ub_trapped = ctx.make_binary(BVOp::Or, out.div_ub_trapped, trap_now, 1);
                 out.completed = ctx.make_binary(BVOp::Or, out.completed, trap_now, 1);
                 cur_cond = ctx.make_binary(BVOp::And, cur_cond, ctx.make_unary(BVOp::Not, trap_cond, 1), 1);
                 BVOp iop = (op == Opcode::sdiv) ? BVOp::SDiv : (op == Opcode::udiv) ? BVOp::UDiv

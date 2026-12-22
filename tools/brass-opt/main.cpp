@@ -2,6 +2,7 @@
 #include <brass/mir/coro_transform.hpp>
 #include <brass/runtime/type_feedback.hpp>
 #include <brass/verify/pipeline_tv.hpp>
+#include <brass/verify/proof_bundle.hpp>
 #include <brass/verify/smt_equiv.hpp>
 #include "opt_actions.hpp"
 #include "opt_cli.hpp"
@@ -200,7 +201,7 @@ int main(int argc, char** argv) {
     const bool verify_per_pass = cli.verify_passes || brass::verify::env_verify_tv_enabled();
 
     std::unique_ptr<brass::Module> unopt_mod;
-    if (cli.tv || !cli.emit_smt2_file.empty()) {
+    if (cli.tv || !cli.emit_smt2_file.empty() || !cli.emit_proof_bundle_dir.empty()) {
         unopt_mod = brass::clone_module(*mod);
     }
 
@@ -256,7 +257,7 @@ int main(int argc, char** argv) {
             std::cerr << "Error: Could not write SMT2 file '" << cli.emit_smt2_file << "'\n";
             return 1;
         }
-        if (smt2_to_stdout && !cli.tv && !cli.verify_isel) return 0;
+        if (smt2_to_stdout && !cli.tv && !cli.verify_isel && cli.emit_proof_bundle_dir.empty()) return 0;
     }
 
     if (cli.tv && unopt_mod) {
@@ -265,6 +266,46 @@ int main(int argc, char** argv) {
             *unopt_mod, *mod, "end_to_end", tv_opts, e2e_report);
         std::cerr << e2e_report.format_summary() << "\n";
         if (!ok) return 1;
+    }
+
+    if (!cli.emit_proof_bundle_dir.empty() && unopt_mod) {
+        brass::verify::CertifiedMirEquivOptions bopts;
+        bopts.raw_no_rewrite = true;
+        bopts.prefer_lrat_only = true;
+        bopts.retain_sat_proof = true;
+        std::vector<brass::verify::ProofBundleEntry> entries;
+        for (const brass::Function* fb : unopt_mod->functions()) {
+            if (!fb || fb->blocks().empty()) continue;
+            const brass::Function* fa = mod->get_function(fb->name());
+            if (!fa || fa->blocks().empty()) {
+                std::cerr << "Error: proof bundle certification failed: function @" << fb->name()
+                          << " was removed or emptied during optimization\n";
+                return 1;
+            }
+            brass::verify::CertifiedMirEquivResult cert =
+                brass::verify::verify_mir_equivalence_certified(*fb, *fa, bopts);
+            if (!cert.is_equivalent()) {
+                std::cerr << "Error: proof bundle certification failed for @" << fb->name()
+                          << ": " << cert.equiv.diagnostic << "\n";
+                return 1;
+            }
+            std::string berr;
+            if (!brass::verify::export_certified_equiv_bundle(
+                    cli.emit_proof_bundle_dir, "mir_end_to_end", std::string(fb->name()),
+                    cert, entries, &berr)) {
+                std::cerr << "Error: " << berr << "\n";
+                return 1;
+            }
+        }
+        if (entries.empty()) {
+            std::cerr << "Error: --emit-proof-bundle produced zero certified verification conditions\n";
+            return 1;
+        }
+        std::string merr;
+        if (!brass::verify::write_proof_bundle_manifest(cli.emit_proof_bundle_dir, entries, &merr)) {
+            std::cerr << "Error: " << merr << "\n";
+            return 1;
+        }
     }
 
     if (cli.verify_isel) {

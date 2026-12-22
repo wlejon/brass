@@ -392,110 +392,12 @@ target_compile_definitions(test_parallel_build PRIVATE BRASS_STANDALONE_TEST)
 target_link_libraries(test_parallel_build PRIVATE brass)
 target_include_directories(test_parallel_build PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
 
-add_executable(test_fp_loop_equiv unit/test_fp_loop_equiv.cpp)
-target_compile_definitions(test_fp_loop_equiv PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_fp_loop_equiv PRIVATE brass)
-target_include_directories(test_fp_loop_equiv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_smt_equiv unit/test_smt_equiv.cpp unit/test_bv_solver_oracle.cpp)
-target_compile_definitions(test_smt_equiv PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_smt_equiv PRIVATE brass)
-target_include_directories(test_smt_equiv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_bv_solver_upgrade unit/test_bv_solver_upgrade.cpp)
-target_compile_definitions(test_bv_solver_upgrade PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_bv_solver_upgrade PRIVATE brass)
-target_include_directories(test_bv_solver_upgrade PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}" "${CMAKE_SOURCE_DIR}/src")
-
-add_executable(test_formal_proof_core unit/test_formal_proof_core.cpp)
-target_compile_definitions(test_formal_proof_core PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_formal_proof_core PRIVATE brass)
-target_include_directories(test_formal_proof_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_formal_vc_and_raw_bv unit/test_formal_vc_and_raw_bv.cpp)
-target_compile_definitions(test_formal_vc_and_raw_bv PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_formal_vc_and_raw_bv PRIVATE brass)
-target_include_directories(test_formal_vc_and_raw_bv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_formal_mir_and_bitblast unit/test_formal_mir_and_bitblast.cpp)
-target_compile_definitions(test_formal_mir_and_bitblast PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_formal_mir_and_bitblast PRIVATE brass)
-target_include_directories(test_formal_mir_and_bitblast PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_formal_backend_and_lrat_text unit/test_formal_backend_and_lrat_text.cpp)
-target_compile_definitions(test_formal_backend_and_lrat_text PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_formal_backend_and_lrat_text PRIVATE brass)
-target_include_directories(test_formal_backend_and_lrat_text PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_formal_lowering_soundness unit/test_formal_lowering_soundness.cpp)
-target_compile_definitions(test_formal_lowering_soundness PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_formal_lowering_soundness PRIVATE brass)
-target_include_directories(test_formal_lowering_soundness PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_formal_pipeline_tv unit/test_formal_pipeline_tv.cpp)
-target_compile_definitions(test_formal_pipeline_tv PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_formal_pipeline_tv PRIVATE brass)
-target_include_directories(test_formal_pipeline_tv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_formal_regalloc_stackmap_deopt unit/test_formal_regalloc_stackmap_deopt.cpp)
-target_compile_definitions(test_formal_regalloc_stackmap_deopt PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_formal_regalloc_stackmap_deopt PRIVATE brass)
-target_include_directories(test_formal_regalloc_stackmap_deopt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_formal_regalloc_and_arm64_tv unit/test_formal_regalloc_and_arm64_tv.cpp)
-target_compile_definitions(test_formal_regalloc_and_arm64_tv PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_formal_regalloc_and_arm64_tv PRIVATE brass)
-target_include_directories(test_formal_regalloc_and_arm64_tv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_formal_mc_and_bytecode_tv unit/test_formal_mc_and_bytecode_tv.cpp)
-target_compile_definitions(test_formal_mc_and_bytecode_tv PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_formal_mc_and_bytecode_tv PRIVATE brass)
-target_include_directories(test_formal_mc_and_bytecode_tv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}" "${CMAKE_SOURCE_DIR}/src")
-
-add_executable(test_gc_protocol_model unit/test_gc_protocol_model.cpp)
-target_compile_definitions(test_gc_protocol_model PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_gc_protocol_model PRIVATE brass)
-target_include_directories(test_gc_protocol_model PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_bv_fp_icp unit/test_bv_fp_icp.cpp)
-target_compile_definitions(test_bv_fp_icp PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_bv_fp_icp PRIVATE brass)
-target_include_directories(test_bv_fp_icp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_bv_theories_egraph_simplex unit/test_bv_theories_egraph_simplex.cpp)
-target_compile_definitions(test_bv_theories_egraph_simplex PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_bv_theories_egraph_simplex PRIVATE brass)
-target_include_directories(test_bv_theories_egraph_simplex PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_x64_isel_equiv unit/test_x64_isel_equiv.cpp)
-target_compile_definitions(test_x64_isel_equiv PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_x64_isel_equiv PRIVATE brass)
-target_include_directories(test_x64_isel_equiv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_arm64_isel_equiv unit/test_arm64_isel_equiv.cpp)
-target_compile_definitions(test_arm64_isel_equiv PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_arm64_isel_equiv PRIVATE brass)
-target_include_directories(test_arm64_isel_equiv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
+include(formal_tests.cmake)
 
 add_executable(test_msl_target unit/test_msl_target.cpp)
 target_compile_definitions(test_msl_target PRIVATE BRASS_STANDALONE_TEST)
 target_link_libraries(test_msl_target PRIVATE brass)
 target_include_directories(test_msl_target PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_verifier_certs unit/test_verifier_certs.cpp)
-target_compile_definitions(test_verifier_certs PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_verifier_certs PRIVATE brass)
-target_include_directories(test_verifier_certs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_smt_guard_elim unit/test_smt_guard_elim.cpp)
-target_compile_definitions(test_smt_guard_elim PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_smt_guard_elim PRIVATE brass)
-target_include_directories(test_smt_guard_elim PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
-
-add_executable(test_arm64_lir_equiv test_arm64_lir_equiv.cpp)
-target_compile_definitions(test_arm64_lir_equiv PRIVATE BRASS_STANDALONE_TEST)
-target_link_libraries(test_arm64_lir_equiv PRIVATE brass)
-target_include_directories(test_arm64_lir_equiv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
 
 add_executable(test_superopt unit/test_superopt.cpp)
 target_compile_definitions(test_superopt PRIVATE BRASS_STANDALONE_TEST)

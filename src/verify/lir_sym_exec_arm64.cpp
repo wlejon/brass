@@ -610,9 +610,21 @@ bool execute_arm64_inst(BVContext& ctx, Arm64InitEnv& env, Arm64ExecState& st, c
 
             case LirOpcode::Idiv: case LirOpcode::Idiv32:
             case LirOpcode::Div:  case LirOpcode::Div32: {
-                uint32_t w = (op == LirOpcode::Idiv32 || op == LirOpcode::Div32) ? 32 : 64;
-                BVOp dop = (op == LirOpcode::Idiv || op == LirOpcode::Idiv32) ? BVOp::SDiv : BVOp::UDiv;
-                write_op(inst.defs[0], ctx.make_binary(dop, get_bin_lhs(w), get_bin_rhs(w), w));
+                const bool is_s = (op == LirOpcode::Idiv || op == LirOpcode::Idiv32);
+                const uint32_t w = (op == LirOpcode::Idiv32 || op == LirOpcode::Div32) ? 32u : 64u;
+                BVNodeId a = get_bin_lhs(w), b = get_bin_rhs(w);
+                BVNodeId z = ctx.make_const(0, w);
+                BVNodeId is_z = ctx.make_binary(BVOp::Eq, b, z, 1);
+                BVNodeId q = ctx.make_binary(is_s ? BVOp::SDiv : BVOp::UDiv, a, b, w);
+                if (is_s) {
+                    uint64_t smin = (w == 64u) ? 0x8000000000000000ULL : 0x80000000ULL;
+                    uint64_t neg1 = (w == 64u) ? ~0ULL : 0xFFFFFFFFULL;
+                    BVNodeId ovf = ctx.make_binary(BVOp::And,
+                        ctx.make_binary(BVOp::Eq, a, ctx.make_const(smin, w), 1),
+                        ctx.make_binary(BVOp::Eq, b, ctx.make_const(neg1, w), 1), 1);
+                    q = ctx.make_ite(ovf, ctx.make_const(smin, w), q);
+                }
+                write_op(inst.defs[0], ctx.make_ite(is_z, z, q));
                 break;
             }
 

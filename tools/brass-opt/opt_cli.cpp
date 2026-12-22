@@ -22,6 +22,7 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  --verify-isel         Run certified x64 + ARM64 ISel and x64 peephole verification\n"
        << "  --tv-strict           Fail --tv / --verify-passes / --verify-isel on Unknown or Unsupported\n"
        << "  --emit-smt2[=<file>]  Emit SMT-LIB2 QF_BV equivalence queries to <file> (or stdout)\n"
+       << "  --emit-proof-bundle=<dir>  Export LRAT proof-carrying receipt bundle (.cnf/.lrat/manifest.json)\n"
        << "  --smt-guard-elim      Run SMT-backed path-sensitive guard & bounds elimination\n"
        << "  --superopt            Run solver-guided peephole superoptimizer\n"
        << "  -c, --compile         Compile MIR module to relocatable object file (.obj/.o)\n"
@@ -257,6 +258,12 @@ ParseOutcome parse_command_line(int argc, char** argv, OptCli& cli, std::ostream
                 cli.emit_smt2_file = v;
             } else if (arg == "--emit-smt2") {
                 cli.emit_smt2_file = "-";
+            } else if (take_value("--emit-proof-bundle", arg, argc, argv, i, v)) {
+                if (v.empty()) {
+                    err << "Error: --emit-proof-bundle requires a non-empty output directory\n";
+                    return ParseOutcome::ExitError;
+                }
+                cli.emit_proof_bundle_dir = v;
             } else if (take_value("--symbolize-offset", arg, argc, argv, i, v)) {
                 cli.symbolize_offset_arg = v;
             } else if (arg == "-r" || arg == "--run") {

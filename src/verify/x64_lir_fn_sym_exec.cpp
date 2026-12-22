@@ -693,12 +693,13 @@ X64LirExecResult symbolically_execute_x64_lir(
                         uint64_t rdx_c = 1;
                         clobber_all_flags(ctx, init_slots, st);
                         if (is_s && r32 == st.cdq_eax && d32_full == st.cdq_edx) {
-                            BVNodeId ovf = ctx.make_binary(BVOp::And,
-                                ctx.make_binary(BVOp::Eq, r32, ctx.make_const(0x80000000ULL, 32), 1),
-                                ctx.make_binary(BVOp::Eq, dv, ctx.make_const(0xFFFFFFFFULL, 32), 1), 1);
-                            emit_trap(ctx.make_binary(BVOp::Or, ctx.make_binary(BVOp::Eq, dv, ctx.make_const(0, 32), 1), ovf, 1));
-                            st.gprs[static_cast<size_t>(GPR::RAX)] = ctx.make_zext(ctx.make_binary(BVOp::SDiv, r32, dv, 32), 32);
-                            st.gprs[static_cast<size_t>(GPR::RDX)] = ctx.make_zext(ctx.make_binary(BVOp::SRem, r32, dv, 32), 32);
+                            // x64 emit lowers LirOpcode::Idiv32 via `idiv32_wrapping` (cmp -1 -> neg eax, xor edx).
+                            BVNodeId neg1 = ctx.make_binary(BVOp::Eq, dv, ctx.make_const(0xFFFFFFFFULL, 32), 1);
+                            emit_trap(ctx.make_binary(BVOp::Eq, dv, ctx.make_const(0, 32), 1));
+                            BVNodeId q32 = ctx.make_ite(neg1, ctx.make_unary(BVOp::Neg, r32, 32), ctx.make_binary(BVOp::SDiv, r32, dv, 32));
+                            BVNodeId m32 = ctx.make_ite(neg1, ctx.make_const(0, 32), ctx.make_binary(BVOp::SRem, r32, dv, 32));
+                            st.gprs[static_cast<size_t>(GPR::RAX)] = ctx.make_zext(q32, 32);
+                            st.gprs[static_cast<size_t>(GPR::RDX)] = ctx.make_zext(m32, 32);
                             break;
                         }
                         if (!is_s && try_eval_const_u64(ctx, d32_full, rdx_c) && (rdx_c & 0xFFFFFFFFULL) == 0) {
@@ -729,12 +730,11 @@ X64LirExecResult symbolically_execute_x64_lir(
                             return out;
                         }
                         clobber_all_flags(ctx, init_slots, st);
-                        BVNodeId ovf = ctx.make_binary(BVOp::And,
-                            ctx.make_binary(BVOp::Eq, rax, ctx.make_const(0x8000000000000000ULL, 64), 1),
-                            ctx.make_binary(BVOp::Eq, dv, ctx.make_const(~0ULL, 64), 1), 1);
-                        emit_trap(ctx.make_binary(BVOp::Or, ctx.make_binary(BVOp::Eq, dv, ctx.make_const(0, 64), 1), ovf, 1));
-                        st.gprs[static_cast<size_t>(GPR::RAX)] = ctx.make_binary(BVOp::SDiv, rax, dv, 64);
-                        st.gprs[static_cast<size_t>(GPR::RDX)] = ctx.make_binary(BVOp::SRem, rax, dv, 64);
+                        // x64 emit lowers LirOpcode::Idiv via `idiv_wrapping` (cmp -1 -> neg rax, xor edx).
+                        BVNodeId neg1 = ctx.make_binary(BVOp::Eq, dv, ctx.make_const(~0ULL, 64), 1);
+                        emit_trap(ctx.make_binary(BVOp::Eq, dv, ctx.make_const(0, 64), 1));
+                        st.gprs[static_cast<size_t>(GPR::RAX)] = ctx.make_ite(neg1, ctx.make_unary(BVOp::Neg, rax, 64), ctx.make_binary(BVOp::SDiv, rax, dv, 64));
+                        st.gprs[static_cast<size_t>(GPR::RDX)] = ctx.make_ite(neg1, ctx.make_const(0, 64), ctx.make_binary(BVOp::SRem, rax, dv, 64));
                         break;
                     }
                     case LirOpcode::Div: {

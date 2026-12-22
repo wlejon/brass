@@ -451,8 +451,17 @@ X64McExecResult symbolically_execute_x64_mc(
                         continue;
                     }
                     if (!ins.has_f2 && !ins.has_f3 && (op2 == 0x28 || op2 == 0x29 || op2 == 0x10 || op2 == 0x11)) {
-                        if (op2 == 0x28 || op2 == 0x10) write_xmm_scalar(ins.reg, read_rm_xmm(ins, 128), 128, true);
-                        else write_rm_xmm(ins, read_xmm_reg(ins.reg, 128), 128, true);
+                        const bool is_load = (op2 == 0x28 || op2 == 0x10);
+                        if (ins.modrm.is_reg) {
+                            size_t d = is_load ? (ins.reg & 15u) : (ins.modrm.rm_reg & 15u);
+                            size_t s = is_load ? (ins.modrm.rm_reg & 15u) : (ins.reg & 15u);
+                            st.xmm_lo[d] = st.xmm_lo[s];
+                            st.xmm_hi[d] = st.xmm_hi[s];
+                        } else if (is_load) {
+                            write_xmm_scalar(ins.reg, read_rm_xmm(ins, 128), 128, true);
+                        } else {
+                            write_rm_xmm(ins, read_xmm_reg(ins.reg, 128), 128, true);
+                        }
                         continue;
                     }
                     if (ins.has_66 && op2 == 0x6E) { write_xmm_scalar(ins.reg, read_rm_gpr(ins, ins.rex_w ? 64u : 32u), ins.rex_w ? 64u : 32u, true); continue; }

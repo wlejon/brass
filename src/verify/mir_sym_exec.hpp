@@ -188,6 +188,7 @@ struct SymExecOutput {
     BVNodeId completed = 0;
     BVNodeId guard_failed = 0;
     BVNodeId trapped = 0;
+    BVNodeId div_ub_trapped = 0;
     BVNodeId sdiv_ovf_trapped = 0;
     BVNodeId returned = 0;
     BVNodeId ret_val = 0;

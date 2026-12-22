@@ -593,18 +593,8 @@ BVNodeId BVContext::make_binary(BVOp op, BVNodeId a, BVNodeId b, uint32_t res_wi
                 return make_binary(BVOp::Sub, make_const(0, w), cb.a, w);
             }
             if (cb.op == BVOp::Mul) {
-                auto match_div_mul = [&](BVNodeId div_id, BVNodeId factor_id) -> BVNodeId {
-                    const BVNode& dn = nodes_[div_id];
-                    if ((dn.op == BVOp::UDiv || dn.op == BVOp::SDiv) &&
-                        dn.width == w && dn.a == a && dn.b == factor_id) {
-                        BVOp rem_op = (dn.op == BVOp::UDiv) ? BVOp::URem : BVOp::SRem;
-                        BVNodeId is_zero = make_binary(BVOp::Eq, factor_id, make_const(0, w), 1);
-                        return make_ite(is_zero, a, make_binary(rem_op, a, factor_id, w));
-                    }
-                    return UINT32_MAX;
-                };
-                if (BVNodeId r = match_div_mul(cb.a, cb.b); r != UINT32_MAX) return r;
-                if (BVNodeId r = match_div_mul(cb.b, cb.a); r != UINT32_MAX) return r;
+                if (BVNodeId r = simplify_sub_div_mul_bv(*this, a, cb.a, cb.b, w); r != UINT32_MAX) return r;
+                if (BVNodeId r = simplify_sub_div_mul_bv(*this, a, cb.b, cb.a, w); r != UINT32_MAX) return r;
             }
             break;
 
@@ -886,6 +876,7 @@ BVNodeId BVContext::make_ite(BVNodeId cond, BVNodeId t_val, BVNodeId f_val) {
             if (nt.imm == 0 && nf.imm == 1) return make_unary(BVOp::Not, cond, 1);
         }
     }
+    if (BVNodeId sd = simplify_sdiv_neg1_ite_bv(*this, cond, t_val, f_val, w); sd != UINT32_MAX) return sd;
     BVNode n;
     n.op = BVOp::Ite;
     n.width = w;

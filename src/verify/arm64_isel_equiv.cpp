@@ -396,25 +396,11 @@ Arm64LirExecResult symbolically_execute_arm64_lir(
                 if (op == LirOpcode::Idiv || op == LirOpcode::Idiv32 ||
                     op == LirOpcode::Div || op == LirOpcode::Div32) {
                     const uint32_t w = (op == LirOpcode::Idiv32 || op == LirOpcode::Div32) ? 32u : 64u;
-                    const bool is_s = (op == LirOpcode::Idiv || op == LirOpcode::Idiv32);
-                    BVNodeId a = arm64_read_op(ctx, env, st, inst.uses.size() >= 2 ? inst.uses[0] : inst.defs[0], w);
                     BVNodeId b = arm64_read_op(ctx, env, st, inst.uses.back(), w);
-                    if (!st.supported) {
-                        out.supported = false;
-                        out.error_msg = st.error_msg;
-                        return out;
-                    }
-                    BVNodeId trap_c = ctx.make_binary(BVOp::Eq, b, ctx.make_const(0, w), 1);
-                    if (is_s) {
-                        uint64_t smin = (w == 32) ? 0x80000000ULL : 0x8000000000000000ULL;
-                        uint64_t neg1 = (w == 32) ? 0xFFFFFFFFULL : ~0ULL;
-                        BVNodeId ovf = ctx.make_binary(
-                            BVOp::And,
-                            ctx.make_binary(BVOp::Eq, a, ctx.make_const(smin, w), 1),
-                            ctx.make_binary(BVOp::Eq, b, ctx.make_const(neg1, w), 1), 1);
-                        trap_c = ctx.make_binary(BVOp::Or, trap_c, ovf, 1);
-                    }
-                    emit_trap(trap_c);
+                    if (!st.supported) { out.supported = false; out.error_msg = st.error_msg; return out; }
+                    // AArch64 emitter guards every UDIV/SDIV with `brk_if_zero(b)` (div-by-zero traps;
+                    // signed INT_MIN / -1 wraps to INT_MIN via hardware SDIV).
+                    emit_trap(ctx.make_binary(BVOp::Eq, b, ctx.make_const(0, w), 1));
                 }
 
                 st.has_cond_branch = false;
@@ -526,7 +512,16 @@ BuiltArm64IselQuery build_arm64_isel_query(
         return q;
     }
 
-    q.trap_diff = q.ctx.make_binary(BVOp::Xor, q.out_mir.trapped, q.out_lir.trapped, 1);
+    // AArch64 `brk_if_zero + sdiv` traps on zero divisor and refines MIR signed
+    // INT_MIN / -1 UB (`sdiv_ovf_trapped`) into wrapping; all other MIR traps
+    // must still trap, and LIR may never introduce extra traps.
+    BVNodeId lir_extra_trap = q.ctx.make_binary(
+        BVOp::And, q.out_lir.trapped, q.ctx.make_unary(BVOp::Not, q.out_mir.trapped, 1), 1);
+    BVNodeId mir_missed_trap = q.ctx.make_binary(
+        BVOp::And, q.out_mir.trapped,
+        q.ctx.make_binary(BVOp::And, q.ctx.make_unary(BVOp::Not, q.out_lir.trapped, 1),
+                          q.ctx.make_unary(BVOp::Not, q.out_mir.sdiv_ovf_trapped, 1), 1), 1);
+    q.trap_diff = q.ctx.make_binary(BVOp::Or, lir_extra_trap, mir_missed_trap, 1);
     BVNodeId no_trap = q.ctx.make_binary(
         BVOp::And, q.ctx.make_unary(BVOp::Not, q.out_mir.trapped, 1),
         q.ctx.make_unary(BVOp::Not, q.out_lir.trapped, 1), 1);

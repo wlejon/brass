@@ -102,7 +102,7 @@ BcExecResult symbolically_execute_bytecode(
                 if (visited_pc.insert(static_cast<size_t>(tgt)).second) work.push_back(static_cast<size_t>(tgt));
                 break;
             }
-            if (is_bytecode_cond_branch(op)) {
+            if (op == BytecodeOp::jump_if || op == BytecodeOp::jump_if_not || is_bytecode_cond_branch(op)) {
                 int64_t tgt = bytecode_branch_target(word, pc);
                 if (tgt < 0 || static_cast<size_t>(tgt) >= code_n || pc + step >= code_n) {
                     out.supported = false; out.error_msg = "Bytecode branch target out of bounds"; return out;
@@ -157,7 +157,7 @@ BcExecResult symbolically_execute_bytecode(
                 blk.succs.push_back(static_cast<size_t>(bytecode_branch_target(word, pc)));
                 break;
             }
-            if (is_bytecode_cond_branch(op)) {
+            if (op == BytecodeOp::jump_if || op == BytecodeOp::jump_if_not || is_bytecode_cond_branch(op)) {
                 blk.succs.push_back(static_cast<size_t>(bytecode_branch_target(word, pc)));
                 blk.succs.push_back(pc + step);
                 break;
