@@ -28,6 +28,9 @@ struct PipelineTvOptions {
     /// Also verify certified `Pre-RA LIR == Post-RA LIR` register allocation equivalence
     /// during `verify_module_isel_certified` for each enabled target.
     bool verify_regalloc = false;
+    /// Also verify linear-scan invariants, independent backward CFG GC-root liveness,
+    /// and emitted `FunctionStackMap` accuracy during `verify_module_isel_certified`.
+    bool verify_stack_maps = false;
 
     PipelineTvOptions() {
         cert_opts.prefer_lrat_only = true;

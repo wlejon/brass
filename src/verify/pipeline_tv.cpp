@@ -1,10 +1,13 @@
 #include <brass/verify/pipeline_tv.hpp>
 #include <brass/verify/arm64_lir_equiv.hpp>
+#include <brass/verify/regalloc_verify.hpp>
+#include <brass/codegen/emit_context.hpp>
 #include <brass/codegen/linear_scan.hpp>
 #include <brass/codegen/live_range.hpp>
 #include <brass/core/env.hpp>
 #include <brass/mir/loop_opt.hpp>
 #include <brass/mir/printer.hpp>
+#include <brass/target/aarch64/aarch64_emit.hpp>
 #include <brass/target/aarch64/aarch64_isel.hpp>
 #include <brass/target/x64/x64_isel.hpp>
 #include <cstring>
@@ -405,9 +408,11 @@ PipelineTvReport verify_module_isel_certified(
 
     if (check_x64) ++report.passes_checked;
     if (check_x64 && opts.verify_regalloc) ++report.passes_checked;
+    if (check_x64 && opts.verify_stack_maps) ++report.passes_checked;
     if (check_x64 && opts.verify_x64_peephole) ++report.passes_checked;
     if (check_arm64) ++report.passes_checked;
     if (check_arm64 && opts.verify_regalloc) ++report.passes_checked;
+    if (check_arm64 && opts.verify_stack_maps) ++report.passes_checked;
     if (check_arm64 && opts.verify_arm64_peephole) ++report.passes_checked;
 
     for (const Function* fn : mod.functions()) {
@@ -479,13 +484,53 @@ PipelineTvReport verify_module_isel_certified(
                 }
                 report.records.push_back(std::move(rec));
 
-                // Certified post-regalloc x64 regalloc & peephole checks on RPO-sorted LIR.
-                if (opts.verify_regalloc || opts.verify_x64_peephole) {
+                // Certified post-regalloc x64 regalloc, stack-map & peephole checks on RPO-sorted LIR.
+                if (opts.verify_regalloc || opts.verify_x64_peephole || opts.verify_stack_maps) {
                     std::unique_ptr<codegen::LirFunction> pre_ra_copy;
-                    if (opts.verify_regalloc) pre_ra_copy = clone_lir_function_for_tv(*lir_fn);
+                    if (opts.verify_regalloc || opts.verify_stack_maps) pre_ra_copy = clone_lir_function_for_tv(*lir_fn);
                     codegen::LivenessAnalysis live(*lir_fn);
                     live.run();
                     codegen::run_linear_scan_regalloc(*lir_fn, live, CallingConvention::sysv64());
+
+                    if (opts.verify_stack_maps) {
+                        ++report.functions_checked;
+                        PassTvRecord srec;
+                        srec.pass_name = "x64_stack_map";
+                        srec.function_name = std::string(fn->name());
+                        auto ra_rep = verify_linear_scan_invariants(*pre_ra_copy, *lir_fn, CallingConvention::sysv64());
+                        if (!ra_rep.ok) {
+                            srec.status = EquivStatus::Counterexample;
+                            srec.certified = false;
+                            srec.diagnostic = ra_rep.format_summary();
+                            ++report.certificate_failures;
+                            record_failure(report, srec);
+                        } else {
+                            try {
+                                auto cr = codegen::compile_lir_to_x64(*lir_fn, Target::x64_linux());
+                                auto sm_rep = verify_emitted_stack_map(
+                                    *lir_fn, cr.stack_map, CallingConvention::sysv64(), &cr.frame_info);
+                                if (sm_rep.ok) {
+                                    srec.status = EquivStatus::ProvenEquivalent;
+                                    srec.certified = true;
+                                    srec.certificate_rechecked = true;
+                                    ++report.proven_certified;
+                                } else {
+                                    srec.status = EquivStatus::Counterexample;
+                                    srec.certified = false;
+                                    srec.diagnostic = sm_rep.format_summary();
+                                    ++report.certificate_failures;
+                                    record_failure(report, srec);
+                                }
+                            } catch (const std::exception& ex) {
+                                srec.status = EquivStatus::Unsupported;
+                                srec.certified = false;
+                                srec.diagnostic = std::string("x64 emitter exception during stack-map check: ") + ex.what();
+                                ++report.unsupported;
+                                if (opts.strict_require_proven) record_failure(report, srec);
+                            }
+                        }
+                        report.records.push_back(std::move(srec));
+                    }
 
                     if (opts.verify_regalloc) {
                         ++report.functions_checked;
@@ -665,12 +710,52 @@ PipelineTvReport verify_module_isel_certified(
                 }
                 report.records.push_back(std::move(rec));
 
-                if (opts.verify_regalloc || opts.verify_arm64_peephole) {
+                if (opts.verify_regalloc || opts.verify_arm64_peephole || opts.verify_stack_maps) {
                     std::unique_ptr<codegen::LirFunction> pre_ra_copy;
-                    if (opts.verify_regalloc) pre_ra_copy = clone_lir_function_for_tv(*lir_fn);
+                    if (opts.verify_regalloc || opts.verify_stack_maps) pre_ra_copy = clone_lir_function_for_tv(*lir_fn);
                     codegen::LivenessAnalysis live(*lir_fn);
                     live.run();
                     codegen::run_linear_scan_regalloc(*lir_fn, live, CallingConvention::apple_aapcs64());
+
+                    if (opts.verify_stack_maps) {
+                        ++report.functions_checked;
+                        PassTvRecord srec;
+                        srec.pass_name = "arm64_stack_map";
+                        srec.function_name = std::string(fn->name());
+                        auto ra_rep = verify_linear_scan_invariants(*pre_ra_copy, *lir_fn, CallingConvention::apple_aapcs64());
+                        if (!ra_rep.ok) {
+                            srec.status = EquivStatus::Counterexample;
+                            srec.certified = false;
+                            srec.diagnostic = ra_rep.format_summary();
+                            ++report.certificate_failures;
+                            record_failure(report, srec);
+                        } else {
+                            try {
+                                auto cr = aarch64::compile_lir_to_aarch64(*lir_fn, Target::aarch64_macos());
+                                auto sm_rep = verify_emitted_stack_map(
+                                    *lir_fn, cr.stack_map, CallingConvention::apple_aapcs64(), nullptr);
+                                if (sm_rep.ok) {
+                                    srec.status = EquivStatus::ProvenEquivalent;
+                                    srec.certified = true;
+                                    srec.certificate_rechecked = true;
+                                    ++report.proven_certified;
+                                } else {
+                                    srec.status = EquivStatus::Counterexample;
+                                    srec.certified = false;
+                                    srec.diagnostic = sm_rep.format_summary();
+                                    ++report.certificate_failures;
+                                    record_failure(report, srec);
+                                }
+                            } catch (const std::exception& ex) {
+                                srec.status = EquivStatus::Unsupported;
+                                srec.certified = false;
+                                srec.diagnostic = std::string("ARM64 emitter exception during stack-map check: ") + ex.what();
+                                ++report.unsupported;
+                                if (opts.strict_require_proven) record_failure(report, srec);
+                            }
+                        }
+                        report.records.push_back(std::move(srec));
+                    }
 
                     if (opts.verify_regalloc) {
                         ++report.functions_checked;

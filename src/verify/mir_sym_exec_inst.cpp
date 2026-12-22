@@ -594,6 +594,15 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
                         ge.state_vals.push_back(vit->second);
                     }
                 }
+                // Snapshot ALL non-synthetic-stack-arg stores (preserving local allocas too so
+                // certified deopt verification sees both frame-escaping stores and alloca-passed pointers!).
+                for (const SymStore& s : out.stores) {
+                    if (!s.is_synthetic_stack_arg) {
+                        SymStore ps = s;
+                        ps.guard = ctx.make_binary(BVOp::And, s.guard, fail_now, 1);
+                        ge.pre_stores.push_back(ps);
+                    }
+                }
                 out.guard_exits.push_back(std::move(ge));
             }
             out.guard_failed = ctx.make_binary(BVOp::Or, out.guard_failed, fail_now, 1);

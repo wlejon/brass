@@ -103,6 +103,7 @@ struct SymGuardExit {
     std::string exit_symbol;
     std::vector<Type> state_types;
     std::vector<BVNodeId> state_vals;
+    std::vector<SymStore> pre_stores;
 };
 
 struct LinearAddrKey {
@@ -168,6 +169,8 @@ struct SymExecRegionConfig {
     bool forbid_solver_rewrites = false;
     std::unordered_map<const Value*, BVNodeId> initial_vals;
     SymVecMap initial_vec_vals;
+    std::vector<SymStore> initial_stores;
+    uint64_t initial_alloca_addr = kSymAllocaRegionBase;
     std::vector<std::vector<BVNodeId>> param_vec_vars;
     // Called after every instruction runs (an instruction in an unrolled loop
     // once per unrolled visit); it may replace the instruction's result.
@@ -196,6 +199,7 @@ struct SymExecOutput {
     std::vector<SymStore> stores;
     std::vector<SymGuardExit> guard_exits;
     std::vector<SymCapturedEdge> captured_edges;
+    uint64_t next_alloca_addr = kSymAllocaRegionBase;
 };
 
 BVNodeId coerce_width(BVContext& ctx, BVNodeId node, uint32_t target_w, bool sign_ext = false);

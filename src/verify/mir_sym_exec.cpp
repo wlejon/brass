@@ -235,6 +235,7 @@ SymExecOutput symbolically_execute_mir_region(
     out.div_ub_trapped = ctx.make_const(0, 1);
     out.sdiv_ovf_trapped = ctx.make_const(0, 1);
     out.returned = ctx.make_const(0, 1);
+    out.stores = region_cfg.initial_stores;
     uint32_t ret_w = type_bv_width(fn.return_type());
     out.ret_val = ret_w > 0 ? ctx.make_const(0, ret_w) : 0;
     if (fn.return_type().is_vector()) {
@@ -262,7 +263,8 @@ SymExecOutput symbolically_execute_mir_region(
 
     std::unordered_set<const BasicBlock*> visited;
     std::vector<const BasicBlock*> rpo;
-    compute_rpo(fn.entry_block(), visited, rpo);
+    const BasicBlock* rpo_root = region_cfg.start_block ? region_cfg.start_block : fn.entry_block();
+    compute_rpo(rpo_root, visited, rpo);
     std::reverse(rpo.begin(), rpo.end());
 
     std::unordered_map<const BasicBlock*, size_t> rpo_pos;
@@ -372,7 +374,8 @@ SymExecOutput symbolically_execute_mir_region(
         }
         IncomingEdge seed;
         seed.cond = ctx.make_const(1, 1);
-        if (!region_cfg.initial_vals.empty() || !region_cfg.initial_vec_vals.empty()) {
+        if (!region_cfg.initial_vals.empty() || !region_cfg.initial_vec_vals.empty() ||
+            (region_cfg.start_block != nullptr && region_cfg.start_block != fn.entry_block())) {
             seed.vals = region_cfg.initial_vals;
             seed.vec_vals = region_cfg.initial_vec_vals;
         } else {
@@ -415,7 +418,7 @@ SymExecOutput symbolically_execute_mir_region(
         incoming[sit->second].push_back(std::move(seed));
     }
 
-    uint64_t next_alloca_addr = kSymAllocaRegionBase;
+    uint64_t next_alloca_addr = region_cfg.initial_alloca_addr;
     std::unordered_set<uint64_t> alloca_bases;
     BVNodeId tls_reg_val = ctx.make_const(0x7FFE000000000000ULL, 64);
     BVNodeId sp_reg_val = ctx.make_const(0x7FFD000000000000ULL, 64);
@@ -540,6 +543,7 @@ SymExecOutput symbolically_execute_mir_region(
         }
     }
 
+    out.next_alloca_addr = next_alloca_addr;
     return out;
 }
 

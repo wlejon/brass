@@ -4,6 +4,7 @@
 #include <brass/gc/stack_map.hpp>
 #include <brass/mir/function.hpp>
 #include <brass/target/calling_conv.hpp>
+#include <brass/verify/smt_equiv.hpp>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -88,6 +89,53 @@ RegallocVerifyReport verify_deopt_and_osr_contracts(
     const Function& optimized,
     const Function& tier0,
     const codegen::LirFunction* post_ra = nullptr
+);
+
+/// Independently recomputes backward CFG liveness (without consulting
+/// `LivenessAnalysis`) and forward definite-initialization (`must_def`) over
+/// `pre_ra` for all managed VRegs (`is_gcref`), then verifies exact
+/// bidirectional coverage at every GC point in `post_ra` across BOTH spilled
+/// slots AND callee-saved GPRs:
+///   - Every managed VReg live strictly across a GC point MUST appear in
+///     `post_ra`'s `inst.live_gcrefs` (catches dropped live GC roots in both
+///     spill slots and callee-saved registers!).
+///   - Every VReg listed in `post_ra`'s `inst.live_gcrefs` MUST be valid,
+///     managed (`is_gcref`), definitely initialized on all paths from entry,
+///     and live across that GC point (catches dead or uninitialized roots!).
+RegallocVerifyReport verify_gc_root_liveness_independent(
+    const codegen::LirFunction& pre_ra,
+    const codegen::LirFunction& post_ra,
+    const CallingConvention& cc
+);
+
+/// Proof-carrying semantic verification of deoptimization / OSR guards between
+/// `optimized` MIR and its `tier0` baseline MIR:
+///   - Symbolically executes `optimized` and `tier0` in the SAME `BVContext`
+///     (with `forbid_solver_rewrites = true`).
+///   - Certifies via LRAT / ConstantFalse:
+///     1. On guard-pass paths (`!opt.guard_failed`): `optimized` return value,
+///        traps, and byte-granular observable memory equal `tier0`.
+///     2. For EVERY guard exit `ge` in `optimized`: resuming `tier0` at
+///        `tier0.get_resume_target(ge.resume_id)` (or executing the defined
+///        exit stub `ge.exit_symbol` in `tier0.parent()`) with `ge.state_vals`
+///        and pre-guard observable memory produces the EXACT SAME return
+///        value, traps, and observable memory as running `tier0` from entry.
+///     3. Completeness (`no_truncation`) across `optimized`, `tier0`, and
+///        every resumed continuation.
+CertifiedMirEquivResult verify_deopt_guard_equivalence_certified(
+    const Function& optimized,
+    const Function& tier0,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedMirEquivResult` produced by
+/// `verify_deopt_guard_equivalence_certified` with ZERO SAT search.
+bool verify_deopt_guard_certificate(
+    const Function& optimized,
+    const Function& tier0,
+    const CertifiedMirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
 );
 
 } // namespace brass::verify

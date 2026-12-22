@@ -58,11 +58,6 @@ bool valid_preg(PReg p, bool is_aarch64) noexcept {
     return p.code < 16;
 }
 
-bool is_gc_point_inst(const LirInst& inst) noexcept {
-    if (inst.no_gc_point) return false;
-    return inst.is_call() || inst.opcode == LirOpcode::Safepoint;
-}
-
 // Mirrors EmitContext::analyze_tail_calls() so verify_emitted_stack_map knows
 // the exact set of x64 tail calls that emit JMP instead of CALL + StackMapRecord.
 bool has_256_operand(const ScratchVector<LirOperand>& ops) noexcept {
@@ -411,19 +406,13 @@ RegallocVerifyReport verify_linear_scan_invariants(
         }
     }
 
-    // 3) Check GC points for duplicate live_gcrefs.
-    for (const auto& blk : post_ra.blocks) {
-        if (!blk) continue;
-        for (const auto& ip : blk->instructions) {
-            if (!ip || !is_gc_point_inst(*ip)) continue;
-            ++rep.gc_points_checked;
-            std::unordered_set<uint32_t> seen;
-            for (const VReg& v : ip->live_gcrefs) {
-                if (!seen.insert(v.id).second) {
-                    rep.add_error("Duplicate VReg %v" + std::to_string(v.id) +
-                                  " in live_gcrefs at GC point in block '" + blk->name + "'");
-                }
-            }
+    // 3) Independent backward CFG liveness + forward definite-initialization check
+    //    on all GC points (covering both spilled slots and callee-saved GPRs!).
+    {
+        RegallocVerifyReport gc_rep = verify_gc_root_liveness_independent(pre_ra, post_ra, cc);
+        rep.gc_points_checked += gc_rep.gc_points_checked;
+        if (!gc_rep.ok) {
+            for (const std::string& e : gc_rep.errors) rep.add_error(e);
         }
     }
 

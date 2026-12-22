@@ -371,6 +371,7 @@ add_executable(brass_unit_tests
     unit/test_formal_lowering_soundness.cpp
     unit/test_formal_pipeline_tv.cpp
     unit/test_formal_regalloc_stackmap_deopt.cpp
+    unit/test_formal_deopt_and_stackmap_certs.cpp
     unit/test_formal_regalloc_and_arm64_tv.cpp
     unit/test_formal_mc_and_bytecode_tv.cpp
     unit/test_gc_protocol_model.cpp
