@@ -90,14 +90,15 @@ LinearAddrKey canonicalize_addr_64(const BVContext& ctx, BVNodeId addr) {
 } // namespace
 
 BVNodeId InitMemEnv::read_init_byte(BVContext& ctx, BVNodeId byte_addr) {
-    LinearAddrKey key = canonicalize_addr_64(ctx, byte_addr);
+    const bool raw = ctx.is_raw_no_rewrite();
+    LinearAddrKey key = raw ? LinearAddrKey{} : canonicalize_addr_64(ctx, byte_addr);
     for (const auto& e : bytes) {
-        if (e.addr == byte_addr || e.key == key) return e.val;
+        if (e.addr == byte_addr || (!raw && e.key == key)) return e.val;
     }
     BVNodeId v = ctx.make_var("mem_b" + std::to_string(bytes.size()), 8, false);
     for (const auto& e : bytes) {
         // Same base terms with distinct constant offsets mod 2^64 can never alias.
-        if (e.key.same_base(key) && e.key.offset != key.offset) continue;
+        if (!raw && e.key.same_base(key) && e.key.offset != key.offset) continue;
         v = ctx.make_ite(ctx.make_binary(BVOp::Eq, byte_addr, e.addr, 1), e.val, v);
     }
     bytes.push_back({byte_addr, v, std::move(key)});

@@ -244,7 +244,8 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
                 cur_cond = ctx.make_binary(BVOp::And, cur_cond, ctx.make_unary(BVOp::Not, trap_cond, 1), 1);
                 BVOp iop = (op == Opcode::sdiv) ? BVOp::SDiv : (op == Opcode::udiv) ? BVOp::UDiv
                          : (op == Opcode::smod) ? BVOp::SRem : BVOp::URem;
-                if (w == 32 && (iop == BVOp::SDiv || iop == BVOp::SRem)) {
+                const bool allow_div_rewrites = !st.region_cfg.forbid_solver_rewrites && !ctx.is_raw_no_rewrite();
+                if (allow_div_rewrites && w == 32 && (iop == BVOp::SDiv || iop == BVOp::SRem)) {
                     const BVNode& cb = ctx.nodes()[b];
                     if (cb.op == BVOp::Const) {
                         const uint32_t u_d = static_cast<uint32_t>(cb.imm & 0xFFFFFFFFULL);
@@ -258,7 +259,7 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
                         }
                     }
                 }
-                if (iop == BVOp::UDiv || iop == BVOp::URem) {
+                if (allow_div_rewrites && (iop == BVOp::UDiv || iop == BVOp::URem)) {
                     const BVNode& nb = ctx.nodes()[b];
                     if (nb.op == BVOp::Shl && ctx.nodes()[nb.a].op == BVOp::Const &&
                         ctx.nodes()[nb.a].imm == 1 && ctx.interval(nb.b).umax < w) {

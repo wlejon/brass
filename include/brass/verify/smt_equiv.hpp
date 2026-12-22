@@ -4,6 +4,7 @@
 #include <brass/mir/function.hpp>
 #include <brass/interpreter/value.hpp>
 #include <brass/codegen/lir.hpp>
+#include <brass/verify/bv_solver.hpp>
 #include <cstdint>
 #include <ostream>
 #include <string>
@@ -88,6 +89,68 @@ EquivResult verify_mir_equivalence(
     const Function& before,
     const Function& after,
     const EquivOptions& opts = {}
+);
+
+struct MirEquivVcRecord {
+    std::string vc_name; // "mismatch" or "no_truncation"
+    ProofCertificateKind cert_kind = ProofCertificateKind::None;
+    bool independently_verified = false;
+    uint64_t proof_steps_checked = 0;
+    uint64_t proof_hints_checked = 0;
+    Sha256Digest vc_smt2_sha256{};
+    Sha256Digest cnf_sha256{};
+    SatProof sat_proof; // populated when cert_kind == LratSatProof && retain_sat_proof
+};
+
+struct CertifiedMirEquivOptions {
+    EquivOptions equiv_opts{};
+    /// Build symbolic equivalence VCs in BVContext(/*raw_no_rewrite=*/true)
+    /// (zero construction-time algebraic, interval, FP, or array folding).
+    bool raw_no_rewrite = false;
+    /// Require LRAT SAT proofs (skip Simplex/Farkas) for non-constant VCs.
+    /// Defaults to true so certificates round-trip directly into offline
+    /// zero-SAT-search verification via `verify_mir_equivalence_certificate`.
+    bool prefer_lrat_only = true;
+    /// Retain full canonicalized SatProof objects in `vcs` for offline
+    /// zero-SAT-search verification via `verify_mir_equivalence_certificate`.
+    bool retain_sat_proof = true;
+};
+
+struct CertifiedMirEquivResult {
+    EquivResult equiv;
+    ProofCertificateKind cert_kind = ProofCertificateKind::None;
+    bool independently_verified = false;
+    bool constructed_without_rewrites = false;
+    bool used_theory_lowering = false;
+    uint64_t proof_steps_checked = 0;
+    uint64_t proof_hints_checked = 0;
+    Sha256Digest query_smt2_sha256{};
+    std::vector<MirEquivVcRecord> vcs;
+
+    constexpr bool is_equivalent() const noexcept {
+        return equiv.is_equivalent() && independently_verified;
+    }
+};
+
+/// Verify semantic equivalence between two MIR functions (`before` and `after`)
+/// with independently verified proof certificates (no uncertified fast-path
+/// solver rewrites or uncertified loop-induction shortcuts).
+CertifiedMirEquivResult verify_mir_equivalence_certified(
+    const Function& before,
+    const Function& after,
+    const CertifiedMirEquivOptions& opts = {}
+);
+
+/// Independently verify a `CertifiedMirEquivResult` against `(before, after, opts)`
+/// with ZERO SAT search: re-derives every VC, verifies SMT-LIB2 and bit-blasted
+/// DIMACS CNF SHA-256 bindings, rejects forged `ConstantFalse` or non-empty
+/// assumptions, and runs `verify_lrat_proof` on every LRAT certificate.
+bool verify_mir_equivalence_certificate(
+    const Function& before,
+    const Function& after,
+    const CertifiedMirEquivResult& cert,
+    const CertifiedMirEquivOptions& opts = {},
+    std::string* err_out = nullptr
 );
 
 /// Prove equivalence of two single-loop MIR functions for unbounded trip counts via
@@ -179,13 +242,18 @@ inline LirEquivResult verify_lir_equivalence(
 } // namespace brass::verify
 
 namespace brass {
+using verify::CertifiedMirEquivOptions;
+using verify::CertifiedMirEquivResult;
 using verify::EquivOptions;
 using verify::EquivResult;
 using verify::EquivStatus;
 using verify::LirEquivResult;
+using verify::MirEquivVcRecord;
 using verify::export_mir_equivalence_smt2;
 using verify::verify_lir_equivalence;
 using verify::verify_mir_equivalence;
+using verify::verify_mir_equivalence_certificate;
+using verify::verify_mir_equivalence_certified;
 using verify::verify_mir_loop_equivalence;
 using verify::verify_mir_module_equivalence;
 using verify::verify_x64_lir_block_equivalence;

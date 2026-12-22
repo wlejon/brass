@@ -366,6 +366,7 @@ add_executable(brass_unit_tests
     unit/test_bv_theories_egraph_simplex.cpp
     unit/test_formal_proof_core.cpp
     unit/test_formal_vc_and_raw_bv.cpp
+    unit/test_formal_mir_and_bitblast.cpp
     unit/test_gc_protocol_model.cpp
 )
 
@@ -408,6 +409,11 @@ add_executable(test_formal_vc_and_raw_bv unit/test_formal_vc_and_raw_bv.cpp)
 target_compile_definitions(test_formal_vc_and_raw_bv PRIVATE BRASS_STANDALONE_TEST)
 target_link_libraries(test_formal_vc_and_raw_bv PRIVATE brass)
 target_include_directories(test_formal_vc_and_raw_bv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
+
+add_executable(test_formal_mir_and_bitblast unit/test_formal_mir_and_bitblast.cpp)
+target_compile_definitions(test_formal_mir_and_bitblast PRIVATE BRASS_STANDALONE_TEST)
+target_link_libraries(test_formal_mir_and_bitblast PRIVATE brass)
+target_include_directories(test_formal_mir_and_bitblast PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/harness" "${BRASS_INCLUDE_DIR}")
 
 add_executable(test_gc_protocol_model unit/test_gc_protocol_model.cpp)
 target_compile_definitions(test_gc_protocol_model PRIVATE BRASS_STANDALONE_TEST)

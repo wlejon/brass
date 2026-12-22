@@ -111,6 +111,10 @@ struct SymExecRegionConfig {
     // value computed before it): what a large function needs to execute in
     // time. Captured edges then hold only live values too.
     bool prune_dead_values = false;
+    // When true, forbid internal uncertified solver/interval rewrites during
+    // symbolic execution (required by certified equivalence & zero-SAT-search
+    // certificate verification).
+    bool forbid_solver_rewrites = false;
     std::unordered_map<const Value*, BVNodeId> initial_vals;
     SymVecMap initial_vec_vals;
     std::vector<std::vector<BVNodeId>> param_vec_vars;
