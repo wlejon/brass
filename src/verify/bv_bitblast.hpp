@@ -24,6 +24,17 @@ struct BitBlaster {
     };
     std::unordered_map<uint64_t, std::vector<UninterpFpApp>> uninterp_fp_apps;
 
+    struct ExactFpApp {
+        BVOp op;
+        BVNodeId a = 0;
+        BVNodeId b = 0;
+        std::vector<Lit> out_bits;
+    };
+    std::vector<ExactFpApp> exact_fp_apps;
+    // For each pair of those linked by congruence, whether the operands they
+    // do not share are equal: worth proving before anything built on them.
+    std::vector<Lit> fp_operand_eqs;
+
     explicit BitBlaster(const BVContext& c);
 
     void sync_nodes();

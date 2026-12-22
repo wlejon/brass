@@ -697,6 +697,27 @@ void BitBlaster::blast_node(size_t id) {
                         bucket.push_back(UninterpFpApp{ab, bb, out});
                     }
                 }
+            } else if (n.op == BVOp::FAdd || n.op == BVOp::FSub || n.op == BVOp::FMul) {
+                // Two exactly encoded operations that share an operand: the
+                // same congruence, which spares the search from finding that
+                // two whole adders agree. It has only to show that the other
+                // operands do (`fp_operand_eqs`).
+                size_t linked = 0;
+                for (auto prev = exact_fp_apps.rbegin(); prev != exact_fp_apps.rend() && linked < 8; ++prev) {
+                    if (prev->op != n.op || prev->out_bits.size() != w) continue;
+                    if ((prev->a == n.a) == (prev->b == n.b)) continue;
+                    const Lit eq = prev->a == n.a ? blast_eq(bits[n.b], bits[prev->b])
+                                                  : blast_eq(bits[n.a], bits[prev->a]);
+                    ++linked;
+                    if (eq == sat.false_lit()) continue;
+                    const Lit neq = CDCLSolver::neg(eq);
+                    for (uint32_t i = 0; i < w; ++i) {
+                        sat.add_clause(neq, CDCLSolver::neg(out[i]), prev->out_bits[i]);
+                        sat.add_clause(neq, out[i], CDCLSolver::neg(prev->out_bits[i]));
+                    }
+                    fp_operand_eqs.push_back(eq);
+                }
+                exact_fp_apps.push_back(ExactFpApp{n.op, n.a, n.b, out});
             }
             break;
         }

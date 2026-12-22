@@ -4,6 +4,7 @@
 #include "verify/bv_cdcl_solver.hpp"
 #include <brass/verify/bv_solver.hpp>
 #include <brass/verify/sat_proof.hpp>
+#include <brass/verify/verify_sha256.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -732,6 +733,43 @@ TEST_CASE("FormalFpBitblast: Exact Bounded-Integer FMul (<=26-bit & i32*const) A
             // Negative checks: FTrunc(x) != FFloor(x) (SAT on -0.5) and FRound(x) != FTrunc(x) (SAT on 0.5).
             CHECK(solve_nonzero_certified(ctx, ctx.make_binary(BVOp::And, not_nan, ctx.make_binary(BVOp::Ne, tr, fl, 1), 1), copts).status == SolveOutcome::Sat);
             CHECK(solve_nonzero_certified(ctx, ctx.make_binary(BVOp::And, not_nan, ctx.make_binary(BVOp::Ne, rd, tr, 1), 1), copts).status == SolveOutcome::Sat);
+        }
+    }
+}
+
+TEST_CASE("FormalFpBitblast: Sums Sharing An Operand Are Compared By Their Other Operands") {
+    // x + min(a, k) against x + (a < k ? a : k), x any i32: found by search
+    // through two whole adders this outlasts 50,000 conflicts. The operands
+    // are shown equal instead, within a tenth of that.
+    for (const BVOp op : {BVOp::FAdd, BVOp::FSub}) {
+        for (const bool same : {true, false}) {
+            BVContext ctx;
+            const BVNodeId x = ctx.make_unary(BVOp::SiToFp, ctx.make_var("x", 32), 64);
+            const BVNodeId ai = ctx.make_var("a", 32);
+            const BVNodeId a = ctx.make_unary(BVOp::SiToFp, ai, 64);
+            const BVNodeId k = ctx.make_const(0x4059000000000000ULL, 64); // 100.0
+            const BVNodeId other = same ? k : ctx.make_const(0x4059400000000000ULL, 64); // 101.0
+            const BVNodeId picked = ctx.make_ite(ctx.make_binary(BVOp::FLt, a, k, 1), a, other);
+            const BVNodeId lhs = ctx.make_binary(op, x, ctx.make_binary(BVOp::FMin, a, k, 64), 64);
+            const BVNodeId rhs = ctx.make_binary(op, x, picked, 64);
+            // Beside another disjunct, as a mismatch of a boxed result is.
+            const BVNodeId bad = ctx.make_binary(
+                BVOp::Or, ctx.make_binary(BVOp::Ne, lhs, rhs, 1), ctx.make_binary(BVOp::FNe, lhs, lhs, 1), 1);
+
+            CertifiedSolveOptions opts;
+            opts.max_sat_conflicts = 5000;
+            opts.prefer_lrat_only = true;
+            opts.retain_sat_proof = true;
+            const CertifiedSolveOutcome res = solve_nonzero_certified(ctx, bad, opts);
+            CHECK(res.status == (same ? SolveOutcome::Unsat : SolveOutcome::Sat));
+            CHECK(res.independently_verified);
+            if (same) {
+                CHECK(res.cert_kind == ProofCertificateKind::LratSatProof);
+                CHECK(verify_lrat_proof(res.sat_proof).valid);
+                // The clauses the proof starts from are those derived anew.
+                CHECK(sha256_string(export_dimacs_cnf(canonicalize_sat_proof(res.sat_proof))) ==
+                      compute_certified_vc_cnf_sha256(ctx, bad));
+            }
         }
     }
 }

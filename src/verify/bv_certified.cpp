@@ -270,6 +270,23 @@ SolveOutcome solve_bitblasted_cdcl(
         return accept_unsat();
     }
 
+    // The operands of paired floating-point operations first, each within a
+    // small part of the budget: once two are known equal, so are the results.
+    for (CDCLSolver::Lit eq : blaster.fp_operand_eqs) {
+        const uint32_t part = std::min(max_sat_conflicts / 8u, 4000u);
+        if (part == 0) break;
+        const SolveOutcome::Status est = blaster.sat.solve_assuming(CDCLSolver::neg(eq), part);
+        max_sat_conflicts -= std::min(blaster.sat.last_conflicts(), max_sat_conflicts);
+        if (est != SolveOutcome::Unsat) continue;
+        if (!blaster.sat.is_ok()) return accept_unsat();
+        if (record_and_verify_proof) {
+            const uint64_t core_pid = blaster.sat.last_core_proof_id();
+            if (core_pid != 0 && !blaster.sat.assert_derived_unit(eq, core_pid)) return accept_unsat();
+        } else if (!blaster.sat.add_clause(eq)) {
+            return accept_unsat();
+        }
+    }
+
     if (emitted.used_bit_split) {
         bool all_bits_unsat = true;
         uint32_t rem_conflicts = max_sat_conflicts;
