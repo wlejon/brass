@@ -29,6 +29,10 @@ public:
     bool run();
 
 private:
+    // Promotes every candidate only ever loaded from and stored to, all in one
+    // walk (sroa_slots.cpp). Those passed along edges are left in `aliased`,
+    // for process_candidate.
+    bool promote_plain_objects(const std::vector<const Value*>& candidates, std::vector<const Value*>& aliased);
     bool process_candidate(const Value* alloc_val);
     Value* get_or_create_zero_constant(Builder& b, BasicBlock* entry, Type type);
 

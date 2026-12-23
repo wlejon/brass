@@ -299,6 +299,80 @@ TEST_CASE("SROA - Loop-carried struct accumulator completely dissolved into bloc
     CHECK_EQ(iv.as_i64(), 45);
 }
 
+TEST_CASE("SROA - Thousands of slots live across a chain of diamonds and a loop") {
+    // What a resume twin of a large function looks like: a slot for each of
+    // many values, written here and there and read far from where. Each object
+    // promoted by its own walk of the function made this quadratic.
+    constexpr int kSlots = 1500;
+    constexpr int kDiamonds = 1500;
+    Module mod("test_many_slots");
+    Builder b(mod);
+    Function* fn = mod.create_function("many_slots", Type::i64(), {Type::i64()});
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    Value* n = b.add_block_param(entry, Type::i64());
+    b.position_at_end(entry);
+    Value* one = b.build_iconst_i64(1);
+    Value* zero = b.build_iconst_i64(0);
+    Value* size = b.build_iconst_i64(8);
+    Value* tag = b.build_iconst_i32(1);
+    std::vector<Value*> slots;
+    for (int i = 0; i < kSlots; ++i) slots.push_back(b.build_call("brass_gc_alloc", Type::gcref(), {size, zero, tag}));
+    // Every third slot is left as the allocation made it: zero.
+    for (int i = 0; i < kSlots; ++i) {
+        if (i % 3) b.build_store(Type::i64(), slots[i], 0, b.build_add(n, b.build_iconst_i64(i)));
+    }
+    BasicBlock* head = b.append_block("head");
+    b.position_at_end(entry);
+    b.build_br(head, {zero});
+    Value* turn = b.add_block_param(head, Type::i64());
+    b.position_at_end(head);
+    BasicBlock* at = head;
+    for (int d = 0; d < kDiamonds; ++d) {
+        BasicBlock* then = b.append_block("then");
+        BasicBlock* join = b.append_block("join");
+        b.position_at_end(at);
+        b.build_br_if(b.build_slt(turn, one), then, join);
+        b.position_at_end(then);
+        Value* from = b.build_load(Type::i64(), slots[(d * 7 + 1) % kSlots], 0);
+        b.build_store(Type::i64(), slots[(d * 13) % kSlots], 0, b.build_add(from, one));
+        b.build_br(join);
+        at = join;
+    }
+    BasicBlock* done = b.append_block("done");
+    b.position_at_end(at);
+    Value* next = b.build_add(turn, one);
+    b.build_br_if(b.build_slt(next, b.build_iconst_i64(3)), head, {next}, done, {});
+    b.position_at_end(done);
+    Value* sum = zero;
+    for (int i = 0; i < kSlots; ++i) sum = b.build_add(sum, b.build_load(Type::i64(), slots[i], 0));
+    b.build_ret(sum);
+    fn->rebuild_cfg_predecessors();
+    REQUIRE(verify_function(*fn));
+
+    // The same program over an array.
+    const int64_t arg = 5;
+    std::vector<int64_t> model(kSlots, 0);
+    for (int i = 0; i < kSlots; ++i) {
+        if (i % 3) model[i] = arg + i;
+    }
+    for (int d = 0; d < kDiamonds; ++d) model[(d * 13) % kSlots] = model[(d * 7 + 1) % kSlots] + 1;
+    int64_t expected = 0;
+    for (const int64_t v : model) expected += v;
+
+    SroaStats stats;
+    SroaOptions options;
+    options.stats = &stats;
+    CHECK(sroa_function(*fn, options));
+    CHECK_EQ(stats.allocations_eliminated, static_cast<size_t>(kSlots));
+    CHECK_EQ(count_allocations(*fn), 0ULL);
+    CHECK_EQ(count_opcodes(*fn, Opcode::load), 0ULL);
+    CHECK_EQ(count_opcodes(*fn, Opcode::store), 0ULL);
+    REQUIRE(verify_function(*fn));
+    Interpreter interp;
+    CHECK_EQ(interp.run(*fn, {RuntimeValue::from_i64(arg)}).as_i64(), expected);
+}
+
 TEST_CASE("SROA - Escape Negative Tests (returned or stored to escaping pointers NOT dissolved)") {
     // 1. Returned object must NOT be dissolved
     {

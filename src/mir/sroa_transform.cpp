@@ -78,8 +78,10 @@ bool SroaTransformer::run() {
             }
         }
 
-        bool round_changed = false;
-        for (const Value* alloc_val : candidates) {
+        std::vector<const Value*> aliased;
+        bool round_changed = promote_plain_objects(candidates, aliased);
+        changed |= round_changed;
+        for (const Value* alloc_val : aliased) {
             if (process_candidate(alloc_val)) {
                 round_changed = true;
                 changed = true;
