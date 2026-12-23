@@ -83,17 +83,19 @@ inline bool try_eval_const_u64(const BVContext& ctx, BVNodeId n, uint64_t& out, 
 // would report a pass that only reorders stores into a local array (loop
 // fusion) as a miscompile.
 inline bool is_alloca_address(const BVContext& ctx, BVNodeId n,
-                              const std::unordered_set<uint64_t>& alloca_bases, int depth = 8) {
+                              const std::unordered_set<uint64_t>& alloca_bases, int depth = 8,
+                              uint64_t frame_lo = kSymAllocaRegionBase,
+                              uint64_t frame_hi = kSymAllocaRegionBase + kSymAllocaRegionBytes) {
     const BVNode& node = ctx.nodes()[n];
     if (node.op == BVOp::Const)
-        return !alloca_bases.empty() && node.imm - kSymAllocaRegionBase < kSymAllocaRegionBytes;
+        return !alloca_bases.empty() && node.imm >= frame_lo && node.imm < frame_hi;
     if (depth == 0) return false;
     // Or: the context writes an Add whose operands share no set bit (an
     // aligned slot plus a small shifted index) as an Or.
     if (node.op == BVOp::Add || node.op == BVOp::Or)
-        return is_alloca_address(ctx, node.a, alloca_bases, depth - 1) ||
-               is_alloca_address(ctx, node.b, alloca_bases, depth - 1);
-    if (node.op == BVOp::Sub) return is_alloca_address(ctx, node.a, alloca_bases, depth - 1);
+        return is_alloca_address(ctx, node.a, alloca_bases, depth - 1, frame_lo, frame_hi) ||
+               is_alloca_address(ctx, node.b, alloca_bases, depth - 1, frame_lo, frame_hi);
+    if (node.op == BVOp::Sub) return is_alloca_address(ctx, node.a, alloca_bases, depth - 1, frame_lo, frame_hi);
     return false;
 }
 
@@ -181,6 +183,12 @@ struct SymExecRegionConfig {
     // refuses calls it cannot show are pure.
     std::function<bool(const Instruction* call, const std::vector<BVNodeId>& args, BVNodeId cond,
                        BVNodeId& scalar, std::vector<BVNodeId>& lanes)> model_call;
+    // Optional stateful call model receiving the live path condition `cond`
+    // (narrowable when a callee traps or fails to complete) and live store log
+    // `stores` so inlined callees observe prior stores and append new stores.
+    std::function<bool(const Instruction* call, const std::vector<BVNodeId>& args, BVNodeId& cond,
+                       std::vector<SymStore>& stores, BVNodeId& scalar, std::vector<BVNodeId>& lanes)>
+        model_call_with_mem;
 };
 
 struct SymExecOutput {

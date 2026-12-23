@@ -495,7 +495,8 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
                 out.error_msg = "Unsupported store width";
                 return false;
             }
-            bool is_local = is_alloca_address(ctx, base, alloca_bases);
+            bool is_local = is_alloca_address(ctx, base, alloca_bases, 8,
+                                              region_cfg.initial_alloca_addr, st.next_alloca_addr);
             push_store_bytes_offset(ctx, out.stores, cur_cond, addr, inst->offset(), num_bytes,
                                     coerce_width(ctx, val, num_bytes * 8, false), is_local);
             break;
@@ -524,6 +525,18 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
                     }
                 }
                 call_args.push_back(get_op(i));
+            }
+            if (region_cfg.model_call_with_mem) {
+                BVNodeId scalar = UINT32_MAX;
+                std::vector<BVNodeId> lanes;
+                if (region_cfg.model_call_with_mem(inst, call_args, cur_cond, out.stores, scalar, lanes)) {
+                    if (inst->result() && inst->type().is_vector()) {
+                        vec_vals[inst->result()] = std::move(lanes);
+                    } else if (inst->result() && scalar != UINT32_MAX) {
+                        set_res(scalar);
+                    }
+                    break;
+                }
             }
             if (region_cfg.model_call) {
                 BVNodeId scalar = UINT32_MAX;

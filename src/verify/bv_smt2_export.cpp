@@ -321,6 +321,28 @@ std::string BVContext::export_smt2(BVNodeId bad_cond, std::string_view comment) 
         }
         os << ")\n";
     }
+    // Emit the matching hardware IEEE-754 non-tag-payload NaN preservation axiom
+    // used by BitBlaster (bv_cdcl.cpp) for 64-bit FP arithmetic/rounding nodes so
+    // the SMT-LIB2 VC and the CNF/LRAT VC are strictly equisatisfiable.
+    for (BVNodeId i : cone) {
+        const BVNode& n = nodes_[i];
+        const bool is_unary = (n.op == BVOp::FSqrt || n.op == BVOp::FFloor || n.op == BVOp::FCeil ||
+                               n.op == BVOp::FRound || n.op == BVOp::FTrunc || n.op == BVOp::FNearbyInt);
+        const bool is_binary = (n.op == BVOp::FAdd || n.op == BVOp::FSub || n.op == BVOp::FMul ||
+                                n.op == BVOp::FDiv);
+        if (n.width == 64 && (is_unary || is_binary) &&
+            n.a < nodes_.size() && nodes_[n.a].width == 64 &&
+            (!is_binary || (n.b < nodes_.size() && nodes_[n.b].width == 64))) {
+            auto bad_nan = [](BVNodeId id) {
+                const std::string s = "t" + std::to_string(id);
+                return "(and (= ((_ extract 62 52) " + s + ") #b11111111111) "
+                       "(not (= ((_ extract 50 48) " + s + ") #b000)))";
+            };
+            os << "(assert (or " << bad_nan(n.a);
+            if (is_binary) os << " " << bad_nan(n.b);
+            os << " (not " << bad_nan(i) << ")))\n";
+        }
+    }
     const uint32_t bad_w = (bad_cond < nodes_.size()) ? nodes_[bad_cond].width : 1u;
     if (bad_w == 1) {
         os << "(assert (= t" << bad_cond << " #b1))\n";

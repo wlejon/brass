@@ -696,6 +696,27 @@ void BitBlaster::blast_node(size_t id) {
                         }
                         bucket.push_back(UninterpFpApp{ab, bb, out});
                     }
+                    // IEEE-754 hardware NaN-payload preservation axiom for 64-bit FP arithmetic/rounding:
+                    // if no operand has an all-ones exponent with high payload bits [50..48] set,
+                    // the result cannot either (holds on x86-64/ARM64 hardware IEEE-754 double ops;
+                    // explicitly exported as an SMT-LIB2 assert in bv_smt2_export.cpp).
+                    const bool preserves_nan_tag =
+                        (w == 64 && aw == 64 && (!is_binary_fp || bw == 64)) &&
+                        (n.op == BVOp::FAdd || n.op == BVOp::FSub || n.op == BVOp::FMul ||
+                         n.op == BVOp::FDiv || n.op == BVOp::FSqrt || n.op == BVOp::FMin ||
+                         n.op == BVOp::FMax || n.op == BVOp::FFloor || n.op == BVOp::FCeil ||
+                         n.op == BVOp::FRound || n.op == BVOp::FTrunc || n.op == BVOp::FNearbyInt);
+                    if (preserves_nan_tag) {
+                        auto has_hi_nan_payload = [&](const std::vector<Lit>& v) -> Lit {
+                            Lit exp_all1 = sat.true_lit();
+                            for (uint32_t bit = 52; bit < 63; ++bit) exp_all1 = sat.mk_and(exp_all1, v[bit]);
+                            Lit hi_pay = sat.mk_or(v[50], sat.mk_or(v[49], v[48]));
+                            return sat.mk_and(exp_all1, hi_pay);
+                        };
+                        Lit bad_in = has_hi_nan_payload(bits[n.a]);
+                        if (is_binary_fp) bad_in = sat.mk_or(bad_in, has_hi_nan_payload(bits[n.b]));
+                        sat.add_clause(bad_in, CDCLSolver::neg(has_hi_nan_payload(out)));
+                    }
                 }
             } else if (n.op == BVOp::FAdd || n.op == BVOp::FSub || n.op == BVOp::FMul) {
                 // Two exactly encoded operations that share an operand: the
