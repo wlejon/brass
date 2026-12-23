@@ -37,6 +37,7 @@ GpuProverOptions canonicalize_opts_from_contract(
     const GpuProverOptions& opts
 ) {
     GpuProverOptions eff = opts;
+    eff.stage = contract.stage;
     eff.local_size_x = std::max(1u, contract.local_size_x);
     eff.local_size_y = std::max(1u, contract.local_size_y);
     eff.local_size_z = std::max(1u, contract.local_size_z);
@@ -155,6 +156,7 @@ bool extract_gpu_mir_memory_vcs(
     uint32_t fixed_ntid[3] = {eff.local_size_x, eff.local_size_y, eff.local_size_z};
     uint32_t max_cta[3] = {eff.grid_size_x, eff.grid_size_y, eff.grid_size_z};
     init_gpu_sym_env(ctx, env, mir_fn.param_types(), "", fixed_ntid, fixed_ntid, max_cta);
+    env.stage = eff.stage;
     env.abstract_uf = true;
     env.inductive_loops = false;
     env.forbid_solver_rewrites = true;
@@ -354,6 +356,8 @@ bool extract_gpu_mir_barrier_vcs(
     };
     bind_lane(env_a, lin_a, sg_a);
     bind_lane(env_b, lin_b, sg_b);
+    env_a.stage = eff.stage;
+    env_b.stage = eff.stage;
 
     EquivOptions eq_opts;
     eq_opts.loop_unroll_bound = eff.loop_unroll_bound;
@@ -510,6 +514,7 @@ Sha256Digest sha256_spirv_words(std::span<const uint32_t> words) noexcept {
 Sha256Digest sha256_gpu_contract(const GpuKernelContract& contract) noexcept {
     Sha256 h;
     h.update("BRASS-GPU-CONTRACT-V1");
+    h.update_u32_le(static_cast<uint32_t>(contract.stage));
     h.update_u32_le(contract.local_size_x);
     h.update_u32_le(contract.local_size_y);
     h.update_u32_le(contract.local_size_z);
@@ -543,6 +548,7 @@ Sha256Digest sha256_gpu_prover_options(
 ) noexcept {
     Sha256 h;
     h.update("BRASS-GPU-PROVER-OPTS-V1");
+    h.update_u32_le(static_cast<uint32_t>(contract.stage));
     h.update_u32_le(std::max(1u, contract.local_size_x));
     h.update_u32_le(std::max(1u, contract.local_size_y));
     h.update_u32_le(std::max(1u, contract.local_size_z));

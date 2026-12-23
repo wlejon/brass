@@ -86,6 +86,7 @@ std::pair<uint64_t, uint64_t> hash_spirv_words(std::span<const uint32_t> words) 
 
 std::pair<uint64_t, uint64_t> hash_gpu_contract(const GpuKernelContract& contract) noexcept {
     Hash128 h;
+    h.mix_u32(static_cast<uint32_t>(contract.stage));
     h.mix_u32(contract.local_size_x);
     h.mix_u32(contract.local_size_y);
     h.mix_u32(contract.local_size_z);

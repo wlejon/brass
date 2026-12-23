@@ -41,7 +41,14 @@ struct GpuParamConstraint {
     uint32_t divisor_const = 0;            // if > 0: param[param_index] % divisor_const == 0
 };
 
+enum class GpuShaderStage : uint8_t {
+    Compute = 0,
+    Vertex = 1,
+    Fragment = 2,
+};
+
 struct GpuProverOptions {
+    GpuShaderStage stage = GpuShaderStage::Compute;
     uint32_t local_size_x = 256;
     uint32_t local_size_y = 1;
     uint32_t local_size_z = 1;
@@ -73,6 +80,7 @@ struct GpuDispatchArg {
 };
 
 struct GpuKernelContract {
+    GpuShaderStage stage = GpuShaderStage::Compute;
     uint32_t local_size_x = 256;
     uint32_t local_size_y = 1;
     uint32_t local_size_z = 1;
@@ -242,6 +250,7 @@ using verify::GpuKernelContract;
 using verify::GpuMemorySafetyResult;
 using verify::GpuParamConstraint;
 using verify::GpuProverOptions;
+using verify::GpuShaderStage;
 using verify::TileBoundsProofResult;
 using verify::eliminate_interior_tile_bounds;
 using verify::prove_spirv_shader_safety;

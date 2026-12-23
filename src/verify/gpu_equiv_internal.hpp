@@ -165,6 +165,7 @@ struct GpuSymEnv {
     bool exact_loop_exit_reachability = false;
     bool forbid_solver_rewrites = false;
     bool record_shared_atomics = false;
+    GpuShaderStage stage = GpuShaderStage::Compute;
     uint32_t global_loop_epoch = 0;
 
     BVNodeId read_init_byte(BVContext& ctx, std::vector<ByteEntry>& table, std::string_view prefix, BVNodeId byte_addr);
@@ -202,6 +203,14 @@ inline BVNodeId bv_ext(BVContext& ctx, bool is_signed, uint32_t target_w, BVNode
     return is_signed ? ctx.make_sext(a, target_w - cw) : ctx.make_zext(a, target_w - cw);
 }
 inline BVNodeId bv_extract(BVContext& ctx, uint32_t hi, uint32_t lo, BVNodeId a) { return ctx.make_extract(a, hi, lo); }
+
+inline BVNodeId gpu_effective_write_cond(BVContext& ctx, BVNodeId cond, BVNodeId demoted) {
+    if (demoted == 0) return cond;
+    const BVNode dn = bv_node(ctx, demoted);
+    if (dn.op == BVOp::Const && dn.imm == 0) return cond;
+    if (dn.op == BVOp::Const && dn.imm == 1) return bv_false(ctx);
+    return bv_bin(ctx, BVOp::And, 1, cond, bv_un(ctx, BVOp::Not, 1, demoted));
+}
 
 void record_global_access(
     BVContext& ctx,

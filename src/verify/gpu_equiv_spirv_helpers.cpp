@@ -57,7 +57,9 @@ uint32_t SpirvModuleInfo::resolve_array_dim(BVContext& ctx, spirv::Id ty_id, con
 const spirv::Function* find_spirv_entry_function(const spirv::Module& mod) {
     if (mod.functions.empty()) return nullptr;
     for (const auto& ep : mod.entry_points) {
-        if (ep.model == spv::ExecutionModelGLCompute) {
+        if (ep.model == spv::ExecutionModelGLCompute ||
+            ep.model == spv::ExecutionModelVertex ||
+            ep.model == spv::ExecutionModelFragment) {
             for (const auto& fn : mod.functions) {
                 if (fn.id == ep.function && !fn.blocks.empty()) return &fn;
             }
@@ -90,6 +92,10 @@ void collect_spirv_module_info(
             uint32_t dec = ann.operands[1].value;
             if (dec == spv::DecorationBlock) {
                 out.block_structs.insert(target);
+            } else if (dec == spv::DecorationFlat) {
+                out.flat_vars.insert(target);
+            } else if (dec == spv::DecorationNoPerspective) {
+                out.nopersp_vars.insert(target);
             } else if (ann.operands.size() >= 3) {
                 uint32_t val = ann.operands[2].value;
                 if (dec == spv::DecorationBuiltIn) out.builtin_map[target] = val;
@@ -108,6 +114,10 @@ void collect_spirv_module_info(
 
     for (const auto& g : mod.globals) {
         if (g.result && g.type) out.value_types[g.result] = g.type;
+        if (g.op == spv::OpTypeInt && g.operands.size() >= 2 &&
+            g.operands[0].value == 32u && g.operands[1].value == 1u) {
+            out.signed_i32_types.insert(g.result);
+        }
         if (g.op == spv::OpTypeStruct) {
             std::vector<spirv::Id> mems;
             for (const auto& op : g.operands) mems.push_back(op.value);
@@ -183,6 +193,7 @@ void collect_spirv_module_info(
     for (const auto& g : mod.globals) {
         switch (g.op) {
         case spv::OpConstant: {
+            out.const_ids.insert(g.result);
             uint32_t w = spirv_type_width(mod, g.type);
             uint64_t bits = g.operands.empty() ? 0ULL : g.operands[0].value;
             if (w == 64 && g.operands.size() >= 2) {
@@ -200,6 +211,8 @@ void collect_spirv_module_info(
             out.global_vals[g.result] = bv_false(ctx);
             break;
         case spv::OpConstantNull:
+            out.const_ids.insert(g.result);
+            [[fallthrough]];
         case spv::OpUndef: {
             const spirv::TypeInfo* gti = g.type ? mod.type_info(g.type) : nullptr;
             if (gti && gti->op == spv::OpTypeVector) {
@@ -276,6 +289,8 @@ void collect_spirv_module_info(
             break;
         }
         case spv::OpConstantComposite:
+            out.const_ids.insert(g.result);
+            [[fallthrough]];
         case spv::OpSpecConstantComposite: {
             auto bit = out.builtin_map.find(g.result);
             if (bit != out.builtin_map.end() && bit->second == spv::BuiltInWorkgroupSize) {
@@ -312,31 +327,153 @@ void collect_spirv_module_info(
                         ctx, BVOp::LShr, 32,
                         bv_bin(ctx, BVOp::Add, 32, env.ntid[0], bv_const(ctx, 32, 31)),
                         bv_const(ctx, 32, 5));
-                } else if (bi == spv::BuiltInVertexIndex) {
-                    out.var_scalars[g.result] = env.eval_uf(ctx, "spirv_vertex_index", {}, 32, false);
-                } else if (bi == spv::BuiltInInstanceIndex) {
-                    out.var_scalars[g.result] = env.eval_uf(ctx, "spirv_instance_index", {}, 32, false);
+                } else if (bi == spv::BuiltInVertexIndex || bi == spv::BuiltInInstanceIndex) {
+                    const spirv::TypeInfo* pti = mod.type_info(g.type);
+                    const spirv::TypeInfo* eti = (pti && pti->op == spv::OpTypePointer) ? mod.type_info(pti->elem) : nullptr;
+                    if (!eti || eti->op != spv::OpTypeInt || eti->width != 32u) {
+                        trace.supported = false;
+                        trace.error_msg = "BuiltInVertexIndex/InstanceIndex must be 32-bit int";
+                        return;
+                    }
+                    out.var_scalars[g.result] = env.eval_uf(
+                        ctx, bi == spv::BuiltInVertexIndex ? "spirv_vertex_index" : "spirv_instance_index", {}, 32, false);
                 } else if (bi == spv::BuiltInFragCoord) {
+                    const spirv::TypeInfo* pti = mod.type_info(g.type);
+                    const spirv::TypeInfo* eti = (pti && pti->op == spv::OpTypePointer) ? mod.type_info(pti->elem) : nullptr;
+                    const spirv::TypeInfo* cti = (eti && eti->op == spv::OpTypeVector) ? mod.type_info(eti->elem) : nullptr;
+                    if (!eti || eti->op != spv::OpTypeVector || eti->width != 4u ||
+                        !cti || cti->op != spv::OpTypeFloat || cti->width != 32u) {
+                        trace.supported = false;
+                        trace.error_msg = "BuiltInFragCoord must be vec4<f32>";
+                        return;
+                    }
                     out.var_composites[g.result] = {
                         env.eval_uf(ctx, "spirv_frag_coord", {bv_const(ctx, 32, 0)}, 32, true),
                         env.eval_uf(ctx, "spirv_frag_coord", {bv_const(ctx, 32, 1)}, 32, true),
                         env.eval_uf(ctx, "spirv_frag_coord", {bv_const(ctx, 32, 2)}, 32, true),
                         env.eval_uf(ctx, "spirv_frag_coord", {bv_const(ctx, 32, 3)}, 32, true)};
+                } else if (bi == spv::BuiltInFrontFacing) {
+                    const spirv::TypeInfo* pti = mod.type_info(g.type);
+                    const spirv::TypeInfo* eti = (pti && pti->op == spv::OpTypePointer) ? mod.type_info(pti->elem) : nullptr;
+                    if (!eti || eti->op != spv::OpTypeBool) {
+                        trace.supported = false;
+                        trace.error_msg = "BuiltInFrontFacing must be bool";
+                        return;
+                    }
+                    out.var_scalars[g.result] = env.eval_uf(ctx, "spirv_front_facing", {}, 1, false);
                 } else if (out.location_map.count(g.result)) {
-                    uint32_t loc = out.location_map[g.result];
-                    out.var_composites[g.result] = {
-                        env.eval_uf(ctx, "spirv_stage_in", {bv_const(ctx, 32, loc), bv_const(ctx, 32, 0)}, 32, true),
-                        env.eval_uf(ctx, "spirv_stage_in", {bv_const(ctx, 32, loc), bv_const(ctx, 32, 1)}, 32, true),
-                        env.eval_uf(ctx, "spirv_stage_in", {bv_const(ctx, 32, loc), bv_const(ctx, 32, 2)}, 32, true),
-                        env.eval_uf(ctx, "spirv_stage_in", {bv_const(ctx, 32, loc), bv_const(ctx, 32, 3)}, 32, true)};
+                    const uint32_t loc = out.location_map[g.result];
+                    if (loc > 1023u) {
+                        trace.supported = false;
+                        trace.error_msg = "Stage input Location exceeds 1023 in SPIR-V tracer";
+                        return;
+                    }
+                    const bool is_flat = out.flat_vars.count(g.result) != 0;
+                    const bool is_nopersp = out.nopersp_vars.count(g.result) != 0;
+                    if (is_flat && is_nopersp) {
+                        trace.supported = false;
+                        trace.error_msg = "Conflicting Flat and NoPerspective decorations on stage input";
+                        return;
+                    }
+                    uint32_t interp = 0u;
+                    if (env.stage == GpuShaderStage::Fragment) {
+                        if (is_flat) interp = 1u;
+                        else if (is_nopersp) interp = 2u;
+                    }
+                    const spirv::TypeInfo* pti = mod.type_info(g.type);
+                    const spirv::Id pointee = (pti && pti->op == spv::OpTypePointer) ? pti->elem : 0;
+                    const spirv::TypeInfo* eti = pointee ? mod.type_info(pointee) : nullptr;
+                    auto is_valid_32 = [](const spirv::TypeInfo* t, bool& out_int) -> bool {
+                        if (!t) return false;
+                        if (t->op == spv::OpTypeInt && t->width == 32u) { out_int = true; return true; }
+                        if (t->op == spv::OpTypeFloat && t->width == 32u) { out_int = false; return true; }
+                        return false;
+                    };
+                    if (eti && eti->op == spv::OpTypeVector) {
+                        bool elem_int = false;
+                        if (eti->width < 2u || eti->width > 4u || !is_valid_32(mod.type_info(eti->elem), elem_int)) {
+                            trace.supported = false;
+                            trace.error_msg = "Unsupported stage input vector element type or width";
+                            return;
+                        }
+                        std::vector<BVNodeId> lanes;
+                        lanes.reserve(eti->width);
+                        for (uint32_t c = 0; c < eti->width; ++c) {
+                            lanes.push_back(env.eval_uf(
+                                ctx, "spirv_stage_in",
+                                {bv_const(ctx, 32, loc), bv_const(ctx, 32, c), bv_const(ctx, 32, interp),
+                                 bv_const(ctx, 32, elem_int ? 1u : 0u), bv_const(ctx, 32, eti->width)},
+                                32, !elem_int));
+                        }
+                        out.var_composites[g.result] = std::move(lanes);
+                    } else {
+                        bool scalar_int = false;
+                        if (!is_valid_32(eti, scalar_int)) {
+                            trace.supported = false;
+                            trace.error_msg = "Unsupported stage input scalar type in SPIR-V tracer";
+                            return;
+                        }
+                        out.var_scalars[g.result] = env.eval_uf(
+                            ctx, "spirv_stage_in",
+                            {bv_const(ctx, 32, loc), bv_const(ctx, 32, 0), bv_const(ctx, 32, interp),
+                             bv_const(ctx, 32, scalar_int ? 1u : 0u), bv_const(ctx, 32, 1u)},
+                            32, !scalar_int);
+                    }
                 }
             } else if (sc == spv::StorageClassOutput) {
                 uint32_t bi = out.builtin_map.count(g.result) ? out.builtin_map[g.result] : UINT32_MAX;
+                const spirv::TypeInfo* pti = mod.type_info(g.type);
+                const spirv::Id pointee = (pti && pti->op == spv::OpTypePointer) ? pti->elem : 0;
+                const spirv::TypeInfo* eti = pointee ? mod.type_info(pointee) : nullptr;
                 if (bi == spv::BuiltInPosition) {
-                    out.stage_out_base[g.result] = 0x6000000000000000ULL;
+                    const spirv::TypeInfo* cti = (eti && eti->op == spv::OpTypeVector) ? mod.type_info(eti->elem) : nullptr;
+                    if (!eti || eti->op != spv::OpTypeVector || eti->width != 4u ||
+                        !cti || cti->op != spv::OpTypeFloat || cti->width != 32u) {
+                        trace.supported = false;
+                        trace.error_msg = "BuiltInPosition must be vec4<f32>";
+                        return;
+                    }
+                    out.stage_out_base[g.result] = {0x6000000000000000ULL, 4u};
+                } else if (bi == spv::BuiltInFragDepth) {
+                    if (!eti || eti->op != spv::OpTypeFloat || eti->width != 32u) {
+                        trace.supported = false;
+                        trace.error_msg = "BuiltInFragDepth must be f32";
+                        return;
+                    }
+                    out.stage_out_base[g.result] = {0x6000000000000010ULL, 1u};
                 } else if (out.location_map.count(g.result)) {
-                    out.stage_out_base[g.result] =
-                        0x6000000000001000ULL + static_cast<uint64_t>(out.location_map[g.result]) * 16ULL;
+                    const uint32_t loc = out.location_map[g.result];
+                    if (loc > 1023u) {
+                        trace.supported = false;
+                        trace.error_msg = "Stage output Location exceeds 1023 in SPIR-V tracer";
+                        return;
+                    }
+                    bool is_int = false;
+                    uint32_t lanes = 1u;
+                    if (eti && eti->op == spv::OpTypeVector) {
+                        const spirv::TypeInfo* cti = mod.type_info(eti->elem);
+                        if (eti->width < 2u || eti->width > 4u || !cti || cti->width != 32u ||
+                            (cti->op != spv::OpTypeInt && cti->op != spv::OpTypeFloat)) {
+                            trace.supported = false;
+                            trace.error_msg = "Unsupported stage output vector type in SPIR-V tracer";
+                            return;
+                        }
+                        lanes = eti->width;
+                        is_int = (cti->op == spv::OpTypeInt);
+                    } else if (eti && eti->width == 32u &&
+                               (eti->op == spv::OpTypeInt || eti->op == spv::OpTypeFloat)) {
+                        lanes = 1u;
+                        is_int = (eti->op == spv::OpTypeInt);
+                    } else {
+                        trace.supported = false;
+                        trace.error_msg = "Unsupported stage output scalar type in SPIR-V tracer";
+                        return;
+                    }
+                    const uint64_t addr = 0x6000000000001000ULL +
+                                          (static_cast<uint64_t>(loc) << 8) +
+                                          (static_cast<uint64_t>(lanes & 7u) << 5) +
+                                          (is_int ? 16ULL : 0ULL);
+                    out.stage_out_base[g.result] = {addr, lanes};
                 }
             } else if (sc == spv::StorageClassPushConstant) {
                 out.push_const_var = g.result;
@@ -427,6 +564,7 @@ void collect_spirv_module_info(
                                 info.set = sit_d->second;
                                 info.binding = bit_d->second;
                                 info.is_combined = is_sampled_img;
+                                info.from_combined = is_sampled_img;
                                 info.sampler_set = is_sampled_img ? -1 : -2;
                                 info.sampler_binding = is_sampled_img ? -1 : -2;
                                 out.desc_img_vars[g.result] = info;
@@ -481,9 +619,25 @@ bool callee_is_pure_scalar(
                 inst.op == spv::OpCooperativeMatrixLoadKHR || inst.op == spv::OpCooperativeMatrixStoreKHR ||
                 inst.op == spv::OpRayQueryInitializeKHR || inst.op == spv::OpRayQueryProceedKHR ||
                 inst.op == spv::OpRayQueryTerminateKHR || inst.op == spv::OpRayQueryConfirmIntersectionKHR ||
-                inst.op == spv::OpRayQueryGenerateIntersectionKHR) {
+                inst.op == spv::OpRayQueryGenerateIntersectionKHR ||
+                inst.op == spv::OpDemoteToHelperInvocation || inst.op == spv::OpIsHelperInvocationEXT ||
+                inst.op == spv::OpKill || inst.op == spv::OpTerminateInvocation) {
                 visiting.erase(fn.id);
                 return false;
+            }
+            if (inst.op == spv::OpStore && !inst.operands.empty()) {
+                const spirv::Id dst = inst.operands[0].value;
+                if (minfo.stage_out_base.count(dst) || minfo.workgroup_var_idx.count(dst) ||
+                    minfo.private_vars.count(dst)) {
+                    visiting.erase(fn.id);
+                    return false;
+                }
+                auto tit = minfo.value_types.find(dst);
+                const spirv::TypeInfo* pti = (tit != minfo.value_types.end()) ? mod.type_info(tit->second) : nullptr;
+                if (!pti || pti->op != spv::OpTypePointer || pti->storage != spv::StorageClassFunction) {
+                    visiting.erase(fn.id);
+                    return false;
+                }
             }
             uint32_t opv = static_cast<uint32_t>(inst.op);
             if (opv >= static_cast<uint32_t>(spv::OpGroupNonUniformElect) &&
@@ -792,7 +946,8 @@ bool handle_spirv_atomic(
     else if (inst.op == spv::OpAtomicOr) { op_tag = 8u; new_v = bv_bin(ctx, BVOp::Or, rw, old_v, arg); }
     else if (inst.op == spv::OpAtomicXor) { op_tag = 9u; new_v = bv_bin(ctx, BVOp::Xor, rw, old_v, arg); }
     else if (is_cas) { op_tag = 10u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Eq, 1, old_v, cmp), arg, old_v); }
-    st_vec.push_back({cur.cond, caddr, nb, new_v});
+    const BVNodeId eff_cond = is_sh ? cur.cond : gpu_effective_write_cond(ctx, cur.cond, cur.demoted);
+    st_vec.push_back({eff_cond, caddr, nb, new_v});
     if (is_desc || (is_sh && env.record_shared_atomics)) {
         BVNodeId sc_id = 0, sem_id = 0, nsem_id = 0;
         if (op_tag == 0u ||
@@ -815,7 +970,7 @@ bool handle_spirv_atomic(
         const uint32_t scope_c = static_cast<uint32_t>(sc_n.imm);
         const uint64_t sem_c = static_cast<uint64_t>(static_cast<uint32_t>(sem_n.imm)) |
                                (is_cas ? (static_cast<uint64_t>(static_cast<uint32_t>(nsem_n.imm)) << 32) : 0ULL);
-        trace.atomics.push_back({cur.cond, caddr, nb, op_tag, scope_c, sem_c, arg, cmp});
+        trace.atomics.push_back({eff_cond, caddr, nb, op_tag, scope_c, sem_c, arg, cmp});
     }
     out_res = old_v;
     return true;

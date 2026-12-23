@@ -14,10 +14,12 @@ struct SpirvAccessChainInfo {
     bool is_workgroup = false;
     bool is_local = false;
     bool is_desc_buf = false;
+    bool is_stage_out = false;
     uint32_t index = 0;       // push-constant member index or workgroup array index
     BVNodeId elem_idx = 0;
     bool is_direct = false;
     BVNodeId direct_val = 0;
+    uint64_t stage_out_addr = 0;
     spirv::Id wg_cur_ty = 0;
     uint64_t local_base = 0;
     uint32_t local_elem_bytes = 4;
@@ -42,6 +44,12 @@ struct SpirvDescImgInfo {
     int32_t sampler_set = -1;
     int32_t sampler_binding = -1;
     bool is_combined = false;
+    bool from_combined = false;
+};
+
+struct SpirvStageOutInfo {
+    uint64_t base_addr = 0;
+    uint32_t lanes = 1;
 };
 
 struct SpirvLocalVarInfo {
@@ -61,6 +69,8 @@ struct SpirvModuleInfo {
     std::unordered_map<spirv::Id, uint32_t> builtin_map;
     std::unordered_map<spirv::Id, uint32_t> spec_id_map;
     std::unordered_map<spirv::Id, uint32_t> location_map;
+    std::unordered_set<spirv::Id> flat_vars;
+    std::unordered_set<spirv::Id> nopersp_vars;
     std::unordered_map<spirv::Id, uint32_t> desc_set_map;
     std::unordered_map<spirv::Id, uint32_t> desc_binding_map;
     std::unordered_set<spirv::Id> block_structs;
@@ -85,7 +95,9 @@ struct SpirvModuleInfo {
     std::unordered_map<spirv::Id, SpirvLocalVarInfo> private_vars;
     std::unordered_map<spirv::Id, spirv::Id> array_len_id;
     std::unordered_map<spirv::Id, uint32_t> wg_size_spec_axis;
-    std::unordered_map<spirv::Id, uint64_t> stage_out_base;
+    std::unordered_map<spirv::Id, SpirvStageOutInfo> stage_out_base;
+    std::unordered_set<spirv::Id> const_ids;
+    std::unordered_set<spirv::Id> signed_i32_types;
     std::unordered_map<spirv::Id, const spirv::Function*> fn_by_id;
     uint64_t next_local_id = 0;
 
@@ -95,6 +107,7 @@ struct SpirvModuleInfo {
 struct SpirvExecState {
     size_t block_idx = 0;
     BVNodeId cond = 0;
+    BVNodeId demoted = 0;
     std::unordered_map<spirv::Id, BVNodeId> vals = {};
     std::unordered_map<spirv::Id, std::vector<BVNodeId>> composites = {};
     std::unordered_map<spirv::Id, SpirvAccessChainInfo> chains = {};
@@ -161,7 +174,8 @@ bool execute_spirv_function_body(
     uint32_t call_depth,
     BVNodeId& out_ret_val,
     std::vector<BVNodeId>& out_ret_comp,
-    std::unordered_map<uint64_t, BVNodeId>* out_local_slots = nullptr);
+    std::unordered_map<uint64_t, BVNodeId>* out_local_slots = nullptr,
+    BVNodeId* out_demoted = nullptr);
 
 void handle_spirv_access_chain(
     SpirvExecContext& sc,
@@ -197,6 +211,15 @@ bool handle_spirv_ray_query_op(
     SpirvExecState& cur,
     const spirv::Inst& inst,
     uint32_t rw,
+    const spirv::TypeInfo* rti,
+    BVNodeId& out_res);
+
+bool handle_spirv_graphics_op(
+    SpirvExecContext& sc,
+    SpirvExecState& cur,
+    const spirv::Inst& inst,
+    uint32_t rw,
+    bool is_fl,
     const spirv::TypeInfo* rti,
     BVNodeId& out_res);
 

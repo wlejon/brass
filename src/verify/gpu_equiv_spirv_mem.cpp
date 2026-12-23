@@ -220,23 +220,36 @@ void handle_spirv_access_chain(
         info.desc_buf_is_storage = db.is_storage;
         cur.chains[inst.result] = info;
     } else if (minfo.stage_out_base.count(base_id)) {
+        const auto& so = minfo.stage_out_base[base_id];
         BVNodeId idx_v = get_v(idx_id);
-        uint64_t cidx = (bv_node(ctx, idx_v).op == BVOp::Const) ? bv_node(ctx, idx_v).imm : 0;
-        minfo.stage_out_base[inst.result] = minfo.stage_out_base[base_id] + cidx * 4ULL;
+        if (inst.operands.size() != 2 || so.lanes <= 1u ||
+            bv_node(ctx, idx_v).op != BVOp::Const || bv_node(ctx, idx_v).imm >= so.lanes) {
+            sc.trace.supported = false;
+            sc.trace.error_msg = "Unsupported or out-of-range stage output OpAccessChain in SPIR-V tracer";
+            return;
+        }
+        SpirvAccessChainInfo info;
+        info.is_stage_out = true;
+        info.stage_out_addr = so.base_addr + bv_node(ctx, idx_v).imm * 4ULL;
+        cur.chains[inst.result] = info;
     } else if (minfo.var_composites.count(base_id)) {
         BVNodeId idx_v = get_v(idx_id);
-        uint64_t cidx = (bv_node(ctx, idx_v).op == BVOp::Const) ? bv_node(ctx, idx_v).imm : UINT64_MAX;
         const auto& comp = minfo.var_composites[base_id];
-        if (cidx < comp.size()) {
-            SpirvAccessChainInfo info;
-            info.is_direct = true;
-            info.direct_val = comp[static_cast<size_t>(cidx)];
-            cur.chains[inst.result] = info;
+        if (inst.operands.size() != 2 || bv_node(ctx, idx_v).op != BVOp::Const ||
+            bv_node(ctx, idx_v).imm >= comp.size()) {
+            sc.trace.supported = false;
+            sc.trace.error_msg = "Unsupported or out-of-range stage input OpAccessChain in SPIR-V tracer";
+            return;
         }
+        SpirvAccessChainInfo info;
+        info.is_direct = true;
+        info.direct_val = comp[static_cast<size_t>(bv_node(ctx, idx_v).imm)];
+        cur.chains[inst.result] = info;
     } else if (rti && rti->op == spv::OpTypePointer &&
-               (rti->storage == spv::StorageClassStorageBuffer || rti->storage == spv::StorageClassUniform)) {
+               (rti->storage == spv::StorageClassStorageBuffer || rti->storage == spv::StorageClassUniform ||
+                rti->storage == spv::StorageClassInput || rti->storage == spv::StorageClassOutput)) {
         sc.trace.supported = false;
-        sc.trace.error_msg = "Unresolved descriptor buffer variable in SPIR-V OpAccessChain";
+        sc.trace.error_msg = "Unresolved buffer or stage I/O variable in SPIR-V OpAccessChain";
         return;
     } else if (rti && rti->op == spv::OpTypePointer &&
                rti->storage == spv::StorageClassPhysicalStorageBuffer) {
@@ -399,8 +412,20 @@ void handle_spirv_load(
             }
         } else if (ch.is_direct) {
             out_res = gpu_coerce_width(ctx, ch.direct_val, rw);
+        } else {
+            trace.supported = false;
+            trace.error_msg = "Unsupported OpAccessChain target in SPIR-V OpLoad";
+            return;
         }
     } else {
+        auto ptit = minfo.value_types.find(ptr_id);
+        const spirv::TypeInfo* pti = (ptit != minfo.value_types.end()) ? mod.type_info(ptit->second) : nullptr;
+        if (!pti || pti->op != spv::OpTypePointer ||
+            pti->storage != spv::StorageClassPhysicalStorageBuffer) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved non-physical pointer in SPIR-V OpLoad";
+            return;
+        }
         BVNodeId addr = gpu_coerce_width(ctx, get_v(ptr_id), 64);
         uint32_t nb = std::max(1u, rw / 8u);
         uint32_t align = (inst.operands.size() >= 3 && (inst.operands[1].value & spv::MemoryAccessAlignedMask))
@@ -456,17 +481,22 @@ void handle_spirv_store(
     uint32_t leb = 4;
 
     if (minfo.stage_out_base.count(ptr_id)) {
-        uint64_t base_addr = minfo.stage_out_base[ptr_id];
+        const BVNodeId wcond = gpu_effective_write_cond(ctx, cur.cond, cur.demoted);
+        const uint64_t base_addr = minfo.stage_out_base[ptr_id].base_addr;
         if (cur.composites.count(val_id)) {
             const auto& comp = cur.composites[val_id];
             for (size_t c = 0; c < comp.size(); ++c) {
                 BVNodeId cv = gpu_coerce_width(ctx, comp[c], 32);
-                trace.global_stores.push_back({cur.cond, bv_const(ctx, 64, base_addr + c * 4), 4, cv});
+                trace.global_stores.push_back({wcond, bv_const(ctx, 64, base_addr + c * 4), 4, cv});
             }
         } else {
             BVNodeId cv = gpu_coerce_width(ctx, val, 32);
-            trace.global_stores.push_back({cur.cond, bv_const(ctx, 64, base_addr), 4, cv});
+            trace.global_stores.push_back({wcond, bv_const(ctx, 64, base_addr), 4, cv});
         }
+    } else if (cur.chains.count(ptr_id) && cur.chains[ptr_id].is_stage_out) {
+        const BVNodeId wcond = gpu_effective_write_cond(ctx, cur.cond, cur.demoted);
+        BVNodeId cv = gpu_coerce_width(ctx, val, 32);
+        trace.global_stores.push_back({wcond, bv_const(ctx, 64, cur.chains[ptr_id].stage_out_addr), 4, cv});
     } else if (resolve_local_chain(mod, cur, minfo, ptr_id, is_loc_root, lbase, lty, lidx, leb)) {
         uint32_t lbsz = 0;
         for (const auto& [k, lv] : cur.local_vars) { if (lv.base_addr == lbase) { lbsz = lv.byte_size; break; } }
@@ -506,6 +536,7 @@ void handle_spirv_store(
             trace.error_msg = "SPIR-V OpStore to read-only Uniform buffer";
             return;
         }
+        const BVNodeId wcond = gpu_effective_write_cond(ctx, cur.cond, cur.demoted);
         if (ch.desc_buf_elem_bytes == 16u) {
             if (!cur.composites.count(val_id) || cur.composites[val_id].size() != 4) {
                 trace.supported = false;
@@ -516,7 +547,7 @@ void handle_spirv_store(
             for (uint32_t c = 0; c < 4; ++c) {
                 BVNodeId la = (c == 0) ? ch.direct_val
                                        : gpu_add_addr64(ctx, ch.direct_val, bv_const(ctx, 64, c * 4ULL));
-                trace.global_stores.push_back({cur.cond, la, 4, gpu_coerce_width(ctx, comp[c], 32)});
+                trace.global_stores.push_back({wcond, la, 4, gpu_coerce_width(ctx, comp[c], 32)});
             }
         } else {
             if (cur.composites.count(val_id) || ctx.width(val) != ch.desc_buf_elem_bytes * 8u) {
@@ -524,7 +555,7 @@ void handle_spirv_store(
                 trace.error_msg = "Descriptor buffer OpStore value width does not match element size";
                 return;
             }
-            trace.global_stores.push_back({cur.cond, ch.direct_val, ch.desc_buf_elem_bytes, val});
+            trace.global_stores.push_back({wcond, ch.direct_val, ch.desc_buf_elem_bytes, val});
         }
     } else if (cur.chains.count(ptr_id) && cur.chains[ptr_id].is_workgroup) {
         const auto& ch = cur.chains[ptr_id];
@@ -532,11 +563,20 @@ void handle_spirv_store(
         BVNodeId caddr = make_shared_canonical_addr(ctx, ch.index, ch.elem_idx, nb);
         trace.shared_stores.push_back({cur.cond, caddr, nb, val});
     } else {
+        auto ptit = minfo.value_types.find(ptr_id);
+        const spirv::TypeInfo* pti = (ptit != minfo.value_types.end()) ? mod.type_info(ptit->second) : nullptr;
+        if (!pti || pti->op != spv::OpTypePointer ||
+            pti->storage != spv::StorageClassPhysicalStorageBuffer) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved non-physical pointer in SPIR-V OpStore";
+            return;
+        }
         BVNodeId addr = gpu_coerce_width(ctx, get_v(ptr_id), 64);
         uint32_t align = (inst.operands.size() >= 4 && (inst.operands[2].value & spv::MemoryAccessAlignedMask))
             ? inst.operands[3].value : nb;
+        BVNodeId wcond = gpu_effective_write_cond(ctx, cur.cond, cur.demoted);
         record_global_access(ctx, trace, env, cur.cond, true, addr, nb, align);
-        trace.global_stores.push_back({cur.cond, addr, nb, val});
+        trace.global_stores.push_back({wcond, addr, nb, val});
     }
 }
 
@@ -607,6 +647,7 @@ bool handle_spirv_function_call(
     SpirvExecState sub_st;
     sub_st.block_idx = 0;
     sub_st.cond = cur.cond;
+    sub_st.demoted = cur.demoted;
     sub_st.vals = minfo.global_vals;
     sub_st.composites = minfo.global_composites;
     sub_st.img_refs = cur.img_refs;
@@ -624,9 +665,12 @@ bool handle_spirv_function_call(
     BVNodeId c_ret = 0;
     std::vector<BVNodeId> c_comp;
     std::unordered_map<uint64_t, BVNodeId> out_slots;
-    if (!execute_spirv_function_body(sc, callee, std::move(sub_st), call_depth + 1, c_ret, c_comp, &out_slots)) {
+    BVNodeId out_demoted = cur.demoted;
+    if (!execute_spirv_function_body(sc, callee, std::move(sub_st), call_depth + 1, c_ret, c_comp,
+                                     &out_slots, &out_demoted)) {
         return false;
     }
+    cur.demoted = out_demoted;
     for (const auto& [sk, sv] : out_slots) cur.local_slots[sk] = sv;
     if (!c_comp.empty()) cur.composites[inst.result] = std::move(c_comp);
     else if (c_ret != 0 && rti && rti->op != spv::OpTypeVoid) out_res = c_ret;
@@ -672,6 +716,7 @@ bool handle_spirv_image_and_desc_op(
             return false;
         }
         info.is_combined = false;
+        info.from_combined = true;
         info.sampler_set = -2;
         info.sampler_binding = -2;
         cur.img_refs[inst.result] = info;
@@ -885,9 +930,10 @@ bool handle_spirv_image_and_desc_op(
             trace.error_msg = "SPIR-V OpImageWrite texel must be a 4-lane vector";
             return false;
         }
+        const BVNodeId wcond = gpu_effective_write_cond(ctx, cur.cond, cur.demoted);
         for (size_t c = 0; c < 4; ++c) {
             BVNodeId lane_addr = gpu_add_addr64(ctx, slot_base, bv_const(ctx, 64, static_cast<uint64_t>(c) * 4ULL));
-            trace.global_stores.push_back({cur.cond, lane_addr, 4, gpu_coerce_width(ctx, tit->second[c], 32)});
+            trace.global_stores.push_back({wcond, lane_addr, 4, gpu_coerce_width(ctx, tit->second[c], 32)});
         }
         return true;
     }

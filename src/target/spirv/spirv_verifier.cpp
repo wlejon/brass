@@ -182,6 +182,19 @@ private:
             if (!img || img->op != spv::OpTypeImage || img->sampled != 2) {
                 report(fn, block, index, "OpImageWrite image operand is not a storage OpTypeImage (Sampled=2)", &inst);
             }
+        } else if (inst.op == spv::OpImageSampleImplicitLod) {
+            if (inst.operands.size() < 2) {
+                report(fn, block, index, "OpImageSampleImplicitLod requires sampled image and coordinate", &inst);
+                return;
+            }
+            const TypeInfo* simg = type_of(inst.operands[0].value);
+            if (!simg || simg->op != spv::OpTypeSampledImage) {
+                report(fn, block, index, "OpImageSampleImplicitLod operand 0 is not an OpTypeSampledImage", &inst);
+            }
+            const TypeInfo* rt = m_.type_info(inst.type);
+            if (!rt || rt->op != spv::OpTypeVector || rt->width != 4) {
+                report(fn, block, index, "OpImageSampleImplicitLod result type must be a 4-component vector", &inst);
+            }
         } else if (inst.op == spv::OpImageSampleExplicitLod) {
             if (inst.operands.size() < 4) {
                 report(fn, block, index, "OpImageSampleExplicitLod requires sampled image, coordinate, mask and LOD", &inst);
@@ -264,6 +277,7 @@ private:
                 }
                 if (inst.op == spv::OpLoad || inst.op == spv::OpStore) check_memory_access(inst, f.name, b.label, i);
                 if (inst.op == spv::OpImageRead || inst.op == spv::OpImageWrite ||
+                    inst.op == spv::OpImageSampleImplicitLod ||
                     inst.op == spv::OpImageSampleExplicitLod) {
                     check_image_op(inst, f.name, b.label, i);
                 }

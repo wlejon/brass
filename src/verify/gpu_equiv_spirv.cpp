@@ -1,4 +1,5 @@
 #include "gpu_equiv_spirv_internal.hpp"
+#include "gpu_equiv_graphics.hpp"
 #include <algorithm>
 #include <unordered_map>
 
@@ -15,7 +16,8 @@ bool execute_spirv_function_body(
     uint32_t call_depth,
     BVNodeId& out_ret_val,
     std::vector<BVNodeId>& out_ret_comp,
-    std::unordered_map<uint64_t, BVNodeId>* out_local_slots) {
+    std::unordered_map<uint64_t, BVNodeId>* out_local_slots,
+    BVNodeId* out_demoted) {
     BVContext& ctx = sc.ctx;
     const spirv::Module& mod = sc.mod;
     GpuSymEnv& env = sc.env;
@@ -144,6 +146,9 @@ bool execute_spirv_function_body(
                     else if (it->second != rs) it->second = bv_ite(ctx, 64, edge_cond, rs, it->second);
                 }
                 for (const auto& [mid, minf] : cur_st.rq_mats) st.rq_mats[mid] = minf;
+                if (st.demoted != cur_st.demoted) {
+                    st.demoted = bv_ite(ctx, 1, edge_cond, cur_st.demoted, st.demoted);
+                }
                 st.cond = merged;
                 return;
             }
@@ -151,6 +156,7 @@ bool execute_spirv_function_body(
         SpirvExecState ns;
         ns.block_idx = dst_idx;
         ns.cond = edge_cond;
+        ns.demoted = cur_st.demoted;
         ns.vals = std::move(next_vals);
         ns.composites = std::move(next_comps);
         ns.chains = cur_st.chains;
@@ -272,9 +278,26 @@ bool execute_spirv_function_body(
                 handle_spirv_store(sc, cur, inst);
                 if (!trace.supported) return false;
                 break;
+            case spv::OpImageSampleExplicitLod:
+                if (inst.operands.size() == 5) {
+                    if (!handle_spirv_graphics_op(sc, cur, inst, rw, is_fl, rti, res)) return false;
+                } else {
+                    if (!handle_spirv_image_and_desc_op(sc, cur, inst, rw, is_fl, rti, res)) return false;
+                }
+                break;
+            case spv::OpImageSampleImplicitLod:
+            case spv::OpImageQuerySizeLod:
+            case spv::OpImageQuerySize:
+            case spv::OpImageQueryLevels:
+            case spv::OpDemoteToHelperInvocation:
+            case spv::OpIsHelperInvocationEXT:
+            case spv::OpDPdx:
+            case spv::OpDPdy:
+            case spv::OpFwidth:
+                if (!handle_spirv_graphics_op(sc, cur, inst, rw, is_fl, rti, res)) return false;
+                break;
             case spv::OpImage:
             case spv::OpSampledImage:
-            case spv::OpImageSampleExplicitLod:
             case spv::OpImageFetch:
             case spv::OpImageRead:
             case spv::OpImageWrite:
@@ -824,6 +847,13 @@ bool execute_spirv_function_body(
                         merge_gpu_local_slots_sound(ctx, *out_local_slots, cur.local_slots, cur.cond, sc.dirty_local_bases);
                     }
                 }
+                if (out_demoted) {
+                    if (bv_node(ctx, seen_ret).op == BVOp::Const && bv_node(ctx, seen_ret).imm == 0) {
+                        *out_demoted = cur.demoted;
+                    } else if (*out_demoted != cur.demoted) {
+                        *out_demoted = bv_ite(ctx, 1, cur.cond, cur.demoted, *out_demoted);
+                    }
+                }
                 seen_ret = bv_bin(ctx, BVOp::Or, 1, seen_ret, cur.cond);
                 break;
             case spv::OpReturnValue:
@@ -835,6 +865,13 @@ bool execute_spirv_function_body(
                         *out_local_slots = cur.local_slots;
                     } else {
                         merge_gpu_local_slots_sound(ctx, *out_local_slots, cur.local_slots, cur.cond, sc.dirty_local_bases);
+                    }
+                }
+                if (out_demoted) {
+                    if (bv_node(ctx, seen_ret).op == BVOp::Const && bv_node(ctx, seen_ret).imm == 0) {
+                        *out_demoted = cur.demoted;
+                    } else if (*out_demoted != cur.demoted) {
+                        *out_demoted = bv_ite(ctx, 1, cur.cond, cur.demoted, *out_demoted);
                     }
                 }
                 if (!inst.operands.empty()) {
@@ -897,10 +934,12 @@ GpuExecTrace execute_gpu_spirv(
 
     SpirvModuleInfo minfo;
     collect_spirv_module_info(ctx, mod, env, trace, minfo);
+    if (!trace.supported) return trace;
 
     SpirvExecState init;
     init.block_idx = 0;
     init.cond = bv_true(ctx);
+    init.demoted = bv_false(ctx);
     init.vals = minfo.global_vals;
     init.composites = minfo.global_composites;
 

@@ -1,4 +1,5 @@
 #include "gpu_equiv_internal.hpp"
+#include "gpu_equiv_graphics.hpp"
 #include "gpu_equiv_rayquery.hpp"
 #include "gpu_loop_invariant.hpp"
 #include <brass/mir/block.hpp>
@@ -55,6 +56,7 @@ GpuExecTrace execute_gpu_mir(
     struct ActiveState {
         const BasicBlock* bb = nullptr;
         BVNodeId cond = 0;
+        BVNodeId demoted = 0;
         std::unordered_map<uint32_t, BVNodeId> vals;
         std::unordered_map<uint32_t, std::vector<BVNodeId>> composites;
         std::unordered_map<uint64_t, BVNodeId> local_slots;
@@ -64,6 +66,7 @@ GpuExecTrace execute_gpu_mir(
     ActiveState init;
     init.bb = fn.entry_block();
     init.cond = bv_true(ctx);
+    init.demoted = bv_false(ctx);
     for (size_t i = 0; i < init.bb->param_count() && i < env.param_vars.size(); ++i) {
         if (init.bb->param(i)) {
             init.vals[init.bb->param(i)->id()] = env.param_vars[i];
@@ -88,6 +91,7 @@ GpuExecTrace execute_gpu_mir(
     uint32_t barrier_seq = 0;
 
     auto route_edge = [&](size_t from_idx, const BranchTarget& target, BVNodeId edge_cond,
+                          BVNodeId cur_demoted,
                           const std::unordered_map<uint32_t, BVNodeId>& cur_vals,
                           const std::unordered_map<uint32_t, std::vector<BVNodeId>>& cur_comps,
                           const std::unordered_map<uint64_t, BVNodeId>& cur_lslots,
@@ -154,11 +158,14 @@ GpuExecTrace execute_gpu_mir(
                     if (it == st.rq_states.end()) st.rq_states[rid] = rs;
                     else if (it->second != rs) it->second = bv_ite(ctx, 64, edge_cond, rs, it->second);
                 }
+                if (st.demoted != cur_demoted) {
+                    st.demoted = bv_ite(ctx, 1, edge_cond, cur_demoted, st.demoted);
+                }
                 st.cond = merged_cond;
                 return;
             }
         }
-        worklist.push_back({target.block, edge_cond, std::move(next_vals), std::move(next_comps), cur_lslots, cur_rqs});
+        worklist.push_back({target.block, edge_cond, cur_demoted, std::move(next_vals), std::move(next_comps), cur_lslots, cur_rqs});
     };
 
     while (!worklist.empty()) {
@@ -193,8 +200,8 @@ GpuExecTrace execute_gpu_mir(
                 if (try_prepare_mir_loop_cutset(ctx, fn, env, trace, lit->second, bb_to_idx,
                                                 cur.bb, cur.cond, cur.vals, cutset_seq, cutset, fork)) {
                     active_cutsets[cur_idx] = std::move(cutset);
-                    route_edge(cur_idx, fork.body_target, fork.body_cond, fork.body_vals, cur.composites, cur.local_slots, cur.rq_states);
-                    route_edge(cur_idx, fork.exit_target, fork.exit_cond, fork.exit_vals, cur.composites, cur.local_slots, cur.rq_states);
+                    route_edge(cur_idx, fork.body_target, fork.body_cond, cur.demoted, fork.body_vals, cur.composites, cur.local_slots, cur.rq_states);
+                    route_edge(cur_idx, fork.exit_target, fork.exit_cond, cur.demoted, fork.exit_vals, cur.composites, cur.local_slots, cur.rq_states);
                     continue;
                 }
             }
@@ -555,8 +562,9 @@ GpuExecTrace execute_gpu_mir(
                 uint32_t nbytes = vw / 8;
                 if (!lctx.try_local_store(ctx, trace, cur.cond, base, extra_off, nbytes, val, inst, cur.local_slots)) {
                     BVNodeId addr = extra_off ? gpu_add_addr64(ctx, base, extra_off) : base;
+                    BVNodeId wcond = gpu_effective_write_cond(ctx, cur.cond, cur.demoted);
                     record_global_access(ctx, trace, env, cur.cond, true, addr, nbytes, 0, inst);
-                    trace.global_stores.push_back({cur.cond, addr, nbytes, val});
+                    trace.global_stores.push_back({wcond, addr, nbytes, val});
                 }
                 break;
             }
@@ -694,8 +702,9 @@ GpuExecTrace execute_gpu_mir(
                         addr = gpu_add_addr64(ctx, addr, gpu_coerce_width(ctx, get_v(inst->operand(2)), 64, true));
                     }
                     BVNodeId val = gpu_coerce_width(ctx, get_v(inst->operand(1)), nb * 8);
+                    BVNodeId wcond = gpu_effective_write_cond(ctx, cur.cond, cur.demoted);
                     record_global_access(ctx, trace, env, cur.cond, true, addr, nb, 0, inst);
-                    trace.global_stores.push_back({cur.cond, addr, nb, val});
+                    trace.global_stores.push_back({wcond, addr, nb, val});
                 } else if (sym.starts_with("ptx_atom_")) {
                     const bool is_sh = sym.find("_shared_") != std::string_view::npos;
                     const bool is_cas = sym.find("_cas_") != std::string_view::npos;
@@ -771,7 +780,8 @@ GpuExecTrace execute_gpu_mir(
                         trace.error_msg = "Unsupported ptx_atom_* intrinsic in GPU MIR tracer: " + std::string(sym);
                         return trace;
                     }
-                    st_vec.push_back({cur.cond, caddr, nb, new_v});
+                    const BVNodeId eff_cond = is_sh ? cur.cond : gpu_effective_write_cond(ctx, cur.cond, cur.demoted);
+                    st_vec.push_back({eff_cond, caddr, nb, new_v});
                     if (is_sh && env.record_shared_atomics) {
                         constexpr uint32_t kScopeWorkgroup = 2u;
                         trace.atomics.push_back({cur.cond, caddr, nb, op_tag, kScopeWorkgroup, 0ULL, arg, cmp});
@@ -862,38 +872,18 @@ GpuExecTrace execute_gpu_mir(
                     res = env.eval_uf(ctx, "gpu_sign", {gpu_coerce_width(ctx, get_v(inst->operand(0)), rw)}, rw, true);
                 } else if (sym == "tanhf" || sym == "ptx_tanh") {
                     res = env.eval_uf(ctx, "gpu_tanh", {gpu_coerce_width(ctx, get_v(inst->operand(0)), rw)}, rw, true);
-                } else if (sym == "spirv_vertex_index") {
-                    res = env.eval_uf(ctx, "spirv_vertex_index", {}, 32, false);
-                } else if (sym == "spirv_instance_index") {
-                    res = env.eval_uf(ctx, "spirv_instance_index", {}, 32, false);
-                } else if (sym == "spirv_frag_coord_x" || sym == "spirv_frag_coord_y" ||
-                           sym == "spirv_frag_coord_z" || sym == "spirv_frag_coord_w") {
-                    uint32_t c = sym.ends_with("_x") ? 0u : sym.ends_with("_y") ? 1u : sym.ends_with("_z") ? 2u : 3u;
-                    res = env.eval_uf(ctx, "spirv_frag_coord", {bv_const(ctx, 32, c)}, 32, true);
-                } else if (sym == "spirv_stage_in") {
-                    res = env.eval_uf(ctx, "spirv_stage_in", {
-                        gpu_coerce_width(ctx, get_v(inst->operand(0)), 32),
-                        gpu_coerce_width(ctx, get_v(inst->operand(2)), 32)}, 32, inst->type().is_float());
-                } else if (sym == "spirv_set_vertex_position" && inst->operand_count() == 4) {
-                    for (uint32_t c = 0; c < 4; ++c) {
-                        BVNodeId cv = gpu_coerce_width(ctx, get_v(inst->operand(c)), 32);
-                        trace.global_stores.push_back({cur.cond, bv_const(ctx, 64, 0x6000000000000000ULL + c * 4), 4, cv});
-                    }
-                } else if (sym == "spirv_stage_out" && inst->operand_count() >= 3) {
-                    BVNodeId loc_n = get_v(inst->operand(0));
-                    uint64_t loc = (bv_node(ctx, loc_n).op == BVOp::Const) ? bv_node(ctx, loc_n).imm : 0;
-                    for (uint32_t c = 0; c + 2 < inst->operand_count(); ++c) {
-                        BVNodeId cv = gpu_coerce_width(ctx, get_v(inst->operand(2 + c)), 32);
-                        trace.global_stores.push_back({cur.cond, bv_const(ctx, 64, 0x6000000000001000ULL + loc * 16 + c * 4), 4, cv});
-                    }
+                } else if (handle_mir_graphics_call(
+                               ctx, env, trace, inst, sym, cur.cond, cur.demoted,
+                               cur.composites, get_v, res)) {
+                    if (!trace.supported) return trace;
                 } else if (handle_mir_extra_math_call(ctx, env, inst, sym, rw, get_v, res)) {
                 } else if (handle_mir_ray_query_call(
                                ctx, env, trace, lctx, inst, sym, cur.cond,
                                cur.rq_states, cur.composites, get_v, res)) {
                     if (!trace.supported) return trace;
                 } else if (handle_mir_desc_and_image_call(
-                               ctx, env, trace, inst, sym, cur.cond, desc_row_bytes,
-                               cur.composites, get_v, res)) {
+                               ctx, env, trace, inst, sym, gpu_effective_write_cond(ctx, cur.cond, cur.demoted),
+                               desc_row_bytes, cur.composites, get_v, res)) {
                     if (!trace.supported) return trace;
                 } else {
                     std::vector<BVNodeId> args;
@@ -956,7 +946,7 @@ GpuExecTrace execute_gpu_mir(
                 break;
             }
             case Opcode::br:
-                route_edge(cur_idx, inst->branch_target(), cur.cond, cur.vals, cur.composites, cur.local_slots, cur.rq_states);
+                route_edge(cur_idx, inst->branch_target(), cur.cond, cur.demoted, cur.vals, cur.composites, cur.local_slots, cur.rq_states);
                 break;
             case Opcode::br_if: {
                 BVNodeId c1 = as_cond1(inst->operand(0));
@@ -967,8 +957,8 @@ GpuExecTrace execute_gpu_mir(
                 if (!t_zero && !f_zero && is_loop_branch_block[cur_idx]) {
                     ++sym_visits[cur_idx];
                 }
-                route_edge(cur_idx, inst->true_target(), t_cond, cur.vals, cur.composites, cur.local_slots, cur.rq_states);
-                route_edge(cur_idx, inst->false_target(), f_cond, cur.vals, cur.composites, cur.local_slots, cur.rq_states);
+                route_edge(cur_idx, inst->true_target(), t_cond, cur.demoted, cur.vals, cur.composites, cur.local_slots, cur.rq_states);
+                route_edge(cur_idx, inst->false_target(), f_cond, cur.demoted, cur.vals, cur.composites, cur.local_slots, cur.rq_states);
                 break;
             }
             case Opcode::ret:

@@ -34,18 +34,23 @@ bool stores_identically_equal(
 
 bool check_spirv_module_strict(
     const spirv::Module& mod,
+    const Function& mir_fn,
     const GpuProverOptions& eff,
     std::string& err_out
 ) {
-    // C2: Require exactly one GLCompute entry point so unverified secondary
-    // entry points cannot be smuggled inside a certified SPIR-V binary.
+    // C2: Require exactly one entry point matching contract stage so unverified
+    // secondary entry points or cross-stage binaries cannot be smuggled in.
     if (mod.entry_points.size() != 1) {
         err_out = "SPIR-V binary must declare exactly one OpEntryPoint (found " +
                   std::to_string(mod.entry_points.size()) + ")";
         return false;
     }
-    if (mod.entry_points[0].model != spv::ExecutionModelGLCompute) {
-        err_out = "SPIR-V OpEntryPoint must use ExecutionModelGLCompute";
+    const spv::ExecutionModel want_model =
+        (eff.stage == GpuShaderStage::Vertex)   ? spv::ExecutionModelVertex
+      : (eff.stage == GpuShaderStage::Fragment) ? spv::ExecutionModelFragment
+                                                : spv::ExecutionModelGLCompute;
+    if (mod.entry_points[0].model != want_model) {
+        err_out = "SPIR-V OpEntryPoint ExecutionModel does not match contract stage";
         return false;
     }
     const spirv::Id entry_id = mod.entry_points[0].function;
@@ -76,38 +81,101 @@ bool check_spirv_module_strict(
         }
     }
 
-    // C2 & C3: ExecutionModeLocalSize must bind to the single entry point and match contract;
-    // reject ExecutionModeLocalSizeId (which can depend on specialization constants).
+    // Stage-specific execution mode allowlist (C3): reject all OpExecutionModeId
+    // and any unlisted OpExecutionMode so shaders cannot smuggle DepthGreater,
+    // DepthUnchanged, EarlyFragmentTests, PixelCenterInteger, OriginLowerLeft, etc.
     bool found_local_size = false;
+    bool found_origin_upper_left = false;
+    bool found_depth_replacing = false;
+    bool found_depth_less = false;
     for (const auto& em : mod.execution_modes) {
-        if (em.op == spv::OpExecutionModeId && em.operands.size() >= 2 &&
-            em.operands[1].value == spv::ExecutionModeLocalSizeId) {
-            err_out = "SPIR-V ExecutionModeLocalSizeId is not allowed in certified bundle";
+        if (em.op == spv::OpExecutionModeId) {
+            err_out = "SPIR-V OpExecutionModeId is not allowed in certified bundle";
             return false;
         }
-        if (em.op == spv::OpExecutionMode && em.operands.size() >= 5 &&
-            em.operands[1].value == spv::ExecutionModeLocalSize) {
-            if (em.operands[0].value != entry_id) {
-                err_out = "SPIR-V ExecutionModeLocalSize does not target the single OpEntryPoint";
+        if (em.op != spv::OpExecutionMode || em.operands.size() < 2) {
+            err_out = "Malformed SPIR-V OpExecutionMode in certified bundle";
+            return false;
+        }
+        if (em.operands[0].value != entry_id) {
+            err_out = "SPIR-V OpExecutionMode does not target the single OpEntryPoint";
+            return false;
+        }
+        const uint32_t mode = em.operands[1].value;
+        if (mode == spv::ExecutionModeSignedZeroInfNanPreserve) {
+            continue;
+        }
+        if (eff.stage == GpuShaderStage::Compute) {
+            if (mode == spv::ExecutionModeLocalSize) {
+                if (em.operands.size() < 5) {
+                    err_out = "Malformed SPIR-V ExecutionModeLocalSize";
+                    return false;
+                }
+                found_local_size = true;
+                const uint32_t lx = em.operands[2].value;
+                const uint32_t ly = em.operands[3].value;
+                const uint32_t lz = em.operands[4].value;
+                if (lx != eff.local_size_x || ly != eff.local_size_y || lz != eff.local_size_z) {
+                    err_out = "SPIR-V ExecutionModeLocalSize (" + std::to_string(lx) + "," +
+                              std::to_string(ly) + "," + std::to_string(lz) +
+                              ") disagrees with contract local_size (" + std::to_string(eff.local_size_x) +
+                              "," + std::to_string(eff.local_size_y) + "," +
+                              std::to_string(eff.local_size_z) + ")";
+                    return false;
+                }
+            } else {
+                err_out = "Disallowed Compute SPIR-V ExecutionMode " + std::to_string(mode) + " in certified bundle";
                 return false;
             }
-            found_local_size = true;
-            const uint32_t lx = em.operands[2].value;
-            const uint32_t ly = em.operands[3].value;
-            const uint32_t lz = em.operands[4].value;
-            if (lx != eff.local_size_x || ly != eff.local_size_y || lz != eff.local_size_z) {
-                err_out = "SPIR-V ExecutionModeLocalSize (" + std::to_string(lx) + "," +
-                          std::to_string(ly) + "," + std::to_string(lz) +
-                          ") disagrees with contract local_size (" + std::to_string(eff.local_size_x) +
-                          "," + std::to_string(eff.local_size_y) + "," +
-                          std::to_string(eff.local_size_z) + ")";
+        } else if (eff.stage == GpuShaderStage::Vertex) {
+            err_out = "Disallowed Vertex SPIR-V ExecutionMode " + std::to_string(mode) + " in certified bundle";
+            return false;
+        } else if (eff.stage == GpuShaderStage::Fragment) {
+            if (mode == spv::ExecutionModeOriginUpperLeft) {
+                found_origin_upper_left = true;
+            } else if (mode == spv::ExecutionModeDepthReplacing) {
+                found_depth_replacing = true;
+            } else if (mode == spv::ExecutionModeDepthLess) {
+                found_depth_less = true;
+            } else if (mode == spv::ExecutionModeOriginLowerLeft) {
+                err_out = "SPIR-V ExecutionModeOriginLowerLeft is not allowed in certified bundle";
+                return false;
+            } else {
+                err_out = "Disallowed Fragment SPIR-V ExecutionMode " + std::to_string(mode) + " in certified bundle";
                 return false;
             }
         }
     }
-    if (!found_local_size) {
+    if (eff.stage == GpuShaderStage::Compute && !found_local_size) {
         err_out = "SPIR-V binary missing ExecutionModeLocalSize for OpEntryPoint";
         return false;
+    }
+    if (eff.stage == GpuShaderStage::Fragment) {
+        if (!found_origin_upper_left) {
+            err_out = "Fragment SPIR-V binary missing ExecutionModeOriginUpperLeft";
+            return false;
+        }
+        bool mir_depth = false;
+        bool mir_depth_less = false;
+        for (const BasicBlock* bb : mir_fn.blocks()) {
+            if (!bb) continue;
+            for (const Instruction* inst : *bb) {
+                if (!inst || inst->opcode() != Opcode::call) continue;
+                if (inst->symbol() == "spirv_set_frag_depth") mir_depth = true;
+                else if (inst->symbol() == "spirv_set_frag_depth_less") {
+                    mir_depth = true;
+                    mir_depth_less = true;
+                }
+            }
+        }
+        if (found_depth_replacing != mir_depth) {
+            err_out = "Fragment SPIR-V ExecutionModeDepthReplacing disagrees with MIR frag-depth writes";
+            return false;
+        }
+        if (found_depth_less != mir_depth_less) {
+            err_out = "Fragment SPIR-V ExecutionModeDepthLess disagrees with MIR spirv_set_frag_depth_less";
+            return false;
+        }
     }
     return true;
 }
@@ -239,7 +307,7 @@ bool extract_mir_spirv_equiv_vcs(
         err_out = "SPIR-V structural verification failed: " + spv_err;
         return false;
     }
-    if (!check_spirv_module_strict(spv_mod, eff, err_out)) {
+    if (!check_spirv_module_strict(spv_mod, mir_fn, eff, err_out)) {
         return false;
     }
 
@@ -247,6 +315,7 @@ bool extract_mir_spirv_equiv_vcs(
     uint32_t fixed_ntid[3] = {eff.local_size_x, eff.local_size_y, eff.local_size_z};
     uint32_t max_cta[3] = {eff.grid_size_x, eff.grid_size_y, eff.grid_size_z};
     init_gpu_sym_env(ctx, env, mir_fn.param_types(), "", fixed_ntid, fixed_ntid, max_cta);
+    env.stage = eff.stage;
     env.abstract_uf = false;
     env.inductive_loops = false;
     env.forbid_solver_rewrites = true;

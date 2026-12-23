@@ -27,6 +27,7 @@ GpuProverOptions GpuKernelContract::to_prover_options(
     uint32_t loop_unroll_bound,
     uint32_t max_sat_conflicts) const {
     GpuProverOptions opts;
+    opts.stage = stage;
     opts.local_size_x = std::max(1u, local_size_x);
     opts.local_size_y = std::max(1u, local_size_y);
     opts.local_size_z = std::max(1u, local_size_z);
