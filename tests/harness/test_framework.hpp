@@ -23,6 +23,7 @@
 #include <utility>
 #include <type_traits>
 #include <brass/verify/bv_solver.hpp>
+#include <brass/verify/counterexample_line.hpp>
 
 #include "stack_scrub.hpp"
 
@@ -225,7 +226,10 @@ public:
                     if (!fail.message.empty()) {
                         std::cout << " (" << fail.message << ")";
                     }
-                    std::cout << "\n";
+                    std::cout << "\n" << std::flush;
+                    brass::verify::print_counterexample_line(
+                        {"check-failure", fail.message.empty() ? fail.expr : fail.expr + " (" + fail.message + ")",
+                         tc.name, fail.file, fail.line});
                 }
             }
         }
