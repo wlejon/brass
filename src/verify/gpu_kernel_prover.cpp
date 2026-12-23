@@ -436,7 +436,7 @@ BarrierUniformityResult verify_gpu_barrier_uniformity(
     eq_opts.max_sat_conflicts = opts.max_sat_conflicts;
     eq_opts.max_term_nodes = opts.max_term_nodes;
     GpuExecTrace trace_a = execute_gpu_mir(ctx, mir_fn, env_a, eq_opts);
-    env_b.uf_calls = env_a.uf_calls;
+    env_b.copy_uf_state_from(env_a);
     env_b.global_init_bytes = env_a.global_init_bytes;
     env_b.shared_init_bytes = env_a.shared_init_bytes;
     GpuExecTrace trace_b = execute_gpu_mir(ctx, mir_fn, env_b, eq_opts);
@@ -498,7 +498,7 @@ BarrierUniformityResult verify_spirv_barrier_uniformity(
     }
     env_b.param_vars = env_a.param_vars;
     env_b.param_types = env_a.param_types;
-    env_b.uf_calls = env_a.uf_calls;
+    env_b.copy_uf_state_from(env_a);
     env_b.global_init_bytes = env_a.global_init_bytes;
     env_b.shared_init_bytes = env_a.shared_init_bytes;
     GpuExecTrace trace_b = execute_gpu_spirv(ctx, spv_mod, env_b, eq_opts);
@@ -533,7 +533,7 @@ BarrierUniformityResult verify_ptx_barrier_uniformity(
     GpuExecTrace trace_a = execute_gpu_ptx(ctx, ptx_fn, env_a, eq_opts);
     env_b.param_vars = env_a.param_vars;
     env_b.param_types = env_a.param_types;
-    env_b.uf_calls = env_a.uf_calls;
+    env_b.copy_uf_state_from(env_a);
     env_b.global_init_bytes = env_a.global_init_bytes;
     env_b.shared_init_bytes = env_a.shared_init_bytes;
     GpuExecTrace trace_b = execute_gpu_ptx(ctx, ptx_fn, env_b, eq_opts);

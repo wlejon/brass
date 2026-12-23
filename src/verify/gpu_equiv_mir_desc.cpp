@@ -552,4 +552,57 @@ bool handle_mir_desc_and_image_call(
     return false;
 }
 
+bool handle_mir_extra_math_call(
+    BVContext& ctx,
+    GpuSymEnv& env,
+    const Instruction* inst,
+    std::string_view sym,
+    uint32_t rw,
+    const std::function<BVNodeId(const Value*)>& get_v,
+    BVNodeId& out_res) {
+    if (sym == "tanf" || sym == "tan" || sym == "ptx_tan") {
+        out_res = env.eval_uf(ctx, "gpu_tan", {gpu_coerce_width(ctx, get_v(inst->operand(0)), rw)}, rw, true);
+        return true;
+    }
+    if (sym == "asinf") {
+        out_res = env.eval_uf(ctx, "gpu_asin", {gpu_coerce_width(ctx, get_v(inst->operand(0)), rw)}, rw, true);
+        return true;
+    }
+    if (sym == "acosf") {
+        out_res = env.eval_uf(ctx, "gpu_acos", {gpu_coerce_width(ctx, get_v(inst->operand(0)), rw)}, rw, true);
+        return true;
+    }
+    if (sym == "atanf") {
+        out_res = env.eval_uf(ctx, "gpu_atan", {gpu_coerce_width(ctx, get_v(inst->operand(0)), rw)}, rw, true);
+        return true;
+    }
+    if (sym == "sinhf") {
+        out_res = env.eval_uf(ctx, "gpu_sinh", {gpu_coerce_width(ctx, get_v(inst->operand(0)), rw)}, rw, true);
+        return true;
+    }
+    if (sym == "coshf") {
+        out_res = env.eval_uf(ctx, "gpu_cosh", {gpu_coerce_width(ctx, get_v(inst->operand(0)), rw)}, rw, true);
+        return true;
+    }
+    if (sym == "atan2f") {
+        out_res = env.eval_uf(ctx, "gpu_atan2", {
+            gpu_coerce_width(ctx, get_v(inst->operand(0)), rw),
+            gpu_coerce_width(ctx, get_v(inst->operand(1)), rw)}, rw, true);
+        return true;
+    }
+    if (sym == "powf") {
+        out_res = env.eval_uf(ctx, "gpu_pow", {
+            gpu_coerce_width(ctx, get_v(inst->operand(0)), rw),
+            gpu_coerce_width(ctx, get_v(inst->operand(1)), rw)}, rw, true);
+        return true;
+    }
+    if (sym == "ptx_ldexp_f32") {
+        out_res = env.eval_uf(ctx, "gpu_ldexp", {
+            gpu_coerce_width(ctx, get_v(inst->operand(0)), rw),
+            gpu_coerce_width(ctx, get_v(inst->operand(1)), 32, true)}, rw, true);
+        return true;
+    }
+    return false;
+}
+
 } // namespace brass::verify

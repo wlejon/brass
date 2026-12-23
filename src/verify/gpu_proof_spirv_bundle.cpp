@@ -168,8 +168,22 @@ bool emit_spirv_access_safety_vcs(
         }
 
         // 2. Bounds VC for SPIR-V access (catches OOB loads, self-overwriting OOB stores,
-        //    and undersized Workgroup shared OpTypeArray declarations!)
-        if (acc.is_shared) {
+        //    undersized Workgroup shared OpTypeArray declarations, and OOB local stack arrays!)
+        if (acc.is_local) {
+            if (acc.local_byte_size == 0) {
+                err_out = "SPIR-V local stack access of unknown byte size at access " + std::to_string(i);
+                return false;
+            }
+            BVNodeId byte_off = acc.byte_offset_64 ? acc.byte_offset_64 : bv_const(ctx, 64, 0);
+            BVNodeId cap = bv_const(ctx, 64, acc.local_byte_size);
+            BVNodeId neg_off = bv_bin(ctx, BVOp::Slt, 1, byte_off, bv_const(ctx, 64, 0));
+            BVNodeId end_off = bv_bin(ctx, BVOp::Add, 64, byte_off, bv_const(ctx, 64, acc.access_bytes));
+            BVNodeId past_end = bv_bin(ctx, BVOp::Ugt, 1, end_off, cap);
+            BVNodeId start_past = bv_bin(ctx, BVOp::Uge, 1, byte_off, cap);
+            BVNodeId oob = bv_bin(ctx, BVOp::Or, 1, neg_off, bv_bin(ctx, BVOp::Or, 1, past_end, start_past));
+            BVNodeId bad = bv_bin(ctx, BVOp::And, 1, active, oob);
+            out_vcs.push_back(SpirvEquivVc{"spirv.access[" + std::to_string(i) + "].local_bounds", bad});
+        } else if (acc.is_shared) {
             if (acc.shared_elem_count == 0) {
                 err_out = "SPIR-V shared memory access to array of unknown length at access " + std::to_string(i);
                 return false;
@@ -212,7 +226,8 @@ bool extract_mir_spirv_equiv_vcs(
     std::span<const uint32_t> spirv_words,
     const GpuProverOptions& eff,
     std::vector<SpirvEquivVc>& out_vcs,
-    std::string& err_out
+    std::string& err_out,
+    const std::vector<GpuVcProofRecord>* verify_records = nullptr
 ) {
     spirv::Module spv_mod;
     std::string spv_err;
@@ -243,8 +258,40 @@ bool extract_mir_spirv_equiv_vcs(
     eq_opts.max_sat_conflicts = eff.max_sat_conflicts;
     eq_opts.max_term_nodes = eff.max_term_nodes;
 
+    const BVNodeId base_domain = gpu_bundle_detail::build_gpu_domain_constraints(ctx, env, eff);
+    uint32_t uf_cong_seq = 0;
+    uint32_t uf_cong_attempts = 0;
+    std::unordered_map<BVNodeId, bool> uf_cong_cache;
+    env.uf_certify_args_eq = [&](BVNodeId args_ne) -> bool {
+        auto it = uf_cong_cache.find(args_ne);
+        if (it != uf_cong_cache.end()) return it->second;
+        if (uf_cong_attempts >= 48u || uf_cong_seq >= 32u) return false;
+        const std::string vc_name = "spirv_equiv.uf_cong[" + std::to_string(uf_cong_seq) + "]";
+        BVNodeId bad = bv_bin(ctx, BVOp::And, 1, base_domain, args_ne);
+        bool ok = false;
+        if (verify_records) {
+            // Zero-SAT verifier replay: accept lemma iff bundle carries matching
+            // vc_name + SMT2 SHA-256 (its LRAT proof is verified in the main loop).
+            const size_t idx = out_vcs.size();
+            if (idx < verify_records->size() && (*verify_records)[idx].vc_name == vc_name) {
+                ok = ((*verify_records)[idx].vc_smt2_sha256 == sha256_string(ctx.export_smt2(bad)));
+            }
+        } else {
+            ++uf_cong_attempts;
+            ok = (solve_nonzero(ctx, bad, 300).status == SolveOutcome::Unsat);
+        }
+        uf_cong_cache[args_ne] = ok;
+        if (ok) {
+            ++uf_cong_seq;
+            out_vcs.push_back(SpirvEquivVc{vc_name, bad});
+        }
+        return ok;
+    };
+
     GpuExecTrace mir_trace = execute_gpu_mir(ctx, mir_fn, env, eq_opts);
+    env.begin_uf_phase2();
     GpuExecTrace spv_trace = execute_gpu_spirv(ctx, spv_mod, env, eq_opts);
+    env.uf_certify_args_eq = nullptr;
     if (!mir_trace.supported || !spv_trace.supported) {
         err_out = !mir_trace.supported
             ? (mir_trace.error_msg.empty() ? "MIR symbolic execution unsupported" : mir_trace.error_msg)
@@ -255,8 +302,6 @@ bool extract_mir_spirv_equiv_vcs(
         err_out = "inductive loop obligations are not supported in MIR<->SPIR-V proof bundle";
         return false;
     }
-
-    const BVNodeId base_domain = gpu_bundle_detail::build_gpu_domain_constraints(ctx, env, eff);
 
     // 1. Explicit division-by-zero proof obligation (never conjoin div_zero_safe silently)
     BVNodeId both_div_safe = bv_bin(ctx, BVOp::And, 1, mir_trace.div_zero_safe, spv_trace.div_zero_safe);
@@ -298,15 +343,31 @@ bool extract_mir_spirv_equiv_vcs(
         bar_diff = bv_bin(ctx, BVOp::Or, 1, bar_diff, spv_trace.barriers[i].reach_cond);
     }
 
-    auto build_stores_diff = [&](bool is_shared,
-                                 const std::vector<GpuSymStore>& a,
-                                 const std::vector<GpuSymStore>& b,
-                                 const char* probe_name) -> BVNodeId {
-        if (stores_identically_equal(a, b)) return bv_false(ctx);
+    auto is_const_zero = [&](BVNodeId id) -> bool {
+        return id < ctx.nodes().size() && ctx.nodes()[id].op == BVOp::Const && ctx.nodes()[id].imm == 0;
+    };
+    const BVNodeId live_dom = bv_bin(ctx, BVOp::And, 1, domain, no_trap);
+    const size_t vc_start = out_vcs.size();
+
+    auto emit_if_nonzero = [&](std::string name, BVNodeId cond) {
+        if (!is_const_zero(cond)) {
+            out_vcs.push_back(SpirvEquivVc{std::move(name), cond});
+        }
+    };
+
+    emit_if_nonzero("spirv_equiv.trap", bv_bin(ctx, BVOp::And, 1, domain, trap_diff));
+    emit_if_nonzero("spirv_equiv.barriers", bv_bin(ctx, BVOp::And, 1, live_dom, bar_diff));
+
+    auto emit_stores_diff = [&](bool is_shared,
+                                const std::vector<GpuSymStore>& a,
+                                const std::vector<GpuSymStore>& b,
+                                const char* pfx,
+                                const char* probe_name) {
+        if (stores_identically_equal(a, b)) return;
         // When both traces emit the exact same number of stores with matching
-        // widths, lockstep (guard, addr, val) equality strictly implies final
-        // memory equality at every address (100% sound) and avoids bit-blasting
-        // complex store-address arithmetic (e.g. div/mul) when addr nodes match.
+        // widths, lockstep per-store (guard, addr, val) equality strictly implies
+        // final memory equality at every address (100% sound) and splits complex
+        // multi-store kernels into small independently LRAT-certified VCs.
         bool same_widths = (a.size() == b.size());
         for (size_t i = 0; same_widths && i < a.size(); ++i) {
             if (a[i].num_bytes != b[i].num_bytes ||
@@ -316,40 +377,42 @@ bool extract_mir_spirv_equiv_vcs(
             }
         }
         if (same_widths) {
-            BVNodeId diff = bv_false(ctx);
             for (size_t i = 0; i < a.size(); ++i) {
                 if (a[i].guard == b[i].guard && a[i].addr == b[i].addr && a[i].val == b[i].val) continue;
-                BVNodeId gdiff = (a[i].guard == b[i].guard)
-                    ? bv_false(ctx)
-                    : bv_bin(ctx, BVOp::Xor, 1, a[i].guard, b[i].guard);
-                BVNodeId adiff = (a[i].addr == b[i].addr)
-                    ? bv_false(ctx)
-                    : bv_bin(ctx, BVOp::Ne, 1, a[i].addr, b[i].addr);
-                BVNodeId vdiff = (a[i].val == b[i].val)
-                    ? bv_false(ctx)
-                    : bv_bin(ctx, BVOp::Ne, 1, a[i].val, b[i].val);
-                BVNodeId payload_diff = bv_bin(ctx, BVOp::And, 1, a[i].guard, bv_bin(ctx, BVOp::Or, 1, adiff, vdiff));
-                diff = bv_bin(ctx, BVOp::Or, 1, diff, bv_bin(ctx, BVOp::Or, 1, gdiff, payload_diff));
+                const std::string spfx = std::string("spirv_equiv.") + pfx + "[" + std::to_string(i) + "]";
+                if (a[i].guard != b[i].guard) {
+                    BVNodeId gdiff = bv_bin(ctx, BVOp::Xor, 1, a[i].guard, b[i].guard);
+                    emit_if_nonzero(spfx + ".guard", bv_bin(ctx, BVOp::And, 1, live_dom, gdiff));
+                }
+                BVNodeId active_st = bv_bin(ctx, BVOp::And, 1, live_dom, a[i].guard);
+                if (a[i].addr != b[i].addr) {
+                    BVNodeId adiff = bv_bin(ctx, BVOp::Ne, 1, a[i].addr, b[i].addr);
+                    emit_if_nonzero(spfx + ".addr", bv_bin(ctx, BVOp::And, 1, active_st, adiff));
+                }
+                if (a[i].val != b[i].val) {
+                    BVNodeId vdiff = bv_bin(ctx, BVOp::Ne, 1, a[i].val, b[i].val);
+                    emit_if_nonzero(spfx + ".val", bv_bin(ctx, BVOp::And, 1, active_st, vdiff));
+                }
             }
-            return diff;
+            return;
         }
         BVNodeId probe_addr = ctx.make_var(probe_name, 64);
         BVNodeId ra = env.read_mem(ctx, is_shared, a, probe_addr, 1);
         BVNodeId rb = env.read_mem(ctx, is_shared, b, probe_addr, 1);
-        return bv_bin(ctx, BVOp::Ne, 1, ra, rb);
+        emit_if_nonzero(
+            std::string("spirv_equiv.") + pfx,
+            bv_bin(ctx, BVOp::And, 1, live_dom, bv_bin(ctx, BVOp::Ne, 1, ra, rb)));
     };
 
-    BVNodeId gmem_diff = build_stores_diff(false, mir_trace.global_stores, spv_trace.global_stores, "gpu_probe_gaddr");
-    BVNodeId smem_diff = build_stores_diff(true, mir_trace.shared_stores, spv_trace.shared_stores, "gpu_probe_saddr");
+    emit_stores_diff(false, mir_trace.global_stores, spv_trace.global_stores, "gstore", "gpu_probe_gaddr");
+    emit_stores_diff(true, mir_trace.shared_stores, spv_trace.shared_stores, "sstore", "gpu_probe_saddr");
 
     BVNodeId atom_diff = build_gpu_atomics_diff(ctx, mir_trace.atomics, spv_trace.atomics);
+    emit_if_nonzero("spirv_equiv.atomics", bv_bin(ctx, BVOp::And, 1, live_dom, atom_diff));
 
-    BVNodeId post_trap_diff = bv_bin(ctx, BVOp::And, 1, no_trap,
-        bv_bin(ctx, BVOp::Or, 1, bv_bin(ctx, BVOp::Or, 1, bar_diff, atom_diff),
-            bv_bin(ctx, BVOp::Or, 1, gmem_diff, smem_diff)));
-    BVNodeId any_diff = bv_bin(ctx, BVOp::And, 1, domain,
-        bv_bin(ctx, BVOp::Or, 1, trap_diff, post_trap_diff));
-    out_vcs.push_back(SpirvEquivVc{"spirv_equiv.trace_diff", any_diff});
+    if (out_vcs.size() == vc_start) {
+        out_vcs.push_back(SpirvEquivVc{"spirv_equiv.trace_diff", bv_false(ctx)});
+    }
 
     // 4. Loop/trace completion VC
     if (!gpu_bundle_detail::is_const_one(ctx, both_done)) {
@@ -445,7 +508,8 @@ bool verify_gpu_mir_spirv_proof_bundle(
     BVContext eq_ctx;
     std::vector<SpirvEquivVc> eq_vcs;
     std::string extract_err;
-    if (!extract_mir_spirv_equiv_vcs(eq_ctx, mir_fn, spirv_words, eff, eq_vcs, extract_err)) {
+    if (!extract_mir_spirv_equiv_vcs(eq_ctx, mir_fn, spirv_words, eff, eq_vcs, extract_err,
+                                     &bundle.spirv_equiv_records)) {
         return fail_spirv_bundle(err_out, "failed to re-derive MIR<->SPIR-V VCs: " + extract_err);
     }
 

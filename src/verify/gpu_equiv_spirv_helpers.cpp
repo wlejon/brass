@@ -41,16 +41,17 @@ uint32_t spirv_leaf_elem_bytes(const spirv::Module& mod, spirv::Id type_id) {
 }
 
 uint32_t SpirvModuleInfo::resolve_array_dim(BVContext& ctx, spirv::Id ty_id, const spirv::TypeInfo* ati) const {
-    if (!ati) return 1u;
+    if (!ati) return 0u;
     if (ati->width > 0) return ati->width;
     auto alit = array_len_id.find(ty_id);
     if (alit != array_len_id.end()) {
         auto gvit = global_vals.find(alit->second);
         if (gvit != global_vals.end() && bv_node(ctx, gvit->second).op == BVOp::Const) {
-            return static_cast<uint32_t>(bv_node(ctx, gvit->second).imm);
+            const uint64_t v = bv_node(ctx, gvit->second).imm;
+            if (v <= 0x0FFFFFFFULL) return static_cast<uint32_t>(v);
         }
     }
-    return 256u;
+    return 0u;
 }
 
 const spirv::Function* find_spirv_entry_function(const spirv::Module& mod) {
@@ -414,6 +415,8 @@ void collect_spirv_module_info(
                         const spirv::TypeInfo* eti = mod.type_info(img_ty);
                         if (eti && eti->op == spv::OpTypeSampler) {
                             out.desc_sampler_vars[g.result] = {sit_d->second, bit_d->second};
+                        } else if (eti && eti->op == spv::OpTypeAccelerationStructureKHR) {
+                            out.desc_as_vars[g.result] = {sit_d->second, bit_d->second};
                         } else {
                             const bool is_sampled_img = (eti && eti->op == spv::OpTypeSampledImage);
                             if (is_sampled_img) img_ty = eti->elem;
@@ -434,8 +437,15 @@ void collect_spirv_module_info(
             } else if (sc == spv::StorageClassPrivate) {
                 const spirv::TypeInfo* pti = mod.type_info(g.type);
                 spirv::Id pointee = (pti && pti->op == spv::OpTypePointer) ? pti->elem : 0;
+                uint32_t ebytes = spirv_leaf_elem_bytes(mod, pointee);
+                uint32_t bsz = ebytes;
+                if (const spirv::TypeInfo* pte = mod.type_info(pointee); pte && pte->op == spv::OpTypeArray) {
+                    const uint64_t dim = out.resolve_array_dim(ctx, pointee, pte);
+                    const uint64_t prod = dim * static_cast<uint64_t>(ebytes);
+                    bsz = (dim > 0u && prod <= kGpuSharedWindowHalf) ? static_cast<uint32_t>(prod) : 0u;
+                }
                 uint64_t lbase = kGpuLocalBase0 + (out.next_local_id++ * kGpuSharedStride);
-                out.private_vars[g.result] = {lbase, pointee, spirv_leaf_elem_bytes(mod, pointee)};
+                out.private_vars[g.result] = {lbase, pointee, ebytes, bsz};
             }
             break;
         }
@@ -468,7 +478,10 @@ bool callee_is_pure_scalar(
                 inst.op == spv::OpAtomicOr || inst.op == spv::OpAtomicXor ||
                 inst.op == spv::OpAtomicCompareExchange || inst.op == spv::OpImageRead ||
                 inst.op == spv::OpImageWrite || inst.op == spv::OpConvertUToPtr ||
-                inst.op == spv::OpCooperativeMatrixLoadKHR || inst.op == spv::OpCooperativeMatrixStoreKHR) {
+                inst.op == spv::OpCooperativeMatrixLoadKHR || inst.op == spv::OpCooperativeMatrixStoreKHR ||
+                inst.op == spv::OpRayQueryInitializeKHR || inst.op == spv::OpRayQueryProceedKHR ||
+                inst.op == spv::OpRayQueryTerminateKHR || inst.op == spv::OpRayQueryConfirmIntersectionKHR ||
+                inst.op == spv::OpRayQueryGenerateIntersectionKHR) {
                 visiting.erase(fn.id);
                 return false;
             }
@@ -516,16 +529,34 @@ void init_local_variable(
     spirv::Id init_id) {
     const spirv::TypeInfo* pti = sc.mod.type_info(ptr_ty_id);
     spirv::Id pointee = (pti && pti->op == spv::OpTypePointer) ? pti->elem : 0;
+    const spirv::TypeInfo* pte = sc.mod.type_info(pointee);
+    if (pte && pte->op == spv::OpTypeRayQueryKHR) {
+        const uint64_t rid = sc.minfo.next_local_id++;
+        cur.rq_vars[var_id] = rid;
+        cur.rq_states[rid] = bv_const(sc.ctx, 64, 0);
+        return;
+    }
     uint32_t ebytes = spirv_leaf_elem_bytes(sc.mod, pointee);
+    uint32_t bsz = ebytes;
+    if (pte && pte->op == spv::OpTypeArray) {
+        const uint64_t dim = sc.minfo.resolve_array_dim(sc.ctx, pointee, pte);
+        const uint64_t prod = dim * static_cast<uint64_t>(ebytes);
+        bsz = (dim > 0u && prod <= kGpuSharedWindowHalf) ? static_cast<uint32_t>(prod) : 0u;
+    } else if (pte && pte->op == spv::OpTypeVector) {
+        bsz = std::max(1u, pte->width) * ebytes;
+    }
     uint64_t lbase = kGpuLocalBase0 + (sc.minfo.next_local_id++ * kGpuSharedStride);
-    cur.local_vars[var_id] = {lbase, pointee, ebytes};
+    cur.local_vars[var_id] = {lbase, pointee, ebytes, bsz};
     if (init_id == 0) return;
     if (auto cit = cur.composites.find(init_id); cit != cur.composites.end()) {
         for (size_t k = 0; k < cit->second.size(); ++k) {
-            cur.local_slots[lbase + static_cast<uint64_t>(k) * ebytes] = cit->second[k];
+            const uint64_t skey = lbase + static_cast<uint64_t>(k) * ebytes;
+            cur.local_slots[skey] = cit->second[k];
+            sc.sym_local_stores.push_back({cur.cond, bv_const(sc.ctx, 64, skey), ebytes, cit->second[k]});
         }
     } else if (auto vit = cur.vals.find(init_id); vit != cur.vals.end()) {
         cur.local_slots[lbase] = vit->second;
+        sc.sym_local_stores.push_back({cur.cond, bv_const(sc.ctx, 64, lbase), ebytes, vit->second});
     }
 }
 
@@ -605,6 +636,15 @@ bool handle_glsl_ext_inst(
         return true;
     case GLSLstd450Sin:  out_res = env.eval_uf(ctx, "gpu_sin", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
     case GLSLstd450Cos:  out_res = env.eval_uf(ctx, "gpu_cos", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
+    case GLSLstd450Tan:  out_res = env.eval_uf(ctx, "gpu_tan", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
+    case GLSLstd450Asin: out_res = env.eval_uf(ctx, "gpu_asin", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
+    case GLSLstd450Acos: out_res = env.eval_uf(ctx, "gpu_acos", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
+    case GLSLstd450Atan: out_res = env.eval_uf(ctx, "gpu_atan", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
+    case GLSLstd450Sinh: out_res = env.eval_uf(ctx, "gpu_sinh", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
+    case GLSLstd450Cosh: out_res = env.eval_uf(ctx, "gpu_cosh", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
+    case GLSLstd450Atan2:
+        out_res = env.eval_uf(ctx, "gpu_atan2", {gpu_coerce_width(ctx, a0, rw), gpu_coerce_width(ctx, get_v(inst.operands[3].value), rw)}, rw, true);
+        return true;
     case GLSLstd450Exp2: out_res = env.eval_uf(ctx, "gpu_ex2", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
     case GLSLstd450Log2: out_res = env.eval_uf(ctx, "gpu_lg2", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
     case GLSLstd450Exp:  out_res = env.eval_uf(ctx, "gpu_exp", {gpu_coerce_width(ctx, a0, rw)}, rw, true); return true;
@@ -662,6 +702,123 @@ bool handle_glsl_ext_inst(
     default:
         return false;
     }
+}
+
+bool handle_spirv_atomic(
+    SpirvExecContext& sc,
+    SpirvExecState& cur,
+    const spirv::Inst& inst,
+    uint32_t rw,
+    const spirv::TypeInfo* rti,
+    BVNodeId& out_res) {
+    BVContext& ctx = sc.ctx;
+    const spirv::Module& mod = sc.mod;
+    GpuSymEnv& env = sc.env;
+    SpirvModuleInfo& minfo = sc.minfo;
+    GpuExecTrace& trace = sc.trace;
+    auto get_v = [&](spirv::Id id) -> BVNodeId {
+        auto it = cur.vals.find(id);
+        return (it != cur.vals.end()) ? it->second : bv_const(ctx, 32, 0);
+    };
+    const bool is_cas = (inst.op == spv::OpAtomicCompareExchange);
+    if (inst.operands.size() != (is_cas ? 6u : 4u)) {
+        trace.supported = false;
+        trace.error_msg = "Malformed SPIR-V OpAtomic operand count";
+        return false;
+    }
+    const spirv::Id ptr_id = inst.operands[0].value;
+    auto lookup_scalar = [&](spirv::Id id, uint32_t expect_w, BVNodeId& out_v) -> bool {
+        auto it = cur.vals.find(id);
+        if (it == cur.vals.end() || ctx.width(it->second) != expect_w) return false;
+        out_v = it->second;
+        return true;
+    };
+    BVNodeId arg = 0;
+    BVNodeId cmp = 0;
+    const uint32_t nb = std::max(1u, rw / 8u);
+    const bool is_sh = cur.chains.count(ptr_id) && cur.chains[ptr_id].is_workgroup;
+    const bool is_desc = cur.chains.count(ptr_id) && cur.chains[ptr_id].is_desc_buf;
+    if (is_desc || (is_sh && env.record_shared_atomics)) {
+        if (!lookup_scalar(inst.operands[is_cas ? 4 : 3].value, rw, arg) ||
+            (is_cas && !lookup_scalar(inst.operands[5].value, rw, cmp))) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved or mismatched-width operand in SPIR-V OpAtomic";
+            return false;
+        }
+    } else {
+        arg = gpu_coerce_width(ctx, get_v(inst.operands[is_cas ? 4 : 3].value), rw);
+        cmp = is_cas ? gpu_coerce_width(ctx, get_v(inst.operands[5].value), rw) : 0;
+    }
+    BVNodeId caddr = 0;
+    if (is_sh) {
+        const auto& ch = cur.chains[ptr_id];
+        record_shared_access(ctx, trace, cur.cond, false, ch.index, ch.elem_idx, nb);
+        record_shared_access(ctx, trace, cur.cond, true, ch.index, ch.elem_idx, nb);
+        caddr = make_shared_canonical_addr(ctx, ch.index, ch.elem_idx, nb);
+    } else if (is_desc) {
+        const auto& ch = cur.chains[ptr_id];
+        if (!ch.desc_buf_is_storage || ch.desc_buf_elem_bytes != nb || (nb != 4u && nb != 8u) ||
+            !rti || rti->op != spv::OpTypeInt || (rw != 32u && rw != 64u)) {
+            trace.supported = false;
+            trace.error_msg = "SPIR-V OpAtomic on read-only Uniform or mismatched descriptor buffer element";
+            return false;
+        }
+        caddr = ch.direct_val;
+    } else {
+        auto ptit = minfo.value_types.find(ptr_id);
+        const spirv::TypeInfo* pti = (ptit != minfo.value_types.end()) ? mod.type_info(ptit->second) : nullptr;
+        if (!pti || pti->op != spv::OpTypePointer ||
+            pti->storage != spv::StorageClassPhysicalStorageBuffer) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved non-physical pointer in SPIR-V OpAtomic";
+            return false;
+        }
+        caddr = gpu_coerce_width(ctx, get_v(ptr_id), 64);
+        record_global_access(ctx, trace, env, cur.cond, false, caddr, nb);
+        record_global_access(ctx, trace, env, cur.cond, true, caddr, nb);
+    }
+    auto& st_vec = is_sh ? trace.shared_stores : trace.global_stores;
+    BVNodeId old_v = env.read_mem(ctx, is_sh, st_vec, caddr, nb);
+    BVNodeId new_v = arg;
+    uint32_t op_tag = 0;
+    if (inst.op == spv::OpAtomicIAdd) { op_tag = 1u; new_v = bv_bin(ctx, BVOp::Add, rw, old_v, arg); }
+    else if (inst.op == spv::OpAtomicFAddEXT) { op_tag = 11u; new_v = env.eval_uf(ctx, "fp_add", {old_v, arg}, rw, true); }
+    else if (inst.op == spv::OpAtomicSMin) { op_tag = 2u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Slt, 1, old_v, arg), old_v, arg); }
+    else if (inst.op == spv::OpAtomicUMin) { op_tag = 3u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ult, 1, old_v, arg), old_v, arg); }
+    else if (inst.op == spv::OpAtomicSMax) { op_tag = 4u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Sgt, 1, old_v, arg), old_v, arg); }
+    else if (inst.op == spv::OpAtomicUMax) { op_tag = 5u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ugt, 1, old_v, arg), old_v, arg); }
+    else if (inst.op == spv::OpAtomicExchange) { op_tag = 6u; }
+    else if (inst.op == spv::OpAtomicAnd) { op_tag = 7u; new_v = bv_bin(ctx, BVOp::And, rw, old_v, arg); }
+    else if (inst.op == spv::OpAtomicOr) { op_tag = 8u; new_v = bv_bin(ctx, BVOp::Or, rw, old_v, arg); }
+    else if (inst.op == spv::OpAtomicXor) { op_tag = 9u; new_v = bv_bin(ctx, BVOp::Xor, rw, old_v, arg); }
+    else if (is_cas) { op_tag = 10u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Eq, 1, old_v, cmp), arg, old_v); }
+    st_vec.push_back({cur.cond, caddr, nb, new_v});
+    if (is_desc || (is_sh && env.record_shared_atomics)) {
+        BVNodeId sc_id = 0, sem_id = 0, nsem_id = 0;
+        if (op_tag == 0u ||
+            !lookup_scalar(inst.operands[1].value, 32u, sc_id) ||
+            !lookup_scalar(inst.operands[2].value, 32u, sem_id) ||
+            (is_cas && !lookup_scalar(inst.operands[3].value, 32u, nsem_id))) {
+            trace.supported = false;
+            trace.error_msg = "Unresolved or non-32-bit scope/semantics in SPIR-V OpAtomic";
+            return false;
+        }
+        const BVNode sc_n = bv_node(ctx, sc_id);
+        const BVNode sem_n = bv_node(ctx, sem_id);
+        const BVNode nsem_n = is_cas ? bv_node(ctx, nsem_id) : BVNode{};
+        if (sc_n.op != BVOp::Const || sem_n.op != BVOp::Const ||
+            (is_cas && nsem_n.op != BVOp::Const)) {
+            trace.supported = false;
+            trace.error_msg = "Non-constant scope/semantics in SPIR-V OpAtomic";
+            return false;
+        }
+        const uint32_t scope_c = static_cast<uint32_t>(sc_n.imm);
+        const uint64_t sem_c = static_cast<uint64_t>(static_cast<uint32_t>(sem_n.imm)) |
+                               (is_cas ? (static_cast<uint64_t>(static_cast<uint32_t>(nsem_n.imm)) << 32) : 0ULL);
+        trace.atomics.push_back({cur.cond, caddr, nb, op_tag, scope_c, sem_c, arg, cmp});
+    }
+    out_res = old_v;
+    return true;
 }
 
 } // namespace brass::verify::spirv_detail

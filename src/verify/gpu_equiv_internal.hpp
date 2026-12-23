@@ -12,8 +12,15 @@
 namespace brass::verify {
 
 constexpr uint64_t kGpuSharedBase0 = 0x3000000000000000ULL;
+constexpr uint64_t kGpuLocalBase0 = 0x5000000000000000ULL;
 constexpr uint64_t kGpuSharedStride = 0x10000000ULL;
 constexpr uint64_t kGpuSharedWindowHalf = 0x08000000ULL;
+
+struct GpuLocalAllocInfo {
+    uint32_t alloc_idx = 0;
+    uint32_t byte_size = 0;
+    uint64_t sym_base_addr = 0;
+};
 
 struct GpuSharedAllocInfo {
     uint32_t array_idx = 0;
@@ -32,6 +39,7 @@ struct GpuSymStore {
 struct GpuSymAccess {
     BVNodeId guard = 0;
     bool is_shared = false;
+    bool is_local = false;
     bool is_store = false;
     bool addr_resolved = false;
     uint32_t region_index = UINT32_MAX;
@@ -42,6 +50,7 @@ struct GpuSymAccess {
     uint32_t required_align = 4;
     uint32_t shared_elem_count = 0;
     uint32_t shared_elem_bytes = 4;
+    uint32_t local_byte_size = 0;
     const Instruction* source_inst = nullptr;
 };
 
@@ -113,7 +122,40 @@ struct GpuSymEnv {
         std::vector<BVNodeId> args;
         BVNodeId ret_val = 0;
     };
+    struct UfKey {
+        std::string sym;
+        uint32_t ret_width = 0;
+        std::vector<BVNodeId> args;
+        bool operator==(const UfKey& o) const noexcept {
+            return ret_width == o.ret_width && sym == o.sym && args == o.args;
+        }
+    };
+    struct UfKeyHash {
+        size_t operator()(const UfKey& k) const noexcept {
+            size_t h = std::hash<std::string>{}(k.sym) ^ (size_t{k.ret_width} * 0x9e3779b97f4a7c15ULL);
+            for (BVNodeId a : k.args) h ^= std::hash<uint32_t>{}(a) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
     std::vector<UfEntry> uf_calls;
+    std::unordered_map<UfKey, size_t, UfKeyHash> uf_exact_cache;
+    std::unordered_map<std::string, std::vector<size_t>> uf_by_sym;
+    std::unordered_map<std::string, std::vector<size_t>> uf_phase1_seq;
+    std::unordered_map<std::string, size_t> uf_phase2_seen;
+    bool uf_in_phase2 = false;
+    // Optional certified congruence-lemma hook (used by MIR<->SPIR-V proof bundles):
+    // given a candidate `args_ne` (1-bit), returns true iff it proved and recorded
+    // `domain & args_ne` as an explicit LRAT-certified lemma VC in the bundle.
+    std::function<bool(BVNodeId)> uf_certify_args_eq;
+    void begin_uf_phase2() {
+        uf_phase2_seen.clear();
+        uf_in_phase2 = true;
+    }
+    void copy_uf_state_from(const GpuSymEnv& src) {
+        uf_calls = src.uf_calls;
+        uf_exact_cache = src.uf_exact_cache;
+        uf_by_sym = src.uf_by_sym;
+    }
     bool abstract_uf = false;
     bool reset_shared_at_barrier = false;
     uint32_t shared_bar_epoch = 0;
@@ -183,6 +225,30 @@ void record_shared_access(
     BVNodeId raw_byte_off_64 = 0,
     const Instruction* source_inst = nullptr);
 
+void record_local_access(
+    BVContext& ctx,
+    GpuExecTrace& trace,
+    BVNodeId guard,
+    bool is_store,
+    uint32_t local_idx,
+    BVNodeId byte_offset_64,
+    uint32_t access_bytes,
+    uint32_t local_byte_size,
+    const Instruction* source_inst = nullptr);
+
+bool extract_gpu_desc_space_key(
+    const BVContext& ctx,
+    BVNodeId addr,
+    uint64_t& out_key,
+    uint64_t& out_max_low36) noexcept;
+
+void merge_gpu_local_slots_sound(
+    BVContext& ctx,
+    std::unordered_map<uint64_t, BVNodeId>& dst_slots,
+    const std::unordered_map<uint64_t, BVNodeId>& src_slots,
+    BVNodeId edge_cond,
+    std::unordered_set<uint64_t>& dirty_bases);
+
 void init_gpu_sym_env(
     BVContext& ctx,
     GpuSymEnv& env,
@@ -226,6 +292,15 @@ bool handle_mir_desc_and_image_call(
     BVNodeId reach_cond,
     const std::unordered_map<uint64_t, uint32_t>& desc_row_bytes,
     std::unordered_map<uint32_t, std::vector<BVNodeId>>& composites,
+    const std::function<BVNodeId(const Value*)>& get_v,
+    BVNodeId& out_res);
+
+bool handle_mir_extra_math_call(
+    BVContext& ctx,
+    GpuSymEnv& env,
+    const Instruction* inst,
+    std::string_view sym,
+    uint32_t rw,
     const std::function<BVNodeId(const Value*)>& get_v,
     BVNodeId& out_res);
 

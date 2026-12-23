@@ -234,7 +234,22 @@ bool extract_gpu_mir_memory_vcs(
         }
 
         // 2. Bounds VC
-        if (acc.is_shared) {
+        if (acc.is_local) {
+            if (acc.local_byte_size == 0) {
+                err_out = "local stack access of unknown byte size at access " + std::to_string(i);
+                return false;
+            }
+            BVNodeId byte_off = acc.byte_offset_64 ? acc.byte_offset_64 : bv_const(ctx, 64, 0);
+            BVNodeId cap = bv_const(ctx, 64, acc.local_byte_size);
+            BVNodeId neg_off = bv_bin(ctx, BVOp::Slt, 1, byte_off, bv_const(ctx, 64, 0));
+            BVNodeId end_off = bv_bin(ctx, BVOp::Add, 64, byte_off, bv_const(ctx, 64, acc.access_bytes));
+            BVNodeId past_end = bv_bin(ctx, BVOp::Ugt, 1, end_off, cap);
+            BVNodeId start_past = bv_bin(ctx, BVOp::Uge, 1, byte_off, cap);
+            BVNodeId oob = bv_bin(ctx, BVOp::Or, 1, neg_off, bv_bin(ctx, BVOp::Or, 1, past_end, start_past));
+            BVNodeId bad = bv_bin(ctx, BVOp::And, 1, active, oob);
+            out_vcs.push_back(ExtractedVc{
+                "access[" + std::to_string(i) + "].local_bounds", bad, ExtractedVcKind::SharedBounds});
+        } else if (acc.is_shared) {
             if (acc.shared_elem_count == 0) {
                 err_out = "shared memory access to array of unknown length at access " + std::to_string(i);
                 return false;
@@ -347,7 +362,7 @@ bool extract_gpu_mir_barrier_vcs(
     eq_opts.max_term_nodes = eff.max_term_nodes;
 
     GpuExecTrace trace_a = execute_gpu_mir(ctx, mir_fn, env_a, eq_opts);
-    env_b.uf_calls = env_a.uf_calls;
+    env_b.copy_uf_state_from(env_a);
     env_b.global_init_bytes = env_a.global_init_bytes;
     env_b.shared_init_bytes = env_a.shared_init_bytes;
     GpuExecTrace trace_b = execute_gpu_mir(ctx, mir_fn, env_b, eq_opts);

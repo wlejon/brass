@@ -158,7 +158,7 @@ GpuMemorySafetyResult check_trace_memory_safety(
     };
 
     for (const auto& acc : trace.accesses) {
-        if (!acc.is_shared && !opts.check_global_bounds) {
+        if (!acc.is_shared && !acc.is_local && !opts.check_global_bounds) {
             continue;
         }
         BVNodeId guard_domain = bv_bin(ctx, BVOp::And, 1, light_domain, acc.guard);
@@ -257,7 +257,39 @@ GpuMemorySafetyResult check_trace_memory_safety(
         }
 
         // 2. Check bounds
-        if (acc.is_shared) {
+        if (acc.is_local) {
+            if (acc.local_byte_size == 0) {
+                if (res.status == EquivStatus::ProvenEquivalent) {
+                    res.status = EquivStatus::Unknown;
+                    if (res.diagnostic.empty()) res.diagnostic = "Local stack access of unknown byte size";
+                }
+                record_inst_outcome(acc, false);
+                continue;
+            }
+            BVNodeId byte_off = acc.byte_offset_64 ? acc.byte_offset_64 : bv_const(ctx, 64, 0);
+            BVNodeId cap = bv_const(ctx, 64, acc.local_byte_size);
+            BVNodeId neg_off = bv_bin(ctx, BVOp::Slt, 1, byte_off, bv_const(ctx, 64, 0));
+            BVNodeId end_off = bv_bin(ctx, BVOp::Add, 64, byte_off, bv_const(ctx, 64, acc.access_bytes));
+            BVNodeId past_end = bv_bin(ctx, BVOp::Ugt, 1, end_off, cap);
+            BVNodeId start_past = bv_bin(ctx, BVOp::Uge, 1, byte_off, cap);
+            BVNodeId oob = bv_bin(ctx, BVOp::Or, 1, neg_off, bv_bin(ctx, BVOp::Or, 1, past_end, start_past));
+            SolveOutcome out = solve_cached(bv_bin(ctx, BVOp::And, 1, active, oob));
+            if (out.status == SolveOutcome::Unsat) {
+                ++res.shared_accesses_proven;
+            } else if (out.status == SolveOutcome::Sat) {
+                GpuAccessViolation v;
+                v.is_shared = true;
+                v.is_alignment = false;
+                v.region_index = acc.region_index;
+                v.bound_limit = acc.local_byte_size;
+                v.description = "Local stack array OOB on alloca " + std::to_string(acc.region_index);
+                res.violations.push_back(std::move(v));
+                res.status = EquivStatus::Counterexample;
+            } else if (res.status == EquivStatus::ProvenEquivalent) {
+                res.status = EquivStatus::Unknown;
+            }
+            record_inst_outcome(acc, align_ok && out.status == SolveOutcome::Unsat);
+        } else if (acc.is_shared) {
             const uint32_t count = acc.shared_elem_count;
             if (count == 0) {
                 // The array's length is unknown (not a constant, or no
@@ -439,7 +471,11 @@ GpuMemorySafetyResult check_trace_memory_safety(
         }
     }
 
-    if ((opts.check_global_bounds || has_static_shared) &&
+    bool has_local_access = false;
+    for (const auto& acc : trace.accesses) {
+        if (acc.is_local) { has_local_access = true; break; }
+    }
+    if ((opts.check_global_bounds || has_static_shared || has_local_access) &&
         res.status == EquivStatus::ProvenEquivalent &&
         !(bv_node(ctx, trace.completed).op == BVOp::Const && bv_node(ctx, trace.completed).imm == 1)) {
         BVNodeId trunc = bv_bin(ctx, BVOp::And, 1,

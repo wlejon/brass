@@ -33,20 +33,14 @@ bool execute_spirv_function_body(
         label_to_idx[fn.blocks[i].label] = i;
     }
 
-    std::vector<bool> is_loop_branch_block(fn.blocks.size(), false);
     std::vector<std::vector<size_t>> cfg_succs(fn.blocks.size());
     for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
         auto check_target = [&](spirv::Id lbl) {
             auto tit = label_to_idx.find(lbl);
-            if (tit != label_to_idx.end()) {
-                cfg_succs[bi].push_back(tit->second);
-                if (tit->second <= bi) is_loop_branch_block[bi] = true;
-            }
+            if (tit != label_to_idx.end()) cfg_succs[bi].push_back(tit->second);
         };
         for (const auto& inst : fn.blocks[bi].insts) {
-            if (inst.op == spv::OpLoopMerge) {
-                is_loop_branch_block[bi] = true;
-            } else if (inst.op == spv::OpBranch && !inst.operands.empty()) {
+            if (inst.op == spv::OpBranch && !inst.operands.empty()) {
                 check_target(inst.operands[0].value);
             } else if (inst.op == spv::OpBranchConditional && inst.operands.size() >= 3) {
                 check_target(inst.operands[1].value);
@@ -60,6 +54,10 @@ bool execute_spirv_function_body(
         }
     }
     GpuCfgLoops cfg_loops = analyze_gpu_cfg_loops(cfg_succs);
+    std::vector<bool> is_loop_branch_block(fn.blocks.size(), false);
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        is_loop_branch_block[bi] = (cfg_loops.by_header.count(bi) > 0);
+    }
     std::unordered_map<size_t, GpuActiveLoopCutset> active_cutsets;
     uint32_t cutset_seq = 0;
 
@@ -70,7 +68,7 @@ bool execute_spirv_function_body(
     std::vector<uint32_t> total_visits(fn.blocks.size(), 0);
     const uint32_t max_sym_visits = sc.opts.loop_unroll_bound + 2u;
     const uint32_t max_const_visits = (sc.opts.loop_unroll_bound >= 4u)
-        ? std::max<uint32_t>(max_sym_visits, 64u)
+        ? std::max<uint32_t>(max_sym_visits, 264u)
         : std::max<uint32_t>(max_sym_visits, 16u);
 
     auto route_edge = [&](spirv::Id from_label, spirv::Id to_label, BVNodeId edge_cond,
@@ -133,18 +131,19 @@ bool execute_spirv_function_body(
                         }
                     }
                 }
-                for (auto& [sk, sv] : cur_st.local_slots) {
-                    auto it = st.local_slots.find(sk);
-                    if (it == st.local_slots.end()) {
-                        st.local_slots[sk] = sv;
-                    } else if (it->second != sv && ctx.width(it->second) == ctx.width(sv)) {
-                        it->second = bv_ite(ctx, ctx.width(sv), edge_cond, sv, it->second);
-                    }
-                }
+                merge_gpu_local_slots_sound(ctx, st.local_slots, cur_st.local_slots, edge_cond, sc.dirty_local_bases);
                 for (const auto& [aid, ainfo] : cur_st.chains) st.chains[aid] = ainfo;
                 for (const auto& [iid, iinfo] : cur_st.img_refs) st.img_refs[iid] = iinfo;
                 for (const auto& [sid, sinfo] : cur_st.sampler_refs) st.sampler_refs[sid] = sinfo;
+                for (const auto& [asid, asinfo] : cur_st.as_refs) st.as_refs[asid] = asinfo;
                 for (const auto& [lid, linfo] : cur_st.local_vars) st.local_vars[lid] = linfo;
+                for (const auto& [rv, rid] : cur_st.rq_vars) st.rq_vars[rv] = rid;
+                for (const auto& [rid, rs] : cur_st.rq_states) {
+                    auto it = st.rq_states.find(rid);
+                    if (it == st.rq_states.end()) st.rq_states[rid] = rs;
+                    else if (it->second != rs) it->second = bv_ite(ctx, 64, edge_cond, rs, it->second);
+                }
+                for (const auto& [mid, minf] : cur_st.rq_mats) st.rq_mats[mid] = minf;
                 st.cond = merged;
                 return;
             }
@@ -157,8 +156,12 @@ bool execute_spirv_function_body(
         ns.chains = cur_st.chains;
         ns.img_refs = cur_st.img_refs;
         ns.sampler_refs = cur_st.sampler_refs;
+        ns.as_refs = cur_st.as_refs;
         ns.local_vars = cur_st.local_vars;
         ns.local_slots = cur_st.local_slots;
+        ns.rq_vars = cur_st.rq_vars;
+        ns.rq_states = cur_st.rq_states;
+        ns.rq_mats = cur_st.rq_mats;
         worklist.push_back(std::move(ns));
     };
 
@@ -278,10 +281,54 @@ bool execute_spirv_function_body(
             case spv::OpArrayLength:
                 if (!handle_spirv_image_and_desc_op(sc, cur, inst, rw, is_fl, rti, res)) return false;
                 break;
+            case spv::OpRayQueryInitializeKHR:
+            case spv::OpRayQueryProceedKHR:
+            case spv::OpRayQueryTerminateKHR:
+            case spv::OpRayQueryConfirmIntersectionKHR:
+            case spv::OpRayQueryGenerateIntersectionKHR:
+            case spv::OpRayQueryGetIntersectionTypeKHR:
+            case spv::OpRayQueryGetIntersectionTKHR:
+            case spv::OpRayQueryGetIntersectionInstanceCustomIndexKHR:
+            case spv::OpRayQueryGetIntersectionInstanceIdKHR:
+            case spv::OpRayQueryGetIntersectionGeometryIndexKHR:
+            case spv::OpRayQueryGetIntersectionPrimitiveIndexKHR:
+            case spv::OpRayQueryGetIntersectionBarycentricsKHR:
+            case spv::OpRayQueryGetIntersectionFrontFaceKHR:
+            case spv::OpRayQueryGetIntersectionCandidateAABBOpaqueKHR:
+            case spv::OpRayQueryGetIntersectionObjectRayOriginKHR:
+            case spv::OpRayQueryGetIntersectionObjectRayDirectionKHR:
+            case spv::OpRayQueryGetIntersectionObjectToWorldKHR:
+            case spv::OpRayQueryGetIntersectionWorldToObjectKHR:
+                if (!handle_spirv_ray_query_op(sc, cur, inst, rw, rti, res)) return false;
+                break;
             case spv::OpCompositeExtract: {
                 spirv::Id comp_id = inst.operands[0].value;
                 uint32_t idx = inst.operands.size() >= 2 ? inst.operands[1].value : 0;
-                if (cur.composites.count(comp_id) && idx < cur.composites[comp_id].size()) {
+                if (auto mit = cur.rq_mats.find(comp_id); mit != cur.rq_mats.end()) {
+                    if (idx > 3u || inst.operands.size() < 2 || inst.operands.size() > 3) {
+                        trace.supported = false;
+                        trace.error_msg = "Out-of-range or malformed OpCompositeExtract on RayQuery matrix";
+                        return false;
+                    }
+                    const std::string pfx = mit->second.is_o2w ? "spirv_rq_o2w" : "spirv_rq_w2o";
+                    BVNodeId col_node = bv_const(ctx, 32, idx);
+                    if (inst.operands.size() == 3) {
+                        const uint32_t row = inst.operands[2].value;
+                        if (row > 2u) {
+                            trace.supported = false;
+                            trace.error_msg = "Out-of-range row in OpCompositeExtract on RayQuery matrix";
+                            return false;
+                        }
+                        res = env.eval_uf(ctx, pfx + "_" + std::to_string(row),
+                                          {mit->second.rq_state, mit->second.kind, col_node}, 32, true);
+                    } else {
+                        cur.composites[inst.result] = {
+                            env.eval_uf(ctx, pfx + "_0", {mit->second.rq_state, mit->second.kind, col_node}, 32, true),
+                            env.eval_uf(ctx, pfx + "_1", {mit->second.rq_state, mit->second.kind, col_node}, 32, true),
+                            env.eval_uf(ctx, pfx + "_2", {mit->second.rq_state, mit->second.kind, col_node}, 32, true),
+                        };
+                    }
+                } else if (cur.composites.count(comp_id) && idx < cur.composites[comp_id].size()) {
                     res = cur.composites[comp_id][idx];
                 }
                 break;
@@ -771,12 +818,10 @@ bool execute_spirv_function_body(
                     trace.returned = bv_bin(ctx, BVOp::Or, 1, trace.returned, cur.cond);
                 }
                 if (out_local_slots) {
-                    for (const auto& [sk, sv] : cur.local_slots) {
-                        auto it = out_local_slots->find(sk);
-                        if (it == out_local_slots->end()) (*out_local_slots)[sk] = sv;
-                        else if (it->second != sv && ctx.width(it->second) == ctx.width(sv)) {
-                            it->second = bv_ite(ctx, ctx.width(sv), cur.cond, sv, it->second);
-                        }
+                    if (bv_node(ctx, seen_ret).op == BVOp::Const && bv_node(ctx, seen_ret).imm == 0) {
+                        *out_local_slots = cur.local_slots;
+                    } else {
+                        merge_gpu_local_slots_sound(ctx, *out_local_slots, cur.local_slots, cur.cond, sc.dirty_local_bases);
                     }
                 }
                 seen_ret = bv_bin(ctx, BVOp::Or, 1, seen_ret, cur.cond);
@@ -786,12 +831,10 @@ bool execute_spirv_function_body(
                     trace.returned = bv_bin(ctx, BVOp::Or, 1, trace.returned, cur.cond);
                 }
                 if (out_local_slots) {
-                    for (const auto& [sk, sv] : cur.local_slots) {
-                        auto it = out_local_slots->find(sk);
-                        if (it == out_local_slots->end()) (*out_local_slots)[sk] = sv;
-                        else if (it->second != sv && ctx.width(it->second) == ctx.width(sv)) {
-                            it->second = bv_ite(ctx, ctx.width(sv), cur.cond, sv, it->second);
-                        }
+                    if (bv_node(ctx, seen_ret).op == BVOp::Const && bv_node(ctx, seen_ret).imm == 0) {
+                        *out_local_slots = cur.local_slots;
+                    } else {
+                        merge_gpu_local_slots_sound(ctx, *out_local_slots, cur.local_slots, cur.cond, sc.dirty_local_bases);
                     }
                 }
                 if (!inst.operands.empty()) {

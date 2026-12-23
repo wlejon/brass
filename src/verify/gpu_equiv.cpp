@@ -56,6 +56,11 @@ BVNodeId GpuSymEnv::read_mem(
     BVNodeId addr,
     uint32_t num_bytes) {
     addr = gpu_coerce_width(ctx, addr, 64, false);
+    constexpr uint64_t kLow36Cap = (1ULL << 36);
+    uint64_t rd_desc_key = 0, rd_max_low36 = 0;
+    const bool rd_has_desc_key = !is_shared &&
+        extract_gpu_desc_space_key(ctx, addr, rd_desc_key, rd_max_low36) &&
+        num_bytes <= kLow36Cap && rd_max_low36 <= kLow36Cap - num_bytes;
     if (abstract_uf && stores.size() > 8) {
         std::string sym_abs = (is_shared && shared_bar_epoch > 0)
             ? ("gpu_smem_e" + std::to_string(shared_bar_epoch) + "_abs")
@@ -85,6 +90,14 @@ BVNodeId GpuSymEnv::read_mem(
             ? read_init_byte(ctx, init_table, prefix, b_addr)
             : eval_uf(ctx, epoch_sym, {b_addr}, 8, false);
         for (const auto& st : stores) {
+            if (rd_has_desc_key) {
+                uint64_t st_desc_key = 0, st_max_low36 = 0;
+                if (extract_gpu_desc_space_key(ctx, st.addr, st_desc_key, st_max_low36) &&
+                    st.num_bytes <= kLow36Cap && st_max_low36 <= kLow36Cap - st.num_bytes &&
+                    st_desc_key != rd_desc_key) {
+                    continue;
+                }
+            }
             for (uint32_t sb = 0; sb < st.num_bytes; ++sb) {
                 BVNodeId sb_addr = (sb == 0)
                     ? st.addr
@@ -130,31 +143,81 @@ BVNodeId GpuSymEnv::eval_uf(
             return bv_const(ctx, 32, ures);
         }
     }
-    for (const auto& entry : uf_calls) {
-        if (entry.sym == sym && entry.args == args && ctx.width(entry.ret_val) == ret_width) {
-            return entry.ret_val;
-        }
+    UfKey key{std::string(sym), ret_width, args};
+    const size_t spv_seen_idx = uf_in_phase2 ? uf_phase2_seen[key.sym]++ : 0u;
+    if (auto it = uf_exact_cache.find(key); it != uf_exact_cache.end()) {
+        if (!uf_in_phase2) uf_phase1_seq[key.sym].push_back(it->second);
+        return uf_calls[it->second].ret_val;
     }
-    std::string vname = "uf_" + std::string(sym) + "_" + std::to_string(uf_calls.size());
-    BVNodeId res = ctx.make_var(vname, ret_width);
-    if (!abstract_uf || sym == "gpu_warp_bfly_reduce") {
-        for (const auto& entry : uf_calls) {
-            if (entry.sym != sym || entry.args.size() != args.size() || ctx.width(entry.ret_val) != ret_width) {
-                continue;
-            }
-            BVNodeId args_eq = bv_true(ctx);
-            for (size_t i = 0; i < args.size(); ++i) {
-                if (ctx.width(args[i]) != ctx.width(entry.args[i])) {
-                    args_eq = bv_false(ctx);
-                    break;
+    // Proof-carrying congruence cut-elimination (phase 2 MIR<->SPIR-V):
+    // when a SPIR-V UF call misses exact hash-consing, check its matching MIR
+    // call(s); if `domain => args == mir_args` is certified and recorded as an
+    // explicit LRAT lemma VC in the bundle, reuse `mir_entry.ret_val` directly.
+    if (uf_in_phase2 && uf_certify_args_eq) {
+        auto pit = uf_phase1_seq.find(key.sym);
+        if (pit != uf_phase1_seq.end() && !pit->second.empty()) {
+            const auto& seq = pit->second;
+            auto try_match = [&](size_t eidx) -> BVNodeId {
+                const auto& entry = uf_calls[eidx];
+                if (entry.args.size() != args.size() || ctx.width(entry.ret_val) != ret_width) return 0u;
+                // Quick syntactic rejection before proving per-argument equality lemmas.
+                for (size_t i = 0; i < args.size(); ++i) {
+                    if (ctx.width(args[i]) != ctx.width(entry.args[i])) return 0u;
+                    if (args[i] == entry.args[i]) continue;
+                    BVNodeId ne_i = bv_bin(ctx, BVOp::Ne, 1, args[i], entry.args[i]);
+                    if (bv_node(ctx, ne_i).op == BVOp::Const && bv_node(ctx, ne_i).imm == 1) return 0u;
                 }
-                BVNodeId eq_i = bv_bin(ctx, BVOp::Eq, 1, args[i], entry.args[i]);
-                args_eq = bv_bin(ctx, BVOp::And, 1, args_eq, eq_i);
+                for (size_t i = 0; i < args.size(); ++i) {
+                    if (args[i] == entry.args[i]) continue;
+                    BVNodeId ne_i = bv_bin(ctx, BVOp::Ne, 1, args[i], entry.args[i]);
+                    if (bv_node(ctx, ne_i).op == BVOp::Const && bv_node(ctx, ne_i).imm == 0) continue;
+                    if (!uf_certify_args_eq(ne_i)) return 0u;
+                }
+                uf_exact_cache.emplace(std::move(key), eidx);
+                return entry.ret_val;
+            };
+            // Check exact aligned MIR call index (O(1) per miss).
+            if (spv_seen_idx < seq.size()) {
+                if (BVNodeId m = try_match(seq[spv_seen_idx])) return m;
             }
-            res = bv_ite(ctx, ret_width, args_eq, entry.ret_val, res);
         }
     }
-    uf_calls.push_back({std::string(sym), args, res});
+    std::string vname = "uf_" + key.sym + "_" + std::to_string(uf_calls.size());
+    BVNodeId res = ctx.make_var(vname, ret_width);
+    auto& bucket = uf_by_sym[key.sym];
+    // Sound Ackermann congruence: full within small buckets (<=24), or O(1)
+    // windowed MIR<->SPIR-V pairing in phase 2 so large unrolled loops stay O(N).
+    auto apply_ackermann_entry = [&](size_t eidx) {
+        const auto& entry = uf_calls[eidx];
+        if (entry.args.size() != args.size() || ctx.width(entry.ret_val) != ret_width) {
+            return;
+        }
+        BVNodeId args_eq = bv_true(ctx);
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (ctx.width(args[i]) != ctx.width(entry.args[i])) return;
+            BVNodeId eq_i = bv_bin(ctx, BVOp::Eq, 1, args[i], entry.args[i]);
+            if (bv_node(ctx, eq_i).op == BVOp::Const && bv_node(ctx, eq_i).imm == 0) return;
+            args_eq = bv_bin(ctx, BVOp::And, 1, args_eq, eq_i);
+        }
+        res = bv_ite(ctx, ret_width, args_eq, entry.ret_val, res);
+    };
+    const bool full_ack = (!abstract_uf && bucket.size() <= 24u) || sym == "gpu_warp_bfly_reduce";
+    if (full_ack) {
+        for (size_t eidx : bucket) apply_ackermann_entry(eidx);
+    } else if (!abstract_uf && uf_in_phase2) {
+        auto pit = uf_phase1_seq.find(key.sym);
+        if (pit != uf_phase1_seq.end() && !pit->second.empty()) {
+            const auto& seq = pit->second;
+            const size_t lo = (spv_seen_idx > 6u) ? (spv_seen_idx - 6u) : 0u;
+            const size_t hi = std::min(seq.size(), spv_seen_idx + 7u);
+            for (size_t k = lo; k < hi; ++k) apply_ackermann_entry(seq[k]);
+        }
+    }
+    const size_t new_idx = uf_calls.size();
+    uf_calls.push_back({key.sym, args, res});
+    bucket.push_back(new_idx);
+    if (!uf_in_phase2) uf_phase1_seq[key.sym].push_back(new_idx);
+    uf_exact_cache.emplace(std::move(key), new_idx);
     return res;
 }
 
@@ -193,6 +256,14 @@ void init_gpu_sym_env(
     const uint32_t* max_ctaid_bounds) {
     env.param_types = param_types;
     env.param_vars.clear();
+    env.global_init_bytes.clear();
+    env.shared_init_bytes.clear();
+    env.uf_calls.clear();
+    env.uf_exact_cache.clear();
+    env.uf_by_sym.clear();
+    env.uf_phase1_seq.clear();
+    env.uf_phase2_seen.clear();
+    env.uf_in_phase2 = false;
     for (size_t i = 0; i < param_types.size(); ++i) {
         uint32_t w = gpu_type_bv_width(param_types[i]);
         if (w == 0) w = 64;
@@ -358,8 +429,56 @@ BVNodeId gpu_merge_path_cond(BVContext& ctx, BVNodeId a, BVNodeId b) {
     if (rem_a.size() == 1 && rem_b.size() == 1 && are_complements_gpu(ctx, rem_a[0], rem_b[0])) {
         return build_conjunction_gpu(ctx, common);
     }
-    if (common.empty()) return bv_bin(ctx, BVOp::Or, 1, a, b);
-    BVNodeId rem_or = bv_bin(ctx, BVOp::Or, 1, build_conjunction_gpu(ctx, rem_a), build_conjunction_gpu(ctx, rem_b));
+
+    // Unit-resolution simplification on Or-of-Ands (order-independent collapse
+    // of multi-way early-return / if-else-if diamonds: x | (!x & Y) == x | Y).
+    std::vector<std::vector<BVNodeId>> terms;
+    auto push_or = [&](auto& self, BVNodeId node, uint32_t depth) -> void {
+        if (terms.size() >= 16u || depth > 8u) {
+            std::vector<BVNodeId> cs;
+            collect_and_conjuncts_gpu(ctx, node, cs);
+            terms.push_back(std::move(cs));
+            return;
+        }
+        const BVNode n = bv_node(ctx, node);
+        if (n.op == BVOp::Or && n.width == 1u) {
+            self(self, n.a, depth + 1);
+            self(self, n.b, depth + 1);
+        } else {
+            std::vector<BVNodeId> cs;
+            collect_and_conjuncts_gpu(ctx, node, cs);
+            terms.push_back(std::move(cs));
+        }
+    };
+    push_or(push_or, build_conjunction_gpu(ctx, rem_a), 0);
+    push_or(push_or, build_conjunction_gpu(ctx, rem_b), 0);
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0; i < terms.size(); ++i) {
+            if (terms[i].empty()) return build_conjunction_gpu(ctx, common);
+            if (terms[i].size() != 1u) continue;
+            BVNodeId u = terms[i][0];
+            for (size_t j = 0; j < terms.size(); ++j) {
+                if (i == j) continue;
+                auto& tj = terms[j];
+                for (auto it = tj.begin(); it != tj.end(); ) {
+                    if (are_complements_gpu(ctx, u, *it)) {
+                        it = tj.erase(it);
+                        changed = true;
+                    } else {
+                        ++it;
+                    }
+                }
+                if (tj.empty()) return build_conjunction_gpu(ctx, common);
+            }
+        }
+    }
+    BVNodeId rem_or = build_conjunction_gpu(ctx, terms[0]);
+    for (size_t i = 1; i < terms.size(); ++i) {
+        rem_or = bv_bin(ctx, BVOp::Or, 1, rem_or, build_conjunction_gpu(ctx, terms[i]));
+    }
+    if (common.empty()) return rem_or;
     common.push_back(rem_or);
     return build_conjunction_gpu(ctx, common);
 }

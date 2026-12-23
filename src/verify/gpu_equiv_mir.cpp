@@ -1,4 +1,5 @@
 #include "gpu_equiv_internal.hpp"
+#include "gpu_equiv_rayquery.hpp"
 #include "gpu_loop_invariant.hpp"
 #include <brass/mir/block.hpp>
 #include <brass/mir/instruction.hpp>
@@ -49,12 +50,15 @@ GpuExecTrace execute_gpu_mir(
     uint32_t cutset_seq = 0;
     std::unordered_map<uint64_t, uint32_t> desc_row_bytes;
     collect_mir_desc_buffer_row_bytes(fn, desc_row_bytes);
+    GpuMirLocalCtx lctx;
 
     struct ActiveState {
         const BasicBlock* bb = nullptr;
         BVNodeId cond = 0;
         std::unordered_map<uint32_t, BVNodeId> vals;
         std::unordered_map<uint32_t, std::vector<BVNodeId>> composites;
+        std::unordered_map<uint64_t, BVNodeId> local_slots;
+        std::unordered_map<uint64_t, BVNodeId> rq_states;
     };
     std::vector<ActiveState> worklist;
     ActiveState init;
@@ -72,20 +76,22 @@ GpuExecTrace execute_gpu_mir(
     std::vector<bool> is_loop_branch_block(fn_blocks.size(), false);
     for (size_t i = 0; i < fn_blocks.size(); ++i) {
         if (cfg_loops.by_header.count(i)) is_loop_branch_block[i] = true;
-        for (size_t succ : cfg_succs[i]) {
-            if (cfg_loops.by_header.count(succ) || succ <= i) is_loop_branch_block[i] = true;
-        }
     }
     const uint32_t max_sym_visits = opts.loop_unroll_bound + 2u;
     const uint32_t max_const_visits = (opts.loop_unroll_bound >= 4u)
-        ? std::max<uint32_t>(max_sym_visits, 64u)
+        ? std::max<uint32_t>(max_sym_visits, 264u)
         : std::max<uint32_t>(max_sym_visits, 16u);
+    const uint32_t step_budget = std::max<uint32_t>(
+        opts.max_paths * 32u,
+        static_cast<uint32_t>(fn_blocks.size()) * (opts.loop_unroll_bound + 4u) * 8u);
     uint32_t total_steps = 0;
     uint32_t barrier_seq = 0;
 
     auto route_edge = [&](size_t from_idx, const BranchTarget& target, BVNodeId edge_cond,
                           const std::unordered_map<uint32_t, BVNodeId>& cur_vals,
-                          const std::unordered_map<uint32_t, std::vector<BVNodeId>>& cur_comps) {
+                          const std::unordered_map<uint32_t, std::vector<BVNodeId>>& cur_comps,
+                          const std::unordered_map<uint64_t, BVNodeId>& cur_lslots,
+                          const std::unordered_map<uint64_t, BVNodeId>& cur_rqs) {
         if (bv_node(ctx, edge_cond).op == BVOp::Const && bv_node(ctx, edge_cond).imm == 0) return;
         if (!target.block) return;
         std::unordered_map<uint32_t, BVNodeId> next_vals = cur_vals;
@@ -142,15 +148,21 @@ GpuExecTrace execute_gpu_mir(
                         }
                     }
                 }
+                merge_gpu_local_slots_sound(ctx, st.local_slots, cur_lslots, edge_cond, lctx.dirty_local_bases);
+                for (const auto& [rid, rs] : cur_rqs) {
+                    auto it = st.rq_states.find(rid);
+                    if (it == st.rq_states.end()) st.rq_states[rid] = rs;
+                    else if (it->second != rs) it->second = bv_ite(ctx, 64, edge_cond, rs, it->second);
+                }
                 st.cond = merged_cond;
                 return;
             }
         }
-        worklist.push_back({target.block, edge_cond, std::move(next_vals), std::move(next_comps)});
+        worklist.push_back({target.block, edge_cond, std::move(next_vals), std::move(next_comps), cur_lslots, cur_rqs});
     };
 
     while (!worklist.empty()) {
-        if (++total_steps > opts.max_paths) {
+        if (++total_steps > step_budget) {
             trace.supported = false;
             trace.error_msg = "MIR GPU symbolic execution exceeded block step budget";
             return trace;
@@ -181,8 +193,8 @@ GpuExecTrace execute_gpu_mir(
                 if (try_prepare_mir_loop_cutset(ctx, fn, env, trace, lit->second, bb_to_idx,
                                                 cur.bb, cur.cond, cur.vals, cutset_seq, cutset, fork)) {
                     active_cutsets[cur_idx] = std::move(cutset);
-                    route_edge(cur_idx, fork.body_target, fork.body_cond, fork.body_vals, cur.composites);
-                    route_edge(cur_idx, fork.exit_target, fork.exit_cond, fork.exit_vals, cur.composites);
+                    route_edge(cur_idx, fork.body_target, fork.body_cond, fork.body_vals, cur.composites, cur.local_slots, cur.rq_states);
+                    route_edge(cur_idx, fork.exit_target, fork.exit_cond, fork.exit_vals, cur.composites, cur.local_slots, cur.rq_states);
                     continue;
                 }
             }
@@ -229,6 +241,11 @@ GpuExecTrace execute_gpu_mir(
             if (ctx.width(b) == 1) return b;
             const BVNode& bn = bv_node(ctx, b);
             if (bn.op == BVOp::ZExt && ctx.width(bn.a) == 1) return bn.a;
+            if (bn.op == BVOp::Ite && ctx.width(bn.a) == 1 &&
+                bv_node(ctx, bn.b).op == BVOp::Const && bv_node(ctx, bn.b).imm == 1 &&
+                bv_node(ctx, bn.c).op == BVOp::Const && bv_node(ctx, bn.c).imm == 0) {
+                return bn.a;
+            }
             return bv_bin(ctx, BVOp::Ne, 1, b, bv_const(ctx, ctx.width(b), 0));
         };
 
@@ -477,46 +494,70 @@ GpuExecTrace execute_gpu_mir(
                 res = bv_extract(ctx, 15, 0, bv_ite(ctx, 32, is_nan, quiet, rnd));
                 break;
             }
+            case Opcode::alloca_: {
+                const int32_t bsz = inst->imm_i32();
+                if (bsz <= 0 || static_cast<uint64_t>(bsz) > kGpuSharedWindowHalf) {
+                    trace.supported = false;
+                    trace.error_msg = "Invalid alloca size in GPU MIR tracer";
+                    return trace;
+                }
+                res = lctx.alloc_local(ctx, static_cast<uint32_t>(bsz));
+                break;
+            }
             case Opcode::load:
             case Opcode::load_indexed: {
+                if (inst->type().is_vector()) {
+                    trace.supported = false;
+                    trace.error_msg = "Vector-typed load unsupported in GPU MIR tracer";
+                    return trace;
+                }
                 BVNodeId base = gpu_coerce_width(ctx, get_v(inst->operand(0)), 64, false);
-                BVNodeId addr = base;
+                BVNodeId extra_off = 0;
                 if (op == Opcode::load_indexed) {
                     BVNodeId idx = gpu_coerce_width(ctx, get_v(inst->operand(1)), 64, true);
-                    if (inst->scale() > 1) {
-                        idx = gpu_mul_or_shl(ctx, 64, idx, bv_const(ctx, 64, inst->scale()));
-                    }
-                    addr = gpu_add_addr64(ctx, base, idx);
+                    extra_off = (inst->scale() > 1)
+                        ? gpu_mul_or_shl(ctx, 64, idx, bv_const(ctx, 64, inst->scale())) : idx;
                 }
                 if (inst->offset() != 0) {
-                    addr = gpu_add_addr64(ctx, addr, bv_const(ctx, 64, static_cast<uint64_t>(inst->offset())));
+                    BVNodeId c_off = bv_const(ctx, 64, static_cast<uint64_t>(inst->offset()));
+                    extra_off = extra_off ? gpu_add_addr64(ctx, extra_off, c_off) : c_off;
                 }
                 uint32_t nbytes = rw / 8;
-                record_global_access(ctx, trace, env, cur.cond, false, addr, nbytes, 0, inst);
-                res = env.read_mem(ctx, false, trace.global_stores, addr, nbytes);
+                if (!lctx.try_local_load(ctx, env, trace, cur.cond, base, extra_off, nbytes, inst, cur.local_slots, res)) {
+                    BVNodeId addr = extra_off ? gpu_add_addr64(ctx, base, extra_off) : base;
+                    record_global_access(ctx, trace, env, cur.cond, false, addr, nbytes, 0, inst);
+                    res = env.read_mem(ctx, false, trace.global_stores, addr, nbytes);
+                }
                 break;
             }
             case Opcode::store:
             case Opcode::store_indexed: {
                 BVNodeId base = gpu_coerce_width(ctx, get_v(inst->operand(0)), 64, false);
-                BVNodeId addr = base;
                 const Value* val_op = (op == Opcode::store_indexed) ? inst->operand(2) : inst->operand(1);
+                if (!val_op || val_op->type().is_vector()) {
+                    trace.supported = false;
+                    trace.error_msg = "Vector-typed store unsupported in GPU MIR tracer";
+                    return trace;
+                }
+                BVNodeId extra_off = 0;
                 if (op == Opcode::store_indexed) {
                     BVNodeId idx = gpu_coerce_width(ctx, get_v(inst->operand(1)), 64, true);
-                    if (inst->scale() > 1) {
-                        idx = gpu_mul_or_shl(ctx, 64, idx, bv_const(ctx, 64, inst->scale()));
-                    }
-                    addr = gpu_add_addr64(ctx, base, idx);
+                    extra_off = (inst->scale() > 1)
+                        ? gpu_mul_or_shl(ctx, 64, idx, bv_const(ctx, 64, inst->scale())) : idx;
                 }
                 if (inst->offset() != 0) {
-                    addr = gpu_add_addr64(ctx, addr, bv_const(ctx, 64, static_cast<uint64_t>(inst->offset())));
+                    BVNodeId c_off = bv_const(ctx, 64, static_cast<uint64_t>(inst->offset()));
+                    extra_off = extra_off ? gpu_add_addr64(ctx, extra_off, c_off) : c_off;
                 }
                 uint32_t vw = gpu_type_bv_width(val_op->type());
                 if (vw == 0) vw = 32;
                 BVNodeId val = gpu_coerce_width(ctx, get_v(val_op), vw, false);
                 uint32_t nbytes = vw / 8;
-                record_global_access(ctx, trace, env, cur.cond, true, addr, nbytes, 0, inst);
-                trace.global_stores.push_back({cur.cond, addr, nbytes, val});
+                if (!lctx.try_local_store(ctx, trace, cur.cond, base, extra_off, nbytes, val, inst, cur.local_slots)) {
+                    BVNodeId addr = extra_off ? gpu_add_addr64(ctx, base, extra_off) : base;
+                    record_global_access(ctx, trace, env, cur.cond, true, addr, nbytes, 0, inst);
+                    trace.global_stores.push_back({cur.cond, addr, nbytes, val});
+                }
                 break;
             }
             case Opcode::call: {
@@ -845,6 +886,11 @@ GpuExecTrace execute_gpu_mir(
                         BVNodeId cv = gpu_coerce_width(ctx, get_v(inst->operand(2 + c)), 32);
                         trace.global_stores.push_back({cur.cond, bv_const(ctx, 64, 0x6000000000001000ULL + loc * 16 + c * 4), 4, cv});
                     }
+                } else if (handle_mir_extra_math_call(ctx, env, inst, sym, rw, get_v, res)) {
+                } else if (handle_mir_ray_query_call(
+                               ctx, env, trace, lctx, inst, sym, cur.cond,
+                               cur.rq_states, cur.composites, get_v, res)) {
+                    if (!trace.supported) return trace;
                 } else if (handle_mir_desc_and_image_call(
                                ctx, env, trace, inst, sym, cur.cond, desc_row_bytes,
                                cur.composites, get_v, res)) {
@@ -910,7 +956,7 @@ GpuExecTrace execute_gpu_mir(
                 break;
             }
             case Opcode::br:
-                route_edge(cur_idx, inst->branch_target(), cur.cond, cur.vals, cur.composites);
+                route_edge(cur_idx, inst->branch_target(), cur.cond, cur.vals, cur.composites, cur.local_slots, cur.rq_states);
                 break;
             case Opcode::br_if: {
                 BVNodeId c1 = as_cond1(inst->operand(0));
@@ -921,8 +967,8 @@ GpuExecTrace execute_gpu_mir(
                 if (!t_zero && !f_zero && is_loop_branch_block[cur_idx]) {
                     ++sym_visits[cur_idx];
                 }
-                route_edge(cur_idx, inst->true_target(), t_cond, cur.vals, cur.composites);
-                route_edge(cur_idx, inst->false_target(), f_cond, cur.vals, cur.composites);
+                route_edge(cur_idx, inst->true_target(), t_cond, cur.vals, cur.composites, cur.local_slots, cur.rq_states);
+                route_edge(cur_idx, inst->false_target(), f_cond, cur.vals, cur.composites, cur.local_slots, cur.rq_states);
                 break;
             }
             case Opcode::ret:

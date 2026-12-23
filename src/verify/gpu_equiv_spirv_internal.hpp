@@ -9,8 +9,6 @@
 
 namespace brass::verify::spirv_detail {
 
-constexpr uint64_t kGpuLocalBase0 = 0x5000000000000000ULL;
-
 struct SpirvAccessChainInfo {
     bool is_push_const = false;
     bool is_workgroup = false;
@@ -50,6 +48,13 @@ struct SpirvLocalVarInfo {
     uint64_t base_addr = 0;
     spirv::Id pointee_ty = 0;
     uint32_t elem_bytes = 4;
+    uint32_t byte_size = 0;
+};
+
+struct SpirvRqMatInfo {
+    bool is_o2w = true;
+    BVNodeId rq_state = 0;
+    BVNodeId kind = 0;
 };
 
 struct SpirvModuleInfo {
@@ -63,6 +68,7 @@ struct SpirvModuleInfo {
     std::unordered_map<spirv::Id, SpirvDescBufInfo> desc_buf_vars;
     std::unordered_map<spirv::Id, SpirvDescImgInfo> desc_img_vars;
     std::unordered_map<spirv::Id, std::pair<uint32_t, uint32_t>> desc_sampler_vars;
+    std::unordered_map<spirv::Id, std::pair<uint32_t, uint32_t>> desc_as_vars;
     std::unordered_map<spirv::Id, uint32_t> array_strides;
     std::unordered_map<uint64_t, uint32_t> member_offsets;
     std::unordered_map<spirv::Id, std::vector<spirv::Id>> struct_members;
@@ -94,8 +100,12 @@ struct SpirvExecState {
     std::unordered_map<spirv::Id, SpirvAccessChainInfo> chains = {};
     std::unordered_map<spirv::Id, SpirvDescImgInfo> img_refs = {};
     std::unordered_map<spirv::Id, std::pair<uint32_t, uint32_t>> sampler_refs = {};
+    std::unordered_map<spirv::Id, std::pair<uint32_t, uint32_t>> as_refs = {};
     std::unordered_map<spirv::Id, SpirvLocalVarInfo> local_vars = {};
     std::unordered_map<uint64_t, BVNodeId> local_slots = {};
+    std::unordered_map<spirv::Id, uint64_t> rq_vars = {};
+    std::unordered_map<uint64_t, BVNodeId> rq_states = {};
+    std::unordered_map<spirv::Id, SpirvRqMatInfo> rq_mats = {};
 };
 
 struct SpirvExecContext {
@@ -179,6 +189,14 @@ bool handle_spirv_image_and_desc_op(
     const spirv::Inst& inst,
     uint32_t rw,
     bool is_fl,
+    const spirv::TypeInfo* rti,
+    BVNodeId& out_res);
+
+bool handle_spirv_ray_query_op(
+    SpirvExecContext& sc,
+    SpirvExecState& cur,
+    const spirv::Inst& inst,
+    uint32_t rw,
     const spirv::TypeInfo* rti,
     BVNodeId& out_res);
 

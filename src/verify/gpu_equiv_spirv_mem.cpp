@@ -90,20 +90,44 @@ void handle_spirv_access_chain(
         spirv::Id cur_ty = wg_root
             ? (minfo.workgroup_var_type.count(base_id) ? minfo.workgroup_var_type[base_id] : 0)
             : cur.chains[base_id].wg_cur_ty;
-        BVNodeId flat_idx = wg_root ? 0 : cur.chains[base_id].elem_idx;
+        BVNodeId flat64 = wg_root ? bv_const(ctx, 64, 0) : gpu_coerce_width(ctx, cur.chains[base_id].elem_idx, 64, false);
+        BVNodeId single_idx32 = 0;
         bool first = wg_root;
+        bool multi_dim = !wg_root || inst.operands.size() > 2;
         for (size_t k = 1; k < inst.operands.size(); ++k) {
-            BVNodeId idx32 = gpu_coerce_width(ctx, get_v(inst.operands[k].value), 32, false);
+            BVNodeId raw_i = get_v(inst.operands[k].value);
+            if (ctx.width(raw_i) > 32u) {
+                sc.trace.supported = false;
+                sc.trace.error_msg = "64-bit OpAccessChain index on Workgroup array unsupported";
+                return;
+            }
+            if (!multi_dim) {
+                single_idx32 = gpu_coerce_width(ctx, raw_i, 32, false);
+                const spirv::TypeInfo* cur_ti = cur_ty ? mod.type_info(cur_ty) : nullptr;
+                cur_ty = (cur_ti && cur_ti->op == spv::OpTypeArray) ? cur_ti->elem : 0;
+                break;
+            }
+            BVNodeId idx64 = gpu_coerce_width(ctx, raw_i, 64, false);
             const spirv::TypeInfo* cur_ti = cur_ty ? mod.type_info(cur_ty) : nullptr;
             if (first) {
-                flat_idx = idx32;
+                flat64 = idx64;
                 first = false;
             } else {
                 uint32_t dim = container_dim(minfo, ctx, cur_ty, cur_ti);
-                flat_idx = bv_bin(ctx, BVOp::Add, 32,
-                    gpu_mul_or_shl(ctx, 32, flat_idx, bv_const(ctx, 32, dim)), idx32);
+                if (dim == 0u) {
+                    sc.trace.supported = false;
+                    sc.trace.error_msg = "Unresolved Workgroup array dimension in OpAccessChain";
+                    return;
+                }
+                flat64 = bv_bin(ctx, BVOp::Add, 64,
+                    gpu_mul_or_shl(ctx, 64, flat64, bv_const(ctx, 64, dim)), idx64);
             }
             cur_ty = (cur_ti && cur_ti->op == spv::OpTypeArray) ? cur_ti->elem : 0;
+        }
+        BVNodeId flat_idx = single_idx32;
+        if (multi_dim) {
+            BVNodeId sat_oob = bv_bin(ctx, BVOp::Uge, 1, flat64, bv_const(ctx, 64, 0x10000000ULL));
+            flat_idx = bv_ite(ctx, 32, sat_oob, bv_const(ctx, 32, 0xFFFFFFFFu), gpu_coerce_width(ctx, flat64, 32, false));
         }
         SpirvAccessChainInfo info;
         info.is_workgroup = true;
@@ -113,18 +137,29 @@ void handle_spirv_access_chain(
         cur.chains[inst.result] = info;
     } else if (resolve_local_chain(mod, cur, minfo, base_id, is_root, loc_base, loc_ty, loc_idx, loc_eb)) {
         spirv::Id cur_ty = loc_ty;
-        BVNodeId flat_idx = loc_idx;
+        BVNodeId flat_idx = is_root ? bv_const(ctx, 64, 0) : gpu_coerce_width(ctx, loc_idx, 64, false);
         bool first = is_root;
         for (size_t k = 1; k < inst.operands.size(); ++k) {
-            BVNodeId idx32 = gpu_coerce_width(ctx, get_v(inst.operands[k].value), 32, false);
+            BVNodeId raw_i = get_v(inst.operands[k].value);
+            if (ctx.width(raw_i) > 32u) {
+                sc.trace.supported = false;
+                sc.trace.error_msg = "64-bit OpAccessChain index on local array unsupported";
+                return;
+            }
+            BVNodeId idx64 = gpu_coerce_width(ctx, raw_i, 64, false);
             const spirv::TypeInfo* cur_ti = cur_ty ? mod.type_info(cur_ty) : nullptr;
             if (first) {
-                flat_idx = idx32;
+                flat_idx = idx64;
                 first = false;
             } else {
                 uint32_t dim = container_dim(minfo, ctx, cur_ty, cur_ti);
-                flat_idx = bv_bin(ctx, BVOp::Add, 32,
-                    gpu_mul_or_shl(ctx, 32, flat_idx, bv_const(ctx, 32, dim)), idx32);
+                if (dim == 0u) {
+                    sc.trace.supported = false;
+                    sc.trace.error_msg = "Unresolved local array dimension in OpAccessChain";
+                    return;
+                }
+                flat_idx = bv_bin(ctx, BVOp::Add, 64,
+                    gpu_mul_or_shl(ctx, 64, flat_idx, bv_const(ctx, 64, dim)), idx64);
             }
             cur_ty = (cur_ti && (cur_ti->op == spv::OpTypeArray || cur_ti->op == spv::OpTypeVector ||
                                  cur_ti->op == spv::OpTypeMatrix))
@@ -271,10 +306,12 @@ void handle_spirv_load(
         cur.img_refs[inst.result] = minfo.desc_img_vars[ptr_id];
     } else if (minfo.desc_sampler_vars.count(ptr_id)) {
         cur.sampler_refs[inst.result] = minfo.desc_sampler_vars[ptr_id];
+    } else if (minfo.desc_as_vars.count(ptr_id)) {
+        cur.as_refs[inst.result] = minfo.desc_as_vars[ptr_id];
     } else if (rti && (rti->op == spv::OpTypeImage || rti->op == spv::OpTypeSampledImage ||
-                       rti->op == spv::OpTypeSampler)) {
+                       rti->op == spv::OpTypeSampler || rti->op == spv::OpTypeAccelerationStructureKHR)) {
         trace.supported = false;
-        trace.error_msg = "Unresolved image/sampler descriptor variable in SPIR-V OpLoad";
+        trace.error_msg = "Unresolved image/sampler/accel_struct descriptor variable in SPIR-V OpLoad";
         return;
     } else if (minfo.var_composites.count(ptr_id)) {
         cur.composites[inst.result] = minfo.var_composites[ptr_id];
@@ -282,28 +319,48 @@ void handle_spirv_load(
         out_res = minfo.var_scalars[ptr_id];
     } else if (resolve_local_chain(mod, cur, minfo, ptr_id, is_loc_root, lbase, lty, lidx, leb)) {
         uint32_t nb = std::max(1u, rw / 8u);
+        uint32_t lbsz = 0;
+        for (const auto& [k, lv] : cur.local_vars) { if (lv.base_addr == lbase) { lbsz = lv.byte_size; break; } }
+        if (lbsz == 0) {
+            for (const auto& [k, lv] : minfo.private_vars) { if (lv.base_addr == lbase) { lbsz = lv.byte_size; break; } }
+        }
+        BVNodeId eff_idx_b = is_loc_root ? bv_const(ctx, 64, 0) : gpu_coerce_width(ctx, lidx, 64, false);
+        BVNodeId byte_off_b = gpu_mul_or_shl(ctx, 64, eff_idx_b, bv_const(ctx, 64, leb));
+        uint32_t lidx_id = static_cast<uint32_t>((lbase - kGpuLocalBase0) / kGpuSharedStride);
+        record_local_access(ctx, trace, cur.cond, false, lidx_id, byte_off_b, nb, lbsz);
         const bool const_idx = is_loc_root || (lidx != 0 && bv_node(ctx, lidx).op == BVOp::Const);
+        bool slot_hit = false;
         if (const_idx && !sc.dirty_local_bases.count(lbase)) {
             uint64_t elem_off = is_loc_root ? 0ULL : bv_node(ctx, lidx).imm;
-            uint64_t skey = lbase + elem_off * leb;
-            auto lsit = cur.local_slots.find(skey);
-            BVNodeId lv = (lsit != cur.local_slots.end()) ? lsit->second : bv_const(ctx, rw, 0);
             if (rti && rti->op == spv::OpTypeVector) {
                 uint32_t ew = spirv_type_width(mod, rti->elem);
                 std::vector<BVNodeId> elems;
+                bool all_hit = true;
                 for (uint32_t c = 0; c < std::max(1u, rti->width); ++c) {
                     auto eit = cur.local_slots.find(lbase + (elem_off + c) * std::max(1u, ew / 8u));
-                    elems.push_back(eit != cur.local_slots.end() ? eit->second : bv_const(ctx, ew, 0));
+                    if (eit == cur.local_slots.end() || ctx.width(eit->second) != ew) { all_hit = false; break; }
+                    elems.push_back(eit->second);
+                }
+                if (all_hit) { cur.composites[inst.result] = std::move(elems); slot_hit = true; }
+            } else {
+                auto lsit = cur.local_slots.find(lbase + elem_off * leb);
+                if (lsit != cur.local_slots.end() && ctx.width(lsit->second) == rw) {
+                    out_res = lsit->second;
+                    slot_hit = true;
+                }
+            }
+        }
+        if (!slot_hit) {
+            BVNodeId addr64 = gpu_add_addr64(ctx, bv_const(ctx, 64, lbase), byte_off_b);
+            out_res = env.read_mem(ctx, true, sc.sym_local_stores, addr64, nb);
+            if (rti && rti->op == spv::OpTypeVector && rti->width > 0) {
+                uint32_t ew = spirv_type_width(mod, rti->elem);
+                std::vector<BVNodeId> elems;
+                for (uint32_t c = 0; c < rti->width; ++c) {
+                    elems.push_back(bv_extract(ctx, (c + 1) * ew - 1, c * ew, out_res));
                 }
                 cur.composites[inst.result] = std::move(elems);
-            } else {
-                out_res = gpu_coerce_width(ctx, lv, rw, false);
             }
-        } else {
-            BVNodeId eff_idx = is_loc_root ? bv_const(ctx, 64, 0) : gpu_coerce_width(ctx, lidx, 64, false);
-            BVNodeId byte_off = gpu_mul_or_shl(ctx, 64, eff_idx, bv_const(ctx, 64, leb));
-            BVNodeId addr64 = gpu_add_addr64(ctx, bv_const(ctx, 64, lbase), byte_off);
-            out_res = env.read_mem(ctx, true, sc.sym_local_stores, addr64, nb);
         }
     } else if (cur.chains.count(ptr_id)) {
         const auto& ch = cur.chains[ptr_id];
@@ -411,6 +468,15 @@ void handle_spirv_store(
             trace.global_stores.push_back({cur.cond, bv_const(ctx, 64, base_addr), 4, cv});
         }
     } else if (resolve_local_chain(mod, cur, minfo, ptr_id, is_loc_root, lbase, lty, lidx, leb)) {
+        uint32_t lbsz = 0;
+        for (const auto& [k, lv] : cur.local_vars) { if (lv.base_addr == lbase) { lbsz = lv.byte_size; break; } }
+        if (lbsz == 0) {
+            for (const auto& [k, lv] : minfo.private_vars) { if (lv.base_addr == lbase) { lbsz = lv.byte_size; break; } }
+        }
+        BVNodeId eff_idx_b = is_loc_root ? bv_const(ctx, 64, 0) : gpu_coerce_width(ctx, lidx, 64, false);
+        BVNodeId byte_off_b = gpu_mul_or_shl(ctx, 64, eff_idx_b, bv_const(ctx, 64, leb));
+        uint32_t lidx_id = static_cast<uint32_t>((lbase - kGpuLocalBase0) / kGpuSharedStride);
+        record_local_access(ctx, trace, cur.cond, true, lidx_id, byte_off_b, nb, lbsz);
         if (is_loc_root || (lidx != 0 && bv_node(ctx, lidx).op == BVOp::Const)) {
             uint64_t elem_off = is_loc_root ? 0ULL : bv_node(ctx, lidx).imm;
             if (cur.composites.count(val_id) && !cur.composites[val_id].empty()) {
@@ -845,123 +911,6 @@ bool handle_spirv_image_and_desc_op(
         return true;
     }
     return false;
-}
-
-bool handle_spirv_atomic(
-    SpirvExecContext& sc,
-    SpirvExecState& cur,
-    const spirv::Inst& inst,
-    uint32_t rw,
-    const spirv::TypeInfo* rti,
-    BVNodeId& out_res) {
-    BVContext& ctx = sc.ctx;
-    const spirv::Module& mod = sc.mod;
-    GpuSymEnv& env = sc.env;
-    SpirvModuleInfo& minfo = sc.minfo;
-    GpuExecTrace& trace = sc.trace;
-    auto get_v = [&](spirv::Id id) -> BVNodeId {
-        auto it = cur.vals.find(id);
-        return (it != cur.vals.end()) ? it->second : bv_const(ctx, 32, 0);
-    };
-    const bool is_cas = (inst.op == spv::OpAtomicCompareExchange);
-    if (inst.operands.size() != (is_cas ? 6u : 4u)) {
-        trace.supported = false;
-        trace.error_msg = "Malformed SPIR-V OpAtomic operand count";
-        return false;
-    }
-    const spirv::Id ptr_id = inst.operands[0].value;
-    auto lookup_scalar = [&](spirv::Id id, uint32_t expect_w, BVNodeId& out_v) -> bool {
-        auto it = cur.vals.find(id);
-        if (it == cur.vals.end() || ctx.width(it->second) != expect_w) return false;
-        out_v = it->second;
-        return true;
-    };
-    BVNodeId arg = 0;
-    BVNodeId cmp = 0;
-    const uint32_t nb = std::max(1u, rw / 8u);
-    const bool is_sh = cur.chains.count(ptr_id) && cur.chains[ptr_id].is_workgroup;
-    const bool is_desc = cur.chains.count(ptr_id) && cur.chains[ptr_id].is_desc_buf;
-    if (is_desc || (is_sh && env.record_shared_atomics)) {
-        if (!lookup_scalar(inst.operands[is_cas ? 4 : 3].value, rw, arg) ||
-            (is_cas && !lookup_scalar(inst.operands[5].value, rw, cmp))) {
-            trace.supported = false;
-            trace.error_msg = "Unresolved or mismatched-width operand in SPIR-V OpAtomic";
-            return false;
-        }
-    } else {
-        arg = gpu_coerce_width(ctx, get_v(inst.operands[is_cas ? 4 : 3].value), rw);
-        cmp = is_cas ? gpu_coerce_width(ctx, get_v(inst.operands[5].value), rw) : 0;
-    }
-    BVNodeId caddr = 0;
-    if (is_sh) {
-        const auto& ch = cur.chains[ptr_id];
-        record_shared_access(ctx, trace, cur.cond, false, ch.index, ch.elem_idx, nb);
-        record_shared_access(ctx, trace, cur.cond, true, ch.index, ch.elem_idx, nb);
-        caddr = make_shared_canonical_addr(ctx, ch.index, ch.elem_idx, nb);
-    } else if (is_desc) {
-        const auto& ch = cur.chains[ptr_id];
-        if (!ch.desc_buf_is_storage || ch.desc_buf_elem_bytes != nb || (nb != 4u && nb != 8u) ||
-            !rti || rti->op != spv::OpTypeInt || (rw != 32u && rw != 64u)) {
-            trace.supported = false;
-            trace.error_msg = "SPIR-V OpAtomic on read-only Uniform or mismatched descriptor buffer element";
-            return false;
-        }
-        caddr = ch.direct_val;
-    } else {
-        auto ptit = minfo.value_types.find(ptr_id);
-        const spirv::TypeInfo* pti = (ptit != minfo.value_types.end()) ? mod.type_info(ptit->second) : nullptr;
-        if (!pti || pti->op != spv::OpTypePointer ||
-            pti->storage != spv::StorageClassPhysicalStorageBuffer) {
-            trace.supported = false;
-            trace.error_msg = "Unresolved non-physical pointer in SPIR-V OpAtomic";
-            return false;
-        }
-        caddr = gpu_coerce_width(ctx, get_v(ptr_id), 64);
-        record_global_access(ctx, trace, env, cur.cond, false, caddr, nb);
-        record_global_access(ctx, trace, env, cur.cond, true, caddr, nb);
-    }
-    auto& st_vec = is_sh ? trace.shared_stores : trace.global_stores;
-    BVNodeId old_v = env.read_mem(ctx, is_sh, st_vec, caddr, nb);
-    BVNodeId new_v = arg;
-    uint32_t op_tag = 0;
-    if (inst.op == spv::OpAtomicIAdd) { op_tag = 1u; new_v = bv_bin(ctx, BVOp::Add, rw, old_v, arg); }
-    else if (inst.op == spv::OpAtomicFAddEXT) { op_tag = 11u; new_v = env.eval_uf(ctx, "fp_add", {old_v, arg}, rw, true); }
-    else if (inst.op == spv::OpAtomicSMin) { op_tag = 2u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Slt, 1, old_v, arg), old_v, arg); }
-    else if (inst.op == spv::OpAtomicUMin) { op_tag = 3u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ult, 1, old_v, arg), old_v, arg); }
-    else if (inst.op == spv::OpAtomicSMax) { op_tag = 4u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Sgt, 1, old_v, arg), old_v, arg); }
-    else if (inst.op == spv::OpAtomicUMax) { op_tag = 5u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Ugt, 1, old_v, arg), old_v, arg); }
-    else if (inst.op == spv::OpAtomicExchange) { op_tag = 6u; }
-    else if (inst.op == spv::OpAtomicAnd) { op_tag = 7u; new_v = bv_bin(ctx, BVOp::And, rw, old_v, arg); }
-    else if (inst.op == spv::OpAtomicOr) { op_tag = 8u; new_v = bv_bin(ctx, BVOp::Or, rw, old_v, arg); }
-    else if (inst.op == spv::OpAtomicXor) { op_tag = 9u; new_v = bv_bin(ctx, BVOp::Xor, rw, old_v, arg); }
-    else if (is_cas) { op_tag = 10u; new_v = bv_ite(ctx, rw, bv_bin(ctx, BVOp::Eq, 1, old_v, cmp), arg, old_v); }
-    st_vec.push_back({cur.cond, caddr, nb, new_v});
-    if (is_desc || (is_sh && env.record_shared_atomics)) {
-        BVNodeId sc_id = 0, sem_id = 0, nsem_id = 0;
-        if (op_tag == 0u ||
-            !lookup_scalar(inst.operands[1].value, 32u, sc_id) ||
-            !lookup_scalar(inst.operands[2].value, 32u, sem_id) ||
-            (is_cas && !lookup_scalar(inst.operands[3].value, 32u, nsem_id))) {
-            trace.supported = false;
-            trace.error_msg = "Unresolved or non-32-bit scope/semantics in SPIR-V OpAtomic";
-            return false;
-        }
-        const BVNode sc_n = bv_node(ctx, sc_id);
-        const BVNode sem_n = bv_node(ctx, sem_id);
-        const BVNode nsem_n = is_cas ? bv_node(ctx, nsem_id) : BVNode{};
-        if (sc_n.op != BVOp::Const || sem_n.op != BVOp::Const ||
-            (is_cas && nsem_n.op != BVOp::Const)) {
-            trace.supported = false;
-            trace.error_msg = "Non-constant scope/semantics in SPIR-V OpAtomic";
-            return false;
-        }
-        const uint32_t scope_c = static_cast<uint32_t>(sc_n.imm);
-        const uint64_t sem_c = static_cast<uint64_t>(static_cast<uint32_t>(sem_n.imm)) |
-                               (is_cas ? (static_cast<uint64_t>(static_cast<uint32_t>(nsem_n.imm)) << 32) : 0ULL);
-        trace.atomics.push_back({cur.cond, caddr, nb, op_tag, scope_c, sem_c, arg, cmp});
-    }
-    out_res = old_v;
-    return true;
 }
 
 } // namespace brass::verify::spirv_detail
