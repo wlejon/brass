@@ -25,6 +25,12 @@ GpuExecTrace execute_gpu_mir(
     trace.domain_assumption = bv_true(ctx);
     trace.div_zero_safe = bv_true(ctx);
 
+    const auto unsupported = [&trace](const char* why) {
+        trace.supported = false;
+        trace.error_msg = why;
+        return trace;
+    };
+
     if (fn.blocks().empty()) return trace;
 
     const auto& fn_blocks = fn.blocks();
@@ -170,9 +176,7 @@ GpuExecTrace execute_gpu_mir(
 
     while (!worklist.empty()) {
         if (++total_steps > step_budget) {
-            trace.supported = false;
-            trace.error_msg = "MIR GPU symbolic execution exceeded block step budget";
-            return trace;
+            return unsupported("MIR GPU symbolic execution exceeded block step budget");
         }
         auto best_it = std::min_element(worklist.begin(), worklist.end(),
             [&](const ActiveState& a, const ActiveState& b) {
@@ -504,20 +508,13 @@ GpuExecTrace execute_gpu_mir(
             case Opcode::alloca_: {
                 const int32_t bsz = inst->imm_i32();
                 if (bsz <= 0 || static_cast<uint64_t>(bsz) > kGpuSharedWindowHalf) {
-                    trace.supported = false;
-                    trace.error_msg = "Invalid alloca size in GPU MIR tracer";
-                    return trace;
+                    return unsupported("Invalid alloca size in GPU MIR tracer");
                 }
                 res = lctx.alloc_local(ctx, static_cast<uint32_t>(bsz));
                 break;
             }
             case Opcode::load:
             case Opcode::load_indexed: {
-                if (inst->type().is_vector()) {
-                    trace.supported = false;
-                    trace.error_msg = "Vector-typed load unsupported in GPU MIR tracer";
-                    return trace;
-                }
                 BVNodeId base = gpu_coerce_width(ctx, get_v(inst->operand(0)), 64, false);
                 BVNodeId extra_off = 0;
                 if (op == Opcode::load_indexed) {
@@ -528,6 +525,14 @@ GpuExecTrace execute_gpu_mir(
                 if (inst->offset() != 0) {
                     BVNodeId c_off = bv_const(ctx, 64, static_cast<uint64_t>(inst->offset()));
                     extra_off = extra_off ? gpu_add_addr64(ctx, extra_off, c_off) : c_off;
+                }
+                if (inst->type().is_vector()) {
+                    std::vector<BVNodeId> lanes;
+                    if (!trace_vector_load(ctx, env, trace, lctx, cur.cond, base, extra_off, inst, cur.local_slots, lanes)) {
+                        return unsupported("Vector load the GPU MIR tracer has no lanes for");
+                    }
+                    cur.composites[inst->result()->id()] = std::move(lanes);
+                    break;
                 }
                 uint32_t nbytes = rw / 8;
                 if (!lctx.try_local_load(ctx, env, trace, cur.cond, base, extra_off, nbytes, inst, cur.local_slots, res)) {
@@ -541,10 +546,8 @@ GpuExecTrace execute_gpu_mir(
             case Opcode::store_indexed: {
                 BVNodeId base = gpu_coerce_width(ctx, get_v(inst->operand(0)), 64, false);
                 const Value* val_op = (op == Opcode::store_indexed) ? inst->operand(2) : inst->operand(1);
-                if (!val_op || val_op->type().is_vector()) {
-                    trace.supported = false;
-                    trace.error_msg = "Vector-typed store unsupported in GPU MIR tracer";
-                    return trace;
+                if (!val_op) {
+                    return unsupported("Malformed store in GPU MIR tracer");
                 }
                 BVNodeId extra_off = 0;
                 if (op == Opcode::store_indexed) {
@@ -555,6 +558,15 @@ GpuExecTrace execute_gpu_mir(
                 if (inst->offset() != 0) {
                     BVNodeId c_off = bv_const(ctx, 64, static_cast<uint64_t>(inst->offset()));
                     extra_off = extra_off ? gpu_add_addr64(ctx, extra_off, c_off) : c_off;
+                }
+                if (val_op->type().is_vector()) {
+                    const auto vit = cur.composites.find(val_op->id());
+                    if (vit == cur.composites.end() ||
+                        !trace_vector_store(ctx, env, trace, lctx, cur.cond, cur.demoted, base, extra_off, val_op->type(), inst,
+                                            cur.local_slots, vit->second)) {
+                        return unsupported("Store of a vector whose lanes the GPU MIR tracer does not know");
+                    }
+                    break;
                 }
                 uint32_t vw = gpu_type_bv_width(val_op->type());
                 if (vw == 0) vw = 32;
@@ -616,9 +628,7 @@ GpuExecTrace execute_gpu_mir(
                     uint32_t arr_idx = 0;
                     BVNodeId base_byte_off = 0, base_elem_idx = 0;
                     if (!resolve_shared_address(ctx, ptr, trace.shared_allocs, arr_idx, base_byte_off, base_elem_idx)) {
-                        trace.supported = false;
-                        trace.error_msg = "Unresolved shared memory pointer in GPU MIR load";
-                        return trace;
+                        return unsupported("Unresolved shared memory pointer in GPU MIR load");
                     }
                     BVNodeId byte_off = base_byte_off;
                     BVNodeId elem_idx = base_elem_idx;
@@ -648,9 +658,7 @@ GpuExecTrace execute_gpu_mir(
                     uint32_t arr_idx = 0;
                     BVNodeId base_byte_off = 0, base_elem_idx = 0;
                     if (!resolve_shared_address(ctx, ptr, trace.shared_allocs, arr_idx, base_byte_off, base_elem_idx)) {
-                        trace.supported = false;
-                        trace.error_msg = "Unresolved shared memory pointer in GPU MIR store";
-                        return trace;
+                        return unsupported("Unresolved shared memory pointer in GPU MIR store");
                     }
                     BVNodeId byte_off = base_byte_off;
                     BVNodeId elem_idx = base_elem_idx;
@@ -709,9 +717,7 @@ GpuExecTrace execute_gpu_mir(
                     const bool is_sh = sym.find("_shared_") != std::string_view::npos;
                     const bool is_cas = sym.find("_cas_") != std::string_view::npos;
                     if (inst->operand_count() < (is_cas ? 3u : 2u)) {
-                        trace.supported = false;
-                        trace.error_msg = "Malformed ptx_atom_* operand count in GPU MIR tracer";
-                        return trace;
+                        return unsupported("Malformed ptx_atom_* operand count in GPU MIR tracer");
                     }
                     BVNodeId ptr = gpu_coerce_width(ctx, get_v(inst->operand(0)), 64);
                     // Note: MIR ptx_atom_*_cas_* operand order is (ptr, cmp, val).
@@ -723,9 +729,7 @@ GpuExecTrace execute_gpu_mir(
                         uint32_t arr_idx = 0;
                         BVNodeId boff = 0, eidx = 0;
                         if (!resolve_shared_address(ctx, ptr, trace.shared_allocs, arr_idx, boff, eidx)) {
-                            trace.supported = false;
-                            trace.error_msg = "Unresolved shared memory pointer in GPU MIR atomic";
-                            return trace;
+                            return unsupported("Unresolved shared memory pointer in GPU MIR atomic");
                         }
                         record_shared_access(ctx, trace, cur.cond, false, arr_idx, eidx, nb, boff, inst);
                         record_shared_access(ctx, trace, cur.cond, true, arr_idx, eidx, nb, boff, inst);
@@ -899,9 +903,7 @@ GpuExecTrace execute_gpu_mir(
                     BVNodeId sv = gpu_coerce_width(ctx, get_v(inst->operand(0)), ew ? ew : 32u);
                     cur.composites[inst->result()->id()] = std::vector<BVNodeId>(lanes, sv);
                 } else {
-                    trace.supported = false;
-                    trace.error_msg = "Malformed vbroadcast in GPU tracer";
-                    return trace;
+                    return unsupported("Malformed vbroadcast in GPU tracer");
                 }
                 break;
             }
@@ -911,18 +913,14 @@ GpuExecTrace execute_gpu_mir(
                     auto vit = vec_op ? cur.composites.find(vec_op->id()) : cur.composites.end();
                     const uint32_t lane = inst->lane();
                     if (vit == cur.composites.end() || lane >= vit->second.size()) {
-                        trace.supported = false;
-                        trace.error_msg = "vinsert_lane operand missing composite vector or out-of-range lane in GPU tracer";
-                        return trace;
+                        return unsupported("vinsert_lane operand missing composite vector or out-of-range lane in GPU tracer");
                     }
                     std::vector<BVNodeId> elems = vit->second;
                     const uint32_t ew = inst->type().is_vector() ? gpu_type_bv_width(inst->type().element_type()) : 32u;
                     elems[lane] = gpu_coerce_width(ctx, get_v(inst->operand(1)), ew ? ew : 32u);
                     cur.composites[inst->result()->id()] = std::move(elems);
                 } else {
-                    trace.supported = false;
-                    trace.error_msg = "Malformed vinsert_lane in GPU tracer";
-                    return trace;
+                    return unsupported("Malformed vinsert_lane in GPU tracer");
                 }
                 break;
             }
@@ -934,14 +932,10 @@ GpuExecTrace execute_gpu_mir(
                     if (vit != cur.composites.end() && lane < vit->second.size()) {
                         res = gpu_coerce_width(ctx, vit->second[lane], rw, false);
                     } else {
-                        trace.supported = false;
-                        trace.error_msg = "vextract_lane operand missing composite vector in GPU tracer";
-                        return trace;
+                        return unsupported("vextract_lane operand missing composite vector in GPU tracer");
                     }
                 } else {
-                    trace.supported = false;
-                    trace.error_msg = "Malformed vextract_lane in GPU tracer";
-                    return trace;
+                    return unsupported("Malformed vextract_lane in GPU tracer");
                 }
                 break;
             }

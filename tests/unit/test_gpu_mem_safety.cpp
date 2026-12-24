@@ -554,7 +554,8 @@ TEST_CASE("GPU Mem Safety - SPIR-V Local Array SClamp and OpFunctionCall Out-Par
     opts.check_global_bounds = false;
     GpuMemorySafetyResult r = verify_spirv_memory_safety(m, opts);
     CHECK(r.is_safe());
-    CHECK_EQ(r.shared_accesses_proven, 1u);
+    // The one in shared memory, and the four of the function's own variables.
+    CHECK_EQ(r.shared_accesses_proven, 5u);
 }
 
 TEST_CASE("GPU Mem Safety - Divisibility ParamConstraint Proves GLU-Style Indexing") {

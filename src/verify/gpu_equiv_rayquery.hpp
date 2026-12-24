@@ -63,4 +63,13 @@ bool handle_mir_ray_query_call(
     const std::function<BVNodeId(const Value*)>& get_v,
     BVNodeId& out_res);
 
+// A vector's load and store (gpu_equiv_mir_vector.cpp): false for one whose
+// lanes have no value here, or that is only partly in the function's own memory.
+bool trace_vector_load(BVContext& ctx, GpuSymEnv& env, GpuExecTrace& trace, GpuMirLocalCtx& locals, BVNodeId cond,
+                       BVNodeId base, BVNodeId off, const Instruction* inst,
+                       const std::unordered_map<uint64_t, BVNodeId>& local_slots, std::vector<BVNodeId>& lanes);
+bool trace_vector_store(BVContext& ctx, GpuSymEnv& env, GpuExecTrace& trace, GpuMirLocalCtx& locals, BVNodeId cond,
+                        BVNodeId demoted, BVNodeId base, BVNodeId off, const Type& type, const Instruction* inst,
+                        std::unordered_map<uint64_t, BVNodeId>& local_slots, const std::vector<BVNodeId>& lanes);
+
 } // namespace brass::verify
