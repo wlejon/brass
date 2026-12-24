@@ -6,6 +6,7 @@
 #include <brass/runtime/tiering.hpp>
 #include <memory>
 #include <unordered_map>
+#include <functional>
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
@@ -87,7 +88,11 @@ public:
     void release_program();
     // Drops this program's queued OSR compiles and waits out the running
     // ones; a loop whose compile was dropped asks again on a later backedge.
-    void stop_compiles();
+    // `cancel_others`, if given, runs once the compiles here know that they
+    // are being stopped: a front end cancels its own builds in it, and an
+    // entry whose build that ends is dropped, not compiled from the
+    // interpreter's MIR instead. One thread at a time calls this.
+    void stop_compiles(const std::function<void()>& cancel_others = {});
 
     // Statistics
     uint64_t total_osr_migrations() const noexcept { return total_osr_migrations_.load(std::memory_order_relaxed); }

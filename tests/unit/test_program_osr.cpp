@@ -269,8 +269,10 @@ TEST_CASE("Program OSR - a compile that is running gives up when it is stopped, 
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         go.store(true);
     });
-    prog.osr().stop_compiles();
+    bool told = false;
+    prog.osr().stop_compiles([&] { told = true; });
     release.join();
+    CHECK(told);
     CHECK(!prog.osr().has_active_entry("osr_sum"));
 
     // Dropped, not refused: the loop asks again and gets its code.

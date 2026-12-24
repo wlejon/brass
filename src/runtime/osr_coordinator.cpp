@@ -121,9 +121,10 @@ void OsrCoordinator::note_deopt(const std::shared_ptr<Entry>& e, uint32_t resume
     }
 }
 
-void OsrCoordinator::stop_compiles() {
+void OsrCoordinator::stop_compiles(const std::function<void()>& cancel_others) {
     CompilePool& pool = CompilePool::shared();
     stopping_.store(true, std::memory_order_release);
+    if (cancel_others) cancel_others();
     pool.cancel(this);
     pool.wait_owner(this);
     stopping_.store(false, std::memory_order_release);
@@ -133,6 +134,8 @@ void OsrCoordinator::stop_compiles() {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto it = entries_.begin(); it != entries_.end();) {
             if (it->second->state.load(std::memory_order_acquire) == Entry::State::Compiling) {
+                // (A thread waiting for it stops waiting, and asks again.)
+                it->second->state.store(Entry::State::Failed, std::memory_order_release);
                 it = entries_.erase(it);
             } else {
                 ++it;
