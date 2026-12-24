@@ -83,11 +83,20 @@ public:
     // For a sampling profiler reading ANOTHER thread while that thread is
     // suspended: `top` is the value in that thread's thread_frame_top() slot
     // (whose address the thread took itself, since the slot is thread-local).
-    // Fills up to `cap` of its frames, innermost first — each record's address
-    // and its MIR function (null for bytecode compiled without one) — and
-    // returns how many it filled. No allocation, no lock, no call.
+    // Fills up to `cap` of its frames, innermost first — each record's
+    // address, its MIR function (null for bytecode compiled without one) and
+    // where in its bytecode it is — and returns how many it filled. No
+    // allocation, no lock, no call.
+    struct SuspendedPosition {
+        const BytecodeFunction* code = nullptr;
+        uint32_t pc = 0;
+        // The source position of the instruction (InterpretedFrameInfo::loc);
+        // with the thread resumed, while the code is still there.
+        DebugLoc loc() const;
+    };
     static size_t read_suspended_frames(const FastFrame* top, const void** frame_addresses,
-                                        const Function** functions, size_t cap) noexcept;
+                                        const Function** functions, SuspendedPosition* positions,
+                                        size_t cap) noexcept;
 
     // Module management
     void set_module(const Module* mod);

@@ -147,12 +147,18 @@ void FastInterpreter::for_each_frame_on_thread(const std::function<bool(const In
     }
 }
 
+DebugLoc FastInterpreter::SuspendedPosition::loc() const {
+    return code ? code->get_line_info(pc) : DebugLoc{};
+}
+
 size_t FastInterpreter::read_suspended_frames(const FastFrame* top, const void** frame_addresses,
-                                              const Function** functions, size_t cap) noexcept {
+                                              const Function** functions, SuspendedPosition* positions,
+                                              size_t cap) noexcept {
     size_t n = 0;
     for (const FastFrame* f = top; f && n < cap; f = f->thread_prev) {
         frame_addresses[n] = f;
         functions[n] = f->mir_fn;
+        positions[n] = {f->bfn, f->pc};
         ++n;
     }
     return n;
