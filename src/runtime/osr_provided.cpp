@@ -102,8 +102,9 @@ bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& head
 
     std::shared_ptr<codegen::JitExecutionEngine> jit;
     MultiTierPipeline::OsrBuiltModule made;
-    const std::string name = std::string(fn.name()) + ".osr" + std::to_string(header.id());
-    const std::string body_name = name + ".body";
+    // The entry is named as the stub it is, for a profile's sample in it.
+    const std::string body_name = std::string(fn.name()) + ".osr" + std::to_string(header.id());
+    const std::string name = "__osr_enter_" + body_name;
     try {
         const auto live_in = block_live_ins(fn, {&header});
         std::unordered_map<const Value*, const Value*> held;  // a value, uncast -> the live one with its bits
