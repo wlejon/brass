@@ -117,8 +117,48 @@ bool find_jit_unwind_entry_nonblocking(uintptr_t ip, const void** function_entry
     return found;
 }
 
+#if !defined(_M_ARM64) && !defined(__aarch64__)
+
+UnwindPc find_unwind_entry_nonblocking(uintptr_t ip, const void** function_entry, uintptr_t* image_base) noexcept {
+    MEMORY_BASIC_INFORMATION region;
+    if (::VirtualQuery(reinterpret_cast<const void*>(ip), &region, sizeof(region)) != sizeof(region) ||
+        region.State != MEM_COMMIT) {
+        return UnwindPc::Unknown;
+    }
+    if (region.Type != MEM_IMAGE) {
+        return find_jit_unwind_entry_nonblocking(ip, function_entry, image_base) ? UnwindPc::Found : UnwindPc::Unknown;
+    }
+    constexpr DWORD kRuns = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((region.Protect & kRuns) == 0) return UnwindPc::Unknown;
+    const auto base = reinterpret_cast<uintptr_t>(region.AllocationBase);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return UnwindPc::Unknown;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + static_cast<uintptr_t>(dos->e_lfanew));
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return UnwindPc::Unknown;
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    const auto* first = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dir.VirtualAddress);
+    const RUNTIME_FUNCTION* last = first + dir.Size / sizeof(RUNTIME_FUNCTION);
+    const auto rva = static_cast<uint32_t>(ip - base);
+    // Sorted by address, as the linker must leave them.
+    const RUNTIME_FUNCTION* at = std::upper_bound(
+        first, last, rva, [](uint32_t v, const RUNTIME_FUNCTION& f) { return v < f.BeginAddress; });
+    if (at == first || rva >= (--at)->EndAddress) return UnwindPc::Leaf;
+    // An entry may stand for another one (RUNTIME_FUNCTION_INDIRECT).
+    if (at->UnwindData & 1u) at = reinterpret_cast<const RUNTIME_FUNCTION*>(base + (at->UnwindData & ~1u));
+    if (function_entry) *function_entry = at;
+    if (image_base) *image_base = base;
+    return UnwindPc::Found;
+}
+
 #else
 
+UnwindPc find_unwind_entry_nonblocking(uintptr_t, const void**, uintptr_t*) noexcept { return UnwindPc::Unknown; }
+
+#endif
+
+#else
+
+UnwindPc find_unwind_entry_nonblocking(uintptr_t, const void**, uintptr_t*) noexcept { return UnwindPc::Unknown; }
 void register_jit_unwind_table(const void*, uint32_t, uintptr_t) noexcept {}
 void unregister_jit_unwind_table(const void*) noexcept {}
 bool find_jit_unwind_entry_nonblocking(uintptr_t, const void**, uintptr_t*) noexcept { return false; }

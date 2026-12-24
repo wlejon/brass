@@ -32,4 +32,17 @@ void unregister_jit_unwind_table(const void* table) noexcept;
 // registry is busy on another thread (no waiting, no allocation).
 bool find_jit_unwind_entry_nonblocking(uintptr_t ip, const void** function_entry, uintptr_t* image_base) noexcept;
 
+// What a pc is to a walk up a suspended thread's stack.
+enum class UnwindPc {
+    Unknown,  // no code we know, or the registry is busy: the walk ends
+    Leaf,     // in a loaded image, in no function with unwind data: its return address is at the stack pointer
+    Found,
+};
+
+// The same for a pc in any code: a loaded image's, by the exception directory
+// in its own headers, or a registered table's. RtlLookupFunctionEntry takes
+// the loader's function-table lock for an image too, and a thread suspended
+// while it loads or unloads a DLL holds it. Windows x64; Unknown elsewhere.
+UnwindPc find_unwind_entry_nonblocking(uintptr_t ip, const void** function_entry, uintptr_t* image_base) noexcept;
+
 }  // namespace brass::debug
