@@ -265,6 +265,10 @@ public:
         // `$generic_t2__twin` targets) rather than deoptimizing into Brass's
         // Tier-0 interpreter.
         bool self_contained_resumes = false;
+        // With no module: the build was given up because the program is being
+        // stopped, not because it cannot be made. The function or the loop is
+        // as it was before it asked, and asks again.
+        bool cancelled = false;
     };
     struct OsrArgument {
         const Value* value = nullptr;  // of the frame's function, live into the header

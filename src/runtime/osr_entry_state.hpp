@@ -57,6 +57,9 @@ struct OsrCoordinator::Entry {
     // the plan's: what its parameters are, in order. Its call is the frame's
     // to the end, so it has no exits and is not left.
     bool provided = false;
+    // Its request left the frame's values in seen_ (OsrCoordinator::drop).
+    bool seen_kept = false;
+    bool build_cancelled = false;  // the front end gave its build up for a stop (the compiling worker's)
     std::vector<MultiTierPipeline::OsrArgument> arguments;
     std::shared_ptr<void> owner;  // the tables the code reads
 };

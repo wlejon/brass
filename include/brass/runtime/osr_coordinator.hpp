@@ -132,7 +132,8 @@ private:
     // has no entry.
     std::unique_ptr<Module> copy_entry(const Function& fn, const BasicBlock& header, const std::shared_ptr<Entry>& e,
                                        const std::vector<std::string>& targets);
-    void compile_entry(const Function& fn, Module& copy, const std::shared_ptr<Entry>& e);
+    // False when it could not be made, or was stopped.
+    bool compile_entry(const Function& fn, Module& copy, const std::shared_ptr<Entry>& e);
     // A guard of `e`'s code failed: past the deopt threshold the entry is
     // never entered again (osr_coordinator.cpp). `resume_id` is the failing
     // guard's.
@@ -154,9 +155,16 @@ private:
     TieringRegistry* const registry_ = nullptr; // null: the default program
     bool enabled_ = false;
     uint64_t threshold_ = BACKEDGE_OSR_THRESHOLD;
+    // Forgets an entry whose compile was given up for a stop, and what its
+    // request recorded: the loop asks again at a later backedge. Under mutex_.
+    void drop(const std::shared_ptr<Entry>& e);
+
     // Set while stop_compiles waits: a compile that is running looks at it
-    // between its stages and gives up.
+    // between its stages and gives up. `stops_` counts the times it was set,
+    // after it is: a compile that fails with the flag down again tells by it
+    // whether it was stopped or cannot be made.
     std::atomic<bool> stopping_{false};
+    std::atomic<uint64_t> stops_{0};
     std::atomic<uint64_t> total_osr_migrations_{0};
     std::atomic<uint64_t> total_osr_leaves_{0};
     std::atomic<uint64_t> total_osr_exits_{0};

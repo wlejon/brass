@@ -311,11 +311,13 @@ void BackgroundCompiler::run_task(CompileTask& task) {
     try {
         const auto cancelled = [&] { return stopping_.load(std::memory_order_acquire); };
         bool installed_via_provider = false;
+        bool provider_cancelled = false;
         if (!cancelled() && task.provider_snapshot.has_value()) {
             FunctionDispatchTable& table = installer_.dispatch_table();
             auto provider = table.pipeline().tier2_module_provider();
             if (provider.build_on_worker) {
                 auto built = provider.build_on_worker(task.function_name, std::move(task.provider_snapshot));
+                provider_cancelled = !built.module && built.cancelled;
                 if (!cancelled() && built.module) {
                     if (task.copy_source) {
                         detail::bind_declared_handles(table, *built.module, *task.copy_source);
@@ -327,7 +329,7 @@ void BackgroundCompiler::run_task(CompileTask& task) {
                 }
             }
         }
-        if (cancelled()) {
+        if (cancelled() || provider_cancelled) {
             res = {false, nullptr, "cancelled", 0};
         } else if (!installed_via_provider) {
             if (task.copy_source && !take_deferred_copy(task)) {

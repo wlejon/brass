@@ -122,6 +122,7 @@ void OsrCoordinator::note_deopt(const std::shared_ptr<Entry>& e, uint32_t resume
 void OsrCoordinator::stop_compiles(const std::function<void()>& cancel_others) {
     CompilePool& pool = CompilePool::shared();
     stopping_.store(true, std::memory_order_release);
+    stops_.fetch_add(1, std::memory_order_acq_rel);
     if (cancel_others) cancel_others();
     pool.cancel(this);
     pool.wait_owner(this);
@@ -130,16 +131,24 @@ void OsrCoordinator::stop_compiles(const std::function<void()>& cancel_others) {
     // compiling was dropped.
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            if (it->second->state.load(std::memory_order_acquire) == Entry::State::Compiling) {
-                // (A thread that just took hold of it must not see it Compiling.)
-                it->second->state.store(Entry::State::Failed, std::memory_order_release);
-                it = entries_.erase(it);
-            } else {
-                ++it;
-            }
+        std::vector<std::shared_ptr<Entry>> dropped;
+        for (const auto& [header, e] : entries_) {
+            if (e->state.load(std::memory_order_acquire) == Entry::State::Compiling) dropped.push_back(e);
         }
+        for (const auto& e : dropped) drop(e);
     }
+}
+
+void OsrCoordinator::drop(const std::shared_ptr<Entry>& e) {
+    const auto it = entries_.find(e->header);
+    if (it == entries_.end() || it->second != e || e->state.load(std::memory_order_acquire) == Entry::State::Ready) return;
+    // (A thread that just took hold of it must not see it Compiling.)
+    e->state.store(Entry::State::Failed, std::memory_order_release);
+    if (e->seen_kept) {
+        const auto seen = seen_.find(e->header);
+        if (seen != seen_.end() && !seen->second.empty()) seen->second.pop_back();
+    }
+    entries_.erase(it);
 }
 
 bool OsrCoordinator::runs_program() const noexcept {
@@ -272,20 +281,28 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
     // SSA repair), so they run on the worker, ahead of the compile, while
     // the interpreter carries on with the loop.
     std::shared_ptr<ProvidedRequest> provided = request_provided(fn, header, frame);
+    if (provided) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        e->seen_kept = true;
+    }
     auto job = [this, &fn, hdr = &header, e, provided, targets = detail::speculated_call_targets(table, fn.name())] {
+        // Stopped, the entry is dropped: the loop may be compiled another time.
+        const uint64_t stops = stops_.load(std::memory_order_acquire);
+        const bool stopping = stopping_.load(std::memory_order_acquire);
+        const auto stopped = [&] {
+            if (!stopping && !stopping_.load(std::memory_order_acquire) && stops_.load(std::memory_order_acquire) == stops &&
+                !e->build_cancelled) return false;
+            std::lock_guard<std::mutex> lock(mutex_);
+            drop(e);
+            return true;
+        };
         if (provided && compile_provided(fn, *hdr, *provided, e)) return;
-        // Stopped, the entry stays Compiling: stop_compiles drops it, and
-        // the loop may be compiled another time.
-        if (stopping_.load(std::memory_order_acquire)) return;
+        if (stopped()) return;
         std::unique_ptr<Module> mod = copy_entry(fn, *hdr, e, targets);
-        if (!mod) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                e->state.store(Entry::State::Failed, std::memory_order_release);
-            }
-            return;
-        }
-        compile_entry(fn, *mod, e);
+        if (mod && compile_entry(fn, *mod, e)) return;
+        if (stopped()) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        e->state.store(Entry::State::Failed, std::memory_order_release);
     };
     if (!CompilePool::shared().submit(this, kOsrPriority, std::move(job))) fail("the compile pool refused the job");
 }
@@ -342,7 +359,7 @@ std::unique_ptr<Module> OsrCoordinator::copy_entry(const Function& fn, const Bas
     return mod;
 }
 
-void OsrCoordinator::compile_entry(const Function& fn, Module& copy, const std::shared_ptr<Entry>& shared) {
+bool OsrCoordinator::compile_entry(const Function& fn, Module& copy, const std::shared_ptr<Entry>& shared) {
     Entry& e = *shared;
     Module* const mod = &copy;
     TierEventScope timed(TierEventKind::OsrCompile, fn.name());
@@ -350,11 +367,7 @@ void OsrCoordinator::compile_entry(const Function& fn, Module& copy, const std::
     PhaseTimeSubject timing_subject(timing_name);
     auto fail = [&](std::string_view why) {
         timed.fail(why);
-        if (stopping_.load(std::memory_order_acquire)) return;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            e.state.store(Entry::State::Failed, std::memory_order_release);
-        }
+        return false;
     };
     FunctionDispatchTable& table = registry().dispatch_table();
     MultiTierPipeline& pipeline = table.pipeline();
@@ -443,6 +456,7 @@ void OsrCoordinator::compile_entry(const Function& fn, Module& copy, const std::
         std::lock_guard<std::mutex> lock(mutex_);
         e.state.store(Entry::State::Ready, std::memory_order_release);
     }
+    return true;
 }
 
 bool OsrCoordinator::enter(const Function& fn, FastFrame& frame, const Entry& e, RuntimeValue& out_result) {

@@ -136,6 +136,7 @@ bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& head
             return out;
         };
         made = provider.build_osr_on_worker(ask, std::move(request.snapshot));
+        e.build_cancelled = !made.built.module && made.built.cancelled;
         if (stopping_.load(std::memory_order_acquire)) return false;
         Module* mod = made.built.module.get();
         if (!mod) return false;
