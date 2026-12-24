@@ -37,7 +37,9 @@ namespace brass::runtime {
 // program's host is told of it under the function's own name, so a stack
 // trace shows the loop's frame as the function's. A loop the plan refuses (in
 // a function with resume points, or live across it a gcref or a vector)
-// stays interpreted. An interpreter running
+// stays interpreted. A front end that rebuilds its functions for tier 2 may
+// build the loop's code too (MultiTierPipeline::Tier2ModuleProvider): that
+// code finishes the frame's whole call. An interpreter running
 // outside such a program (the reference Interpreter, or a FastInterpreter
 // whose program's pipeline is not initialized) only counts its backedges.
 //
@@ -105,7 +107,21 @@ private:
     OsrCoordinator();
 
     struct Entry;
-    void request_entry(const Function& fn, const BasicBlock& header, const std::shared_ptr<Entry>& e);
+    void request_entry(const Function& fn, const BasicBlock& header, const FastFrame& frame,
+                       const std::shared_ptr<Entry>& e);
+    // The front end's own code for the loop (MultiTierPipeline::
+    // Tier2ModuleProvider::build_osr_on_worker, osr_provided.cpp): what the
+    // interpreter's thread hands the worker, null when there is no provider;
+    // the build, false when the front end has none and the loop's MIR is
+    // compiled as it is; and the way in, which asks for another when the
+    // frame's values are not what the code was built to take.
+    struct ProvidedRequest;
+    std::shared_ptr<ProvidedRequest> request_provided(const Function& fn, const BasicBlock& header,
+                                                      const FastFrame& frame);
+    bool compile_provided(const Function& fn, const BasicBlock& header, ProvidedRequest& request,
+                          const std::shared_ptr<Entry>& e);
+    bool enter_provided(const Function& fn, FastFrame& frame, const std::shared_ptr<Entry>& e,
+                        RuntimeValue& out_result);
     // On the compiling worker: plans `e` and copies its entry function with
     // the bodies it calls (and `targets`, the call targets the interpreter's
     // feedback speculates on) into a module of its own; null when the loop
@@ -127,6 +143,10 @@ private:
     // many times each loop header's entry was replaced.
     std::vector<std::shared_ptr<Entry>> retired_;
     std::unordered_map<const BasicBlock*, uint32_t> reoptimizations_;
+    // The frames' values seen at a loop header when its provided code was
+    // asked for, by value id: the first request's, and of each frame it was
+    // then wrong for.
+    std::unordered_map<const BasicBlock*, std::vector<std::vector<uint64_t>>> seen_;
 
     TieringRegistry* const registry_ = nullptr; // null: the default program
     bool enabled_ = false;

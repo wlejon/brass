@@ -13,6 +13,7 @@
 #include <brass/target/target.hpp>
 #include <brass/vm/fast_interpreter.hpp>
 #include "../vm/fast_interpreter_impl.hpp"
+#include "osr_entry_state.hpp"
 #include "tier2_link.hpp"
 #include <brass/core/phase_times.hpp>
 #include <stdexcept>
@@ -22,61 +23,7 @@
 
 namespace brass::runtime {
 
-struct OsrCoordinator::Entry {
-    // Invalid: the code's speculation failed deopt_threshold times; it is
-    // never entered again, but frames may still be running it, so it stays
-    // alive (retired_) until the program is released.
-    enum class State : uint8_t { Compiling, Ready, Failed, Invalid };
-    std::atomic<State> state{State::Compiling};
-    OsrEntryPlan plan;
-    std::string name;
-    std::shared_ptr<codegen::JitExecutionEngine> jit;
-    void* entry = nullptr;
-    const BasicBlock* header = nullptr;
-    std::atomic<uint64_t> deopts{0};
-    std::atomic<uint32_t> polls{0};
-    mutable std::atomic<bool> entered{false};
-    // The code's leave flag (OsrEntryPlan::leave_check), read by the code at
-    // each backedge to its header: set when the code is invalidated, so a
-    // frame still in it goes back to the interpreter there instead of
-    // calling a failing callee copy on every iteration.
-    mutable std::atomic<uint64_t> leave{0};
-    // Under the coordinator's mutex: for a loop header of the same function
-    // a frame asked at while this entry compiled, whether `header` can be
-    // reached from it (block_reaches).
-    std::unordered_map<const BasicBlock*, bool> reached_from;
-    // Where a frame goes on after each exit of the plan (enter): the exit
-    // block's pc and the registers of its values, worked out against the
-    // frame's bytecode by the first thread to enter; the program's other
-    // threads wait for it. `resumable` false: some exit has no pc or a value
-    // no register, and the code is not entered.
-    struct ExitResume {
-        uint32_t pc = 0;
-        std::vector<uint32_t> regs;
-    };
-    mutable std::once_flag resumes_known;
-    mutable bool resumable = false;
-    mutable std::vector<ExitResume> resumes;
-};
-
 namespace {
-
-// The OSR'd frame is the native code's while it runs: the interpreter's
-// record of it leaves the thread's frame chain, so a stack walk sees the
-// function once, as the native frame.
-class HiddenFrame {
-public:
-    explicit HiddenFrame(FastFrame& frame) noexcept : top_(FastInterpreter::thread_frame_top()), saved_(top_) {
-        top_ = frame.thread_prev;
-    }
-    ~HiddenFrame() { top_ = saved_; }
-    HiddenFrame(const HiddenFrame&) = delete;
-    HiddenFrame& operator=(const HiddenFrame&) = delete;
-
-private:
-    FastFrame*& top_;
-    FastFrame* saved_;
-};
 
 constexpr uint8_t kOsrPriority = 120;
 constexpr uint32_t kWaitPolls = 256;
@@ -279,7 +226,7 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
         e = it->second;
     }
     if (start) {
-        request_entry(fn, *loop_header, e);
+        request_entry(fn, *loop_header, frame, e);
         return false;
     }
     Entry::State st = e->state.load(std::memory_order_acquire);
@@ -293,10 +240,12 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
         st = e->state.load(std::memory_order_acquire);
     }
     if (st != Entry::State::Ready) return false;
+    if (e->provided) return enter_provided(fn, frame, e, out_result);
     return enter(fn, frame, *e, out_result);
 }
 
-void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header, const std::shared_ptr<Entry>& e) {
+void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header, const FastFrame& frame,
+                                   const std::shared_ptr<Entry>& e) {
     TierEventScope timed(TierEventKind::OsrRequest, fn.name());
     auto fail = [&](std::string_view why) {
         timed.fail(why);
@@ -339,7 +288,9 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
     // change, and take milliseconds (a loop nest's liveness, the region's
     // SSA repair), so they run on the worker, ahead of the compile, while
     // the interpreter carries on with the loop.
-    auto job = [this, &fn, hdr = &header, e, handle, targets = detail::speculated_call_targets(table, fn.name())] {
+    std::shared_ptr<ProvidedRequest> provided = request_provided(fn, header, frame);
+    auto job = [this, &fn, hdr = &header, e, provided, targets = detail::speculated_call_targets(table, fn.name())] {
+        if (provided && compile_provided(fn, *hdr, *provided, e)) return;
         std::unique_ptr<Module> mod = copy_entry(fn, *hdr, e, targets);
         if (!mod) {
             {

@@ -54,6 +54,12 @@ public:
     std::vector<BasicBlock*>& blocks() noexcept { return blocks_; }
     size_t block_count() const noexcept { return blocks_.size(); }
 
+    // The front end's number of a value of the body, and the value's id: what
+    // a front end needs to find its own values in a frame of the function
+    // (MultiTierPipeline::OsrRequest). Empty where it recorded none.
+    const std::vector<std::pair<uint32_t, uint32_t>>& source_values() const noexcept { return source_values_; }
+    void set_source_values(std::vector<std::pair<uint32_t, uint32_t>> v) noexcept { source_values_ = std::move(v); }
+
     // A lazy function is a definition whose body its module builds on first
     // use (Module::set_body_provider, Module::materialize): until then it
     // has no blocks, and nothing may read its blocks, which another thread
@@ -268,6 +274,7 @@ private:
     std::vector<Type> param_types_;
     std::vector<bool> param_noalias_;
 
+    std::vector<std::pair<uint32_t, uint32_t>> source_values_;
     std::vector<BasicBlock*> blocks_;
     Module* parent_ = nullptr;
 

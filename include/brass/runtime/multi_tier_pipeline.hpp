@@ -266,9 +266,36 @@ public:
         // Tier-0 interpreter.
         bool self_contained_resumes = false;
     };
+    struct OsrArgument {
+        const Value* value = nullptr;  // of the frame's function, live into the header
+        uint8_t held = 0;              // the front end's: how the value is passed
+    };
+    struct OsrBuiltModule {
+        Tier2BuiltModule built;
+        std::vector<OsrArgument> arguments;  // the parameters of the function `entry_name`
+    };
+    struct OsrRequest {
+        const Function* fn = nullptr;
+        const BasicBlock* header = nullptr;
+        std::string entry_name;  // what the function made is to be called
+        // The value of the function that holds value `id` at the header, null
+        // when the frame does not have it there.
+        std::function<const Value*(uint32_t id)> live;
+        // The bits a value held in each frame seen at the header.
+        std::function<std::vector<uint64_t>(const Value& value)> seen;
+    };
     struct Tier2ModuleProvider {
         std::function<std::any(std::string_view fn_name)> snapshot_on_mutator;
         std::function<Tier2BuiltModule(std::string_view fn_name, std::any snapshot)> build_on_worker;
+        // The same for a frame of the function halfway through a loop
+        // (osr_coordinator.hpp): a function that takes the loop's live values
+        // and finishes the frame's call. No module: the loop's MIR is
+        // compiled as it is.
+        std::function<std::any(std::string_view fn_name)> snapshot_osr_on_mutator;
+        std::function<OsrBuiltModule(const OsrRequest& request, std::any snapshot)> build_osr_on_worker;
+        // The bits `held` (OsrArgument) carries of a value of the frame;
+        // false when the value is not one it can carry.
+        bool (*osr_argument)(uint8_t held, uint64_t bits, uint64_t& out) = nullptr;
     };
     void set_tier2_module_provider(Tier2ModuleProvider provider);
     Tier2ModuleProvider tier2_module_provider() const;
