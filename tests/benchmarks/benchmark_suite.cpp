@@ -192,6 +192,10 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--check-ratchet") {
             check_ratchet = true;
+        } else if (arg == "--only-compile") {
+            std::vector<BenchmarkResult> only;
+            run_compile_speed_benchmark(only);
+            return 0;
         } else if (arg == "--one-attempt") {
             one_attempt = true;
         } else if (arg == "--update-ratchet") {
@@ -235,6 +239,7 @@ int main(int argc, char** argv) {
                       << "  --force                   Record goldens even when the machine was busy\n"
                       << "  --cpu <n>                 Pin the benchmark thread to logical CPU n; -1 = no pinning\n"
                       << "                            (default " << kDefaultBenchCpu << "; env BRASS_BENCH_CPU)\n"
+                      << "  --only-compile            Run the compile-speed benchmark alone\n"
                       << "  -h, --help                Show this help message\n";
             return 0;
         }

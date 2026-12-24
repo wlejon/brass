@@ -179,6 +179,17 @@ list(APPEND BRASS_SOURCES "${_brass_fingerprint_cpp}")
 add_library(brass STATIC ${BRASS_SOURCES})
 add_library(brass::brass ALIAS brass)
 
+# brass::fast_new: operator new and delete from blocks kept per thread
+# (fast_new/fast_new.cpp says how; Windows only, nothing elsewhere). Compiled
+# into each program and shared library that links it, a static library's users
+# among them, and replaces that module's operators.
+add_library(brass_fast_new INTERFACE)
+add_library(brass::fast_new ALIAS brass_fast_new)
+if(WIN32)
+    target_sources(brass_fast_new INTERFACE
+        "$<$<IN_LIST:$<TARGET_PROPERTY:TYPE>,EXECUTABLE;SHARED_LIBRARY;MODULE_LIBRARY>:${CMAKE_CURRENT_SOURCE_DIR}/fast_new/fast_new.cpp>")
+endif()
+
 # brass_bind_eh_symbols(<target>): an executable that links AOT objects and
 # brass itself, with no runtime image exporting the canonical throw,
 # personality and coroutine-frame names (include/brass/runtime/exception.hpp,

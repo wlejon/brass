@@ -633,6 +633,14 @@ else()
     endif()
 endif()
 
+# operator new from blocks kept per thread (fast_new/fast_new.cpp).
+if(WIN32)
+    add_executable(brass_fast_new_test unit/fast_new_threads.cpp)
+    target_link_libraries(brass_fast_new_test PRIVATE brass::fast_new)
+    add_test(NAME fast_new_threads COMMAND brass_fast_new_test)
+    set_tests_properties(fast_new_threads PROPERTIES LABELS "correctness")
+endif()
+
 # Benchmarks
 add_executable(brass_benchmarks
     benchmarks/benchmark_suite.cpp
@@ -663,6 +671,7 @@ target_compile_definitions(brass_benchmarks
 target_link_libraries(brass_benchmarks
     PRIVATE
         brass
+        brass::fast_new
 )
 
 # Performance targets, not correctness: labelled "perf" so correctness runs
