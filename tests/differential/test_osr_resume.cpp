@@ -252,7 +252,7 @@ TEST_CASE("OSR resume - the entry plan carries the header's parameters first and
     CHECK(plan->exits[0].values[0] == done->param(0));
 }
 
-TEST_CASE("OSR resume - no entry at the entry block, into a function with an unguarded resume point, or carrying a gcref") {
+TEST_CASE("OSR resume - no entry at the entry block, into a function with an unguarded resume point, or past a gcref of an enclosing loop") {
     std::string why;
     {
         auto mod = parse_or_fail(kSumLoop);
@@ -291,6 +291,8 @@ resume_table {
         CHECK(!why.empty());
     }
     {
+        // bb1 defines the object and bb2's loop comes back through it, so an
+        // entry at bb2 would hold it in a stack slot, which roots nothing.
         auto mod = parse_or_fail(R"(module @osr_resume_gcref
 extern @brass_gc_alloc
 func @f(%n: i64) -> i64 {
@@ -298,23 +300,29 @@ bb0:
   %sz = iconst.i64 16
   %m = iconst.i64 0
   %t = iconst.i32 1
-  %o = call.gcref @brass_gc_alloc(%sz, %m, %t)
   %z = iconst.i64 0
-  br bb1(%z)
-bb1(%i: i64):
-  store.i64 %o, 0, %i
   %one = iconst.i64 1
+  br bb1(%z)
+bb1(%k: i64):
+  %o = call.gcref @brass_gc_alloc(%sz, %m, %t)
+  br bb2(%k)
+bb2(%i: i64):
+  store.i64 %o, 0, %i
   %j = add %i, %one
-  %c = slt %j, %n
-  br_if %c, bb1(%j), bb2
-bb2:
+  %d = and.i64 %j, %one
+  %c = eq.i64 %d, %one
+  br_if %c, bb2(%j), bb3
+bb3:
+  %e = slt %j, %n
+  br_if %e, bb1(%j), bb4
+bb4:
   %v = load.i64 %o, 0
   ret %v
 }
 )");
         const Function& fn = *mod->get_function("f");
         why.clear();
-        CHECK(!plan_osr_entry(fn, *block_named(fn, "bb1"), &why).has_value());
+        CHECK(!plan_osr_entry(fn, *block_named(fn, "bb2"), &why).has_value());
         CHECK(!why.empty());
     }
 }

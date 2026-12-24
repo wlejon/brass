@@ -84,8 +84,9 @@ struct OsrEntryPlan {
 };
 
 // Plans the OSR entry of `fn` at `block`; nothing (with `why`) when it has
-// none: a coroutine (resume points), the entry block itself, or a live
-// value the buffer cannot carry (a vector, a gcref). leave_check is off;
+// none: a coroutine not lowered yet, the entry block itself, a block that
+// comes back to itself only through a suspend, or a live value the entry
+// cannot carry (a vector, a gcref defined inside the loop). leave_check is off;
 // the caller that can set the flag turns it on (region_has_call says when
 // it would ever be read set).
 std::optional<OsrEntryPlan> plan_osr_entry(const Function& fn, const BasicBlock& block, std::string* why = nullptr);

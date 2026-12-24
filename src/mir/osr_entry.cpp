@@ -4,6 +4,7 @@
 #include <brass/mir/osr_entry.hpp>
 #include <brass/mir/block_liveness.hpp>
 #include <brass/mir/builder.hpp>
+#include <brass/mir/coro_transform.hpp>
 #include <brass/mir/sroa.hpp>
 #include <brass/mir/uses.hpp>
 #include <brass/mir/verifier.hpp>
@@ -31,16 +32,18 @@ bool is_rematerializable(const Value* v) {
 } // namespace
 
 std::optional<OsrEntryPlan> plan_osr_entry(const Function& fn, const BasicBlock& block, std::string* why) {
-    // A coroutine's resume points re-enter it mid-body, which an OSR entry
-    // cannot stand in for. A guard's resume target is different: the entry
-    // function carries the guard (not the resume table), and a failure in
-    // it finishes the call in Tier 0, at the original function's target.
-    if (fn.has_coro_frame_layout()) {
-        fail(why, "a coroutine body");
+    // A guard's resume target is not the entry function's to have: it carries
+    // the guard (not the resume table), and a failure in it finishes the call
+    // in Tier 0, at the original function's target. A lowered coroutine's
+    // suspend writes its state to the coroutine's frame and returns, and only
+    // the dispatch at the body's entry goes to its resume block, so the loop
+    // is what runs between two suspends, and a suspend in it is a `ret`.
+    if (fn.has_coro_frame_layout() && !is_lowered_coro_body(fn)) {
+        fail(why, "a coroutine body not lowered yet");
         return std::nullopt;
     }
     for (const auto& rp : fn.resume_points()) {
-        if (!fn.find_guard(rp.first)) {
+        if (!fn.find_guard(rp.first) && !(fn.has_coro_frame_layout() && (rp.first & kCoroSuspendResumeIdBit))) {
             fail(why, "resume point " + std::to_string(rp.first) + " belongs to no guard");
             return std::nullopt;
         }
@@ -68,6 +71,10 @@ std::optional<OsrEntryPlan> plan_osr_entry(const Function& fn, const BasicBlock&
             preds[s].push_back(bb);
             if (reach.insert(s).second) work.push_back(s);
         }
+    }
+    if (!preds.count(&block)) {
+        fail(why, "every way back to the block is through a suspend");
+        return std::nullopt;
     }
     std::unordered_set<const BasicBlock*> loop{&block};
     work.assign(1, &block);
@@ -114,7 +121,6 @@ std::optional<OsrEntryPlan> plan_osr_entry(const Function& fn, const BasicBlock&
     auto carried = [&](const Value* v) -> bool {
         const Type t = v->type();
         if (t.is_vector()) return fail(why, "value %" + std::to_string(v->id()) + " is a vector");
-        if (t.is_gcref()) return fail(why, "value %" + std::to_string(v->id()) + " is a gcref");
         return true;
     };
 
@@ -124,6 +130,16 @@ std::optional<OsrEntryPlan> plan_osr_entry(const Function& fn, const BasicBlock&
     }
     for (const Value* v : sorted_live(&block)) {
         if (!carried(v)) return std::nullopt;
+        // One defined in the region goes through a stack slot (below), and
+        // no slot is a gcref's root. One from outside it (a coroutine's own
+        // frame) is loaded once, on entry.
+        const BasicBlock* def = v->is_block_param()          ? v->defining_block()
+                                : v->defining_instruction() ? v->defining_instruction()->parent()
+                                                            : nullptr;
+        if (v->type().is_gcref() && def && in_region.count(def)) {
+            fail(why, "value %" + std::to_string(v->id()) + " is a gcref an enclosing loop defines");
+            return std::nullopt;
+        }
         plan.live_ins.push_back({v, is_rematerializable(v)});
     }
     // Every value an exit block reads goes back to the frame, constants

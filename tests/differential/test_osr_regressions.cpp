@@ -9,6 +9,7 @@
 #include <brass/core/diagnostics.hpp>
 #include <brass/gc/heap.hpp>
 #include <brass/gc/runtime_gc.hpp>
+#include <brass/mir/coro_transform.hpp>
 #include <brass/mir/parser.hpp>
 #include <brass/runtime/code_installer.hpp>
 #include <brass/runtime/compile_pool.hpp>
@@ -324,14 +325,93 @@ TEST_CASE("OSR regression S3-3 - a collection in OSR code roots the interpreter 
 }
 
 TEST_CASE("OSR regression S3-3 - loops carrying gcrefs answer the interpreter's result") {
-    // A gcref live into a loop header is no OSR entry's (the entry's buffer
-    // carries no gcref): these loops stay interpreted.
+    // A gcref live into a loop header is loaded on entry and rooted by the
+    // OSR code's own stack maps from there on.
     auto mod = parse_or_fail(kAllocatingLoops);
     CHECK_EQ(run_entry(*mod, "main", 0), 2100);
     CHECK_EQ(run_entry(*mod, "hold", 0), 180000);
     for (uint64_t t : {1u, 5u, 100u}) {
         CHECK_EQ(run_entry(*mod, "main", t), 2100);
         CHECK_EQ(run_entry(*mod, "hold", t), 180000);
+        uint64_t migrations = 0, collections = 0;
+        CHECK_EQ(run_entry(*mod, "hold", t, true, &migrations, &collections), 180000);
+        CHECK(migrations > 0);
+        CHECK(collections > 0);
+    }
+}
+
+// A body that never suspended while its loop was hot once ran the whole of
+// it interpreted. `body` sums a loop that allocates, suspending in it now and
+// then, and again in a loop of its own; its frame is a gcref the collector
+// moves under both.
+constexpr std::string_view kCoroLoops = R"(
+module @osr_coro
+
+extern @brass_gc_alloc
+
+func @body(%0: i64) -> i64 {
+b0:
+  %1 = iconst.i64 0
+  %2 = iconst.i64 1
+  %3 = iconst.i64 16
+  %4 = iconst.i64 63
+  br b1(%1, %1)
+
+b1(%5: i64, %6: i64):
+  %7 = call.gcref @brass_gc_alloc(%3, %1, %1)
+  store.i64 %7, 0, %5
+  %8 = load.i64 %7, 0
+  %9 = add.i64 %6, %8
+  %10 = and.i64 %5, %4
+  %11 = eq.i64 %10, %4
+  br_if %11, b2, b3(%9)
+
+b2:
+  %12 = coro_suspend.i64 %9, 1
+  %13 = add.i64 %9, %12
+  br b3(%13)
+
+b3(%14: i64):
+  %15 = add.i64 %5, %2
+  %16 = slt.i64 %15, %0
+  br_if %16, b1(%15, %14), b4(%1, %14)
+
+b4(%17: i64, %18: i64):
+  %19 = add.i64 %18, %17
+  %20 = add.i64 %17, %2
+  %21 = slt.i64 %20, %0
+  br_if %21, b4(%20, %19), b5
+
+b5:
+  ret %19
+}
+
+func @main() -> i64 {
+b0:
+  %0 = iconst.i64 300
+  %1 = iconst.i64 1000
+  %2 = coro_create @body(%0)
+  %3 = coro_resume.i64 %2, %1
+  %4 = coro_resume.i64 %2, %1
+  %5 = coro_resume.i64 %2, %1
+  %6 = coro_resume.i64 %2, %1
+  %7 = coro_resume.i64 %2, %1
+  coro_destroy %2
+  ret %7
+}
+)";
+
+TEST_CASE("OSR regression - a coroutine's hot loops enter their OSR code between suspends") {
+    // Twice 0 + 1 + ... + 299, and 1000 at each of the four suspends.
+    auto mod = parse_or_fail(kCoroLoops);
+    CHECK(lower_coroutines(*mod));
+    CHECK_EQ(run_entry(*mod, "main", 0), 93700);
+    for (uint64_t t : {1u, 5u, 100u}) {
+        for (bool stress : {false, true}) {
+            uint64_t migrations = 0;
+            CHECK_EQ(run_entry(*mod, "main", t, stress, &migrations), 93700);
+            CHECK(migrations > 0);
+        }
     }
 }
 

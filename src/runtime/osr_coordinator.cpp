@@ -312,25 +312,15 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
     FunctionHandle* handle = table.get_or_create(fn.name(), &fn);
     if (!fn.parent() || !handle || handle->mir_function() != &fn) return fail("the function's handle is another's");
 
-    // A coroutine body has no OSR entry (plan_osr_entry), but its frames
-    // resume in the body's best tier, so the whole body's Tier-2 code is what
-    // a hot loop in it wants: the frame's next resume (an `await` in the loop,
-    // the shape of work done in frame-sized slices) runs it. Without this the
-    // request failed at planning and nothing else asked, and a body called
-    // once ran every slice of its loop interpreted.
-    if (fn.has_coro_frame_layout()) {
-        MultiTierPipeline& pipeline = table.pipeline();
-        if (pipeline.config().enable_background_compile)
-            pipeline.enqueue_tier2(fn.name(), fn.parent(), handle, CompilePriority::High);
-        return fail("a coroutine body: its next resume runs the body's Tier-2 code");
-    }
-
     // Enqueue the whole function's Tier-2 code HERE on the mutator thread
     // (before submitting the OSR worker job) so a Tier2ModuleProvider can
     // snapshot live runtime ICs and slow-site counters on the mutator thread
     // rather than falling back to static-only specialization on a worker.
     // Skip 1-shot top-level entry/segment functions and enqueue at Normal
     // priority so OSR loop entries and genuinely hot functions compile first.
+    // A coroutine's at High: its frame resumes in the body's best tier, so a
+    // loop with an `await` in it (work done in frame-sized slices) runs that
+    // code from its next resume on, and may have no OSR entry of its own.
     {
         MultiTierPipeline& pipeline = table.pipeline();
         const std::string_view name = fn.name();
@@ -338,7 +328,8 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
                                     name.rfind("main.seg", 0) == 0 ||
                                     name.find("__bronze_dyn_entry_") != std::string_view::npos;
         if (pipeline.config().enable_background_compile && !isOneShotEntry) {
-            pipeline.enqueue_tier2(name, fn.parent(), handle, CompilePriority::Normal);
+            pipeline.enqueue_tier2(name, fn.parent(), handle,
+                                   fn.has_coro_frame_layout() ? CompilePriority::High : CompilePriority::Normal);
         }
     }
 
