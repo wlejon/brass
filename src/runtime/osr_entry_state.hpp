@@ -31,7 +31,6 @@ struct OsrCoordinator::Entry {
     void* entry = nullptr;
     const BasicBlock* header = nullptr;
     std::atomic<uint64_t> deopts{0};
-    std::atomic<uint32_t> polls{0};
     mutable std::atomic<bool> entered{false};
     // The code's leave flag (OsrEntryPlan::leave_check), read by the code at
     // each backedge to its header: set when the code is invalidated, so a

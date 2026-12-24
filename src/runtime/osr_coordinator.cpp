@@ -26,7 +26,6 @@ namespace brass::runtime {
 namespace {
 
 constexpr uint8_t kOsrPriority = 120;
-constexpr uint32_t kWaitPolls = 256;
 
 static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t) && std::atomic<uint64_t>::is_always_lock_free,
               "OSR code reads the leave flag as a plain u64");
@@ -84,7 +83,6 @@ void OsrCoordinator::release_program() {
         std::lock_guard<std::mutex> lock(mutex_);
         released_ = true;
     }
-    ready_cv_.notify_all();
     CompilePool& pool = CompilePool::shared();
     stopping_.store(true, std::memory_order_release);
     pool.cancel(this);
@@ -134,7 +132,7 @@ void OsrCoordinator::stop_compiles(const std::function<void()>& cancel_others) {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto it = entries_.begin(); it != entries_.end();) {
             if (it->second->state.load(std::memory_order_acquire) == Entry::State::Compiling) {
-                // (A thread waiting for it stops waiting, and asks again.)
+                // (A thread that just took hold of it must not see it Compiling.)
                 it->second->state.store(Entry::State::Failed, std::memory_order_release);
                 it = entries_.erase(it);
             } else {
@@ -142,7 +140,6 @@ void OsrCoordinator::stop_compiles(const std::function<void()>& cancel_others) {
             }
         }
     }
-    ready_cv_.notify_all();
 }
 
 bool OsrCoordinator::runs_program() const noexcept {
@@ -186,7 +183,7 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
     std::shared_ptr<Entry> e;
     bool start = false;
     {
-        std::unique_lock<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         if (released_) return false;
         auto it = entries_.find(loop_header);
         if (it == entries_.end()) {
@@ -209,19 +206,6 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
                     auto [known, fresh] = other->reached_from.emplace(loop_header, false);
                     if (fresh) known->second = block_reaches(*loop_header, *header);
                     if (!known->second) continue;
-                    if (other->polls.fetch_add(1, std::memory_order_relaxed) + 1 == kWaitPolls &&
-                        !process_exiting() && CompilePool::shared().is_running()) {
-                        std::shared_ptr<Entry> wait_other = other;
-                        ready_cv_.wait_for(lock, std::chrono::milliseconds(50), [&] {
-                            return released_ ||
-                                   wait_other->state.load(std::memory_order_acquire) != Entry::State::Compiling;
-                        });
-                        if (!released_ &&
-                            wait_other->state.load(std::memory_order_acquire) != Entry::State::Compiling &&
-                            entries_.find(loop_header) == entries_.end()) {
-                            break;
-                        }
-                    }
                     return false;
                 }
             }
@@ -236,16 +220,9 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
         request_entry(fn, *loop_header, frame, e);
         return false;
     }
-    Entry::State st = e->state.load(std::memory_order_acquire);
-    if (st == Entry::State::Compiling &&
-        e->polls.fetch_add(1, std::memory_order_relaxed) + 1 == kWaitPolls &&
-        !process_exiting() && CompilePool::shared().is_running()) {
-        std::unique_lock<std::mutex> lock(mutex_);
-        ready_cv_.wait_for(lock, std::chrono::milliseconds(50), [&] {
-            return released_ || e->state.load(std::memory_order_acquire) != Entry::State::Compiling;
-        });
-        st = e->state.load(std::memory_order_acquire);
-    }
+    const Entry::State st = e->state.load(std::memory_order_acquire);
+    // (Compiling, the frame carries on with the loop: a wait here, of up to
+    // 50 ms, sped up no loop of an idle machine, and cost an app's start 140 ms.)
     if (st != Entry::State::Ready) return false;
     if (e->provided) return enter_provided(fn, frame, e, out_result);
     return enter(fn, frame, *e, out_result);
@@ -260,7 +237,6 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
             std::lock_guard<std::mutex> lock(mutex_);
             e->state.store(Entry::State::Failed, std::memory_order_release);
         }
-        ready_cv_.notify_all();
     };
     FunctionDispatchTable& table = registry().dispatch_table();
     // The function's handle is where a failed guard of the code resumes;
@@ -307,7 +283,6 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
                 std::lock_guard<std::mutex> lock(mutex_);
                 e->state.store(Entry::State::Failed, std::memory_order_release);
             }
-            ready_cv_.notify_all();
             return;
         }
         compile_entry(fn, *mod, e);
@@ -380,7 +355,6 @@ void OsrCoordinator::compile_entry(const Function& fn, Module& copy, const std::
             std::lock_guard<std::mutex> lock(mutex_);
             e.state.store(Entry::State::Failed, std::memory_order_release);
         }
-        ready_cv_.notify_all();
     };
     FunctionDispatchTable& table = registry().dispatch_table();
     MultiTierPipeline& pipeline = table.pipeline();
@@ -469,7 +443,6 @@ void OsrCoordinator::compile_entry(const Function& fn, Module& copy, const std::
         std::lock_guard<std::mutex> lock(mutex_);
         e.state.store(Entry::State::Ready, std::memory_order_release);
     }
-    ready_cv_.notify_all();
 }
 
 bool OsrCoordinator::enter(const Function& fn, FastFrame& frame, const Entry& e, RuntimeValue& out_result) {
