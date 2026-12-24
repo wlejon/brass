@@ -314,7 +314,8 @@ public:
     // compile()). Safe for concurrent worker threads inside compile().
     void set_function_cache(cache::ArtifactCache* cache) { function_cache_ = cache; }
 
-    // Optional cooperative cancellation flag polled between functions.
+    // Optional cooperative cancellation flag polled between functions and
+    // between the stages of each.
     // Already-compiled functions stay persisted in function_cache_.
     void set_cancel_flag(const std::atomic<bool>* flag) noexcept { cancel_flag_ = flag; }
     bool was_cancelled() const noexcept { return cancelled_; }

@@ -86,8 +86,10 @@ void OsrCoordinator::release_program() {
     }
     ready_cv_.notify_all();
     CompilePool& pool = CompilePool::shared();
+    stopping_.store(true, std::memory_order_release);
     pool.cancel(this);
     pool.wait_owner(this);
+    stopping_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mutex_);
     entries_.clear();
     retired_.clear();
@@ -121,8 +123,10 @@ void OsrCoordinator::note_deopt(const std::shared_ptr<Entry>& e, uint32_t resume
 
 void OsrCoordinator::stop_compiles() {
     CompilePool& pool = CompilePool::shared();
+    stopping_.store(true, std::memory_order_release);
     pool.cancel(this);
     pool.wait_owner(this);
+    stopping_.store(false, std::memory_order_release);
     // Nothing of this coordinator's is queued or running now: an entry still
     // compiling was dropped.
     {
@@ -291,6 +295,9 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
     std::shared_ptr<ProvidedRequest> provided = request_provided(fn, header, frame);
     auto job = [this, &fn, hdr = &header, e, provided, targets = detail::speculated_call_targets(table, fn.name())] {
         if (provided && compile_provided(fn, *hdr, *provided, e)) return;
+        // Stopped, the entry stays Compiling: stop_compiles drops it, and
+        // the loop may be compiled another time.
+        if (stopping_.load(std::memory_order_acquire)) return;
         std::unique_ptr<Module> mod = copy_entry(fn, *hdr, e, targets);
         if (!mod) {
             {
@@ -365,6 +372,7 @@ void OsrCoordinator::compile_entry(const Function& fn, Module& copy, const std::
     PhaseTimeSubject timing_subject(timing_name);
     auto fail = [&](std::string_view why) {
         timed.fail(why);
+        if (stopping_.load(std::memory_order_acquire)) return;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             e.state.store(Entry::State::Failed, std::memory_order_release);
@@ -389,7 +397,8 @@ void OsrCoordinator::compile_entry(const Function& fn, Module& copy, const std::
     std::shared_ptr<codegen::JitExecutionEngine> jit;
     try {
         std::string errors;
-        if (!detail::run_tier2_optimization_pipeline(*mod, table, e.name, errors)) return fail(errors);
+        if (!detail::run_tier2_optimization_pipeline(*mod, table, e.name, errors, /*allow_spec_devirt=*/true,
+                                                     &stopping_)) return fail(errors);
         const Function* entry_fn = mod->get_function(e.name);
         std::string why;
         if (!entry_fn) return fail("the optimizer dropped the entry");
@@ -411,6 +420,7 @@ void OsrCoordinator::compile_entry(const Function& fn, Module& copy, const std::
         detail::canonicalize_function_addresses(*mod, known, pipeline, *jit);
         detail::link_declared_functions(*mod, table, *jit);
         detail::link_coroutine_bodies(*mod, table, *jit);
+        jit->set_cancel_flag(&stopping_);
         if (!jit->compile_and_load(*mod)) return fail("the JIT rejected the entry's module");
     } catch (const std::exception& ex) {
         return fail(ex.what());

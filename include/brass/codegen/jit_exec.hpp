@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <brass/target/target.hpp>
 #include <brass/mir/module.hpp>
 #include <brass/mir/function.hpp>
@@ -292,6 +293,10 @@ public:
     // registry (debug/jit_code_registry.hpp): what profilers, debuggers and
     // crash reports call them. Optimized unless set before loading.
     void set_code_tier(debug::JitTier tier) noexcept { code_tier_ = tier; }
+
+    // Looked at as compile_and_load goes; once it is set the compile stops
+    // and compile_and_load is false. Not owned.
+    void set_cancel_flag(const std::atomic<bool>* flag) noexcept { cancel_flag_ = flag; }
     debug::JitTier code_tier() const noexcept { return code_tier_; }
 
     // Function/symbol lookup
@@ -419,6 +424,7 @@ private:
     SchedOptions sched_opts_;
     bool lower_tier_resumes_ = false;
     debug::JitTier code_tier_ = debug::JitTier::Optimized;
+    const std::atomic<bool>* cancel_flag_ = nullptr;
 
     void register_seh_tables(const object::ObjectFile& obj, uint8_t* base_ptr);
     void register_eh_frame(uint8_t* eh_frame, size_t eh_size = 0);

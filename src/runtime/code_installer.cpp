@@ -495,7 +495,9 @@ CodeInstallResult CodeInstaller::install_tier2(
     // 1. Run full Tier-2 optimization passes
     if (std::string errors;
         !detail::run_tier2_optimization_pipeline(*module, *table_, fn_name, errors,
-                                                 /*allow_spec_devirt=*/!self_contained_resumes)) {
+                                                 /*allow_spec_devirt=*/!self_contained_resumes, cancel_flag)) {
+        // Stopped, not refused: it may be compiled another time.
+        if (cancelled()) return {false, nullptr, "cancelled", 0};
         return reject("Tier-2 optimization pipeline failed or invalidated module: " + errors);
     }
     if (cancelled()) return {false, nullptr, "cancelled", 0};
@@ -559,7 +561,9 @@ CodeInstallResult CodeInstaller::install_tier2(
 
     if (cancelled()) return {false, nullptr, "cancelled", 0};
     // Compile and link in executable memory
+    jit->set_cancel_flag(cancel_flag);
     if (!jit->compile_and_load(*module)) {
+        if (cancelled()) return {false, nullptr, "cancelled", 0};
         return reject("JIT compilation or relocation failed");
     }
     } catch (const std::exception& e) {

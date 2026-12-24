@@ -182,7 +182,8 @@ void drop_carried_bodies(Module& mod, FunctionDispatchTable& table, std::string_
 }
 
 bool run_tier2_optimization_pipeline(Module& mod, FunctionDispatchTable& table, std::string_view target,
-                                     std::string& errors, bool allow_spec_devirt) {
+                                     std::string& errors, bool allow_spec_devirt,
+                                     const std::atomic<bool>* cancel) {
     if (MultiTierPipeline::Tier2FrontPass front = table.pipeline().tier2_front_pass()) {
         TierEventScope timed(TierEventKind::FrontPass, mod.name());
         front(mod);
@@ -205,18 +206,20 @@ bool run_tier2_optimization_pipeline(Module& mod, FunctionDispatchTable& table, 
         PhaseTimeScope timing("drop carried bodies");
         drop_carried_bodies(mod, table, target);
     };
-    if (last_use.empty()) {
-        drop();
-    } else {
+    if (last_use.empty()) drop();
+    if (!last_use.empty() || cancel) {
         hooks.after_pass = [&](std::string_view name) {
             if (name == last_use) drop();
-            return true;
+            return !cancel || !cancel->load(std::memory_order_acquire);
         };
     }
     // On the compile thread that runs this job, without fanning out.
     PipelineRunOptions run;
     run.threads = 1;
-    run_pipeline(mod, pipeline, hooks, run);
+    if (!run_pipeline(mod, pipeline, hooks, run).completed) {
+        errors = "cancelled";
+        return false;
+    }
     DiagnosticReporter diag;
     if (verify_module(mod, &diag)) return true;
     errors = diag.format_all();

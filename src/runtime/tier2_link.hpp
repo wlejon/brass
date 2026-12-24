@@ -5,6 +5,7 @@
 // passes, the engine with the program's symbols, the program's function
 // pointers and stubs linked in, and the deopt continuation.
 
+#include <atomic>
 #include <brass/codegen/jit_exec.hpp>
 #include <brass/mir/module.hpp>
 #include <brass/runtime/code_installer.hpp>
@@ -51,9 +52,11 @@ void drop_carried_bodies(Module& mod, FunctionDispatchTable& table, std::string_
 // `mod`, a copy made to compile `target` (a function or an OSR entry), and
 // verifies it; false with the verifier's report in `errors`. The other
 // bodies the copy carries are dropped once the inliner has used them
-// (drop_carried_bodies).
+// (drop_carried_bodies). `cancel` is looked at after each pass: once it is
+// set the rest are not run and it is false.
 bool run_tier2_optimization_pipeline(Module& mod, FunctionDispatchTable& table, std::string_view target,
-                                     std::string& errors, bool allow_spec_devirt = true);
+                                     std::string& errors, bool allow_spec_devirt = true,
+                                     const std::atomic<bool>* cancel = nullptr);
 
 // An engine for `target` that resolves the runtime's GC and feedback
 // symbols, the host's, and the program's own (its data tables).

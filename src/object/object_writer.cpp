@@ -185,6 +185,7 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
         total_weight += weights.back();
     }
     cfg.all_function_names = &all_fn_names;
+    cfg.cancel = cancel_flag_;
     std::vector<detail::EmittedFunction> emitted(fns.size());
     const size_t threads = threads_for_work(threads_, fns.size(), total_weight, min_blocks_per_thread_);
     parallel_for_each(heaviest_first(weights), threads, [&](size_t i) {

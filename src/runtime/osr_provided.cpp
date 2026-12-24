@@ -136,6 +136,7 @@ bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& head
             return out;
         };
         made = provider.build_osr_on_worker(ask, std::move(request.snapshot));
+        if (stopping_.load(std::memory_order_acquire)) return false;
         Module* mod = made.built.module.get();
         if (!mod) return false;
         const Function* body = mod->get_function(body_name);
@@ -147,7 +148,7 @@ bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& head
         add_entry(*mod, *body, name);
 
         std::string errors;
-        if (!detail::run_tier2_optimization_pipeline(*mod, table, name, errors, /*allow_spec_devirt=*/false)) {
+        if (!detail::run_tier2_optimization_pipeline(*mod, table, name, errors, /*allow_spec_devirt=*/false, &stopping_)) {
             timed.fail(errors);
             return false;
         }
@@ -167,6 +168,7 @@ bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& head
         detail::canonicalize_function_addresses(*mod, known, pipeline, *jit);
         detail::link_declared_functions(*mod, table, *jit);
         detail::link_coroutine_bodies(*mod, table, *jit);
+        jit->set_cancel_flag(&stopping_);
         if (!jit->compile_and_load(*mod)) {
             timed.fail("the JIT rejected the entry's module");
             return false;

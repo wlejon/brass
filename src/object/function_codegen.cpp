@@ -520,7 +520,8 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         }
         if (lir) lir->sort_blocks_rpo();
     }
-    if (!lir) return out;
+    const auto cancelled = [&] { return cfg.cancel && cfg.cancel->load(std::memory_order_acquire); };
+    if (!lir || cancelled()) return out;
     mark_no_gc_calls(*lir, mod);
     if (want_dump && cfg.dump.dump_lir_isel) {
         out.dump_text += "=== Post-ISel LIR: @" + std::string(fn.name()) + " ===\n" +
@@ -538,6 +539,7 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         PhaseTimeScope timing("backend: pre-RA scheduling");
         codegen::schedule_function(*lir, cfg.sched);
     }
+    if (cancelled()) return out;
 
     {
         PhaseTimeScope timing("backend: liveness + register allocation");
@@ -553,6 +555,8 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         out.dump_text += "=== Post-RA LIR: @" + std::string(fn.name()) + " ===\n" +
                          codegen::format_lir_annotated(*lir) + "\n";
     }
+
+    if (cancelled()) return out;
 
     // 3.4 Post-RA Instruction Scheduling (if enabled)
     if (cfg.sched.enable_post_ra) {

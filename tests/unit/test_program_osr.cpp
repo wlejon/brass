@@ -13,6 +13,7 @@
 #include <brass/runtime/tiering.hpp>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -247,6 +248,35 @@ out3(%r3: i64):
         for (auto& t : threads) t.join();
         CHECK_EQ(wrong.load(), 0);
     }
+}
+
+TEST_CASE("Program OSR - a compile that is running gives up when it is stopped, and may be made again") {
+    auto mod = parse_or_fail(kSimpleLoop);
+    const Function& fn = *mod->get_function("osr_sum");
+    FunctionDispatchTable prog;
+    init_program(prog, 100);
+    // The compile waits in its first pass until the program is stopping.
+    std::atomic<bool> began{false}, go{false};
+    prog.pipeline().set_tier2_front_pass([&](Module&) {
+        began.store(true);
+        while (!go.load()) std::this_thread::yield();
+    });
+    FastInterpreter interp;
+    interp.set_dispatch_table(&prog);
+    CHECK_EQ(interp.run(fn, {RuntimeValue::from_i64(2000)}).as_i64(), simple_expected(2000));
+    while (!began.load()) std::this_thread::yield();
+    std::thread release([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        go.store(true);
+    });
+    prog.osr().stop_compiles();
+    release.join();
+    CHECK(!prog.osr().has_active_entry("osr_sum"));
+
+    // Dropped, not refused: the loop asks again and gets its code.
+    CHECK_EQ(interp.run(fn, {RuntimeValue::from_i64(2000)}).as_i64(), simple_expected(2000));
+    CompilePool::shared().wait_owner(&prog.osr());
+    CHECK(prog.osr().has_active_entry("osr_sum"));
 }
 
 TEST_CASE("Program OSR - a program destroyed with its OSR compile queued goes cleanly") {

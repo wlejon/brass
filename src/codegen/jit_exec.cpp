@@ -247,7 +247,9 @@ bool JitExecutionEngine::compile_and_load(const Module& mod, size_t code_padding
         plan.resume_targets = lower_tier_resumes_;
         compiler.set_deopt_stress(plan);
     }
+    compiler.set_cancel_flag(cancel_flag_);
     object::ObjectFile obj = compiler.compile(mod);
+    if (compiler.was_cancelled()) return false;
     return load_object(obj, code_padding);
 }
 

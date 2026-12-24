@@ -10,6 +10,7 @@
 // compile_function reads the module and the function and writes only its
 // result: what it builds (LIR, a private module for a function it rewrites)
 // lives and dies on the calling thread, as the ScratchPool requires.
+#include <atomic>
 #include <brass/object/object_writer.hpp>
 #include <brass/mir/pass_manager.hpp>
 #include <cstdint>
@@ -38,6 +39,9 @@ struct FunctionCodegenConfig {
     const Pipeline* loop_pipes[2] = {nullptr, nullptr};
     // Names of all functions in the module, used to avoid synthetic split symbol collisions.
     const std::unordered_set<std::string_view>* all_function_names = nullptr;
+    // Looked at between the stages of a function's compile: once it is set
+    // nothing is emitted (EmittedFunction::emitted stays false).
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 struct EmittedFunction {

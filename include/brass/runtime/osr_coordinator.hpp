@@ -151,6 +151,9 @@ private:
     TieringRegistry* const registry_ = nullptr; // null: the default program
     bool enabled_ = false;
     uint64_t threshold_ = BACKEDGE_OSR_THRESHOLD;
+    // Set while stop_compiles waits: a compile that is running looks at it
+    // between its stages and gives up.
+    std::atomic<bool> stopping_{false};
     std::atomic<uint64_t> total_osr_migrations_{0};
     std::atomic<uint64_t> total_osr_leaves_{0};
     std::atomic<uint64_t> total_osr_exits_{0};
