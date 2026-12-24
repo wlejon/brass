@@ -4,6 +4,7 @@
 #include <brass/debug/jit_unwind_registry.hpp>
 
 #include <algorithm>
+#include <iterator>
 #include <mutex>
 #include <vector>
 
@@ -119,22 +120,69 @@ bool find_jit_unwind_entry_nonblocking(uintptr_t ip, const void** function_entry
 
 #if !defined(_M_ARM64) && !defined(__aarch64__)
 
-UnwindPc find_unwind_entry_nonblocking(uintptr_t ip, const void** function_entry, uintptr_t* image_base) noexcept {
+namespace {
+
+// The headers of the image mapped at `base`, null when none is any more. The
+// query is of the header's own page: VirtualQuery reads the state of every
+// page to the end of the region it is asked about, and a large DLL's code is
+// thousands of them. Asked so for each frame, a profile at 2 kHz kept the
+// sampled thread stopped nearly all the time.
+const IMAGE_NT_HEADERS* image_at(uintptr_t base) noexcept {
     MEMORY_BASIC_INFORMATION region;
-    if (::VirtualQuery(reinterpret_cast<const void*>(ip), &region, sizeof(region)) != sizeof(region) ||
-        region.State != MEM_COMMIT) {
-        return UnwindPc::Unknown;
+    if (::VirtualQuery(reinterpret_cast<const void*>(base), &region, sizeof(region)) != sizeof(region) ||
+        region.State != MEM_COMMIT || region.Type != MEM_IMAGE ||
+        reinterpret_cast<uintptr_t>(region.AllocationBase) != base) {
+        return nullptr;
     }
-    if (region.Type != MEM_IMAGE) {
-        return find_jit_unwind_entry_nonblocking(ip, function_entry, image_base) ? UnwindPc::Found : UnwindPc::Unknown;
-    }
-    constexpr DWORD kRuns = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if ((region.Protect & kRuns) == 0) return UnwindPc::Unknown;
-    const auto base = reinterpret_cast<uintptr_t>(region.AllocationBase);
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return UnwindPc::Unknown;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + static_cast<uintptr_t>(dos->e_lfanew));
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return UnwindPc::Unknown;
+    return nt->Signature == IMAGE_NT_SIGNATURE ? nt : nullptr;
+}
+
+// The images this thread's walks have met: the slow query is asked once for
+// each. Fixed, so that nothing is allocated while a thread is stopped.
+struct MetImages {
+    struct Image {
+        uintptr_t base = 0;
+        uintptr_t end = 0;
+    };
+    Image images[256];
+    uint32_t count = 0;
+};
+thread_local MetImages t_met;
+
+}  // namespace
+
+UnwindPc find_unwind_entry_nonblocking(uintptr_t ip, const void** function_entry, uintptr_t* image_base) noexcept {
+    MetImages& met = t_met;
+    uintptr_t base = 0;
+    const IMAGE_NT_HEADERS* nt = nullptr;
+    for (uint32_t i = 0; i < met.count && !nt; ++i) {
+        MetImages::Image& m = met.images[i];
+        if (ip < m.base || ip >= m.end) continue;
+        base = m.base;
+        nt = image_at(base);
+        if (!nt || ip - base >= nt->OptionalHeader.SizeOfImage) {
+            // Unloaded since, or another in its place.
+            nt = nullptr;
+            m = met.images[--met.count];
+            break;
+        }
+    }
+    if (!nt) {
+        if (find_jit_unwind_entry_nonblocking(ip, function_entry, image_base)) return UnwindPc::Found;
+        MEMORY_BASIC_INFORMATION region;
+        if (::VirtualQuery(reinterpret_cast<const void*>(ip), &region, sizeof(region)) != sizeof(region) ||
+            region.State != MEM_COMMIT || region.Type != MEM_IMAGE) {
+            return UnwindPc::Unknown;
+        }
+        base = reinterpret_cast<uintptr_t>(region.AllocationBase);
+        nt = image_at(base);
+        if (!nt) return UnwindPc::Unknown;
+        if (met.count == std::size(met.images)) met.count = 0;
+        met.images[met.count++] = {base, base + nt->OptionalHeader.SizeOfImage};
+    }
     const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
     const auto* first = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dir.VirtualAddress);
     const RUNTIME_FUNCTION* last = first + dir.Size / sizeof(RUNTIME_FUNCTION);

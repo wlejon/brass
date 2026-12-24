@@ -182,13 +182,17 @@ bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& head
     for (const auto& lf : jit->loaded_functions()) {
         const Function* f = mod.get_function(lf.name);
         if (!f || f->block_count() == 0) continue;
-        const bool own = lf.name == name || lf.name == body_name;
+        // The entry is no call of the program's: only its body is the function
+        // to a stack or a profile.
+        if (lf.name == name) continue;
+        const bool own = lf.name == body_name;
         pipeline.notify_code_installed({own ? fn.name() : std::string_view(lf.name), TierLevel::Tier2_Optimized, lf.code,
                                         lf.size, &lf.lines, &mod.debug_context()});
     }
     for (const Function* f : mod.functions()) {
         if (!f || f->block_count() == 0) continue;
-        const bool own = f->name() == name || f->name() == body_name;
+        if (f->name() == name) continue;
+        const bool own = f->name() == body_name;
         if (void* addr = jit->get_symbol_address(f->name())) {
             table.register_code_address(addr, own ? fn.name() : f->name());
         }
