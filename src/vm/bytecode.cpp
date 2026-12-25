@@ -346,15 +346,10 @@ void BytecodeFunction::set_line_info(uint32_t pc, DebugLoc loc) {
 }
 
 DebugLoc BytecodeFunction::get_line_info(uint32_t pc) const {
-    DebugLoc best;
-    for (const auto& entry : line_info_table) {
-        if (entry.pc <= pc) {
-            best = entry.loc;
-        } else {
-            break;
-        }
-    }
-    return best;
+    // The table is in the order of the code.
+    const auto after = std::upper_bound(line_info_table.begin(), line_info_table.end(), pc,
+                                        [](uint32_t at, const LineInfoEntry& e) { return at < e.pc; });
+    return after == line_info_table.begin() ? DebugLoc{} : std::prev(after)->loc;
 }
 
 void BytecodeModule::add_function(std::unique_ptr<BytecodeFunction> fn) {

@@ -85,17 +85,11 @@ public:
     // (whose address the thread took itself, since the slot is thread-local).
     // Fills up to `cap` of its frames, innermost first — each record's
     // address, its MIR function (null for bytecode compiled without one) and
-    // where in its bytecode it is — and returns how many it filled. No
-    // allocation, no lock, no call.
-    struct SuspendedPosition {
-        const BytecodeFunction* code = nullptr;
-        uint32_t pc = 0;
-        // The source position of the instruction (InterpretedFrameInfo::loc);
-        // with the thread resumed, while the code is still there.
-        DebugLoc loc() const;
-    };
+    // the source position it is at (InterpretedFrameInfo::loc), read now
+    // because a frame's bytecode may be freed as soon as the thread goes on —
+    // and returns how many it filled. No allocation, no lock.
     static size_t read_suspended_frames(const FastFrame* top, const void** frame_addresses,
-                                        const Function** functions, SuspendedPosition* positions,
+                                        const Function** functions, DebugLoc* locs,
                                         size_t cap) noexcept;
 
     // Module management
