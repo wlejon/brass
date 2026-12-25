@@ -755,7 +755,7 @@ bool MultiTierPipeline::enqueue_tier2(
     FunctionHandle* handle,
     CompilePriority priority
 ) {
-    if (config_.max_tier < TierLevel::Tier2_Optimized) return false;
+    if (config_.max_tier < TierLevel::Tier2_Optimized || !may_optimize(fn_name)) return false;
     if (!handle) {
         handle = table_->get_or_create(fn_name);
     }
@@ -773,12 +773,13 @@ bool MultiTierPipeline::enqueue_tier2(
 
     if (enqueued) {
         stats_.tier2_compilations.fetch_add(1, std::memory_order_relaxed);
+        if (wait_for_optimized_) background_compiler().wait_for_function(fn_name, std::chrono::minutes(10));
     }
     return enqueued;
 }
 
 bool MultiTierPipeline::compile_tier2_now(std::string_view fn_name, FunctionHandle* handle) {
-    if (config_.max_tier < TierLevel::Tier2_Optimized) return false;
+    if (config_.max_tier < TierLevel::Tier2_Optimized || !may_optimize(fn_name)) return false;
     if (!handle) handle = table_->find(fn_name);
     if (!handle || !BackgroundCompiler::tier2_candidate(*handle)) return false;
     const Module* mod = tiering().tier2_source_module(handle);

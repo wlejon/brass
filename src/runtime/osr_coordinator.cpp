@@ -252,6 +252,7 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
     // one bound to another Function is not this code's.
     FunctionHandle* handle = table.get_or_create(fn.name(), &fn);
     if (!fn.parent() || !handle || handle->mir_function() != &fn) return fail("the function's handle is another's");
+    if (!table.pipeline().may_optimize(fn.name())) return fail("the host keeps the function in the lower tiers");
 
     // Enqueue the whole function's Tier-2 code HERE on the mutator thread
     // (before submitting the OSR worker job) so a Tier2ModuleProvider can
@@ -304,7 +305,8 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
         std::lock_guard<std::mutex> lock(mutex_);
         e->state.store(Entry::State::Failed, std::memory_order_release);
     };
-    if (!CompilePool::shared().submit(this, kOsrPriority, std::move(job))) fail("the compile pool refused the job");
+    if (!CompilePool::shared().submit(this, kOsrPriority, std::move(job))) return fail("the compile pool refused the job");
+    if (table.pipeline().waits_for_optimized()) CompilePool::shared().wait_owner(this);
 }
 
 std::unique_ptr<Module> OsrCoordinator::copy_entry(const Function& fn, const BasicBlock& header,

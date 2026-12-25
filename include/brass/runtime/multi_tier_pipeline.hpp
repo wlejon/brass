@@ -327,6 +327,19 @@ public:
         if (invalidation_observer_) invalidation_observer_(fn_name, resume_id);
     }
 
+    // Which functions tier 2 and OSR may optimize, asked on the program's
+    // thread each time one would be; the rest stay in the lower tiers. Unset:
+    // all. A host that looks for the function whose optimized code is wrong
+    // narrows it down with this. Set before the program runs.
+    void set_optimize_filter(std::function<bool(std::string_view)> filter) { optimize_filter_ = std::move(filter); }
+    bool may_optimize(std::string_view fn_name) const { return !optimize_filter_ || optimize_filter_(fn_name); }
+    // The program waits for each tier-2 and OSR compile it asks for, so that
+    // it changes tiers at the same call and the same backedge in every run.
+    // With background compiling, whose compiles are made from the module
+    // provider's code. Set before the program runs.
+    void set_wait_for_optimized(bool wait) noexcept { wait_for_optimized_ = wait; }
+    bool waits_for_optimized() const noexcept { return wait_for_optimized_; }
+
     // Testing only: called with each function's name as a Tier 1 compile of
     // it starts (on the compiling thread, while it counts as in progress).
     // Set before compiles start.
@@ -559,6 +572,8 @@ private:
     std::optional<PassPipelineOptions> tier2_passes_; // under mutex_
     Tier2FrontPass tier2_front_pass_;                  // under mutex_
     Tier2ModuleProvider tier2_module_provider_;        // under mutex_
+    std::function<bool(std::string_view)> optimize_filter_;
+    bool wait_for_optimized_ = false;
     // Testing only (set_tier1_compile_hook, set_tier1_install_hook).
     std::function<void(std::string_view)> tier1_compile_hook_;
     std::function<void(std::string_view)> tier1_install_hook_;
