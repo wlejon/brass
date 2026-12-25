@@ -13,7 +13,8 @@ struct LoopVectorizeOptions {
     bool enable_avx2 = false;
     // f32 memory computed on in f64, as JS does with a Float32Array: four f64
     // lanes, widened at the loads and narrowed at the stores. For targets that
-    // convert f32x4 <-> f64x4 (AVX2, NEON).
+    // convert f32x4 <-> f64x4 (AVX2, NEON). The same ones choose by lane, so
+    // with it compares, selects and branches that only choose have lanes too.
     bool enable_f32_through_f64 = false;
     bool allow_fp_reassociation = false;
     bool enable_runtime_alias_checks = true;

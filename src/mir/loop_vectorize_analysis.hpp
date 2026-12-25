@@ -68,6 +68,9 @@ struct VectorizableLoopInfo {
     std::vector<RuntimeAliasCheck> alias_checks;
 };
 
+// The lane compare that says what `op` says of `t`, or `op` itself for none.
+Opcode lane_compare(Opcode op, Type t);
+
 // Whether a value of type `t` goes in the loop's lanes.
 inline bool has_lanes(const VectorizableLoopInfo& vli, Type t) {
     return t.size_in_bytes() == vli.elem_type.size_in_bytes() || (vli.f32_through_f64 && t == Type::f32());

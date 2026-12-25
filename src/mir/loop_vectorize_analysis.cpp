@@ -201,6 +201,8 @@ bool transform_is_closed(const LoopInfo& loop,const VectorizableLoopInfo& vli, c
     const Value* acc = vli.has_reduction ? header->param(vli.reduction_param_index) : nullptr;
     const Value* acc_next = vli.has_reduction ? vli.reduction_update_inst->result() : nullptr;
 
+    // A comparison -> the size of the lanes it speaks of.
+    std::unordered_map<const Value*, size_t> masks;
     // Value -> type of its counterpart in the vector body.
     std::unordered_map<const Value*, Type> mapped;
     for (size_t i = 0; i < header->param_count(); ++i) {
@@ -253,6 +255,22 @@ bool transform_is_closed(const LoopInfo& loop,const VectorizableLoopInfo& vli, c
             if (!usable_as(inst->operand(2), inst->memory_type())) return false;
             continue;
         }
+        if (is_comparison(op)) {
+            const Type t = inst->operand(0)->type();
+            if (has_lanes(vli, t) && lane_compare(op, t) != op && usable_as(inst->operand(0), t) && usable_as(inst->operand(1), t)) {
+                masks.emplace(inst->result(), t.size_in_bytes());
+            }
+            continue;
+        }
+        if (op == Opcode::select) {
+            const auto m = masks.find(inst->operand(0));
+            const Type t = inst->type();
+            if (m != masks.end() && m->second == t.size_in_bytes() && has_lanes(vli, t) && usable_as(inst->operand(1), t) &&
+                usable_as(inst->operand(2), t)) {
+                mapped.emplace(inst->result(), vec_type_for_lane(t, vli.vector_width));
+            }
+            continue;
+        }
         // Anything else stays scalar and unmapped unless it is lane-width
         // compatible arithmetic with usable operands.
         if (!inst->produces_value() ||
@@ -277,6 +295,19 @@ bool transform_is_closed(const LoopInfo& loop,const VectorizableLoopInfo& vli, c
 }
 
 } // namespace
+
+Opcode lane_compare(Opcode op, Type t) {
+    if (!t.is_float() && t != Type::i32() && t != Type::i64()) return op;
+    switch (op) {
+        case Opcode::eq: return Opcode::vcmp_eq;
+        case Opcode::ne: return Opcode::vcmp_ne;
+        case Opcode::slt: return Opcode::vcmp_lt;
+        case Opcode::sle: return Opcode::vcmp_le;
+        case Opcode::sgt: return Opcode::vcmp_gt;
+        case Opcode::sge: return Opcode::vcmp_ge;
+        default: return op;
+    }
+}
 
 bool analyze_vectorizable_loop(
     Function& fn,
@@ -601,6 +632,8 @@ bool analyze_vectorizable_loop(
             continue;
         }
 
+        if (is_comparison(op) && options.enable_f32_through_f64) continue;
+
         if (is_supported_loop_arithmetic(op)) {
             // Ensure primary IV is not directly used in vector arithmetic,
             // as vector IV expansion is not supported. The backedge IV step
@@ -694,6 +727,7 @@ bool analyze_vectorizable_loop(
         if (inst->is_terminator() || inst == primary_iv_step_inst || !inst->produces_value()) continue;
         if (index_only_insts.count(inst)) continue;
         if (!is_supported_loop_arithmetic(inst->opcode())) continue;
+        if (inst->opcode() == Opcode::select && options.enable_f32_through_f64) continue;  // transform_is_closed asks
         if (!has_lanes(vli, inst->type())) continue;
         Type out_vec = vec_type_for_lane(inst->type(), vli.vector_width);
         if (!out_vec.is_vector()) continue;

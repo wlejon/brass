@@ -1,6 +1,10 @@
 #include <brass/mir/loop_vectorize.hpp>
 #include "loop_vectorize_analysis.hpp"
+#include "loop_flatten.hpp"
 #include <brass/mir/builder.hpp>
+#include <brass/mir/loop_opt.hpp>
+#include <brass/mir/module.hpp>
+#include <brass/mir/opcodes.hpp>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -313,6 +317,7 @@ bool vectorize_loop(
     // =========================================================================
     b.position_at_end(vec_body);
     std::unordered_map<const Value*, Value*> vec_map;
+    std::unordered_map<const Value*, Value*> masks;  // a comparison, by lane
     Builder pre_b(*fn.parent());
     pre_b.set_function(&fn);
     std::unordered_set<const Value*> hoisted_scalars;
@@ -492,6 +497,29 @@ bool vectorize_loop(
             Value* byte_off = b.build_shl(iv64, b.build_iconst_i64(shift_amount));
             Value* addr = b.build_add(base, byte_off);
             b.build_vstore(stored, addr, offset, vec_val);
+            continue;
+        }
+
+        if (is_comparison(inst->opcode()) || inst->opcode() == Opcode::select) {
+            auto lanes = [&](Value* v) -> Value* {
+                const Type vt = vec_type_for_lane(v->type(), W);
+                if (!vt.is_vector() || !has_lanes(vli, v->type())) return nullptr;
+                auto known = vec_map.find(v);
+                if (known == vec_map.end()) return loop.is_loop_invariant(v) ? get_or_build_broadcast(vt, v) : nullptr;
+                if (known->second->type() == vt) return known->second;
+                return known->second->type() == v->type() ? get_or_build_broadcast(vt, known->second) : nullptr;
+            };
+            const bool chooses = inst->opcode() == Opcode::select;
+            const Opcode by_lane = chooses ? Opcode::vselect : lane_compare(inst->opcode(), inst->operand(0)->type());
+            const auto m = chooses ? masks.find(inst->operand(0)) : masks.end();
+            if (chooses ? m == masks.end() : by_lane == inst->opcode()) continue;
+            Value* x = lanes(inst->operand(chooses ? 1 : 0));
+            Value* y = x ? lanes(inst->operand(chooses ? 2 : 1)) : nullptr;
+            if (!y) continue;
+            if (!chooses) masks[inst->result()] = b.build_vcmp(by_lane, x, y);
+            else if (m->second->type().element_type().size_in_bytes() == inst->type().size_in_bytes()) {
+                vec_map[inst->result()] = b.build_vselect(m->second, x, y);
+            }
             continue;
         }
 
@@ -853,12 +881,45 @@ bool vectorize_loop(
     return vectorize_loop(fn, loop, dom, LoopVectorizeOptions());
 }
 
+// Whether `loop`, which has branches, goes in lanes once they are choices;
+// then they are made so. Tried on a copy, since for a scalar loop the
+// branches are as a rule the better code.
+static bool flatten_for_lanes(Function& fn, LoopInfo& loop, const LoopVectorizeOptions& options) {
+    if (loop.blocks().size() < 3 || !loop.sub_loops().empty()) return false;
+    bool stores = false;
+    for (const BasicBlock* bb : loop.blocks()) {
+        for (const Instruction* inst : *bb) {
+            if (inst->is_call() || inst->opcode() == Opcode::guard) return false;
+            stores |= inst->opcode() == Opcode::store_indexed;
+        }
+    }
+    if (!stores) return false;
+    const auto& blocks = fn.blocks();
+    const size_t at = static_cast<size_t>(std::find(blocks.begin(), blocks.end(), loop.header()) - blocks.begin());
+    Module trial("vectorize_trial");
+    Function* copy = clone_function(fn, trial);
+    if (!copy || at >= copy->blocks().size()) return false;
+    copy->rebuild_cfg_predecessors();
+    BasicBlock* header = copy->blocks()[at];
+    auto with_loop = [&](auto&& f) {
+        DominatorTree dom(*copy);
+        LoopAnalysis loops(*copy, dom);
+        for (LoopInfo* l : loops.post_order_loops()) if (l && l->header() == header) return f(*l, dom);
+        return false;
+    };
+    if (!with_loop([&](LoopInfo& l, const DominatorTree&) { return flatten_loop_body(*copy, l); })) return false;
+    VectorizableLoopInfo vli;
+    if (!with_loop([&](LoopInfo& l, const DominatorTree& dom) { return analyze_vectorizable_loop(*copy, l, dom, vli, options); })) return false;
+    return flatten_loop_body(fn, loop);
+}
+
 bool loop_vectorize_pass(
     Function& fn,
     const DominatorTree& /*dom*/,
     const LoopVectorizeOptions& options
 ) {
     bool any_changed = false;
+    std::unordered_set<const BasicBlock*> tried;  // with their branches as choices
     for (int round = 0; round < 16; ++round) {
         fn.rebuild_cfg_predecessors();
         DominatorTree cur_dom(fn);
@@ -868,6 +929,11 @@ bool loop_vectorize_pass(
             if (loop && vectorize_loop(fn, *loop, cur_dom, options)) {
                 any_changed = true;
                 round_changed = true;
+                break;
+            }
+            if (loop && options.enable_f32_through_f64 && tried.insert(loop->header()).second && flatten_for_lanes(fn, *loop, options)) {
+                any_changed = true;
+                round_changed = true;  // the next round finds it in one block
                 break;
             }
         }

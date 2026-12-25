@@ -65,6 +65,33 @@ const Shape kShapes[] = {
   %r = fptrunc.f32.f64 %q
   store_indexed.f32 %a, %w, 4, %r
 )"},
+    // Math.max(0, Math.min(1, x)) as it is lowered.
+    {"clamp", R"(  %x = load_indexed.f32 %b, %w, 4
+  %dx = fpext.f64.f32 %x
+  %hi = fconst.f64 1.0
+  %lo = fconst.f64 0.0
+  %nan = fconst.f64 nan
+  %l1 = slt.f64 %hi, %dx
+  br_if %l1, m1(%hi), g1
+g1:
+  %h1 = sgt.f64 %hi, %dx
+  br_if %h1, m1(%dx), e1
+e1:
+  %q1 = eq.f64 %hi, %dx
+  br_if %q1, m1(%dx), m1(%nan)
+m1(%u: f64):
+  %l2 = sgt.f64 %lo, %u
+  br_if %l2, m2(%lo), g2
+g2:
+  %h2 = slt.f64 %lo, %u
+  br_if %h2, m2(%u), e2
+e2:
+  %q2 = eq.f64 %lo, %u
+  br_if %q2, m2(%lo), m2(%nan)
+m2(%v: f64):
+  %r = fptrunc.f32.f64 %v
+  store_indexed.f32 %a, %w, 4, %r
+)"},
 };
 
 std::unique_ptr<Module> build(const Shape& s, bool lanes) {
