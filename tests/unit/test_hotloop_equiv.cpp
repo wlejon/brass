@@ -303,6 +303,51 @@ TEST_CASE("HotloopEquiv - Unbounded proof of 2x/4x unrolling, reduction jam, and
     }
 }
 
+// An integer sum may be split over the copies of a loop, a float sum may not:
+// a loop that has both keeps each sum's updates.
+TEST_CASE("HotloopEquiv - An integer sum beside a float sum survives unrolling") {
+    for (const uint32_t factor : {2u, 4u}) {
+        Module mod("hotloop_equiv_mixed");
+        Function* ref = mod.create_function("mixed_ref", Type::i32(), {Type::ptr(), Type::i64()});
+        Builder b(mod);
+        b.set_function(ref);
+        BasicBlock* entry = b.append_block("entry");
+        BasicBlock* hdr   = b.append_block("hdr");
+        BasicBlock* body  = b.append_block("body");
+        BasicBlock* exit  = b.append_block("exit");
+        Value* p    = b.add_block_param(entry, Type::ptr());
+        Value* n    = b.add_block_param(entry, Type::i64());
+        Value* i    = b.add_block_param(hdr, Type::i64());
+        Value* acc  = b.add_block_param(hdr, Type::i32());
+        Value* facc = b.add_block_param(hdr, Type::f64());
+        b.position_at_end(entry);
+        b.build_br(hdr, {b.build_iconst_i64(0), b.build_iconst_i32(0), b.build_fconst_f64(0.0)});
+        b.position_at_end(hdr);
+        b.build_br_if(b.build_slt(i, n), body, {}, exit, {});
+        b.position_at_end(body);
+        Value* v = b.build_load_indexed(Type::i32(), p, i, 4, 0);
+        Value* nacc = b.build_add(acc, v);
+        Value* nfacc = b.build_add(facc, b.build_sitofp_f64_i32(v));
+        Value* ni = b.build_add(i, b.build_iconst_i64(1));
+        b.build_br(hdr, {ni, nacc, nfacc});
+        b.position_at_end(exit);
+        b.build_ret(acc);
+        ref->rebuild_cfg_predecessors();
+        REQUIRE(verify_function(*ref));
+
+        Module mod_u("mixed_u");
+        Function* cand = clone_function(*ref, mod_u, "mixed_u");
+        DominatorTree dom(*cand);
+        LoopUnrollOptions uo;
+        uo.unroll_factor = factor;
+        uo.enable_reduction_jam = true;
+        REQUIRE(loop_unroll_pass(*cand, dom, uo));
+        cand->rebuild_cfg_predecessors();
+        REQUIRE(verify_function(*cand));
+        CHECK_EQ(verify_mir_loop_equivalence(*ref, *cand).status, EquivStatus::ProvenEquivalent);
+    }
+}
+
 TEST_CASE("HotloopEquiv - Unbounded proof of 8-byte SWAR ASCII scan and refutation of buggy mask") {
     Module mod("swar_test");
     Function* ref = build_utf8_ascii_scalar(mod, "ascii_ref");

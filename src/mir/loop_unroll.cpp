@@ -323,6 +323,14 @@ bool unroll_loop(
                     res->set_defining_instruction(cloned);
                     cloned->set_result(res);
                     iter_val_map[inst->result()] = res;
+
+                    // An accumulator split over the copies is updated here, beside the serial ones.
+                    for (size_t red_i : cla.reduction_indices) {
+                        if (inst == cla.params[red_i].update_inst &&
+                            cla.params[red_i].role == ParamRole::ReductionAcc && options.enable_reduction_jam) {
+                            next_acc_vals[red_i][k] = res;
+                        }
+                    }
                 }
 
                 unroll_body->append_instruction(cloned);
