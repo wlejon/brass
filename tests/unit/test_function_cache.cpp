@@ -2,7 +2,9 @@
 
 #include <brass/cache/artifact_cache.hpp>
 #include <brass/mir/builder.hpp>
+#include <brass/mir/loop_opt.hpp>
 #include <brass/mir/module.hpp>
+#include <brass/mir/parser.hpp>
 #include <brass/mir/pass_catalog.hpp>
 #include <brass/mir/pass_manager.hpp>
 #include <brass/mir/pass_pipeline.hpp>
@@ -14,6 +16,7 @@
 #include <chrono>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -183,6 +186,74 @@ TEST_CASE("FunctionCache: cold miss, warm hit, wrapper template sharing, and ELF
     REQUIRE(wc(5) == 32);
     dlclose(handle);
 #endif
+}
+
+// A parallel loop's kernel is compiled after the function it was cut from. Called
+// off between the two, the function was stored without it, and every build that
+// found it there named a kernel that nobody had.
+TEST_CASE("FunctionCache: a compile that is called off stores no function without its kernel") {
+    DiagnosticReporter diag;
+    auto mod = parse_module(R"(
+func @fill(%a: ptr, %n: i64) -> i64 {
+entry:
+  %zero = iconst.i64 0
+  %one = iconst.i64 1
+  br hdr(%zero)
+
+hdr(%i: i64):
+  %c = slt.i64 %i, %n
+  br_if %c, body, done
+
+body:
+  store_indexed.i64 %a, %i, 8, %i
+  %i2 = add.i64 %i, %one
+  br hdr(%i2)
+
+done:
+  ret %n
+}
+)", &diag);
+    REQUIRE(mod != nullptr);
+    LoopOptOptions lo;
+    lo.enable_parallel_loops = true;
+    lo.parallel_threshold = 1;
+    const Pipeline pipe = loop_pipeline(lo);
+    const auto compile = [&](cache::ArtifactCache& cache, const std::atomic<bool>* cancel) {
+        object::ModuleCompiler mc(Target::host());
+        mc.set_mir_pipeline(&pipe, "test_par");
+        mc.set_function_cache(&cache);
+        mc.set_threads(1);
+        if (cancel) mc.set_cancel_flag(cancel);
+        return mc.compile(*mod);
+    };
+    const auto has_kernel = [](const object::ObjectFile& obj) {
+        for (const auto& sym : obj.symbols) {
+            if (sym.name.find("fill_par_k_") != std::string::npos && sym.section_index >= 0) return true;
+        }
+        return false;
+    };
+    using Clock = std::chrono::steady_clock;
+    TempDirGuard tmp{make_temp_dir("called_off")};
+    auto took = Clock::duration::max();
+    for (int i = 0; i < 5; ++i) {
+        cache::ArtifactCache cache(tmp.dir / ("whole" + std::to_string(i)), 64ULL << 20, true);
+        const auto start = Clock::now();
+        REQUIRE(has_kernel(compile(cache, nullptr)));
+        took = std::min(took, Clock::now() - start);
+    }
+    constexpr int kTimes = 300;
+    for (int i = 0; i < kTimes; ++i) {
+        cache::ArtifactCache cache(tmp.dir / std::to_string(i), 64ULL << 20, true);
+        std::atomic<bool> cancel{false};
+        const auto when = Clock::now() + took * i / kTimes;
+        std::thread stop([&] {
+            while (Clock::now() < when) {}
+            cancel.store(true);
+        });
+        (void)compile(cache, &cancel);
+        stop.join();
+        REQUIRE(has_kernel(compile(cache, nullptr)));
+    }
 }
 
 TEST_CASE("FunctionCache: exception scopes survive cache hit") {

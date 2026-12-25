@@ -401,6 +401,7 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
     }
     const FunctionCodegenConfig& cfg = fn.is_cold() ? cold : config;
     EmittedFunction out;
+    const auto cancelled = [&] { return cfg.cancel && cfg.cancel->load(std::memory_order_acquire); };
     const bool reassoc = fn.allow_fp_reassociation() || mod.allow_fp_reassociation();
 
     const Function* fn_to_lower = &fn;
@@ -412,7 +413,9 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         PipelineRunOptions run_opts;
         run_opts.threads = 1;
         run_opts.skip_prepare = true;
+        run_opts.cancel = cfg.cancel;
         run_pipeline(*opt_mod, *cfg.mir_pipe, {}, run_opts);
+        if (cancelled()) return out;
         for (Function* mf : opt_mod->functions()) {
             if (!mf) continue;
             mf->rebuild_cfg_predecessors();
@@ -435,7 +438,9 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         PipelineRunOptions run_opts;
         run_opts.threads = 1;
         run_opts.skip_prepare = true;
+        run_opts.cancel = cfg.cancel;
         const bool optimized = input_valid && run_pipeline(*opt_mod, *loops, {}, run_opts).changed;
+        if (cancelled()) return out;
         for (Function* mf : opt_mod->functions()) {
             if (!mf) continue;
             mf->rebuild_cfg_predecessors();
@@ -520,7 +525,6 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         }
         if (lir) lir->sort_blocks_rpo();
     }
-    const auto cancelled = [&] { return cfg.cancel && cfg.cancel->load(std::memory_order_acquire); };
     if (!lir || cancelled()) return out;
     mark_no_gc_calls(*lir, mod);
     if (want_dump && cfg.dump.dump_lir_isel) {
@@ -546,6 +550,7 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         // 2. Liveness Analysis
         codegen::LivenessAnalysis liveness(*lir);
         liveness.run();
+        if (cancelled()) return out;
 
         // 3. Linear Scan Register Allocation
         codegen::LinearScanAllocator regalloc(*lir, liveness, cfg.cc);
@@ -563,6 +568,8 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         PhaseTimeScope timing("backend: post-RA scheduling");
         codegen::schedule_function(*lir, cfg.sched);
     }
+
+    if (cancelled()) return out;
 
     // 3.5 LIR Trace Scheduling & Fall-Through Block Layout
     // (The loop options' enable_trace_layout was always its default, false,
@@ -651,6 +658,8 @@ EmittedFunction compile_function(const Module& mod, const Function& fn, const Fu
         for (Function* extra : opt_mod->functions()) {
             if (!extra || extra == opt_fn_mut) continue;
             EmittedFunction comp = compile_function(*opt_mod, *extra, comp_cfg);
+            // Without one of its companions the function calls what is not there: called off, it is as if not begun.
+            if (cancelled()) return EmittedFunction{};
             if (!comp.dump_text.empty()) out.dump_text += comp.dump_text;
             if (comp.emitted) {
                 comp.symbol_binding = SymbolBinding::Local;

@@ -11,8 +11,20 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <pthread.h>
+#endif
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#elif defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace brass {
@@ -20,6 +32,7 @@ namespace brass {
 namespace {
 
 thread_local bool t_in_pool_worker = false;
+thread_local bool t_background = false;
 
 #if !defined(_WIN32)
 // The workers run the same passes the calling thread would, on the module's
@@ -73,9 +86,11 @@ private:
 // A pool serves one run at a time, and a run may take many seconds (a whole
 // module's build), so a run never waits for another: it has an idle pool, a
 // new one while there are fewer than kMostPools, or else the calling thread
-// alone.
+// alone. A background thread's pools are its kind's own (make_thread_background).
 class ThreadPool {
 public:
+    explicit ThreadPool(bool background) : background_(background) {}
+
     static void run_on_idle(size_t workers, const std::function<void()>& task) {
         ThreadPool* pool = workers > 1 && !t_in_pool_worker ? take() : nullptr;
         if (!pool) {
@@ -93,7 +108,7 @@ public:
     }
 
 private:
-    static constexpr size_t kMostPools = 4;
+    static constexpr std::ptrdiff_t kMostPools = 4;  // of each kind
     struct Pools {
         std::mutex mutex;
         std::vector<ThreadPool*> all;
@@ -106,13 +121,14 @@ private:
         Pools& p = pools();
         std::lock_guard<std::mutex> lock(p.mutex);
         for (ThreadPool* pool : p.all) {
-            if (!pool->taken_) {
+            if (!pool->taken_ && pool->background_ == t_background) {
                 pool->taken_ = true;
                 return pool;
             }
         }
-        if (p.all.size() >= kMostPools) return nullptr;
-        p.all.push_back(new ThreadPool());
+        const auto same = [](const ThreadPool* pool) { return pool->background_ == t_background; };
+        if (std::count_if(p.all.begin(), p.all.end(), same) >= kMostPools) return nullptr;
+        p.all.push_back(new ThreadPool(t_background));
         p.all.back()->taken_ = true;
         return p.all.back();
     }
@@ -154,6 +170,7 @@ private:
 
     void worker_loop(size_t idx, uint64_t seen_gen) {
         t_in_pool_worker = true;
+        if (background_) make_thread_background();
         for (;;) {
             const std::function<void()>* task = nullptr;
             {
@@ -171,6 +188,7 @@ private:
         }
     }
 
+    const bool background_;
     bool taken_ = false;  // under pools().mutex
     std::mutex state_mutex_;
     std::condition_variable cv_start_;
@@ -183,6 +201,20 @@ private:
 };
 
 } // namespace
+
+void make_thread_background() noexcept {
+    if (t_background) return;
+    t_background = true;
+#if defined(_WIN32)
+    ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#elif defined(__linux__)
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 19);
+#endif
+}
+
+bool thread_is_background() noexcept { return t_background; }
 
 size_t resolve_thread_count(size_t requested) noexcept {
     if (requested > 0) return requested;

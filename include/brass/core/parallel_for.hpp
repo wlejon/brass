@@ -46,6 +46,13 @@ size_t threads_for_work(size_t requested, size_t items, size_t total_weight,
 void parallel_for_each(const std::vector<size_t>& order, size_t threads,
                        const std::function<void(size_t)>& body);
 
+// The calling thread, for good, does work nobody waits for: the system gives it
+// less than the others, and what it runs through parallel_for_each runs on
+// threads kept apart for such work and as low as itself. (A thread's priority
+// can be lowered here but not raised again, so no pool serves both.)
+void make_thread_background() noexcept;
+bool thread_is_background() noexcept;
+
 // `order` for parallel_for_each: the indices 0..weights.size()-1, heaviest
 // first, ties by index.
 std::vector<size_t> heaviest_first(const std::vector<size_t>& weights);

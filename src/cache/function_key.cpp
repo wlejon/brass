@@ -160,7 +160,8 @@ CacheKey compute_function_cache_key(
     const bool has_mir_pipe = cfg.mir_pipe != nullptr;
     const bool has_loop_pipe = !has_mir_pipe && cfg.loop_pipes[reassoc ? 1 : 0] != nullptr;
 
-    KeyBuilder kb("brass.fn/1");
+    // 2: before it, a function whose compile was called off could be stored without its companions.
+    KeyBuilder kb("brass.fn/2");
     kb.add_brass_codegen(cfg.target);
 
     ByteSink cfg_out;

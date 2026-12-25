@@ -139,6 +139,7 @@ bool run_concurrent(const std::vector<PassStep>& steps, size_t first, size_t las
         FunctionWorkScope work(fn);
         bool any = false;
         for (size_t s = first; s < last; ++s) {
+            if (run.cancel && run.cancel->load(std::memory_order_relaxed)) return;
             PhaseTimeScope timing(steps[s].name);
             any |= run_on_function(steps[s], fn, preds_valid[fn_idx]);
         }
@@ -174,6 +175,10 @@ PipelineResult run_pipeline(Module& mod, const Pipeline& pipeline, const PassPip
     auto after = [&](const PassStep& step) { return !hooks.after_pass || hooks.after_pass(step.name); };
 
     for (size_t i = 0; i < steps.size();) {
+        if (run.cancel && run.cancel->load(std::memory_order_acquire)) {
+            result.completed = false;
+            return result;
+        }
         const PassStep& step = steps[i];
         if (step.scope == PassScope::Module || !step.concurrent) {
             if (hooks.before_pass) hooks.before_pass(step.name);

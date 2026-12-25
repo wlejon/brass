@@ -168,6 +168,24 @@ TEST_CASE("parallel_for_each: a run does not wait for the one another thread is 
     CHECK_EQ(ended, 2);
 }
 
+TEST_CASE("parallel_for_each: a background thread's work runs on background threads, and nobody else's does") {
+    std::atomic<int> low{0}, wrong{0};
+    const std::vector<size_t> order = heaviest_first(std::vector<size_t>(64, 1));
+    const auto each = [&](bool expected) {
+        parallel_for_each(order, 4, [&](size_t) {
+            (thread_is_background() == expected ? low : wrong).fetch_add(1);
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        });
+    };
+    std::thread([&] {
+        make_thread_background();
+        each(true);
+    }).join();
+    each(false);
+    REQUIRE_EQ(low.load(), 128);
+    REQUIRE_EQ(wrong.load(), 0);
+}
+
 TEST_CASE("parallel_for_each: every item once, and the smallest failing item's error") {
     std::vector<std::atomic<int>> seen(1000);
     std::vector<size_t> weights(seen.size());

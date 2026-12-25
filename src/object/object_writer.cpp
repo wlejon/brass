@@ -1,4 +1,5 @@
 #include <brass/object/object_writer.hpp>
+#include <brass/core/leave_behind.hpp>
 #include <brass/core/parallel_for.hpp>
 #include <brass/object/aarch64_reloc.hpp>
 #include <brass/mir/loop_distribution.hpp>
@@ -216,6 +217,7 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     });
     if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) {
         cancelled_ = true;
+        leave_behind(std::move(emitted));
         return obj;
     }
 

@@ -1,0 +1,36 @@
+#pragma once
+
+// What a build that was called off had made, left to the end of the process.
+//
+// A build is called off because the process ends. Taking its half-built
+// program apart, millions of small objects, would take longer than everything
+// else that is waited for then, and the system takes all of it back at once.
+// It stays reachable, so that a leak checker has nothing to report.
+#include <atomic>
+#include <type_traits>
+#include <utility>
+
+namespace brass {
+
+namespace detail {
+struct LeftBehind {
+    LeftBehind* next = nullptr;
+};
+inline std::atomic<LeftBehind*> left_behind{nullptr};
+} // namespace detail
+
+template <typename T>
+void leave_behind(T&& value) {
+    static_assert(!std::is_lvalue_reference_v<T>, "it is given away");
+    struct Holder : detail::LeftBehind {
+        explicit Holder(T&& v) : held(std::move(v)) {}
+        T held;
+    };
+    auto* h = new Holder(std::move(value));
+    h->next = detail::left_behind.load(std::memory_order_relaxed);
+    while (!detail::left_behind.compare_exchange_weak(h->next, h, std::memory_order_release,
+                                                      std::memory_order_relaxed)) {
+    }
+}
+
+} // namespace brass

@@ -2,6 +2,7 @@
 
 #include <brass/mir/function.hpp>
 #include <brass/mir/module.hpp>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -110,6 +111,9 @@ struct PipelineRunOptions {
     // Set when the caller already ran every step's `prepare` on the whole
     // module before fanning out cloned single-function modules across threads.
     bool skip_prepare = false;
+    // Read before each function step: once set, the run ends there, its result
+    // not `completed` and the module of no use.
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 // Runs `pipeline` on `mod`. Function steps visit the functions the module had
