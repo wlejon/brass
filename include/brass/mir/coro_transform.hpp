@@ -30,7 +30,8 @@ struct CoroFrameLayout {
     // pointer, gcref or tagged value). Unbounded.
     std::vector<uint64_t> ref_bits;
     // The first 64 slots of ref_bits (what the fixed-code entry,
-    // brass_coro_create, takes), and whether it describes them all.
+    // brass_coro_create, takes), and whether it describes them all: no slot
+    // after them is a reference, or every one from CORO_MASKED_SLOTS on is.
     uint64_t pointer_mask = 0;
     bool fits_pointer_mask = true;
 };

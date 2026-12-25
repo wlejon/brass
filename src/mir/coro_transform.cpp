@@ -309,9 +309,9 @@ bool CoroTransformPass::run_on_function(Function& fn, bool force, int64_t create
     }
 
     // 4. Slot allocation. Arguments keep their argument slots; every other
-    // crossing value gets its own slot, references first (they then fit the
-    // fixed-code entry's 64-bit mask as long as they can). Sorted by id for
-    // a stable layout. A value wider than 8 bytes spans consecutive slots
+    // crossing value gets its own slot, references first; or last, when there
+    // are more than the fixed-code entry's mask names one by one, which then
+    // traces all of the frame's end. Sorted by id for a stable layout. A value wider than 8 bytes spans consecutive slots
     // (coro_slot_count).
     std::unordered_map<Value*, uint32_t> slot_map;
     std::vector<Value*> spilled;
@@ -325,10 +325,13 @@ bool CoroTransformPass::run_on_function(Function& fn, bool force, int64_t create
     for (Value* v : crossing) {
         if (!slot_map.count(v)) spilled.push_back(v);
     }
-    std::sort(spilled.begin(), spilled.end(), [](const Value* a, const Value* b) {
+    uint32_t refs_end = std::max(options_.first_slot_index, arg_slot_end);
+    for (const Value* v : spilled) refs_end += is_ref_type(v->type()) ? 1 : 0;
+    const bool refs_first = refs_end <= runtime::CORO_MASKED_SLOTS;
+    std::sort(spilled.begin(), spilled.end(), [refs_first](const Value* a, const Value* b) {
         const bool ga = is_ref_type(a->type());
         const bool gb = is_ref_type(b->type());
-        if (ga != gb) return ga;
+        if (ga != gb) return ga == refs_first;
         return a->id() < b->id();
     });
     uint32_t next_slot = std::max(options_.first_slot_index, arg_slot_end);
@@ -674,10 +677,13 @@ namespace {
 void finish_layout(CoroFrameLayout& layout) {
     layout.slot_count = std::max(layout.slot_count, 1U);
     layout.pointer_mask = layout.ref_bits.empty() ? 0 : layout.ref_bits[0];
-    layout.fits_pointer_mask = true;
-    for (size_t w = 1; w < layout.ref_bits.size(); ++w) {
-        if (layout.ref_bits[w]) layout.fits_pointer_mask = false;
+    auto is_ref = [&](uint32_t i) { return i / 64 < layout.ref_bits.size() && ((layout.ref_bits[i / 64] >> (i % 64)) & 1) != 0; };
+    bool none_after = true, all_after = true;
+    for (uint32_t i = runtime::CORO_MASKED_SLOTS; i < layout.slot_count; ++i) {
+        if (!is_ref(i)) all_after = false;
+        else if (i >= 64) none_after = false;
     }
+    layout.fits_pointer_mask = none_after || all_after;
 }
 
 // The slots the body's frame accesses name, as lowering left them.

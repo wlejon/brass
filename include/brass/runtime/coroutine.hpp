@@ -123,6 +123,9 @@ void coro_resume_value_barrier(uintptr_t frame, uint64_t value) noexcept;
 void* coro_body_native_entry(const BrassCoroFrame* frame);
 
 static constexpr size_t CORO_FRAME_HEADER_SIZE = 56; // 7 * 8 bytes
+// The slots a fixed-code frame's mask names one by one: from this one on they
+// are traced all or none (brass_coro_create).
+static constexpr uint32_t CORO_MASKED_SLOTS = 63 - CORO_FRAME_HEADER_SIZE / 8;
 static constexpr uint32_t TYPE_TAG_CORO_FRAME  = 200;
 
 static constexpr int32_t CORO_OFFSET_STATE_ID    = 0;

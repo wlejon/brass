@@ -92,7 +92,7 @@ TEST_CASE("CoroFramesGc - a frame traces more reference slots than a 64-bit mask
     const std::string src = big_body_source(kRefs);
     auto mod = parse_program(src);
     const CoroFrameLayout layout = compute_coro_frame_layout(*mod->get_function("big"));
-    CHECK(!layout.fits_pointer_mask);
+    CHECK(layout.fits_pointer_mask);  // the references are its end
     uint32_t refs = 0;
     for (uint64_t w : layout.ref_bits) refs += static_cast<uint32_t>(std::popcount(w));
     CHECK(refs >= static_cast<uint32_t>(kRefs));
@@ -112,6 +112,23 @@ TEST_CASE("CoroFramesGc - a frame traces more reference slots than a 64-bit mask
             CHECK_EQ(got, big_sum(kRefs));
             CHECK(heap->collection_count() > before);
         }
+    }
+}
+
+TEST_CASE("CoroFramesGc - code outside a program makes a frame of more references than a 64-bit mask holds") {
+    constexpr int kRefs = 100;
+    auto mod = parse_program(big_body_source(kRefs));
+    codegen::JitExecutionEngine engine(Target::host());
+    engine.compile_and_load(*mod);
+    auto* run = engine.get_function_ptr<int64_t (*)(int64_t)>("runbig");
+    REQUIRE(run != nullptr);
+    for (gc::StressMode mode : {gc::StressMode::None, gc::StressMode::Alternate}) {
+        gc::HeapConfig cfg = test::small_heap_config();
+        cfg.stress = mode;
+        cfg.poison = true;
+        test::BoundHeap heap(cfg);
+        CHECK_EQ(run(6000), big_sum(kRefs));
+        CHECK(heap->collection_count() > 0);
     }
 }
 
