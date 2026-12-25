@@ -47,6 +47,7 @@ namespace brass::verify::detail {
 namespace {
 
 constexpr size_t kMaxHeaders = 6;
+constexpr uint32_t kAddressConflicts = 400000;
 
 using Vals = std::unordered_map<const Value*, BVNodeId>;
 
@@ -79,7 +80,8 @@ struct Cut {
     SymExecOutput out;
 };
 
-struct Load { BVNodeId cond, addr, val; };
+struct Load { BVNodeId cond, addr, val; size_t writes; };  // writes: how many came before it
+struct Write { BVNodeId cond, addr, val; uint32_t bytes; };
 
 class CutChecker {
 public:
@@ -101,6 +103,10 @@ private:
     bool check_end(size_t c, std::string& why);
     SymExecOutput run_before(size_t c, uint32_t steps, BVNodeId domain);
     BVNodeId address(const SymInstEvent& ev);
+    BVNodeId apart(BVNodeId a, uint64_t na, BVNodeId b, uint64_t nb);
+    void note_write(const SymInstEvent& ev, std::vector<Write>& to);
+    bool same_writes(size_t c, BVNodeId domain, LinearForm& lf);
+    bool never_meet(BVNodeId domain, BVNodeId when, BVNodeId a, uint64_t na, BVNodeId b, uint64_t nb);
     BVNodeId relation(BVOp op, BVNodeId a, BVNodeId b) { return ctx_.make_binary(op, a, b, 1); }
     BVNodeId both(BVNodeId a, BVNodeId b) { return bv_and(ctx_, a, b); }
     BVNodeId negated(BVNodeId a) { return ctx_.make_unary(BVOp::Not, a, 1); }
@@ -121,16 +127,21 @@ private:
     std::vector<Cut> cuts_;  // cuts_[0] is the entry
     std::vector<Way> ways_;
     std::vector<std::vector<Load>> loads_;
+    std::vector<std::vector<Write>> stores_;
+    std::vector<Write> before_stores_;  // of the last run_before
     MergedCapture before_entry_;
     SymExecOutput before_entry_out_;
     size_t before_iv_ = SIZE_MAX;
-    bool writes_ = false;
+    bool writes_ = false;  // a call or an atomic: memory is modelled, not named
 };
 
+// Whether it touches memory otherwise than by plain loads and stores.
 bool writes_memory(const Function& fn) {
     for (const BasicBlock* bb : fn.blocks()) {
         for (const Instruction* inst : *bb) {
-            if (has_side_effects(inst->opcode()) && !is_terminator(inst->opcode())) return true;
+            const Opcode op = inst->opcode();
+            if (op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore) continue;
+            if (has_side_effects(op) && !is_terminator(op)) return true;
         }
     }
     return false;
@@ -165,11 +176,75 @@ void CutChecker::bind(const BasicBlock* bb, const State& s, Vals& vals, SymVecMa
 // Where a scalar load reads.
 BVNodeId CutChecker::address(const SymInstEvent& ev) {
     BVNodeId addr = coerce_width(ctx_, ev.vals->at(ev.inst->operand(0)), 64);
-    if (ev.inst->opcode() == Opcode::load_indexed) {
+    if (ev.inst->opcode() == Opcode::load_indexed || ev.inst->opcode() == Opcode::store_indexed) {
         const BVNodeId ix = coerce_width(ctx_, ev.vals->at(ev.inst->operand(1)), 64, true);
         addr = ctx_.make_binary(BVOp::Add, addr, ctx_.make_binary(BVOp::Mul, ix, ctx_.make_const(ev.inst->scale(), 64), 64), 64);
     }
     return make_byte_addr_offset(ctx_, addr, ev.inst->offset());
+}
+
+// Whether two stretches of memory have no byte in common.
+BVNodeId CutChecker::apart(BVNodeId a, uint64_t na, BVNodeId b, uint64_t nb) {
+    return bv_or(ctx_, relation(BVOp::Ule, make_byte_addr_offset(ctx_, a, static_cast<int64_t>(na)), b),
+                 relation(BVOp::Ule, make_byte_addr_offset(ctx_, b, static_cast<int64_t>(nb)), a));
+}
+
+void CutChecker::note_write(const SymInstEvent& ev, std::vector<Write>& to) {
+    const Opcode op = ev.inst->opcode();
+    if (op == Opcode::vstore) {
+        const std::vector<BVNodeId>& lanes = ev.vec_vals->at(ev.inst->operand(1));
+        const uint32_t bytes = static_cast<uint32_t>(ev.inst->operand(1)->type().element_type().size_in_bytes());
+        const BVNodeId base = coerce_width(ctx_, ev.vals->at(ev.inst->operand(0)), 64);
+        for (size_t l = 0; l < lanes.size(); ++l) {
+            to.push_back({ev.cond, make_byte_addr_offset(ctx_, base, ev.inst->offset() + static_cast<int64_t>(l * bytes)), lanes[l], bytes});
+        }
+    } else if (op == Opcode::store || op == Opcode::store_indexed) {
+        const Value* v = ev.inst->operand(op == Opcode::store ? 1 : 2);
+        const Type t = ev.inst->memory_type().is_void() ? v->type() : ev.inst->memory_type();
+        const uint32_t bytes = static_cast<uint32_t>(t.size_in_bytes());
+        to.push_back({ev.cond, address(ev), coerce_width(ctx_, ev.vals->at(v), bytes * 8), bytes});
+    }
+}
+
+// Whether two accesses, where both happen, have no byte in common. Nothing
+// but sums and compares of addresses, which the solver does settle, if after
+// more conflicts than a wrong guess elsewhere is worth.
+bool CutChecker::never_meet(BVNodeId domain, BVNodeId when, BVNodeId a, uint64_t na, BVNodeId b, uint64_t nb) {
+    return is_unsat_decomposed(ctx_, domain, both(when, negated(apart(a, na, b, nb))),
+                               std::max(opts_.max_sat_conflicts, kAddressConflicts));
+}
+
+// Whether what `after` read on a way was as at its start, and what it wrote
+// is what `before` wrote: the same writes, in an order that differs only
+// between writes with no byte in common.
+bool CutChecker::same_writes(size_t c, BVNodeId domain, LinearForm& lf) {
+    auto never = [&](BVNodeId cond) { return lf.holds(negated(cond)); };
+    const std::vector<Write>& wrote = stores_[c];
+    for (const Load& l : loads_[c]) {
+        for (size_t i = 0; i < l.writes; ++i) {
+            if (!never_meet(domain, both(l.cond, wrote[i].cond), l.addr, ctx_.width(l.val) / 8, wrote[i].addr, wrote[i].bytes)) return false;
+        }
+    }
+    std::vector<const Write*> left;
+    for (const Write& w : before_stores_) if (!never(w.cond)) left.push_back(&w);
+    for (const Write& w : wrote) {
+        if (never(w.cond)) continue;
+        bool found = false;
+        for (size_t i = 0; i < left.size() && !found; ++i) {
+            const Write& o = *left[i];
+            if (o.bytes != w.bytes || !lf.holds(relation(BVOp::Eq, o.cond, w.cond)) || !lf.equal(o.addr, w.addr) ||
+                !lf.equal(o.val, w.val)) {
+                continue;
+            }
+            for (size_t k = 0; k < i; ++k) {
+                if (!never_meet(domain, both(o.cond, left[k]->cond), o.addr, o.bytes, left[k]->addr, left[k]->bytes)) return false;
+            }
+            left.erase(left.begin() + static_cast<std::ptrdiff_t>(i));
+            found = true;
+        }
+        if (!found) return false;
+    }
+    return left.empty();
 }
 
 // Runs `after` from cut point c to the next ones.
@@ -192,21 +267,22 @@ bool CutChecker::execute(size_t c) {
     if (c != 0 && !writes_) {
         cfg.on_instruction = [&](SymInstEvent& ev) {
             const Opcode op = ev.inst->opcode();
+            note_write(ev, stores_[c]);
             if (op == Opcode::vload) {
                 std::vector<BVNodeId>& lanes = (*ev.vec_vals)[ev.inst->result()];
                 const BVNodeId base = (*ev.vals)[ev.inst->operand(0)];
                 const uint32_t bytes = static_cast<uint32_t>(ev.inst->type().element_type().size_in_bytes());
                 for (size_t l = 0; l < lanes.size(); ++l) {
-                    lanes[l] = ctx_.make_var("lane" + std::to_string(seen.size()), bytes * 8, false);
+                    lanes[l] = ctx_.make_var("lane" + std::to_string(seen.size()), bytes * 8, ev.inst->type().element_type().is_float());
                     seen.push_back({ev.cond, make_byte_addr_offset(ctx_, base, ev.inst->offset() + static_cast<int64_t>(l * bytes)),
-                                    lanes[l]});
+                                    lanes[l], stores_[c].size()});
                 }
             } else if (op == Opcode::load || op == Opcode::load_indexed) {
                 const uint32_t bytes = static_cast<uint32_t>(ev.inst->type().size_in_bytes());
                 BVNodeId& v = (*ev.vals)[ev.inst->result()];
                 const BVNodeId at = address(ev);
                 v = ctx_.make_var("read" + std::to_string(seen.size()), bytes * 8, ev.inst->type().is_float());
-                seen.push_back({ev.cond, at, v});
+                seen.push_back({ev.cond, at, v, stores_[c].size()});
             }
         };
     }
@@ -245,6 +321,7 @@ bool CutChecker::start() {
     writes_ = writes_memory(before_) || writes_memory(after_);
     cuts_.resize(ha_.size() + 1);
     loads_.resize(cuts_.size());
+    stores_.resize(cuts_.size());
     for (size_t i = 0; i < ha_.size(); ++i) cuts_[i + 1].block = ha_[i];
     for (size_t c = 1; c < cuts_.size(); ++c) {
         for (size_t d = 1; d < cuts_.size(); ++d) {
@@ -253,6 +330,12 @@ bool CutChecker::start() {
         }
     }
     cuts_[0].given = ctx_.make_const(1, 1);
+    if (opts_.assume_user_pointers) {
+        for (size_t i = 0; i < before_.entry_block()->param_count(); ++i) {
+            if (before_.entry_block()->param(i)->type() != Type::ptr()) continue;
+            cuts_[0].given = both(cuts_[0].given, relation(BVOp::Ule, params_[i], ctx_.make_const(uint64_t{1} << 47, 64)));
+        }
+    }
     if (!execute(0)) return false;
     // Dominators first: headers come in reverse postorder.
     for (size_t c = 1; c < cuts_.size(); ++c) {
@@ -551,12 +634,24 @@ SymExecOutput CutChecker::run_before(size_t c, uint32_t steps, BVNodeId domain) 
     bind(hb_, *cuts_[c].image, cfg.initial_vals, cfg.initial_vec_vals);
     LinearForm lf(ctx_, domain, opts_.max_sat_conflicts);
     size_t next = 0;
+    before_stores_.clear();
+    bool muddled = false;  // a load that may read some of what was written
     if (!writes_) {
         cfg.on_instruction = [&](SymInstEvent& ev) {
             const Opcode op = ev.inst->opcode();
+            note_write(ev, before_stores_);
             if (op != Opcode::load_indexed && op != Opcode::load) return;
             const uint32_t bytes = static_cast<uint32_t>(ev.inst->type().size_in_bytes());
             const BVNodeId addr = address(ev);
+            for (size_t i = before_stores_.size(); i-- > 0;) {
+                const Write& w = before_stores_[i];
+                if (w.bytes == bytes && lf.holds(w.cond) && lf.equal(addr, w.addr)) {
+                    (*ev.vals)[ev.inst->result()] = w.val;
+                    return;
+                }
+                if (never_meet(domain, both(ev.cond, w.cond), addr, bytes, w.addr, w.bytes)) continue;
+                muddled = true;
+            }
             // Loads come in the same order as a rule: look on from the last.
             for (size_t i = 0; i < seen.size(); ++i) {
                 const Load& l = seen[(next + i) % seen.size()];
@@ -565,12 +660,13 @@ SymExecOutput CutChecker::run_before(size_t c, uint32_t steps, BVNodeId domain) 
                 next = (next + i + 1) % seen.size();
                 return;
             }
+            (*ev.vals)[ev.inst->result()] = ctx_.make_var("unseen", bytes * 8, ev.inst->type().is_float());
         };
     }
     EquivOptions o = opts_;
     o.loop_unroll_bound = steps;
     SymExecOutput out = symbolically_execute_mir_region(ctx_, before_, params_, mems_[c], o, cfg);
-    if (out.has_type_error || out.hit_truncation) out.supported = false;
+    if (out.has_type_error || out.hit_truncation || muddled) out.supported = false;
     return out;
 }
 
@@ -626,6 +722,9 @@ bool CutChecker::check_way(const Way& w, std::string& why) {
                 if (!lf.holds(negated(diff))) { why = name + ": effects differ"; return false; }
             } else if (!lf.holds(negated(bv_or(ctx_, bv_or(ctx_, out.guard_failed, out.trapped), bv_or(ctx_, b.guard_failed, b.trapped))))) {
                 why = name + ": a trap on the way";
+                return false;
+            } else if (!same_writes(w.from, domain, lf)) {
+                why = name + ": writes differ";
                 return false;
             }
         }

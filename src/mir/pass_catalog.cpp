@@ -457,6 +457,7 @@ PassStep slp_vectorize(const LoopOptOptions& options) {
 PassStep loop_vectorize(const LoopOptOptions& options) {
     LoopVectorizeOptions base;
     base.enable_avx2 = options.enable_avx2;
+    base.enable_f32_through_f64 = options.enable_avx2 || options.enable_neon;
     base.vector_width = options.vector_width;
     const bool forced = options.enable_fp_reassociation;
     return loop_step("loop_vectorize", [base, forced](Function& fn) {

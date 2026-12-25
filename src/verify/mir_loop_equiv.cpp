@@ -431,9 +431,20 @@ EquivResult verify_mir_loop_equivalence_impl(
     }
     if (headers_b.size() == 1 && headers_a.size() == 2) {
         if (certified) { res.status = EquivStatus::Unsupported; res.diagnostic = "Coupled loop structure not supported in certified loop induction"; return res; }
+        // Stores of whole vectors: the cut points match them one for one, where
+        // the coupled proof carries memory through every one of them.
+        bool cut_first = false;
+        for (const BasicBlock* bb : after.blocks()) {
+            for (const Instruction* inst : *bb) cut_first |= inst->opcode() == Opcode::vstore;
+        }
+        EquivResult cut;
+        if (cut_first) {
+            cut = verify_mir_cut_point_simulation(before, after, opts);
+            if (cut.is_equivalent()) return cut;
+        }
         EquivResult coupled = verify_mir_coupled_loop_equivalence(before, after, opts);
         if (coupled.is_equivalent() || coupled.is_counterexample()) return coupled;
-        EquivResult cut = verify_mir_cut_point_simulation(before, after, opts);
+        if (!cut_first) cut = verify_mir_cut_point_simulation(before, after, opts);
         if (cut.is_equivalent()) return cut;
         EquivResult bcex = validate_bounded_counterexample(before, after, opts);
         if (bcex.is_counterexample()) return bcex;

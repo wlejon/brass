@@ -55,6 +55,11 @@ struct EquivOptions {
     bool check_guards = true;
     bool check_memory = true;
     bool assume_calls_pure = false;
+    // The pointers a function is given lie in the lower half of a 48-bit
+    // address space, where both targets keep a program's memory: an array does
+    // not run past the end of the address space and on from its start. What a
+    // run-time overlap test of two arrays means rests on it.
+    bool assume_user_pointers = false;
 };
 
 struct EquivResult {

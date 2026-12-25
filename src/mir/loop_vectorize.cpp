@@ -462,41 +462,42 @@ bool vectorize_loop(
         }
 
         if (inst->opcode() == Opcode::load_indexed) {
-            uint8_t shift_amount = (vli.elem_type.size_in_bytes() == 4) ? 2 : 3;
+            uint8_t shift_amount = (inst->memory_type().size_in_bytes() == 4) ? 2 : 3;
             Value* base = get_effective_base(inst, inst->operand(0), shift_amount);
             int32_t offset = inst->offset();
             Value* iv64 = widen_i64(vec_iv_param);
             Value* byte_off = b.build_shl(iv64, b.build_iconst_i64(shift_amount));
             Value* addr = b.build_add(base, byte_off);
-            Value* vloaded = b.build_vload(vli.vec_type, addr, offset);
+            Value* vloaded = b.build_vload(vec_type_for_lane(inst->memory_type(), W), addr, offset);
             vec_map[inst->result()] = vloaded;
             continue;
         }
 
         if (inst->opcode() == Opcode::store_indexed) {
-            uint8_t shift_amount = (vli.elem_type.size_in_bytes() == 4) ? 2 : 3;
+            uint8_t shift_amount = (inst->memory_type().size_in_bytes() == 4) ? 2 : 3;
             Value* base = get_effective_base(inst, inst->operand(0), shift_amount);
             int32_t offset = inst->offset();
             Value* val_to_store = inst->operand(2);
+            const Type stored = vec_type_for_lane(inst->memory_type(), W);
             Value* vec_val = vec_map[val_to_store];
             if (!vec_val) {
-                if (val_to_store->type() != vli.elem_type) {
+                if (val_to_store->type() != inst->memory_type()) {
                     throw std::logic_error("loop_vectorize: stored value has no vector form");
                 }
-                vec_val = get_or_build_broadcast(vli.vec_type, val_to_store);
-            } else if (vec_val->type() == vli.elem_type) {
-                vec_val = get_or_build_broadcast(vli.vec_type, vec_val);
+                vec_val = get_or_build_broadcast(stored, val_to_store);
+            } else if (vec_val->type() == inst->memory_type()) {
+                vec_val = get_or_build_broadcast(stored, vec_val);
             }
             Value* iv64 = widen_i64(vec_iv_param);
             Value* byte_off = b.build_shl(iv64, b.build_iconst_i64(shift_amount));
             Value* addr = b.build_add(base, byte_off);
-            b.build_vstore(vli.vec_type, addr, offset, vec_val);
+            b.build_vstore(stored, addr, offset, vec_val);
             continue;
         }
 
         // Only vectorize lane-width-compatible operations
         Type out_vec_type = vec_type_for_lane(inst->type(), W);
-        if (!out_vec_type.is_vector() || inst->type().size_in_bytes() != vli.elem_type.size_in_bytes()) {
+        if (!out_vec_type.is_vector() || !has_lanes(vli, inst->type())) {
             continue;
         }
 
@@ -506,7 +507,7 @@ bool vectorize_loop(
             Value* op = inst->operand(op_i);
             Type op_elem = op ? op->type() : Type::void_type();
             Type op_vec = vec_type_for_lane(op_elem, W);
-            if (!op_vec.is_vector() || op_elem.size_in_bytes() != vli.elem_type.size_in_bytes()) {
+            if (!op_vec.is_vector() || !has_lanes(vli, op_elem)) {
                 can_vectorize = false;
                 break;
             }
@@ -551,6 +552,20 @@ bool vectorize_loop(
             case Opcode::ceil_f64: v_res = b.build_vceil(vec_operands[0]); break;
             case Opcode::round_f32:
             case Opcode::round_f64: v_res = b.build_vround(vec_operands[0]); break;
+            case Opcode::sqrt_f32:
+            case Opcode::sqrt_f64: v_res = b.build_vsqrt(vec_operands[0]); break;
+            case Opcode::fabs_f32:
+            case Opcode::fabs_f64: {
+                const bool narrow = inst->type() == Type::f32();
+                const Type bits = vec_type_for_lane(narrow ? Type::i32() : Type::i64(), W);
+                Builder& cb = vec_pre_term ? pre_b : b;
+                if (vec_pre_term) cb.position_before(vec_pre_term);
+                Value* but_sign = cb.build_vbroadcast(bits, narrow ? cb.build_iconst_i32(INT32_MAX) : cb.build_iconst_i64(INT64_MAX));
+                v_res = b.build_vbitcast(out_vec_type, b.build_vand(b.build_vbitcast(bits, vec_operands[0]), but_sign));
+                break;
+            }
+            case Opcode::fpext_f64_f32:
+            case Opcode::fptrunc_f32_f64:
             case Opcode::fptosi_i32_f32:
             case Opcode::sitofp_f32_i32: v_res = b.build_vconvert(out_vec_type, vec_operands[0]); break;
             case Opcode::bitcast_f32_i32:

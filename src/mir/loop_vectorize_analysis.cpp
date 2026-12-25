@@ -54,6 +54,12 @@ static bool is_supported_loop_arithmetic(Opcode op) {
         case Opcode::ceil_f64:
         case Opcode::round_f32:
         case Opcode::round_f64:
+        case Opcode::sqrt_f32:
+        case Opcode::sqrt_f64:
+        case Opcode::fabs_f32:
+        case Opcode::fabs_f64:
+        case Opcode::fpext_f64_f32:
+        case Opcode::fptrunc_f32_f64:
         case Opcode::fptosi_i32_f32:
         case Opcode::sitofp_f32_i32:
         case Opcode::bitcast_f32_i32:
@@ -101,6 +107,12 @@ bool vector_op_lowerable(Opcode op, Type elem, Type vec, bool allow_fp, const In
         case Opcode::floor_f64:
         case Opcode::ceil_f32:
         case Opcode::ceil_f64:
+        case Opcode::sqrt_f32:
+        case Opcode::sqrt_f64:
+        case Opcode::fabs_f32:
+        case Opcode::fabs_f64:
+        case Opcode::fpext_f64_f32:
+        case Opcode::fptrunc_f32_f64:
             return elem.is_float();
         case Opcode::fmin_f32:
         case Opcode::fmin_f64:
@@ -139,6 +151,8 @@ bool transform_vectorizes(Opcode op) {
         case Opcode::fmin_f32: case Opcode::fmin_f64: case Opcode::fmax_f32: case Opcode::fmax_f64:
         case Opcode::floor_f32: case Opcode::floor_f64: case Opcode::ceil_f32: case Opcode::ceil_f64:
         case Opcode::round_f32: case Opcode::round_f64:
+        case Opcode::sqrt_f32: case Opcode::sqrt_f64: case Opcode::fabs_f32: case Opcode::fabs_f64:
+        case Opcode::fpext_f64_f32: case Opcode::fptrunc_f32_f64:
         case Opcode::fptosi_i32_f32: case Opcode::sitofp_f32_i32:
         case Opcode::bitcast_f32_i32: case Opcode::bitcast_i32_f32:
         case Opcode::bitcast_f64_i64: case Opcode::bitcast_i64_f64:
@@ -180,7 +194,7 @@ bool transform_is_closed(const LoopInfo& loop,const VectorizableLoopInfo& vli, c
     if (step_inst && step_inst->parent() != body) return false;
     if (vli.has_reduction && vli.reduction_update_inst->parent() != body) return false;
     for (const VectorizableMemOp& m : vli.mem_ops) {
-        if (m.elem_type != vli.elem_type) return false;
+        if (m.elem_type != vli.elem_type && !(vli.f32_through_f64 && m.elem_type == Type::f32())) return false;
     }
 
     const Value* iv = header->param(vli.primary_iv_index);
@@ -232,17 +246,17 @@ bool transform_is_closed(const LoopInfo& loop,const VectorizableLoopInfo& vli, c
             continue;
         }
         if (op == Opcode::load_indexed) {
-            mapped.emplace(inst->result(), vli.vec_type);
+            mapped.emplace(inst->result(), vec_type_for_lane(inst->memory_type(), vli.vector_width));
             continue;
         }
         if (op == Opcode::store_indexed) {
-            if (!usable(inst->operand(2))) return false;
+            if (!usable_as(inst->operand(2), inst->memory_type())) return false;
             continue;
         }
         // Anything else stays scalar and unmapped unless it is lane-width
         // compatible arithmetic with usable operands.
         if (!inst->produces_value() ||
-            inst->type().size_in_bytes() != vli.elem_type.size_in_bytes() ||
+            !has_lanes(vli, inst->type()) ||
             !transform_vectorizes(op)) {
             continue;
         }
@@ -251,7 +265,7 @@ bool transform_is_closed(const LoopInfo& loop,const VectorizableLoopInfo& vli, c
         bool ok = true;
         for (size_t i = 0; i < inst->operand_count(); ++i) {
             const Value* opnd = inst->operand(i);
-            if (!opnd || opnd->type().size_in_bytes() != vli.elem_type.size_in_bytes() ||
+            if (!opnd || !has_lanes(vli, opnd->type()) ||
                 !usable_as(opnd, opnd->type())) {
                 ok = false;
                 break;
@@ -437,6 +451,7 @@ bool analyze_vectorizable_loop(
     std::vector<VectorizableMemOp> mem_ops;
     std::unordered_set<const Instruction*> index_only_insts;
     Type determined_elem_type = Type::void_type();
+    bool mixed_floats = false;
 
     // Match an index of the form `iv`, `sext/zext(iv)`, or `sext/zext(iv + sum(±inv) + c)`
     // where each step inside the loop is an `add`/`sub` combining a single chain from
@@ -545,7 +560,8 @@ bool analyze_vectorizable_loop(
         if (determined_elem_type.is_void()) {
             determined_elem_type = mem_t;
         } else if (determined_elem_type != mem_t) {
-            return false; // Mixed types in loop
+            if (!determined_elem_type.is_float() || !mem_t.is_float()) return false; // Mixed types in loop
+            mixed_floats = true;
         }
 
         mop.scale = scale;
@@ -580,6 +596,11 @@ bool analyze_vectorizable_loop(
             continue;
         }
 
+        if (op == Opcode::fpext_f64_f32 || op == Opcode::fptrunc_f32_f64) {
+            mixed_floats = true;
+            continue;
+        }
+
         if (is_supported_loop_arithmetic(op)) {
             // Ensure primary IV is not directly used in vector arithmetic,
             // as vector IV expansion is not supported. The backedge IV step
@@ -602,6 +623,15 @@ bool analyze_vectorizable_loop(
         return false; // Unsupported opcode in loop body
     }
 
+    if (mixed_floats) {
+        for (const VectorizableMemOp& m : mem_ops) {
+            if (m.elem_type != Type::f32() && m.elem_type != Type::f64()) return false;
+        }
+        if (!options.enable_f32_through_f64 || !options.enable_f64x2) return false;
+        if (vli.has_reduction && vli.reduction_type != Type::f64()) return false;
+        determined_elem_type = Type::f64();
+        vli.f32_through_f64 = true;
+    }
     if (vli.has_reduction) {
         determined_elem_type = vli.reduction_type;
     }
@@ -636,7 +666,7 @@ bool analyze_vectorizable_loop(
         }
     } else if (determined_elem_type == Type::f64()) {
         if (!options.enable_f64x2) return false;
-        if (use_256) {
+        if (use_256 || vli.f32_through_f64) {
             vli.vector_width = 4;
             vli.elem_type = Type::f64();
             vli.vec_type = Type::f64x4();
@@ -664,7 +694,7 @@ bool analyze_vectorizable_loop(
         if (inst->is_terminator() || inst == primary_iv_step_inst || !inst->produces_value()) continue;
         if (index_only_insts.count(inst)) continue;
         if (!is_supported_loop_arithmetic(inst->opcode())) continue;
-        if (inst->type().size_in_bytes() != vli.elem_type.size_in_bytes()) continue;
+        if (!has_lanes(vli, inst->type())) continue;
         Type out_vec = vec_type_for_lane(inst->type(), vli.vector_width);
         if (!out_vec.is_vector()) continue;
         if (!vector_op_lowerable(inst->opcode(), inst->type(), out_vec, allow_fp, inst)) return false;
@@ -682,6 +712,7 @@ bool analyze_vectorizable_loop(
             }
 
             if (m1.base == m2.base) {
+                if (m1.elem_type != m2.elem_type) return false;  // one element is not the other's
                 const bool same_terms = (m1.index_terms == m2.index_terms);
                 if (!same_terms) {
                     if (!options.enable_runtime_alias_checks) {

@@ -51,6 +51,7 @@ struct VectorizableLoopInfo {
     uint32_t vector_width = 4;
     Type elem_type = Type::f32();
     Type vec_type = Type::f32x4();
+    bool f32_through_f64 = false;  // elem_type is f64, and memory may hold f32
 
     bool has_reduction = false;
     size_t reduction_param_index = 0;
@@ -66,6 +67,11 @@ struct VectorizableLoopInfo {
     };
     std::vector<RuntimeAliasCheck> alias_checks;
 };
+
+// Whether a value of type `t` goes in the loop's lanes.
+inline bool has_lanes(const VectorizableLoopInfo& vli, Type t) {
+    return t.size_in_bytes() == vli.elem_type.size_in_bytes() || (vli.f32_through_f64 && t == Type::f32());
+}
 
 bool analyze_vectorizable_loop(
     Function& fn,

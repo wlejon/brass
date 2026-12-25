@@ -96,6 +96,7 @@ add_executable(brass_unit_tests
     differential/test_fuzz_js_loops.cpp
     unit/test_exact_sum.cpp
     unit/test_sum_vectorize.cpp
+    unit/test_vectorize_f32_f64.cpp
     unit/test_f64_demote.cpp
     unit/test_float_rem_inline.cpp
     unit/test_sincos_fuse.cpp
