@@ -648,3 +648,41 @@ done:
     f(src.data(), dst.data(), W, H);
     CHECK(dst == ref);
 }
+
+// The address of an object's elements, made from its tagged value before the
+// loop and used after it, stays good: nothing collects while the kernels run.
+TEST_CASE("Soundness - an object's address outlives a parallelized loop") {
+    const char* mir = R"(
+func @fill_then_read(%obj: tagged, %n: i32, %v: i64) -> i64 {
+entry:
+  %zero = iconst.i32 0
+  %one = iconst.i32 1
+  %bits = bitcast.i64.tagged %obj
+  %mask = iconst.i64 281474976710655
+  %a = and.i64 %bits, %mask
+  br hdr(%zero)
+
+hdr(%i: i32):
+  %c = slt.i32 %i, %n
+  br_if %c, body, exit
+
+body:
+  store_indexed.i64 %a, %i, 8, %v
+  %i2 = add.i32 %i, %one
+  br hdr(%i2)
+
+exit:
+  %r = load.i64 %a, 0
+  ret %r
+}
+)";
+    auto mod = parse(mir);
+    Function* fn = mod->get_function("fill_then_read");
+    REQUIRE(fn);
+    CHECK(verify_module(*mod, nullptr));
+    CHECK(parallelize_all(*fn) == 1);
+    CHECK(calls_symbol(*fn, "brass_parallel_for"));
+    DiagnosticReporter diag;
+    if (!verify_module(*mod, &diag)) std::cerr << diag.format_all() << "\n";
+    CHECK(diag.format_all().empty());
+}

@@ -623,6 +623,12 @@ bool transform_parallel_loop(Function& fn, ParallelLoopInfo& pli, const Parallel
         b.build_store(v->type(), ctx, static_cast<int32_t>(j * 8), v);
     }
     Value* kernel = b.build_func_addr(kernel_name);
+    // A kernel holds the addresses it was given for as long as it runs: it is
+    // arithmetic and plain memory accesses (body_instruction_ok) and is not
+    // polled (interrupt_poll.cpp), so no object moves during the call, and what
+    // follows the loop may go on with the addresses made before it.
+    mod->add_symbol_role("brass_parallel_for", SymbolRole::NoCollect);
+    mod->add_symbol_role("brass_parallel_for_multi", SymbolRole::NoCollect);
     if (reds.size() <= 1) {
         if (reds.size() == 1) {
             Value* id = build_identity_for(b, reds[0].kind, reds[0].type, true);
