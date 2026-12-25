@@ -880,17 +880,11 @@ RuntimeValue MultiTierPipeline::execute(
                 std::atomic<bool>& busy;
                 ~Release() { busy.store(false, std::memory_order_release); }
             } release{fast_interp_busy_};
-            FastInterpreter& fast_interp = persistent_fast_interpreter(mod);
-            // The kept interpreter's frames are roots of the heap it was
-            // built on: a shared heap belongs to the thread that built it,
-            // and any other thread runs in an interpreter of its own, on its
-            // current heap or a private one.
-            const gc::Heap* here = gc::Heap::current();
-            if (here == &fast_interp.heap() || (!here && fast_interp.owns_heap())) {
+            if (FastInterpreter* fast_interp = persistent_fast_interpreter(mod)) {
                 // Each execute starts with a fresh TLS block, as a new
                 // interpreter would.
-                fast_interp.set_tls_block(0);
-                result = handle->call(fast_interp, args);
+                fast_interp->set_tls_block(0);
+                result = handle->call(*fast_interp, args);
                 ran = true;
             }
         }
@@ -931,8 +925,17 @@ void MultiTierPipeline::setup_fast_interpreter(FastInterpreter& interp, Module& 
     }
 }
 
-FastInterpreter& MultiTierPipeline::persistent_fast_interpreter(Module& mod) {
+FastInterpreter* MultiTierPipeline::persistent_fast_interpreter(Module& mod) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // The kept interpreter's frames are roots of the heap it was built on: a
+    // shared heap belongs to the thread that built it. Any other thread runs
+    // in an interpreter of its own, on its current heap or a private one, and
+    // does not replace this one either: letting go of a heap changes that
+    // heap's roots, which its thread may be reading.
+    if (fast_interp_) {
+        const gc::Heap* here = gc::Heap::current();
+        if (here != fast_interp_heap_ && (here || !fast_interp_->owns_heap())) return nullptr;
+    }
     if (!fast_interp_ || fast_interp_module_ != &mod || fast_interp_symbols_gen_ != symbols_gen_) {
         fast_interp_.reset();
         auto interp = std::make_unique<FastInterpreter>();
@@ -942,7 +945,7 @@ FastInterpreter& MultiTierPipeline::persistent_fast_interpreter(Module& mod) {
         fast_interp_module_ = &mod;
         fast_interp_symbols_gen_ = symbols_gen_;
     }
-    return *fast_interp_;
+    return fast_interp_.get();
 }
 
 MultiTierStats MultiTierPipeline::stats() const {

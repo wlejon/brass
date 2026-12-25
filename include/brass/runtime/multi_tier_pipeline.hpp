@@ -497,7 +497,7 @@ private:
     // rebuilt when the module or the registered symbols change. It runs the
     // executes whose current heap is its heap (a private heap of its own:
     // those with none); the rest get an interpreter of their own.
-    FastInterpreter& persistent_fast_interpreter(Module& mod);
+    FastInterpreter* persistent_fast_interpreter(Module& mod);
 
     FunctionDispatchTable* const table_;
     const bool is_default_;

@@ -87,6 +87,25 @@ TEST_CASE("Program dispatch - a heap a program has run on may go before the prog
     table.reset();  // and its interpreter is on none of them
 }
 
+TEST_CASE("Program dispatch - a thread leaves the interpreter kept on another's heap where it is") {
+    auto mod = parse_or_fail(program_src("pd_k", "pd_f", "pd_main", 4));
+    auto table = std::make_unique<FunctionDispatchTable>();
+    gc::Heap mine(gc::Heap::default_config());
+    auto theirs = std::make_unique<gc::Heap>(gc::Heap::default_config());
+    auto run_on = [&](gc::Heap& heap) {
+        gc::HeapScope scope(&heap);
+        CHECK_EQ(table->pipeline().execute(*mod, "pd_main").as_i64(), 1004);
+    };
+    run_on(mine);
+    // New symbols: the kept one is out of date, and still `mine`'s to drop.
+    static int cell = 0;
+    table->pipeline().register_external_symbol("pd_new", &cell);
+    run_on(*theirs);
+    theirs.reset();  // never left: nothing of the program may be on it
+    run_on(mine);
+    table->pipeline().leave_heap(mine);
+}
+
 TEST_CASE("Program dispatch - same-named functions in two programs each call their own") {
     auto mod_a = parse_or_fail(program_src("pd_a", "pd_f", "pd_main", 1));
     auto mod_b = parse_or_fail(program_src("pd_b", "pd_f", "pd_main", 2));
