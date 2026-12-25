@@ -18,7 +18,7 @@ bool is_pre_candidate_op(const Instruction* inst) noexcept {
     if (is_derived_gcref(inst->result())) return false;
     Opcode op = inst->opcode();
     if (op == Opcode::load || op == Opcode::vload) {
-        return true;
+        return !inst->checked_load();
     }
     switch (op) {
         case Opcode::sext_i64:

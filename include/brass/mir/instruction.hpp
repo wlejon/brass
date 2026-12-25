@@ -300,12 +300,18 @@ public:
     bool non_moving_load() const noexcept { return non_moving_load_; }
     void set_non_moving_load(bool non_moving = true) noexcept { non_moving_load_ = non_moving; }
 
+    // A load that is safe only behind the tests before it (a bounds check in
+    // the same loop). It may be merged with an equal load that dominates it,
+    // but no pass computes it anywhere else.
+    bool checked_load() const noexcept { return checked_load_; }
+    void set_checked_load(bool checked = true) noexcept { checked_load_ = checked; }
+
     bool no_contraction() const noexcept { return no_contraction_; }
     void set_no_contraction(bool on = true) noexcept { no_contraction_ = on; }
 
     // The plain attributes a copy of `src` keeps: immediates, scale, offset,
     // memory type, alias class, inline hint, fresh-in-twin, non-trapping-load,
-    // non-moving-load, no-contraction (not symbols, which live in a module's
+    // non-moving-load, checked-load, no-contraction (not symbols, which live in a module's
     // pool, nor the debug location or a barrier certificate).
     void copy_attributes_from(const Instruction& src) noexcept {
         imm_bits_ = src.imm_bits_;
@@ -317,6 +323,7 @@ public:
         fresh_in_twin_ = src.fresh_in_twin_;
         non_trapping_load_ = src.non_trapping_load_;
         non_moving_load_ = src.non_moving_load_;
+        checked_load_ = src.checked_load_;
         no_contraction_ = src.no_contraction_;
     }
 
@@ -447,11 +454,12 @@ private:
     Type memory_type_ = Type::void_type();
     uint8_t scale_ = 1;
     uint8_t alias_class_ = 0;
-    bool inline_hint_ = false;
-    bool fresh_in_twin_ = false;
-    bool non_trapping_load_ = false;
-    bool non_moving_load_ = false;
-    bool no_contraction_ = false;
+    bool inline_hint_ : 1 = false;
+    bool fresh_in_twin_ : 1 = false;
+    bool non_trapping_load_ : 1 = false;
+    bool non_moving_load_ : 1 = false;
+    bool checked_load_ : 1 = false;
+    bool no_contraction_ : 1 = false;
     BarrierCertKind barrier_cert_ = BarrierCertKind::None;
 };
 

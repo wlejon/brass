@@ -409,7 +409,7 @@ bool Licm::hoistable(BasicBlock* bb, Instruction* cur, bool behind_tests) {
     }
     bool proven_before = false;
     if (is_load) {
-        if (is_derived_gcref(cur->result())) return false;
+        if (is_derived_gcref(cur->result()) || cur->checked_load()) return false;
         const Value* base = cur->operand(0);
         bool dominates_latches = (bb == loop_.header()) || !loop_.latches().empty();
         if (bb != loop_.header()) {
