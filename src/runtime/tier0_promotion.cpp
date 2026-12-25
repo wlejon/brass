@@ -71,7 +71,7 @@ void* MultiTierPipeline::compile_tier1_on_demand(std::string_view name) {
     if (config_.max_tier < TierLevel::Tier1_Baseline) return tier0_bridge(name);
     // Tier 0 until the function is warm (TieringConfig::
     // native_call_requests_tier1): its invocation count asks for tier 1.
-    if ((!config_.native_call_requests_tier1 || (table_ && table_->osr().has_active_entry(name))) &&
+    if ((!config_.native_call_requests_tier1 || (table_ && table_->osr().holds_tier1(name))) &&
         !handle->native_entry()) {
         const Function* fn = handle->mir_function();
         if (fn && tier0_bridge_supported(*fn)) {
@@ -107,7 +107,7 @@ void MultiTierPipeline::tier_invocation(TieringFeedback& fb, std::string_view fn
 
     if (tier == TierLevel::Tier0_Interpreter) {
         stats_.tier0_invocations.fetch_add(1, std::memory_order_relaxed);
-        if (table_ && table_->osr().has_active_entry(fn_name)) {
+        if (table_ && table_->osr().holds_tier1(fn_name)) {
             if (count >= config_.invocation_tier2_threshold && !fb.is_bailout_set()) {
                 promote_tier0(fb);
             }

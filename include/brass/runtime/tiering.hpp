@@ -53,6 +53,10 @@ struct TieringConfig {
     uint64_t backedge_osr_threshold = BACKEDGE_OSR_THRESHOLD;
     uint32_t tier1_backedge_threshold = 2000;
     uint64_t deopt_threshold = DEOPT_THRESHOLD;
+    // A function of more MIR instructions than this is optimized for a second
+    // or more: it does not wait for that in Tier 0, but gets baseline code
+    // meanwhile (OsrCoordinator::holds_tier1).
+    uint32_t slow_compile_instructions = 4000;
     bool enable_osr = true;
     // Tier 2 compiles run on the process's CompilePool::shared(), sized for
     // the machine, not on the mutator.
@@ -155,6 +159,10 @@ public:
     // A function with no tier-1 code whose tier-2 code was dropped (and may
     // be recompiled): the promotion check runs again from the next call.
     void rearm_tier0_promotion() noexcept;
+    // The tier-up hook runs at the next call, whatever the count.
+    void check_tier_up_at_next_call() noexcept {
+        tierup_check_at_.store(invocation_count() + 1, std::memory_order_relaxed);
+    }
     // Invocations between two promotion checks of a rejected function.
     static constexpr uint64_t kTier0PromotionInterval = 16;
 

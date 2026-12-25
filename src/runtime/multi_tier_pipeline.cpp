@@ -414,10 +414,10 @@ bool MultiTierPipeline::is_tier1_requested(std::string_view fn_name) const {
 bool MultiTierPipeline::request_tier1(std::string_view fn_name) {
     std::string key(fn_name);
     // Tier 2 first means an OSR'd loop (multi_tier_pipeline.hpp says why
-    // tier 1 waits then). Likewise never demote a function with an active
-    // OSR entry back into unoptimized Tier-1 Baseline (which has no OSR).
-    if (config_.enable_background_compile && background_compiler().is_queued_or_compiling(fn_name)) return false;
-    if (table_ && table_->osr().has_active_entry(fn_name)) return false;
+    // tier 1 waits then, and for which functions it does not).
+    if (table_ && table_->osr().holds_tier1(fn_name)) return false;
+    const bool slow = table_ && table_->osr().has_active_entry(fn_name);
+    if (!slow && config_.enable_background_compile && background_compiler().is_queued_or_compiling(fn_name)) return false;
     {
         std::lock_guard<std::mutex> lock(compiling_mutex_);
         if (baseline_rejected_.count(key) || !tier1_requested_.insert(key).second) return false;
@@ -631,7 +631,7 @@ std::optional<detail::Tier1Link> MultiTierPipeline::open_tier1_node(std::string_
               (config_.enable_background_tier1 && (!callee_fb || callee_fb->invocation_count() == 0)))) ||
             (def->is_resume_twin() && config_.enable_background_tier1 &&
              (!callee_fb || callee_fb->invocation_count() == 0)) ||
-            (table_ && table_->osr().has_active_entry(sym));
+            (table_ && table_->osr().holds_tier1(sym));
         if (defer_cold_callee && !is_baseline_rejected(sym) && tier0_bridge_supported(*def)) {
             table_->get_or_create(sym, def);
             continue;
@@ -675,7 +675,7 @@ void MultiTierPipeline::install_tier1_group(const std::vector<detail::Tier1Node*
     std::vector<void*> osr_bridges(group.size(), nullptr);
     for (size_t i = 0; i < group.size(); ++i) {
         const Tier1Node* d = group[i];
-        if (d->handle->tier() != TierLevel::Tier2_Optimized && table_ && table_->osr().has_active_entry(d->name)) {
+        if (d->handle->tier() != TierLevel::Tier2_Optimized && table_ && table_->osr().holds_tier1(d->name)) {
             const Function* fn = d->handle->mir_function();
             if (fn && tier0_bridge_supported(*fn)) osr_bridges[i] = tier0_bridge(d->name);
         }

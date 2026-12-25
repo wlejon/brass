@@ -75,7 +75,7 @@ void TieringFeedback::attempt_tier_up(uint64_t n) noexcept {
         if (n < at || !tierup_check_at_.compare_exchange_strong(at, UINT64_MAX, std::memory_order_acq_rel)) return;
         if (!tier1_rejected()) tier1_retries_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (tier1_rejected() || registry().dispatch_table().osr().has_active_entry(fn_name_)) {
+    if (tier1_rejected() || registry().dispatch_table().osr().holds_tier1(fn_name_)) {
         check_tier0_promotion(n);
         return;
     }

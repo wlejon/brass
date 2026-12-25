@@ -165,7 +165,26 @@ bool OsrCoordinator::has_active_entry(std::string_view fn_name) const {
     return false;
 }
 
+bool OsrCoordinator::holds_tier1(std::string_view fn_name) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [hdr, entry] : entries_) {
+        if (!entry || !hdr || !hdr->parent() || hdr->parent()->name() != fn_name) continue;
+        const Entry::State st = entry->state.load(std::memory_order_acquire);
+        if (st == Entry::State::Ready || (st == Entry::State::Compiling && !entry->slow)) return true;
+    }
+    return false;
+}
+
 namespace {
+
+bool is_larger_than(const Function& fn, size_t instructions) {
+    size_t n = 0;
+    for (const BasicBlock* bb : fn.blocks()) {
+        n += bb->instruction_count();
+        if (n > instructions) return true;
+    }
+    return false;
+}
 
 // Whether a frame at `from` can still come to `to`: a path of successors
 // leads there.
@@ -220,6 +239,7 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
             }
             auto slot = std::make_shared<Entry>();
             slot->header = loop_header;
+            slot->slow = is_larger_than(fn, registry().default_config().slow_compile_instructions);
             it = entries_.emplace(loop_header, std::move(slot)).first;
             start = true;
         }
@@ -227,6 +247,7 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
     }
     if (start) {
         request_entry(fn, *loop_header, frame, e);
+        if (e->slow) registry().get_feedback(fn.name()).check_tier_up_at_next_call();
         return false;
     }
     const Entry::State st = e->state.load(std::memory_order_acquire);

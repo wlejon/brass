@@ -281,6 +281,51 @@ TEST_CASE("Program OSR - a compile that is running gives up when it is stopped, 
     CHECK(prog.osr().has_active_entry("osr_sum"));
 }
 
+TEST_CASE("Program OSR - a very large function gets baseline code while its OSR entry compiles, another waits") {
+    for (const bool large : {true, false}) {
+        auto mod = parse_or_fail(kSimpleLoop);
+        const Function& fn = *mod->get_function("osr_sum");
+        FunctionDispatchTable prog;
+        TieringConfig cfg;
+        cfg.invocation_tier1_threshold = 1000000;
+        cfg.invocation_tier2_threshold = 1000000;
+        cfg.enable_background_tier1 = true;
+        if (large) cfg.slow_compile_instructions = 4;
+        cfg.set_use_fast_interpreter(true);
+        prog.pipeline().initialize(cfg);
+        prog.osr().set_enabled(true);
+        prog.osr().set_threshold(100);
+        prog.get_or_create("osr_sum", &fn);
+        prog.get_or_create("osr_step", mod->get_function("osr_step"));
+
+        // The OSR compile does not end until it is let go.
+        std::atomic<bool> began{false}, go{false};
+        prog.pipeline().set_tier2_front_pass([&](Module&) {
+            began.store(true);
+            while (!go.load()) std::this_thread::yield();
+        });
+        FastInterpreter interp;
+        interp.set_dispatch_table(&prog);
+        CHECK_EQ(interp.run(fn, {RuntimeValue::from_i64(2000)}).as_i64(), simple_expected(2000));
+        while (!began.load()) std::this_thread::yield();
+        CHECK(prog.osr().has_active_entry("osr_sum"));
+        CHECK_EQ(prog.osr().holds_tier1("osr_sum"), !large);
+
+        TieringFeedback& fb = prog.tiering().get_feedback("osr_sum");
+        fb.record_invocation();
+        CHECK_EQ(prog.pipeline().is_tier1_requested("osr_sum") || fb.current_tier() == TierLevel::Tier1_Baseline, large);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (large && fb.current_tier() != TierLevel::Tier1_Baseline && std::chrono::steady_clock::now() < until) {
+            std::this_thread::yield();
+        }
+        CHECK_EQ(fb.current_tier() == TierLevel::Tier1_Baseline, large);
+        CHECK_EQ(interp.run(fn, {RuntimeValue::from_i64(500)}).as_i64(), simple_expected(500));
+        go.store(true);
+        CompilePool::shared().wait_owner(&prog.osr());
+        CHECK_EQ(interp.run(fn, {RuntimeValue::from_i64(3000)}).as_i64(), simple_expected(3000));
+    }
+}
+
 TEST_CASE("Program OSR - a program destroyed with its OSR compile queued goes cleanly") {
     auto mod = parse_or_fail(kSimpleLoop);
     const Function& fn = *mod->get_function("osr_sum");

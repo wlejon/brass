@@ -69,9 +69,16 @@ public:
 
     // Whether this program's loops can OSR: its MultiTierPipeline runs it.
     bool runs_program() const noexcept;
-    // Whether `fn_name` already has a Compiling or Ready OSR entry (used to
-    // keep Tier-1 Baseline from overwriting/demoting an OSR-accelerated loop).
+    // Whether `fn_name` already has a Compiling or Ready OSR entry.
     bool has_active_entry(std::string_view fn_name) const;
+    // Whether `fn_name` stays in Tier 0 for its OSR entry's sake: baseline
+    // code has no OSR, so a long loop entered in it would run there to its
+    // end. A Ready entry holds Tier 1 back, and one that will be ready soon;
+    // not that of a very large function (TieringConfig::
+    // slow_compile_instructions), which would be interpreted for seconds.
+    // Such a function is offered to Tier 1 at its next call: one called
+    // again leaves its loop.
+    bool holds_tier1(std::string_view fn_name) const;
 
     // A backedge of `frame` (running `fn`) to `loop_header`, past the
     // threshold. Asks for the header's OSR entry the first time; once the

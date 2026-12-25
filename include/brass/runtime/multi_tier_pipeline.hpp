@@ -182,7 +182,9 @@ public:
     // to OSR (or tier 1 rejected it), and its next calls are better off in
     // Tier 0, which enters the loop's OSR entry, than in baseline code,
     // which has none and would run the rest of a long loop there. Tiering
-    // asks again later, and finds tier 2 installed or given up.
+    // asks again later, and finds tier 2 installed or given up. A very large
+    // function whose OSR entry still compiles is not declined
+    // (OsrCoordinator::holds_tier1).
     bool request_tier1(std::string_view fn_name);
     // Whether a request_tier1 job of `fn_name` is queued or running.
     bool is_tier1_requested(std::string_view fn_name) const;

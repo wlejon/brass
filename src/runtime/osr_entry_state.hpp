@@ -30,6 +30,8 @@ struct OsrCoordinator::Entry {
     std::shared_ptr<codegen::JitExecutionEngine> jit;
     void* entry = nullptr;
     const BasicBlock* header = nullptr;
+    // A very large function's, whose compile takes long (holds_tier1).
+    bool slow = false;
     std::atomic<uint64_t> deopts{0};
     mutable std::atomic<bool> entered{false};
     // The code's leave flag (OsrEntryPlan::leave_check), read by the code at
