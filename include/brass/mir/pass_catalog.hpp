@@ -100,6 +100,10 @@ PassStep loop_distribution(const LoopOptOptions& options);
 PassStep loop_fusion(const LoopOptOptions& options);
 PassStep array_contraction(const LoopOptOptions& options);
 PassStep parallel_loops(const LoopOptOptions& options);
+// f64 sums of integers run in an i64 while that is exact (exact_sum.hpp).
+PassStep exact_sum(const LoopOptOptions& options);
+// Integer sums over 32-bit elements in vector lanes (sum_vectorize.hpp).
+PassStep sum_vectorize(const LoopOptOptions& options);
 PassStep slp_vectorize(const LoopOptOptions& options);
 PassStep loop_vectorize(const LoopOptOptions& options);
 PassStep fma(const LoopOptOptions& options);

@@ -127,6 +127,8 @@ BVNodeId find_value_ite_in_cone(const BVContext& ctx, BVNodeId root) {
     return UINT32_MAX;
 }
 
+} // namespace
+
 BVNodeId substitute_node(BVContext& ctx, BVNodeId root, BVNodeId target, BVNodeId replacement,
                          std::unordered_map<BVNodeId, BVNodeId>& memo) {
     if (root == target) return replacement;
@@ -179,6 +181,8 @@ BVNodeId substitute_node(BVContext& ctx, BVNodeId root, BVNodeId target, BVNodeI
     }
     return memo[root] = rebuilt;
 }
+
+namespace {
 
 bool solve_leaf_unsat(BVContext& ctx, BVNodeId query, uint32_t max_conflicts, int ite_depth) {
     if (is_const_zero(ctx, query)) return true;

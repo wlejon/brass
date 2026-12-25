@@ -433,9 +433,18 @@ EquivResult verify_mir_loop_equivalence_impl(
         if (certified) { res.status = EquivStatus::Unsupported; res.diagnostic = "Coupled loop structure not supported in certified loop induction"; return res; }
         EquivResult coupled = verify_mir_coupled_loop_equivalence(before, after, opts);
         if (coupled.is_equivalent() || coupled.is_counterexample()) return coupled;
+        EquivResult cut = verify_mir_cut_point_simulation(before, after, opts);
+        if (cut.is_equivalent()) return cut;
         EquivResult bcex = validate_bounded_counterexample(before, after, opts);
         if (bcex.is_counterexample()) return bcex;
+        coupled.diagnostic += " | " + cut.diagnostic;
         return coupled;
+    }
+    if (headers_b.size() == 1 && headers_a.size() > 2 && !certified) {
+        EquivResult cut = verify_mir_cut_point_simulation(before, after, opts);
+        if (cut.is_equivalent()) return cut;
+        EquivResult bcex = validate_bounded_counterexample(before, after, opts);
+        return bcex.is_counterexample() ? bcex : cut;
     }
     if (headers_b.size() != headers_a.size()) {
         res.status = EquivStatus::Unsupported;

@@ -11,6 +11,7 @@
 #include <brass/mir/critical_edge.hpp>
 #include <brass/mir/devirtualize.hpp>
 #include <brass/mir/dominators.hpp>
+#include <brass/mir/exact_sum.hpp>
 #include <brass/mir/f64_demote.hpp>
 #include <brass/mir/float_rem_inline.hpp>
 #include <brass/mir/sincos_fuse.hpp>
@@ -34,6 +35,7 @@
 #include <brass/mir/sccp.hpp>
 #include <brass/mir/select_opt.hpp>
 #include <brass/mir/slp_vectorize.hpp>
+#include <brass/mir/sum_vectorize.hpp>
 #include <brass/mir/speculative_inliner.hpp>
 #include <brass/mir/sroa.hpp>
 #include <brass/mir/write_barrier_elim.hpp>
@@ -431,6 +433,16 @@ PassStep parallel_loops(const LoopOptOptions& options) {
         }
         return any;
     }, dce_only(options)));
+}
+
+PassStep exact_sum(const LoopOptOptions& options) {
+    return loop_step("exact_sum", [](Function& fn) { return exact_sum_pass(fn); }, cleanup(options));
+}
+
+PassStep sum_vectorize(const LoopOptOptions& options) {
+    SumVectorizeOptions o;
+    o.lanes = options.enable_avx2 ? 8 : 4;
+    return loop_step("sum_vectorize", [o](Function& fn) { return sum_vectorize_pass(fn, o); }, cleanup(options));
 }
 
 PassStep slp_vectorize(const LoopOptOptions& options) {

@@ -43,6 +43,9 @@ Pipeline loop_pipeline(const LoopOptOptions& o) {
         p.add(passes::bce("bce 2", o.dump_range_stats, range_stats_of(o), o.enable_dce, FunctionFilter::LoopEligible));
     }
     if (o.enable_parallel_loops) p.add(passes::parallel_loops(o));
+    // Before the vectorizers, which may not reorder an f64 sum.
+    if (o.enable_f64_demote) p.add(passes::exact_sum(o));
+    if (o.enable_vectorize && (o.enable_avx2 || o.enable_neon)) p.add(passes::sum_vectorize(o));
     if (o.enable_slp) p.add(passes::slp_vectorize(o));
     if (o.enable_vectorize) p.add(passes::loop_vectorize(o));
     if (o.enable_fma) p.add(passes::fma(o));

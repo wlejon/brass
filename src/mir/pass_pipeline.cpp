@@ -126,6 +126,7 @@ PassPipelineOptions production_pass_pipeline_options() {
 #if defined(__aarch64__) || defined(_M_ARM64)
     // NEON is 128 bits wide.
     l.vector_width = 128;
+    l.enable_neon = true;
 #endif
     return p;
 }

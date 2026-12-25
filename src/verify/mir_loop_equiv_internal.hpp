@@ -85,6 +85,10 @@ bool is_const_one(const BVContext& ctx, BVNodeId id);
 BVNodeId bv_and(BVContext& ctx, BVNodeId a, BVNodeId b);
 BVNodeId bv_or(BVContext& ctx, BVNodeId a, BVNodeId b);
 
+// `node` with `from` replaced by `to`.
+BVNodeId substitute_node(BVContext& ctx, BVNodeId node, BVNodeId from, BVNodeId to,
+                         std::unordered_map<BVNodeId, BVNodeId>& memo);
+
 // Tautologically sound UNSAT prover: splits Or / De-Morgan Not(And), slices
 // disjoint-variable domain conjuncts, and applies 1-level value-ITE Shannon
 // cofactoring when needed.
@@ -159,6 +163,12 @@ EquivResult verify_single_header_affine_coupled(
     const EquivOptions& opts);
 
 EquivResult verify_mir_coupled_loop_equivalence(
+    const Function& before,
+    const Function& after,
+    const EquivOptions& opts);
+
+// One loop against several that share its iterations out (mir_loop_equiv_cut.cpp).
+EquivResult verify_mir_cut_point_simulation(
     const Function& before,
     const Function& after,
     const EquivOptions& opts);

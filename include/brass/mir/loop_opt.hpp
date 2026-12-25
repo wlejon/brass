@@ -77,6 +77,7 @@ struct LoopOptOptions {
     uint64_t min_pgo_unroll_iterations = 4;
     uint64_t min_pgo_unswitch_count = 10;
     bool enable_avx2 = false;
+    bool enable_neon = false;  // the code runs on ARM64
     bool enable_fma = false;
     uint32_t vector_width = 0;
     bool dump_fma_stats = false;
