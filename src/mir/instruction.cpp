@@ -4,13 +4,19 @@
 
 namespace brass {
 
-static_assert(sizeof(Instruction) <= 136, "mir::Instruction layout regressed");
+static_assert(sizeof(Instruction) <= 120, "mir::Instruction layout regressed");
 
 Instruction::ExtraData& Instruction::ensure_extra() {
     if (!extra_) {
         extra_ = std::make_unique<ExtraData>();
     }
     return *extra_;
+}
+
+Instruction::RareData& Instruction::ensure_rare() {
+    ExtraData& extra = ensure_extra();
+    if (!extra.rare) extra.rare = std::make_unique<RareData>();
+    return *extra.rare;
 }
 
 const BranchTarget& Instruction::empty_branch_target() noexcept {

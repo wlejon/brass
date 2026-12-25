@@ -39,13 +39,14 @@ public:
     bool is_block_param() const noexcept { return kind_ == ValueKind::BlockParam; }
     bool is_instruction() const noexcept { return kind_ == ValueKind::InstructionResult; }
 
-    Instruction* defining_instruction() const noexcept { return def_inst_; }
+    Instruction* defining_instruction() const noexcept { return is_instruction() ? def_inst_ : nullptr; }
     void set_defining_instruction(Instruction* inst) noexcept {
         def_inst_ = inst;
         kind_ = ValueKind::InstructionResult;
     }
 
-    BasicBlock* defining_block() const noexcept { return def_block_; }
+    // The block a parameter belongs to; null for an instruction's result.
+    BasicBlock* defining_block() const noexcept { return is_block_param() ? def_block_ : nullptr; }
     uint32_t param_index() const noexcept { return param_index_; }
     void set_block_param(BasicBlock* block, uint32_t idx) noexcept {
         def_block_ = block;
@@ -60,10 +61,13 @@ private:
     uint32_t id_ = 0;
     Type type_ = Type::void_type();
     ValueKind kind_ = ValueKind::InstructionResult;
-    Instruction* def_inst_ = nullptr;
-    BasicBlock* def_block_ = nullptr;
-    uint32_t param_index_ = 0;
     bool is_noalias_ = false;
+    uint32_t param_index_ = 0;
+    // By kind_: what defines the value.
+    union {
+        Instruction* def_inst_ = nullptr;
+        BasicBlock* def_block_;
+    };
 };
 
 struct BranchTarget {
@@ -85,11 +89,12 @@ struct SwitchCase {
     SwitchCase(int64_t v, BranchTarget t) : value(v), target(std::move(t)) {}
 };
 
-// Inline small-vector for MIR instruction operands (4 inline pointers = 40 B total,
-// zero heap allocation for unary/binary/ternary/4-arg instructions).
+// Inline small-vector for MIR instruction operands: 2 inline pointers, which
+// hold the operands of 97% of a large program's instructions (it has millions,
+// so two slots more would be 16 bytes of each for nothing); more go to the heap.
 class SmallOperandVec {
 public:
-    static constexpr uint32_t kInline = 4;
+    static constexpr uint32_t kInline = 2;
     using value_type = Value*;
     using iterator = Value**;
     using const_iterator = Value* const*;
@@ -194,7 +199,7 @@ public:
 
 private:
     void grow(uint32_t min_cap) {
-        uint32_t new_cap = cap_ <= kInline ? 8u : cap_ * 2u;
+        uint32_t new_cap = cap_ * 2u;
         while (new_cap < min_cap) new_cap *= 2u;
         Value** buf = new Value*[new_cap];
         Value* const* src = data();
@@ -339,11 +344,11 @@ public:
     // another entry of the callee there (a resume twin's generic entry,
     // docs/speculation_and_deopt.md 7.3.7).
     std::string_view extra_symbol() const noexcept {
-        return extra_ ? extra_->extra_symbol : std::string_view{};
+        return extra_ && extra_->rare ? extra_->rare->extra_symbol : std::string_view{};
     }
     void set_extra_symbol(std::string_view sym) {
-        if (sym.empty() && !extra_) return;
-        ensure_extra().extra_symbol = sym;
+        if (sym.empty() && !(extra_ && extra_->rare)) return;
+        ensure_rare().extra_symbol = sym;
     }
 
     uint32_t resume_id() const noexcept { return static_cast<uint32_t>(imm_bits_); }
@@ -371,14 +376,14 @@ public:
     void set_default_target(BranchTarget target) { set_branch_target(std::move(target)); }
 
     const std::vector<SwitchCase>& switch_cases() const noexcept {
-        return extra_ ? extra_->switch_cases : empty_switch_cases();
+        return extra_ && extra_->rare ? extra_->rare->switch_cases : empty_switch_cases();
     }
-    std::vector<SwitchCase>& switch_cases() { return ensure_extra().switch_cases; }
+    std::vector<SwitchCase>& switch_cases() { return ensure_rare().switch_cases; }
     void add_switch_case(int64_t value, BranchTarget target) {
-        ensure_extra().switch_cases.push_back(SwitchCase(value, std::move(target)));
+        ensure_rare().switch_cases.push_back(SwitchCase(value, std::move(target)));
     }
     void add_switch_case(int64_t value, BasicBlock* block, std::vector<Value*> args = {}) {
-        ensure_extra().switch_cases.push_back(SwitchCase(value, block, std::move(args)));
+        ensure_rare().switch_cases.push_back(SwitchCase(value, block, std::move(args)));
     }
 
     const BranchTarget& true_target() const noexcept {
@@ -402,10 +407,10 @@ public:
     void set_unwind_target(BranchTarget target) { set_false_target(std::move(target)); }
 
     const std::vector<Value*>& state_map() const noexcept {
-        return extra_ ? extra_->state_map : empty_state_map();
+        return extra_ && extra_->rare ? extra_->rare->state_map : empty_state_map();
     }
-    std::vector<Value*>& state_map() { return ensure_extra().state_map; }
-    void add_state_value(Value* val) { ensure_extra().state_map.push_back(val); }
+    std::vector<Value*>& state_map() { return ensure_rare().state_map; }
+    void add_state_value(Value* val) { ensure_rare().state_map.push_back(val); }
 
     bool is_terminator() const noexcept { return brass::is_terminator(opcode_); }
     bool is_branch() const noexcept { return brass::is_branch(opcode_); }
@@ -423,16 +428,22 @@ public:
     void set_barrier_cert(BarrierCertKind cert) noexcept { barrier_cert_ = cert; }
 
 private:
-    struct ExtraData {
-        BranchTarget branch_target;
-        BranchTarget true_target;
-        BranchTarget false_target;
+    // What a switch, a guard and a call through a cell have besides.
+    struct RareData {
         std::vector<SwitchCase> switch_cases;
         std::vector<Value*> state_map;
         std::string_view extra_symbol;
     };
+    // A branch's targets: one instruction in seven has them.
+    struct ExtraData {
+        BranchTarget branch_target;
+        BranchTarget true_target;
+        BranchTarget false_target;
+        std::unique_ptr<RareData> rare;
+    };
 
     ExtraData& ensure_extra();
+    RareData& ensure_rare();
     static const BranchTarget& empty_branch_target() noexcept;
     static const std::vector<SwitchCase>& empty_switch_cases() noexcept;
     static const std::vector<Value*>& empty_state_map() noexcept;

@@ -191,6 +191,8 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     const size_t threads = threads_for_work(threads_, fns.size(), total_weight, min_blocks_per_thread_);
     parallel_for_each(heaviest_first(weights), threads, [&](size_t i) {
         if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) return;
+        // A build nobody waits for keeps no more of the heap than it uses.
+        if (thread_is_background()) give_back_freed_memory();
         const Function& fn = *fns[i];
         if (function_cache_) {
             std::string wrap_callee;

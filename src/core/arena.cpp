@@ -132,6 +132,7 @@ Arena::Arena(Arena&& other) noexcept
       current_chunk_idx_(other.current_chunk_idx_),
       bytes_allocated_(other.bytes_allocated_),
       bytes_capacity_(other.bytes_capacity_),
+      full_cleanups_(std::move(other.full_cleanups_)),
       cleanups_(std::move(other.cleanups_)) {
     other.current_chunk_idx_ = 0;
     other.bytes_allocated_ = 0;
@@ -147,6 +148,7 @@ Arena& Arena::operator=(Arena&& other) noexcept {
         current_chunk_idx_ = other.current_chunk_idx_;
         bytes_allocated_ = other.bytes_allocated_;
         bytes_capacity_ = other.bytes_capacity_;
+        full_cleanups_ = std::move(other.full_cleanups_);
         cleanups_ = std::move(other.cleanups_);
 
         other.current_chunk_idx_ = 0;
@@ -220,17 +222,25 @@ void* Arena::allocate(size_t size) {
 
 Arena::Marker Arena::get_marker() const noexcept {
     if (chunks_.empty()) {
-        return Marker{0, 0, cleanups_.size()};
+        return Marker{0, 0, cleanup_count()};
     }
-    return Marker{current_chunk_idx_, chunks_[current_chunk_idx_].used, cleanups_.size()};
+    return Marker{current_chunk_idx_, chunks_[current_chunk_idx_].used, cleanup_count()};
 }
 
-void Arena::reset_to_marker(Marker marker) {
-    while (cleanups_.size() > marker.cleanup_count) {
+void Arena::run_cleanups(size_t count) {
+    while (cleanup_count() > count) {
+        if (cleanups_.empty()) {
+            cleanups_ = std::move(full_cleanups_.back());
+            full_cleanups_.pop_back();
+        }
         auto entry = cleanups_.back();
         cleanups_.pop_back();
         entry.fn(entry.obj);
     }
+}
+
+void Arena::reset_to_marker(Marker marker) {
+    run_cleanups(marker.cleanup_count);
 
     if (chunks_.empty()) {
         return;
@@ -252,11 +262,7 @@ void Arena::reset_to_marker(Marker marker) {
 }
 
 void Arena::reset() {
-    while (!cleanups_.empty()) {
-        auto entry = cleanups_.back();
-        cleanups_.pop_back();
-        entry.fn(entry.obj);
-    }
+    run_cleanups(0);
     current_chunk_idx_ = 0;
     for (auto& chunk : chunks_) {
         chunk.used = 0;
@@ -265,11 +271,7 @@ void Arena::reset() {
 }
 
 void Arena::clear() {
-    while (!cleanups_.empty()) {
-        auto entry = cleanups_.back();
-        cleanups_.pop_back();
-        entry.fn(entry.obj);
-    }
+    run_cleanups(0);
     for (auto& chunk : chunks_) {
         if (chunk.memory != nullptr) {
             chunk_free(chunk.memory, chunk.capacity);

@@ -44,10 +44,19 @@ public:
     void* allocate(size_t size);
 
     void register_cleanup(CleanupFn fn, void* obj) {
+        // In pieces: one vector would copy itself as it grows and leave up to
+        // half its room unused, and a large program registers millions.
+        if (cleanups_.size() == kCleanupPiece) {
+            full_cleanups_.push_back(std::move(cleanups_));
+            cleanups_ = {};
+            cleanups_.reserve(kCleanupPiece);
+        }
         cleanups_.push_back(CleanupEntry{fn, obj});
     }
 
-    [[nodiscard]] size_t cleanup_count() const noexcept { return cleanups_.size(); }
+    [[nodiscard]] size_t cleanup_count() const noexcept {
+        return full_cleanups_.size() * kCleanupPiece + cleanups_.size();
+    }
 
     template <typename T, typename... Args>
     T* make(Args&&... args) {
@@ -121,7 +130,11 @@ private:
         size_t used = 0;
     };
 
+    static constexpr size_t kCleanupPiece = 1024;
+
     void allocate_new_chunk(size_t min_size);
+    // Runs the cleanups registered last, until `count` are left.
+    void run_cleanups(size_t count);
 
     size_t default_chunk_size_;
     // Larger than default_chunk_size_: the growing arena's cap.
@@ -130,6 +143,7 @@ private:
     size_t current_chunk_idx_ = 0;
     size_t bytes_allocated_ = 0;
     size_t bytes_capacity_ = 0;
+    std::vector<std::vector<CleanupEntry>> full_cleanups_;
     std::vector<CleanupEntry> cleanups_;
 };
 

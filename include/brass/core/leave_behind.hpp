@@ -7,8 +7,14 @@
 // else that is waited for then, and the system takes all of it back at once.
 // It stays reachable, so that a leak checker has nothing to report.
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 #include <utility>
+#if defined(__GLIBC__)
+#    include <malloc.h>
+#endif
 
 namespace brass {
 
@@ -31,6 +37,25 @@ void leave_behind(T&& value) {
     while (!detail::left_behind.compare_exchange_weak(h->next, h, std::memory_order_release,
                                                       std::memory_order_relaxed)) {
     }
+}
+
+// Gives the system back what the C heap keeps of freed memory, at most every
+// four seconds. A large build frees gigabytes in blocks that lie between live ones,
+// which glibc never returns by itself: the process would stay that large for
+// the rest of its life. (Elsewhere the heap does this on its own.)
+inline void give_back_freed_memory(bool at_once = false) {
+#if defined(__GLIBC__)
+    static std::atomic<int64_t> next{0};
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    int64_t due = next.load(std::memory_order_relaxed);
+    if (!at_once && now < due) return;
+    if (!next.compare_exchange_strong(due, now + 4000, std::memory_order_relaxed)) return;
+    malloc_trim(0);
+#else
+    (void)at_once;
+#endif
 }
 
 } // namespace brass

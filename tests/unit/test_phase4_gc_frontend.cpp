@@ -294,6 +294,26 @@ TEST_CASE("Phase 4 - Arena: Destructors invoked in reverse order on clear and de
     CHECK_EQ(order[1], 10);
 }
 
+TEST_CASE("Phase 4 - Arena: many destructors, kept in pieces, run in reverse order") {
+    std::vector<int> order;
+    Arena arena(1024);
+    for (int i = 0; i < 3000; ++i) arena.make<DestructionTracker>(i, &order, nullptr);
+    const Arena::Marker m = arena.get_marker();
+    CHECK_EQ(m.cleanup_count, size_t{3000});
+    for (int i = 3000; i < 5000; ++i) arena.make<DestructionTracker>(i, &order, nullptr);
+    arena.reset_to_marker(m);
+    CHECK_EQ(arena.cleanup_count(), size_t{3000});
+    arena.make<DestructionTracker>(3000, &order, nullptr);
+    Arena moved = std::move(arena);
+    CHECK_EQ(arena.cleanup_count(), size_t{0});
+    moved.clear();
+    REQUIRE_EQ(order.size(), size_t{5001});
+    bool reversed = true;
+    for (int i = 0; i < 2000; ++i) reversed &= order[static_cast<size_t>(i)] == 4999 - i;
+    for (int i = 0; i < 3001; ++i) reversed &= order[static_cast<size_t>(2000 + i)] == 3000 - i;
+    CHECK(reversed);
+}
+
 TEST_CASE("Phase 4 - Arena: reset_to_marker cleans up newly constructed objects") {
     std::vector<int> order;
     int dtor_count = 0;

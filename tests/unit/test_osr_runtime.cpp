@@ -197,8 +197,9 @@ TEST_CASE("OSR Runtime - First-Call OSR Promotes Function to Tier 2 Before Secon
 
     // A single long call enters OSR mid-loop and promotes the function to
     // whole-function Tier 2 so the second call enters Tier 2 directly rather
-    // than getting trapped in unoptimized Tier-1 baseline code.
-    const int64_t n = 100000;
+    // than getting trapped in unoptimized Tier-1 baseline code. The loop does
+    // not wait for its code, so it is long enough for a busy machine to make it.
+    const int64_t n = 50000000;
     CHECK_EQ(prog.pipeline().execute(mod, "hot_first_call", {RuntimeValue::from_i64(n)}).as_i64(), sum_below(n));
     CHECK(prog.osr().total_osr_migrations() > 0);
 
