@@ -90,7 +90,7 @@ inline BVNodeId simplify_sub_div_mul_bv(BVContext& ctx, BVNodeId a, BVNodeId div
             cur = ns[cur].c;
         }
     }
-    const BVNode& dn = ns[cur];
+    const BVNode dn = ns[cur];  // a copy: the makes below grow the nodes
     if ((dn.op == BVOp::UDiv || dn.op == BVOp::SDiv) && dn.width == w && dn.a == a && dn.b == fac) {
         return ctx.make_ite(ctx.make_binary(BVOp::Eq, fac, ctx.make_const(0, w), 1), a,
                             ctx.make_binary(dn.op == BVOp::UDiv ? BVOp::URem : BVOp::SRem, a, fac, w));
