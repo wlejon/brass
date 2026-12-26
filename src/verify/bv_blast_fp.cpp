@@ -804,6 +804,26 @@ bool blast_fp_node(
                     }
                 }
             }
+            // A finite constant on one side: the whole sum.
+            const bool sub = n.op == BVOp::FSub;
+            const auto finite = [&](const BVNode& c) {
+                const uint64_t inf = w == 64 ? 0x7FF0000000000000ULL : 0x7F800000ULL;
+                return c.op == BVOp::Const && (c.imm & inf) != inf;
+            };
+            const auto flipped = [&](std::vector<Lit> v, bool flip) {
+                if (flip) v[w - 1] = CDCLSolver::neg(v[w - 1]);
+                return v;
+            };
+            if (finite(nb)) {
+                blast_fp_add_finite(sat, bits[n.a], flipped(bits[n.b], sub), spec, out);
+                return true;
+            }
+            if (finite(na)) {
+                // c - x is -x + c, but for the sign of a NaN, which stays.
+                blast_fp_add_finite(sat, flipped(bits[n.b], sub), bits[n.a], spec, out);
+                if (sub) out[w - 1] = sat.mk_ite(is_nan(sat, bits[n.b], spec), bits[n.b][w - 1], out[w - 1]);
+                return true;
+            }
             return false;
         }
 

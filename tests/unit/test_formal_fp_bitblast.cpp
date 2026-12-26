@@ -777,3 +777,85 @@ TEST_CASE("FormalFpBitblast: Sums Sharing An Operand Are Compared By Their Other
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()
 #endif
+
+namespace {
+
+// The circuit's sum of two known numbers: every gate folds to a constant.
+template <typename F, typename U>
+U summed_by_gates(U x, U c, FpSpec spec) {
+    CDCLSolver sat;
+    std::vector<Lit> a(spec.width), b(spec.width), out;
+    for (uint32_t i = 0; i < spec.width; ++i) {
+        a[i] = ((x >> i) & 1u) != 0 ? sat.true_lit() : sat.false_lit();
+        b[i] = ((c >> i) & 1u) != 0 ? sat.true_lit() : sat.false_lit();
+    }
+    blast_fp_add_finite(sat, a, b, spec, out);
+    U r = 0;
+    for (uint32_t i = 0; i < spec.width; ++i) {
+        CHECK((out[i] == sat.true_lit() || out[i] == sat.false_lit()));
+        if (out[i] == sat.true_lit()) r |= U{1} << i;
+    }
+    return r;
+}
+
+template <typename F, typename U>
+size_t wrong_sums(FpSpec spec, uint64_t seed) {
+    const uint32_t m = spec.mant_bits, e = spec.width - 1 - m;
+    const U ones = (U{1} << e) - 1, frac = (U{1} << m) - 1;
+    const auto next = [&] {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return seed;
+    };
+    // Fractions with long runs of the same bit, where rounding is decided.
+    const auto fraction = [&]() -> U {
+        const U any = static_cast<U>(next()) & frac;
+        switch (next() % 5) {
+            case 0: return 0;
+            case 1: return frac;
+            case 2: return U{1} << (next() % m);
+            case 3: return (frac << (next() % m)) & frac;
+            default: return any;
+        }
+    };
+    size_t wrong = 0;
+    for (int i = 0; i < 6000; ++i) {
+        const U ec = next() % 4 == 0 ? next() % 3 : next() % 4 == 0 ? ones - 1 - next() % 2 : next() % ones;
+        const uint64_t off = next() % (2 * (m + 4));
+        const U ex = next() % 16 == 0 ? static_cast<U>(ones)
+                                      : static_cast<U>(std::min<uint64_t>(ones - 1, ec + off > m + 4 ? ec + off - (m + 4) : 0));
+        const U x = (static_cast<U>(next() & 1) << (spec.width - 1)) | (ex << m) | fraction();
+        U c = (static_cast<U>(next() & 1) << (spec.width - 1)) | (ec << m) | fraction();
+        if (next() % 40 == 0) c = x ^ (U{1} << (spec.width - 1));
+        if (((c >> m) & ones) == ones) continue;
+        F fx, fc;
+        std::memcpy(&fx, &x, sizeof fx);
+        std::memcpy(&fc, &c, sizeof fc);
+        const volatile F sum = fx + fc;
+        const F got = sum;
+        U want;
+        std::memcpy(&want, &got, sizeof want);
+        if (std::isnan(fx)) want = x | (U{1} << (m - 1));
+        const U have = summed_by_gates<F, U>(x, c, spec);
+        if (have != want && wrong++ < 3) {
+            std::cerr << std::hex << +x << " + " << +c << " = " << +want << ", the gates say " << +have << std::dec << "\n";
+        }
+    }
+    return wrong;
+}
+
+}  // namespace
+
+TEST_CASE("FormalBitblast: a sum with a finite constant is the machine's own, bit for bit") {
+    CHECK_EQ((wrong_sums<float, uint32_t>(kFp32Spec, 0x9E3779B97F4A7C15ULL)), size_t{0});
+    CHECK_EQ((wrong_sums<double, uint64_t>(kFp64Spec, 0xD1B54A32D192ED03ULL)), size_t{0});
+
+    // And in a question: x + 1 < x has no answer, x + 1 == x has.
+    BVContext ctx;
+    const BVNodeId x = ctx.make_var("x", 64, true);
+    const BVNodeId one = ctx.make_const(0x3FF0000000000000ULL, 64);
+    const BVNodeId next = ctx.make_binary(BVOp::FAdd, x, one, 64);
+    CHECK_EQ(solve_nonzero(ctx, ctx.make_binary(BVOp::FLt, next, x, 1)).status, SolveOutcome::Unsat);
+    CHECK_EQ(solve_nonzero(ctx, ctx.make_binary(BVOp::FEq, next, x, 1)).status, SolveOutcome::Sat);
+}

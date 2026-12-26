@@ -75,6 +75,16 @@ void blast_fp_round(
     std::vector<CDCLSolver::Lit>& out
 );
 
+/// Exact IEEE-754 `x + c`, to nearest with ties to even, for a finite `c` (so
+/// that no NaN is made, only passed on, quieted, with its own sign).
+void blast_fp_add_finite(
+    CDCLSolver& sat,
+    const std::vector<CDCLSolver::Lit>& x,
+    const std::vector<CDCLSolver::Lit>& c,
+    FpSpec spec,
+    std::vector<CDCLSolver::Lit>& out
+);
+
 /// Exact IEEE-754 ordered strict less-than (`a < b`, false if either is NaN or both are ±0).
 CDCLSolver::Lit blast_fp_compare_lt(
     CDCLSolver& sat,
