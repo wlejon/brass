@@ -1,6 +1,7 @@
 #include <brass/verify/sat_proof.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <limits>
 #include <sstream>
@@ -526,39 +527,64 @@ SatProof canonicalize_sat_proof(const SatProof& proof) {
     return out;
 }
 
+namespace {
+
+// (A string stream takes several times as long, and a proof has millions of
+// numbers.)
+template <typename Int>
+void append_int(std::string& out, Int v) {
+    char digits[24];
+    out.append(digits, std::to_chars(digits, digits + sizeof digits, v).ptr);
+}
+
+} // namespace
+
 std::string export_dimacs_cnf(const SatProof& proof) {
-    std::ostringstream os;
     const size_t total = proof.original_clauses.size() + proof.assumption_clauses.size();
-    os << "p cnf " << proof.num_vars << " " << total << "\n";
+    std::string out = "p cnf ";
+    append_int(out, proof.num_vars);
+    out += ' ';
+    append_int(out, total);
+    out += '\n';
     auto emit = [&](const SatClause& c) {
-        for (int32_t l : c.lits) os << l << " ";
-        os << "0\n";
+        for (int32_t l : c.lits) {
+            append_int(out, l);
+            out += ' ';
+        }
+        out += "0\n";
     };
     for (const SatClause& c : proof.original_clauses) emit(c);
     for (const SatClause& c : proof.assumption_clauses) emit(c);
-    return os.str();
+    return out;
 }
 
 std::string export_lrat(const SatProof& proof) {
     const SatProof canon = canonicalize_sat_proof(proof);
-    std::ostringstream os;
+    std::string out;
     uint64_t last_add_id = static_cast<uint64_t>(
         canon.original_clauses.size() + canon.assumption_clauses.size());
     for (const SatProofStep& step : canon.steps) {
         if (step.kind == SatProofStep::Kind::Add) {
             last_add_id = step.id;
-            os << step.id;
-            for (int32_t l : step.lits) os << " " << l;
-            os << " 0";
-            for (uint64_t h : step.hints) os << " " << h;
-            os << " 0\n";
+            append_int(out, step.id);
+            for (int32_t l : step.lits) {
+                out += ' ';
+                append_int(out, l);
+            }
+            out += " 0";
         } else if (step.kind == SatProofStep::Kind::Delete) {
-            os << last_add_id << " d";
-            for (uint64_t h : step.hints) os << " " << h;
-            os << " 0\n";
+            append_int(out, last_add_id);
+            out += " d";
+        } else {
+            continue;
         }
+        for (uint64_t h : step.hints) {
+            out += ' ';
+            append_int(out, h);
+        }
+        out += " 0\n";
     }
-    return os.str();
+    return out;
 }
 
 std::string export_drat(const SatProof& proof) {

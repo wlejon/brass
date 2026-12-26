@@ -2,6 +2,7 @@
 #include <brass/codegen/emit_context.hpp>
 #include <brass/codegen/linear_scan.hpp>
 #include <brass/codegen/live_range.hpp>
+#include <brass/core/parallel_for.hpp>
 #include <brass/target/aarch64/aarch64_emit.hpp>
 #include <brass/target/aarch64/aarch64_isel.hpp>
 #include <brass/target/calling_conv.hpp>
@@ -93,6 +94,83 @@ struct StagedVc {
     std::string lrat_text;
 };
 
+// One query's entry and files, its proof checked once more.
+bool stage_vc(const std::string& stage, const std::string& function_name, const MirEquivVcRecord& vc,
+              size_t idx, StagedVc& item, std::string* err_out) {
+    if (!vc.independently_verified) {
+        if (err_out) *err_out = "VC '" + vc.vc_name + "' is not marked independently_verified";
+        return false;
+    }
+    if (vc.vc_smt2_sha256.is_zero()) {
+        if (err_out) *err_out = "VC '" + vc.vc_name + "' is missing vc_smt2_sha256";
+        return false;
+    }
+
+    item.entry.stage = stage;
+    item.entry.function_name = function_name;
+    item.entry.vc_name = vc.vc_name;
+    item.entry.cert_kind = vc.cert_kind;
+    item.entry.vc_smt2_sha256 = vc.vc_smt2_sha256;
+    item.entry.cnf_sha256 = vc.cnf_sha256;
+    item.entry.proof_steps = vc.proof_steps_checked;
+    item.entry.proof_hints = vc.proof_hints_checked;
+
+    if (vc.cert_kind == ProofCertificateKind::LratSatProof) {
+        if (!vc.sat_proof.assumption_clauses.empty()) {
+            if (err_out) *err_out = "VC '" + vc.vc_name + "' LRAT certificate must not carry assumption clauses";
+            return false;
+        }
+        if (vc.sat_proof.original_clauses.empty() || vc.sat_proof.steps.empty()) {
+            if (err_out) {
+                *err_out = "VC '" + vc.vc_name + "' missing retained SAT proof payload (set retain_sat_proof=true)";
+            }
+            return false;
+        }
+        if (vc.cnf_sha256.is_zero()) {
+            if (err_out) *err_out = "VC '" + vc.vc_name + "' LRAT certificate is missing cnf_sha256";
+            return false;
+        }
+        const SatProof canon = canonicalize_sat_proof(vc.sat_proof);
+        const SatProofCheckResult lrat_check = verify_lrat_proof(canon);
+        if (!lrat_check.valid) {
+            if (err_out) *err_out = "VC '" + vc.vc_name + "' LRAT proof failed check: " + lrat_check.diagnostic;
+            return false;
+        }
+        if (lrat_check.steps_checked != vc.proof_steps_checked ||
+            lrat_check.hints_checked != vc.proof_hints_checked) {
+            if (err_out) *err_out = "VC '" + vc.vc_name + "' LRAT proof step/hint counts mismatch";
+            return false;
+        }
+        item.cnf_text = export_dimacs_cnf(canon);
+        item.lrat_text = export_lrat(canon);
+        const Sha256Digest actual_cnf_sha = sha256_string(item.cnf_text);
+        if (actual_cnf_sha != vc.cnf_sha256) {
+            if (err_out) *err_out = "VC '" + vc.vc_name + "' exported CNF SHA-256 mismatch";
+            return false;
+        }
+        const std::string stem = std::to_string(idx) + "_" + sanitize_filename(stage) + "_" +
+                                 sanitize_filename(function_name) + "_" + sanitize_filename(vc.vc_name);
+        item.entry.cnf_file = stem + ".cnf";
+        item.entry.lrat_file = stem + ".lrat";
+    } else if (vc.cert_kind == ProofCertificateKind::ConstantFalse) {
+        if (!vc.cnf_sha256.is_zero() || vc.proof_steps_checked != 0 || vc.proof_hints_checked != 0 ||
+            !vc.sat_proof.original_clauses.empty() || !vc.sat_proof.assumption_clauses.empty() ||
+            !vc.sat_proof.steps.empty()) {
+            if (err_out) {
+                *err_out = "VC '" + vc.vc_name + "' ConstantFalse carries unexpected CNF/SAT proof payload";
+            }
+            return false;
+        }
+    } else {
+        if (err_out) {
+            *err_out = "VC '" + vc.vc_name + "' has non-LRAT/non-ConstantFalse certificate kind " +
+                       std::string(cert_kind_name(vc.cert_kind));
+        }
+        return false;
+    }
+    return true;
+}
+
 bool stage_certified_equiv_vcs(
     const std::string& stage,
     const std::string& function_name,
@@ -110,85 +188,20 @@ bool stage_certified_equiv_vcs(
         return false;
     }
 
-    std::vector<StagedVc> local_staged;
-    local_staged.reserve(cert.vcs.size());
-
-    for (size_t vi = 0; vi < cert.vcs.size(); ++vi) {
-        const MirEquivVcRecord& vc = cert.vcs[vi];
-        if (!vc.independently_verified) {
-            if (err_out) *err_out = "VC '" + vc.vc_name + "' is not marked independently_verified";
-            return false;
+    std::vector<StagedVc> local_staged(cert.vcs.size());
+    std::vector<std::string> errors(cert.vcs.size());
+    std::vector<size_t> order(cert.vcs.size());
+    for (size_t vi = 0; vi < order.size(); ++vi) order[vi] = vi;
+    parallel_for_each(order, order.size() < 4 ? 1 : resolve_thread_count(0), [&](size_t vi) {
+        if (!stage_vc(stage, function_name, cert.vcs[vi], base_index + vi, local_staged[vi], &errors[vi]) &&
+            errors[vi].empty()) {
+            errors[vi] = "VC '" + cert.vcs[vi].vc_name + "' could not be exported";
         }
-        if (vc.vc_smt2_sha256.is_zero()) {
-            if (err_out) *err_out = "VC '" + vc.vc_name + "' is missing vc_smt2_sha256";
-            return false;
-        }
-
-        StagedVc item;
-        item.entry.stage = stage;
-        item.entry.function_name = function_name;
-        item.entry.vc_name = vc.vc_name;
-        item.entry.cert_kind = vc.cert_kind;
-        item.entry.vc_smt2_sha256 = vc.vc_smt2_sha256;
-        item.entry.cnf_sha256 = vc.cnf_sha256;
-        item.entry.proof_steps = vc.proof_steps_checked;
-        item.entry.proof_hints = vc.proof_hints_checked;
-
-        if (vc.cert_kind == ProofCertificateKind::LratSatProof) {
-            if (!vc.sat_proof.assumption_clauses.empty()) {
-                if (err_out) *err_out = "VC '" + vc.vc_name + "' LRAT certificate must not carry assumption clauses";
-                return false;
-            }
-            if (vc.sat_proof.original_clauses.empty() || vc.sat_proof.steps.empty()) {
-                if (err_out) {
-                    *err_out = "VC '" + vc.vc_name + "' missing retained SAT proof payload (set retain_sat_proof=true)";
-                }
-                return false;
-            }
-            if (vc.cnf_sha256.is_zero()) {
-                if (err_out) *err_out = "VC '" + vc.vc_name + "' LRAT certificate is missing cnf_sha256";
-                return false;
-            }
-            const SatProof canon = canonicalize_sat_proof(vc.sat_proof);
-            const SatProofCheckResult lrat_check = verify_lrat_proof(canon);
-            if (!lrat_check.valid) {
-                if (err_out) *err_out = "VC '" + vc.vc_name + "' LRAT proof failed check: " + lrat_check.diagnostic;
-                return false;
-            }
-            if (lrat_check.steps_checked != vc.proof_steps_checked ||
-                lrat_check.hints_checked != vc.proof_hints_checked) {
-                if (err_out) *err_out = "VC '" + vc.vc_name + "' LRAT proof step/hint counts mismatch";
-                return false;
-            }
-            item.cnf_text = export_dimacs_cnf(canon);
-            item.lrat_text = export_lrat(canon);
-            const Sha256Digest actual_cnf_sha = sha256_string(item.cnf_text);
-            if (actual_cnf_sha != vc.cnf_sha256) {
-                if (err_out) *err_out = "VC '" + vc.vc_name + "' exported CNF SHA-256 mismatch";
-                return false;
-            }
-            const size_t idx = base_index + vi;
-            const std::string stem = std::to_string(idx) + "_" + sanitize_filename(stage) + "_" +
-                                     sanitize_filename(function_name) + "_" + sanitize_filename(vc.vc_name);
-            item.entry.cnf_file = stem + ".cnf";
-            item.entry.lrat_file = stem + ".lrat";
-        } else if (vc.cert_kind == ProofCertificateKind::ConstantFalse) {
-            if (!vc.cnf_sha256.is_zero() || vc.proof_steps_checked != 0 || vc.proof_hints_checked != 0 ||
-                !vc.sat_proof.original_clauses.empty() || !vc.sat_proof.assumption_clauses.empty() ||
-                !vc.sat_proof.steps.empty()) {
-                if (err_out) {
-                    *err_out = "VC '" + vc.vc_name + "' ConstantFalse carries unexpected CNF/SAT proof payload";
-                }
-                return false;
-            }
-        } else {
-            if (err_out) {
-                *err_out = "VC '" + vc.vc_name + "' has non-LRAT/non-ConstantFalse certificate kind " +
-                           std::string(cert_kind_name(vc.cert_kind));
-            }
-            return false;
-        }
-        local_staged.push_back(std::move(item));
+    });
+    for (std::string& error : errors) {
+        if (error.empty()) continue;
+        if (err_out) *err_out = std::move(error);
+        return false;
     }
 
     for (auto& item : local_staged) out_staged.push_back(std::move(item));
