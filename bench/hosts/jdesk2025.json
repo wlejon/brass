@@ -1,7 +1,7 @@
 {
   "cheney_gc": 1.43,
   "collatz": 0.784,
-  "compile_speed": 665.6,
+  "compile_speed": 923.8,
   "fib": 1.046,
   "gc_model_speedup": 1.592,
   "icache": 0.094,
