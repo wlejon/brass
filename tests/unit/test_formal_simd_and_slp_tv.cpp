@@ -536,17 +536,22 @@ TEST_CASE("Formal SIMD TV - Certified x64 SSE2/AVX2 (128-bit & 256-bit) And ARM6
     }
 }
 
-#include "test_formal_simd_mc_ext.hpp"
+// SIMD MIR against the machine code (x64 SSE2/AVX2, ARM64 NEON) and bytecode it
+// becomes, and against those with a bit changed. One case per lane type: these
+// are the longest proofs here, and ctest runs cases side by side.
+namespace simd_mc {
 
-TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + Bytecode + Byte-Level Mutations") {
-    CertifiedMirEquivOptions copts;
-    copts.raw_no_rewrite = true;
-    copts.prefer_lrat_only = true;
-    copts.retain_sat_proof = true;
-    copts.equiv_opts.check_memory = true;
-    copts.equiv_opts.max_sat_conflicts = 50000;
+    static const CertifiedMirEquivOptions copts = [] {
+        CertifiedMirEquivOptions o;
+        o.raw_no_rewrite = true;
+        o.prefer_lrat_only = true;
+        o.retain_sat_proof = true;
+        o.equiv_opts.check_memory = true;
+        o.equiv_opts.max_sat_conflicts = 50000;
+        return o;
+    }();
 
-    auto verify_x64_mc = [&](const Function& fn, bool avx, const char* tag) -> std::pair<std::unique_ptr<codegen::LirFunction>, std::vector<uint8_t>> {
+    static const auto verify_x64_mc = [](const Function& fn, bool avx, const char* tag) -> std::pair<std::unique_ptr<codegen::LirFunction>, std::vector<uint8_t>> {
         const CallingConvention cc = CallingConvention::sysv64();
         x64::X64ISel isel(Target::x64_linux(), cc);
         isel.set_avx(avx);
@@ -569,7 +574,7 @@ TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + By
         return {std::move(lir), cr.code_buffer.bytes()};
     };
 
-    auto verify_arm64_mc = [&](const Function& fn, const char* tag) -> std::pair<std::unique_ptr<codegen::LirFunction>, std::vector<uint8_t>> {
+    static const auto verify_arm64_mc = [](const Function& fn, const char* tag) -> std::pair<std::unique_ptr<codegen::LirFunction>, std::vector<uint8_t>> {
         const CallingConvention cc = CallingConvention::apple_aapcs64();
         aarch64::AArch64ISel isel(Target::aarch64_macos(), cc);
         auto lir = isel.lower(fn);
@@ -591,7 +596,7 @@ TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + By
         return {std::move(lir), cr.code_buffer.bytes()};
     };
 
-    auto verify_bc = [&](const Function& fn, const char* tag) -> std::unique_ptr<BytecodeFunction> {
+    static const auto verify_bc = [](const Function& fn, const char* tag) -> std::unique_ptr<BytecodeFunction> {
         BytecodeCompiler compiler;
         auto bfn = compiler.compile(fn);
         REQUIRE(bfn != nullptr);
@@ -606,9 +611,9 @@ TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + By
         return bfn;
     };
 
-    // 1) 128-bit integer (i32x4) & float (f32x4, f64x2) -> x64 SSE2 + AVX2 + ARM64 NEON + Bytecode
+TEST_CASE("Formal SIMD MC & Bytecode TV - i32x4 And Its Mutations") {
     {
-        Module mod("simd_mc_128");
+        Module mod("simd_mc_i32x4");
         Builder b;
 
         Function* fi32 = mod.create_function("mc_i32x4", Type::i32x4(), {Type::i32x4(), Type::i32x4()});
@@ -669,6 +674,14 @@ TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + By
             CHECK(verify_bytecode_equivalence_certified(*fi32, bad_bc, copts).equiv.is_counterexample());
         }
 
+    }
+}
+
+TEST_CASE("Formal SIMD MC & Bytecode TV - f32x4 And Its Mutations") {
+    {
+        Module mod("simd_mc_f32x4");
+        Builder b;
+
         Function* ff32 = mod.create_function("mc_f32x4", Type::f32x4(), {Type::f32x4(), Type::f32x4()});
         b.set_function(ff32);
         BasicBlock* e1 = b.append_block("entry");
@@ -701,6 +714,14 @@ TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + By
             CHECK(verify_arm64_mc_equivalence_certified(*ff32, *a_lir_f32, bad, copts).equiv.is_counterexample());
         }
 
+    }
+}
+
+TEST_CASE("Formal SIMD MC & Bytecode TV - f64x2") {
+    {
+        Module mod("simd_mc_f64x2");
+        Builder b;
+
         Function* ff64 = mod.create_function("mc_f64x2", Type::f64x2(), {Type::f64x2(), Type::f64x2()});
         b.set_function(ff64);
         BasicBlock* e2 = b.append_block("entry");
@@ -716,9 +737,11 @@ TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + By
         verify_bc(*ff64, "mc_f64x2_bc");
     }
 
-    // 2) 256-bit AVX2 (i32x8, f32x8, f64x4) -> x64 AVX2 MC + Bytecode + VEX.L bit mutation!
+}
+
+TEST_CASE("Formal SIMD MC & Bytecode TV - i32x8 And Its VEX.L Mutation") {
     {
-        Module mod("simd_mc_256");
+        Module mod("simd_mc_i32x8");
         Builder b;
 
         Function* f256i = mod.create_function("mc_i32x8", Type::i32x8(), {Type::i32x8(), Type::i32x8()});
@@ -754,6 +777,14 @@ TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + By
             CHECK(verify_x64_mc_equivalence_certified(*f256i, *x_lir_256, bad, copts).equiv.is_counterexample());
         }
 
+    }
+}
+
+TEST_CASE("Formal SIMD MC & Bytecode TV - f32x8 And Its Mutation") {
+    {
+        Module mod("simd_mc_f32x8");
+        Builder b;
+
         Function* f256f = mod.create_function("mc_f32x8", Type::f32x8(), {Type::f32x8(), Type::f32x8()});
         b.set_function(f256f);
         BasicBlock* e1 = b.append_block("entry");
@@ -779,7 +810,9 @@ TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + By
         }
     }
 
-    // 3) Full 8-tier atomic proof bundle export on SLP-vectorized f32x4 memory kernel
+}
+
+TEST_CASE("Formal SIMD MC & Bytecode TV - 8-Tier Proof Bundle Of An SLP-Vectorized f32x4 Memory Kernel") {
     {
         Module before_mod("slp_8tier_before");
         Module after_mod("slp_8tier_after");
@@ -822,10 +855,11 @@ TEST_CASE("Formal SIMD 8-Tier MC & Bytecode TV - x64 SSE2/AVX2 + ARM64 NEON + By
         std::filesystem::remove_all(bdir, ec);
     }
 
-    // 4) Extended M43 MC + Bytecode SIMD coverage (FMA, vshuffle, vector select,
-    //    rounding/RNE, PINSRB on RDI/RSI, 16-byte mem store counterexample & forged cert)
-    run_m43_extended_simd_mc_and_bc_tests(copts, verify_x64_mc, verify_arm64_mc, verify_bc);
 }
+
+#include "test_formal_simd_mc_ext.hpp"
+
+}  // namespace simd_mc
 
 #ifdef BRASS_STANDALONE_TEST
 BRASS_TEST_MAIN()

@@ -9,13 +9,10 @@
 // - Forged-certificate rejection on MC and Bytecode SIMD tiers
 // - Bytecode register_types tamper rejection (f32x4 vs i32x4 sound rejection)
 
-inline void run_m43_extended_simd_mc_and_bc_tests(
-    const CertifiedMirEquivOptions& copts,
-    const std::function<std::pair<std::unique_ptr<codegen::LirFunction>, std::vector<uint8_t>>(const Function&, bool, const char*)>& verify_x64_mc,
-    const std::function<std::pair<std::unique_ptr<codegen::LirFunction>, std::vector<uint8_t>>(const Function&, const char*)>& verify_arm64_mc,
-    const std::function<std::unique_ptr<BytecodeFunction>(const Function&, const char*)>& verify_bc) {
+// Included inside namespace simd_mc of test_formal_simd_and_slp_tv.cpp.
 
-    Module mod("simd_mc_ext");
+TEST_CASE("Formal SIMD MC & Bytecode TV - FMA") {
+    Module mod("simd_mc_fma");
     Builder b;
 
     // 1) FMA (f32x4 & f64x2): x64 AVX/FMA3 + ARM64 NEON FMLA + Bytecode vfma
@@ -34,6 +31,12 @@ inline void run_m43_extended_simd_mc_and_bc_tests(
         verify_arm64_mc(*fn, "ext_vfma_f32x4_neon");
         verify_bc(*fn, "ext_vfma_f32x4_bc");
     }
+
+}
+
+TEST_CASE("Formal SIMD MC & Bytecode TV - Shuffle And Select") {
+    Module mod("simd_mc_shuffle");
+    Builder b;
 
     // 2) vshuffle (f32x4 SHUFPS & f64x2 SHUFPD): x64 SSE2/AVX + Bytecode
     {
@@ -79,6 +82,12 @@ inline void run_m43_extended_simd_mc_and_bc_tests(
         verify_bc(*fn, "ext_vec_select_bc");
     }
 
+}
+
+TEST_CASE("Formal SIMD MC & Bytecode TV - Rounding And Square Root") {
+    Module mod("simd_mc_round");
+    Builder b;
+
     // 4) Rounding (vfloor, vceil, vtrunc, vround=RNE), vsqrt, vneg, vnot
     {
         Function* fn = mod.create_function("ext_vround_ops", Type::f32x4(), {Type::f32x4()});
@@ -97,6 +106,12 @@ inline void run_m43_extended_simd_mc_and_bc_tests(
         verify_x64_mc(*fn, true, "ext_vround_ops_avx");
         verify_arm64_mc(*fn, "ext_vround_ops_neon");
     }
+
+}
+
+TEST_CASE("Formal SIMD MC & Bytecode TV - Broadcast And Lanes") {
+    Module mod("simd_mc_lanes");
+    Builder b;
 
     // 5) vbroadcast, vinsert_lane, vextract_lane (i32x4 + i8x16 PINSRB on RDI/RSI!)
     {
@@ -134,6 +149,12 @@ inline void run_m43_extended_simd_mc_and_bc_tests(
         verify_x64_mc(*fn, true, "ext_pinsrb_i8x16_avx");
         verify_arm64_mc(*fn, "ext_pinsrb_i8x16_neon");
     }
+
+}
+
+TEST_CASE("Formal SIMD MC & Bytecode TV - Memory Store, Forged Certificates And Register Types") {
+    Module mod("simd_mc_memory");
+    Builder b;
 
     // 6) 16-byte memory-store negative mutation (>8 bytes, exercises mem_byte_vcs!):
     //    MUST report EquivStatus::Counterexample (NOT Unknown!) AND reject forged certificate!
