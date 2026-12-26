@@ -382,7 +382,10 @@ void run_js_shapes_benchmarks(std::vector<BenchmarkResult>& results, const Ratch
         gc::Heap ss_gc(heap_config);
 
         // (b) Brass Stack-Map Model
+        // One heap for every placement of the code, as the shadow stack has one:
+        // with a heap each, single runs took up to 3.5 times as long, not 1.9.
         auto mod = build_gc_alloc_loop_module();
+        gc::Heap jit_gc(heap_config);
         auto make_jit_runner = [&](size_t padding) {
             auto jit = std::make_shared<JitExecutionEngine>();
             jit->register_external_symbol("brass_gc_alloc", reinterpret_cast<void*>(&brass_gc_alloc));
@@ -393,9 +396,8 @@ void run_js_shapes_benchmarks(std::vector<BenchmarkResult>& results, const Ratch
                 std::cerr << "FATAL: gc_alloc_runner function pointer is null!\n";
                 std::abort();
             }
-            auto gc = std::make_shared<gc::Heap>(heap_config);
-            return [jit, gc, fn, num_nodes, gc_rounds]() {
-                gc::HeapScope bind(*gc);
+            return [jit, &jit_gc, fn, num_nodes, gc_rounds]() {
+                gc::HeapScope bind(jit_gc);
                 brass_set_active_stack_maps(&jit->stack_maps());
                 int64_t res = 0;
                 for (size_t r = 0; r < gc_rounds; ++r) {
