@@ -387,6 +387,27 @@ void* BaselineJitCompiler::resolve_symbol(std::string_view name) const {
     return nullptr;
 }
 
+bool BaselineJitCompiler::point_stub_at(const runtime::FunctionHandle& handle, std::string_view name) const {
+    if (!lazy_) return false;
+    {
+        // The stub is the module function's, not a registered symbol's.
+        std::lock_guard<std::mutex> lock(symbols_mutex_);
+        if (!module_functions_shadow_) return false;
+        module_owned_.emplace(name);
+    }
+    lazy_->stub_for(name);
+    // An install or an invalidation on another thread publishes its entry
+    // first and then moves the cell, but only a cell that holds something:
+    // read again after the store, until the two agree.
+    void* entry = handle.native_entry();
+    for (;;) {
+        lazy_->define(name, entry);
+        void* now = handle.native_entry();
+        if (now == entry) return true;
+        entry = now;
+    }
+}
+
 void* BaselineJitCompiler::resolve_symbol_in(const Function& fn, std::string_view name) const {
     if (const Module* mod = fn.parent()) {
         if (const char* data = mod->string_symbol(name)) return const_cast<char*>(data);
@@ -412,7 +433,13 @@ void* BaselineJitCompiler::resolve_symbol_in(const Function& fn, std::string_vie
                 // to the registered symbol it shadows: bound directly.
                 if (entry && baseline) {
                     if (lazy_ && lazy_->resolved_target(name) == entry) return nullptr;
-                    if (entry == baseline->entry_point()) return entry;
+                    if (entry == baseline->entry_point()) {
+                        // Installed before anything had asked for its stub,
+                        // so the install had no cell to fill: made and
+                        // pointed at the code here, for the caller to follow.
+                        if (point_stub_at(*handle, name)) return nullptr;
+                        return entry;
+                    }
                 }
             }
             // Not compiled yet (compile_module installs it later, or the

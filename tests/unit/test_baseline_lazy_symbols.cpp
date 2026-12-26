@@ -403,4 +403,54 @@ entry:
     runtime::FunctionDispatchTable::instance().forget_module(*mod);
 }
 
+TEST_CASE("Baseline lazy symbols - a caller compiled after its callee follows it to optimized code") {
+    // The callee is installed before anything asks for its stub. A caller
+    // compiled then still calls through one, so that it reaches the callee's
+    // tier-2 code as soon as there is some, and not its baseline code for as
+    // long as the caller itself stays in tier 1.
+    auto mod = parse_or_fail(R"(module @follow
+func @ls_fl_caller(%0: i64) -> i64 {
+entry:
+  %r = call.i64 @ls_fl_callee(%0)
+  ret %r
+}
+func @ls_fl_callee(%0: i64) -> i64 {
+entry:
+  %c5 = iconst.i64 5
+  %r = mul.i64 %0, %c5
+  ret %r
+}
+)");
+    runtime::TieringConfig config;
+    config.enable_background_compile = false;
+    auto& pipeline = runtime::MultiTierPipeline::instance();
+    auto& table = runtime::FunctionDispatchTable::instance();
+    pipeline.initialize(config);
+    runtime::TieringRegistry::instance().set_active_module(mod.get());
+
+    REQUIRE(pipeline.compile_and_install_tier1("ls_fl_callee", mod->get_function("ls_fl_callee")));
+    const auto& stubs = pipeline.baseline_compiler().lazy_symbols();
+    REQUIRE(stubs->resolved_target("ls_fl_callee") == nullptr);
+    REQUIRE(pipeline.compile_and_install_tier1("ls_fl_caller", mod->get_function("ls_fl_caller")));
+
+    auto caller = pipeline.find_baseline_compiled("ls_fl_caller");
+    REQUIRE(caller != nullptr);
+    CHECK_EQ(caller->lazy_call_symbols().size(), size_t{1});
+    auto* callee = table.find("ls_fl_callee");
+    REQUIRE(callee != nullptr);
+    void* const baseline = callee->native_entry();
+    CHECK(stubs->resolved_target("ls_fl_callee") == baseline);
+    CHECK_EQ(caller->get_function_ptr<I64Fn>()(7), int64_t{35});
+
+    runtime::CodeInstaller installer(table);
+    REQUIRE(installer.install_tier2(*callee, *mod, "ls_fl_callee").success);
+    CHECK(callee->native_entry() != baseline);
+    CHECK(stubs->resolved_target("ls_fl_callee") == callee->native_entry());
+    CHECK_EQ(caller->get_function_ptr<I64Fn>()(8), int64_t{40});
+
+    pipeline.shutdown();
+    runtime::TieringRegistry::instance().set_active_module(nullptr);
+    table.forget_module(*mod);
+}
+
 #endif

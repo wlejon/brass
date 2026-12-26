@@ -21,6 +21,7 @@
 
 namespace brass::runtime {
 class FunctionDispatchTable;
+class FunctionHandle;
 }
 
 namespace brass::codegen {
@@ -196,6 +197,10 @@ public:
 
 private:
     Target target_;
+    // Makes the stub of an installed module function and points it at the
+    // handle's code; false where module functions do not shadow symbols.
+    bool point_stub_at(const runtime::FunctionHandle& handle, std::string_view name) const;
+
     mutable std::mutex symbols_mutex_;
     std::unordered_map<std::string, void*> symbols_;
     BaselineSymbolResolver custom_resolver_;
