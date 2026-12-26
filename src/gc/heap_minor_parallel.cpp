@@ -427,7 +427,11 @@ uintptr_t copy(Worker& w, uintptr_t object, uint8_t bits) {
         dest = old_allocate(w, total);
         if (dest == 0) gc_fatal("the old generation's reservation is exhausted while promoting a young object");
     }
-    copy_small_aligned(reinterpret_cast<void*>(dest), h, total);
+    // The header word by an atomic load: threads that lost the claim are still at its gc_bits (a
+    // compare-and-swap that fails is a write to some machines and to the thread sanitizer).
+    *reinterpret_cast<uint64_t*>(dest) =
+        AtomicRef<uint64_t>(*reinterpret_cast<uint64_t*>(h)).load(std::memory_order_relaxed);
+    copy_small_aligned(reinterpret_cast<void*>(dest + kHeaderBytes), reinterpret_cast<const void*>(object), h->size);
     if (memento) [[unlikely]] finish_memento_slow(s, memento, promoted, dest, object, total);
     auto* nh = reinterpret_cast<ObjectHeader*>(dest);
     uint8_t nbits = static_cast<uint8_t>(bits & ~(kGcForwarded | kGcBusy | kGcAgeMask | kGcResident));
