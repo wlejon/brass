@@ -15,7 +15,10 @@
 #include <brass/runtime/tier_timeline.hpp>
 #include <brass/target/target.hpp>
 
+#include <algorithm>
 #include <any>
+#include <optional>
+#include <unordered_set>
 
 namespace brass::runtime {
 
@@ -56,6 +59,53 @@ void add_entry(Module& mod, const Function& body, std::string_view name) {
 
 }  // namespace
 
+namespace {
+
+// Where a frame of `fn` at `header` can go on at `block` with the values
+// `ids` given back: each value live into the block is one of those, or one the
+// frame has held since before the loop.
+std::optional<MultiTierPipeline::OsrExit> exit_at(const Function& fn, const BasicBlock& header, const BasicBlock& block,
+                                                  const std::vector<uint32_t>& ids,
+                                                  const std::unordered_map<uint32_t, const Value*>& by_id) {
+    std::unordered_map<const Value*, uint32_t> given;
+    for (uint32_t i = 0; i < ids.size(); ++i) {
+        if (const auto v = by_id.find(ids[i]); v != by_id.end()) given.emplace(uncast(v->second), i);
+    }
+    std::unordered_set<const BasicBlock*> after{&header};
+    std::vector<const BasicBlock*> work{&header};
+    while (!work.empty()) {
+        const BasicBlock* b = work.back();
+        work.pop_back();
+        for (const BasicBlock* s : b->successors()) {
+            if (after.insert(s).second) work.push_back(s);
+        }
+    }
+    MultiTierPipeline::OsrExit out;
+    out.block = &block;
+    std::vector<const Value*> needed;
+    for (const Value* p : block.params()) needed.push_back(p);
+    const auto live_in = block_live_ins(fn, {&block});
+    if (const auto it = live_in.find(&block); it != live_in.end()) {
+        for (const Value* v : it->second) {
+            if (std::find(needed.begin(), needed.end(), v) == needed.end()) needed.push_back(v);
+        }
+    }
+    for (const Value* v : needed) {
+        if (const auto it = given.find(uncast(v)); it != given.end()) {
+            if (v->type().size_in_bytes() != 8) return std::nullopt;
+            out.values.emplace_back(v, it->second);
+            continue;
+        }
+        const Instruction* d = v->defining_instruction();
+        const auto& own = fn.blocks().front()->params();
+        const bool parameter = !d && std::find(own.begin(), own.end(), v) != own.end();
+        if (!parameter && (!d || after.count(d->parent()))) return std::nullopt;
+    }
+    return out;
+}
+
+}  // namespace
+
 struct OsrCoordinator::ProvidedRequest {
     std::any snapshot;
     // By frame seen at the header, the bits of the value of each id.
@@ -84,6 +134,12 @@ std::shared_ptr<OsrCoordinator::ProvidedRequest> OsrCoordinator::request_provide
     request->snapshot = provider.snapshot_osr_on_mutator(fn.name());
     if (!request->snapshot.has_value()) return nullptr;
     return request;
+}
+
+bool OsrCoordinator::has_unseen_loops(const Function& fn, const BasicBlock& header,
+                                      const ProvidedRequest& request) const {
+    const auto provider = registry().dispatch_table().pipeline().tier2_module_provider();
+    return provider.unseen_after && provider.unseen_after(fn, header, request.snapshot);
 }
 
 bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& header, ProvidedRequest& request,
@@ -135,17 +191,21 @@ bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& head
             for (const auto& frame : request.seen) out.push_back(v.id() < frame.size() ? frame[v.id()] : 0);
             return out;
         };
+        ask.exit = [&](const BasicBlock& block, const std::vector<uint32_t>& ids) {
+            return exit_at(fn, header, block, ids, by_id);
+        };
         made = provider.build_osr_on_worker(ask, std::move(request.snapshot));
         e.build_cancelled = !made.built.module && made.built.cancelled;
         if (stopping_.load(std::memory_order_acquire)) return false;
         Module* mod = made.built.module.get();
         if (!mod) return false;
         const Function* body = mod->get_function(body_name);
-        if (!body || body->param_count() != made.arguments.size() || body->return_type() != fn.return_type() ||
-            body->return_type().is_vector()) {
+        if (!body || body->param_count() != made.arguments.size() || body->return_type().is_vector() ||
+            (made.exits.empty() ? body->return_type() != fn.return_type() : body->return_type().size_in_bytes() != 8)) {
             return false;
         }
         detail::bind_declared_handles(table, *mod, *src);
+        e.returns = body->return_type();
         add_entry(*mod, *body, name);
 
         std::string errors;
@@ -205,6 +265,7 @@ bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& head
     e.jit = std::move(jit);
     e.owner = std::move(made.built.resource_owner);
     e.arguments = std::move(made.arguments);
+    e.exits = std::move(made.exits);
     e.entry = entry;
     e.provided = true;
     timed.set_ok(true);
@@ -221,7 +282,7 @@ bool OsrCoordinator::enter_provided(const Function& fn, FastFrame& frame, const 
     const BytecodeFunction* bfn = frame.bfn;
     if (!bfn || FastInterpreter::thread_frame_top() != &frame) return false;
     const auto provider = registry().dispatch_table().pipeline().tier2_module_provider();
-    if (!provider.osr_argument) return false;
+    if (!provider.osr_argument || (!e.exits.empty() && !provider.osr_left)) return false;
     std::vector<uint64_t> buffer(e.arguments.size() + 1, 0);
     for (size_t i = 0; i < e.arguments.size(); ++i) {
         const auto& arg = e.arguments[i];
@@ -238,14 +299,48 @@ bool OsrCoordinator::enter_provided(const Function& fn, FastFrame& frame, const 
         }
         return false;
     }
+    std::call_once(e.resumes_known, [&] {
+        e.resumable = true;
+        for (const auto& x : e.exits) {
+            Entry::ExitResume res;
+            const auto at = std::find_if(bfn->pc_block_map.begin(), bfn->pc_block_map.end(),
+                                         [&](const auto& p) { return p.second == x.block->id(); });
+            if (at == bfn->pc_block_map.end()) e.resumable = false;
+            else res.pc = at->first;
+            for (const auto& [v, from] : x.values) {
+                const BcReg r = bfn->reg_of_ssa(v->id());
+                if (r == kNoReg || r >= frame.num_registers) e.resumable = false;
+                res.regs.push_back(r);
+            }
+            e.resumes.push_back(std::move(res));
+        }
+    });
+    if (!e.resumable) return false;
     const std::vector<Type> params{Type::ptr()};
     const std::vector<RuntimeValue> args{RuntimeValue::from_ptr(buffer.data())};
     // Counted on entry: a throw can end the call.
     total_osr_migrations_++;
     if (!e.entered.exchange(true, std::memory_order_relaxed)) record_tier_instant(TierEventKind::OsrEnter, fn.name());
-    HiddenFrame hidden(frame);
-    out_result = invoke_native_address(e.entry, fn.return_type(), &params, args);
-    return true;
+    RuntimeValue result;
+    {
+        HiddenFrame hidden(frame);
+        result = invoke_native_address(e.entry, e.returns, &params, args);
+    }
+    uint32_t left = 0;
+    const uint64_t* values = nullptr;
+    if (e.exits.empty() || !provider.osr_left(result.raw_bits(), left, values)) {
+        out_result = e.exits.empty() || fn.return_type().is_void() ? result
+                                                                  : RuntimeValue::from_bits(fn.return_type(), result.raw_bits());
+        return true;
+    }
+    // The frame goes on after the loop, interpreted, until the next one is hot.
+    const Entry::ExitResume& res = e.resumes[left];
+    for (size_t i = 0; i < res.regs.size(); ++i) {
+        frame.registers[res.regs[i]] = values[e.exits[left].values[i].second];
+    }
+    frame.osr_resume_pc = res.pc;
+    total_osr_exits_++;
+    return false;
 }
 
 }  // namespace brass::runtime

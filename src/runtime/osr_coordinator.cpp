@@ -221,9 +221,11 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
             // inner loops: each would cost a compile of the same code. The
             // frame enters the first one at its header; a
             // header that can no longer lead there asks at once (below).
+            bool later = false;
             for (const auto& [header, other] : entries_) {
-                if (header->parent() == loop_header->parent() &&
-                    other->state.load(std::memory_order_acquire) == Entry::State::Compiling) {
+                if (header->parent() != loop_header->parent()) continue;
+                later = true;
+                if (other->state.load(std::memory_order_acquire) == Entry::State::Compiling) {
                     // Unless the frame has left that loop for good: from a
                     // header that cannot lead back to it (the next loop of
                     // a function that runs its loops one after another)
@@ -237,6 +239,10 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
                     return false;
                 }
             }
+            // The count that brought the frame here is the function's, most of
+            // it an earlier loop's: this one runs a little first, or it would
+            // be compiled knowing nothing of what it does.
+            if (later && ++backedges_[loop_header] < std::min(kSeenFirst, threshold_)) return false;
             auto slot = std::make_shared<Entry>();
             slot->header = loop_header;
             slot->slow = is_larger_than(fn, registry().default_config().slow_compile_instructions);
@@ -275,27 +281,6 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
     if (!fn.parent() || !handle || handle->mir_function() != &fn) return fail("the function's handle is another's");
     if (!table.pipeline().may_optimize(fn.name())) return fail("the host keeps the function in the lower tiers");
 
-    // Enqueue the whole function's Tier-2 code HERE on the mutator thread
-    // (before submitting the OSR worker job) so a Tier2ModuleProvider can
-    // snapshot live runtime ICs and slow-site counters on the mutator thread
-    // rather than falling back to static-only specialization on a worker.
-    // Skip 1-shot top-level entry/segment functions and enqueue at Normal
-    // priority so OSR loop entries and genuinely hot functions compile first.
-    // A coroutine's at High: its frame resumes in the body's best tier, so a
-    // loop with an `await` in it (work done in frame-sized slices) runs that
-    // code from its next resume on, and may have no OSR entry of its own.
-    {
-        MultiTierPipeline& pipeline = table.pipeline();
-        const std::string_view name = fn.name();
-        const bool isOneShotEntry = name == "main" ||
-                                    name.rfind("main.seg", 0) == 0 ||
-                                    name.find("__bronze_dyn_entry_") != std::string_view::npos;
-        if (pipeline.config().enable_background_compile && !isOneShotEntry) {
-            pipeline.enqueue_tier2(name, fn.parent(), handle,
-                                   fn.has_coro_frame_layout() ? CompilePriority::High : CompilePriority::Normal);
-        }
-    }
-
     // Only the call targets are read here, on the interpreter's thread: its
     // type feedback grows as it runs. Planning the entry and copying it
     // with its callees read the program's MIR, which running it does not
@@ -307,6 +292,29 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
         std::lock_guard<std::mutex> lock(mutex_);
         e->seen_kept = true;
     }
+
+    // Enqueue the whole function's Tier-2 code HERE on the mutator thread
+    // (before submitting the OSR worker job) so a Tier2ModuleProvider can
+    // snapshot live runtime ICs and slow-site counters on the mutator thread
+    // rather than falling back to static-only specialization on a worker.
+    // Skip 1-shot top-level entry/segment functions and enqueue at Normal
+    // priority so OSR loop entries and genuinely hot functions compile first.
+    // A coroutine's at High: its frame resumes in the body's best tier, so a
+    // loop with an `await` in it (work done in frame-sized slices) runs that
+    // code from its next resume on, and may have no OSR entry of its own.
+    // Not while a later loop has yet to run: that loop asks in its turn.
+    if (!provided || !has_unseen_loops(fn, header, *provided)) {
+        MultiTierPipeline& pipeline = table.pipeline();
+        const std::string_view name = fn.name();
+        const bool isOneShotEntry = name == "main" ||
+                                    name.rfind("main.seg", 0) == 0 ||
+                                    name.find("__bronze_dyn_entry_") != std::string_view::npos;
+        if (pipeline.config().enable_background_compile && !isOneShotEntry) {
+            pipeline.enqueue_tier2(name, fn.parent(), handle,
+                                   fn.has_coro_frame_layout() ? CompilePriority::High : CompilePriority::Normal);
+        }
+    }
+
     auto job = [this, &fn, hdr = &header, e, provided, targets = detail::speculated_call_targets(table, fn.name())] {
         // Stopped, the entry is dropped: the loop may be compiled another time.
         const uint64_t stops = stops_.load(std::memory_order_acquire);

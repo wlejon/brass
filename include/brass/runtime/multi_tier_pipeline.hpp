@@ -276,9 +276,17 @@ public:
         const Value* value = nullptr;  // of the frame's function, live into the header
         uint8_t held = 0;              // the front end's: how the value is passed
     };
+    // A block at which the function made leaves the call unfinished, for the
+    // frame to go on there: each value the frame needs, and which of those
+    // the function gives back it is. The rest are in the frame as they were.
+    struct OsrExit {
+        const BasicBlock* block = nullptr;
+        std::vector<std::pair<const Value*, uint32_t>> values;
+    };
     struct OsrBuiltModule {
         Tier2BuiltModule built;
         std::vector<OsrArgument> arguments;  // the parameters of the function `entry_name`
+        std::vector<OsrExit> exits;          // by the number osr_left tells
     };
     struct OsrRequest {
         const Function* fn = nullptr;
@@ -289,6 +297,9 @@ public:
         std::function<const Value*(uint32_t id)> live;
         // The bits a value held in each frame seen at the header.
         std::function<std::vector<uint64_t>(const Value& value)> seen;
+        // The way out at `block` when the values `ids` are given back there,
+        // each as 64 bits; nothing when the frame could not go on with those.
+        std::function<std::optional<OsrExit>(const BasicBlock& block, const std::vector<uint32_t>& ids)> exit;
     };
     struct Tier2ModuleProvider {
         std::function<std::any(std::string_view fn_name)> snapshot_on_mutator;
@@ -299,9 +310,17 @@ public:
         // compiled as it is.
         std::function<std::any(std::string_view fn_name)> snapshot_osr_on_mutator;
         std::function<OsrBuiltModule(const OsrRequest& request, std::any snapshot)> build_osr_on_worker;
+        // Whether the function has loops after `header`'s that have not run
+        // yet, by what snapshot_osr_on_mutator just took: built whole now, it
+        // would run them ever after in code that knows nothing of them.
+        std::function<bool(const Function& fn, const BasicBlock& header, const std::any& snapshot)> unseen_after;
         // The bits `held` (OsrArgument) carries of a value of the frame;
         // false when the value is not one it can carry.
         bool (*osr_argument)(uint8_t held, uint64_t bits, uint64_t& out) = nullptr;
+        // Whether `result`, of a function with exits, says it left by one:
+        // which, and where the values it gave back are (until the heap is
+        // next used).
+        bool (*osr_left)(uint64_t result, uint32_t& exit, const uint64_t*& values) = nullptr;
     };
     void set_tier2_module_provider(Tier2ModuleProvider provider);
     Tier2ModuleProvider tier2_module_provider() const;

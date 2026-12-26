@@ -39,7 +39,8 @@ namespace brass::runtime {
 // a function with resume points, or live across it a gcref or a vector)
 // stays interpreted. A front end that rebuilds its functions for tier 2 may
 // build the loop's code too (MultiTierPipeline::Tier2ModuleProvider): that
-// code finishes the frame's whole call. An interpreter running
+// code finishes the frame's whole call, or leaves it at a block the front end
+// chose (OsrExit). An interpreter running
 // outside such a program (the reference Interpreter, or a FastInterpreter
 // whose program's pipeline is not initialized) only counts its backedges.
 //
@@ -129,6 +130,7 @@ private:
     struct ProvidedRequest;
     std::shared_ptr<ProvidedRequest> request_provided(const Function& fn, const BasicBlock& header,
                                                       const FastFrame& frame);
+    bool has_unseen_loops(const Function& fn, const BasicBlock& header, const ProvidedRequest& request) const;
     bool compile_provided(const Function& fn, const BasicBlock& header, ProvidedRequest& request,
                           const std::shared_ptr<Entry>& e);
     bool enter_provided(const Function& fn, FastFrame& frame, const std::shared_ptr<Entry>& e,
@@ -158,6 +160,11 @@ private:
     // asked for, by value id: the first request's, and of each frame it was
     // then wrong for.
     std::unordered_map<const BasicBlock*, std::vector<std::vector<uint64_t>>> seen_;
+
+    // The backedges to a loop header after the function's first loop that
+    // asked, up to the ones it runs before it asks too (try_osr_migration).
+    static constexpr uint64_t kSeenFirst = 200;
+    std::unordered_map<const BasicBlock*, uint64_t> backedges_;
 
     TieringRegistry* const registry_ = nullptr; // null: the default program
     bool enabled_ = false;

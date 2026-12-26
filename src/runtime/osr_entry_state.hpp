@@ -56,9 +56,12 @@ struct OsrCoordinator::Entry {
     mutable bool resumable = false;
     mutable std::vector<ExitResume> resumes;
     // Code the front end built for the loop (osr_provided.cpp), in place of
-    // the plan's: what its parameters are, in order. Its call is the frame's
-    // to the end, so it has no exits and is not left.
+    // the plan's: what its parameters are, in order, where it may leave the
+    // call for the frame to finish (`resumes` too is by these then), and the
+    // type of what it returns, the front end's own when it has exits.
     bool provided = false;
+    std::vector<MultiTierPipeline::OsrExit> exits;
+    Type returns;
     // Its request left the frame's values in seen_ (OsrCoordinator::drop).
     bool seen_kept = false;
     bool build_cancelled = false;  // the front end gave its build up for a stop (the compiling worker's)
