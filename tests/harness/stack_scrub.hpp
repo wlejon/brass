@@ -20,15 +20,33 @@
 #define BRASS_TEST_NOINLINE __attribute__((noinline))
 #define BRASS_TEST_FORCEINLINE inline __attribute__((always_inline))
 #endif
+#if defined(__has_attribute)
+#if __has_attribute(no_stack_protector)
+#define BRASS_TEST_NO_CANARY __attribute__((no_stack_protector))
+#endif
+#endif
+#if !defined(BRASS_TEST_NO_CANARY)
+#define BRASS_TEST_NO_CANARY
+#endif
 
 namespace brass::test {
+
+// Zeroes `Words` words at the top of a frame of its own.
+template <size_t Words>
+BRASS_TEST_NOINLINE BRASS_TEST_NO_CANARY void scrub_top() {
+    volatile uint64_t words[Words];
+    for (size_t i = 0; i < Words; ++i) words[i] = 0;
+    (void)words[0];
+}
 
 // Overwrites the stack below the caller's frame, where the frames it called
 // left their words, and the four words at the bottom of the caller's own frame
 // that Windows x64 lets every function it calls keep its register arguments
-// in: they are this function's parameters.
-BRASS_TEST_NOINLINE inline void scrub_stack(volatile uint64_t a = 0, volatile uint64_t b = 0, volatile uint64_t c = 0,
-                                            volatile uint64_t d = 0) {
+// in: they are this function's parameters. The caller's next callee sits where
+// this frame was, and a word of padding here would keep what was in it: the
+// inlined scrub_stack() below clears that with frames that pad elsewhere.
+BRASS_TEST_NOINLINE inline void scrub_deep(volatile uint64_t a = 0, volatile uint64_t b = 0, volatile uint64_t c = 0,
+                                           volatile uint64_t d = 0) {
     a = 0;
     b = 0;
     c = 0;
@@ -36,6 +54,12 @@ BRASS_TEST_NOINLINE inline void scrub_stack(volatile uint64_t a = 0, volatile ui
     volatile uint64_t words[16384];
     for (size_t i = 0; i < 16384; ++i) words[i] = 0;
     (void)words[0];
+}
+
+BRASS_TEST_FORCEINLINE void scrub_stack() {
+    scrub_deep();
+    scrub_top<15>();
+    scrub_top<16>();
 }
 
 // An address kept in a local without naming its object: every bit of it is
