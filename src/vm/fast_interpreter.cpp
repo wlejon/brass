@@ -5,6 +5,7 @@
 // helpers in the other fast_interpreter_*.cpp files.
 
 #include "fast_interpreter_impl.hpp"
+#include "fast_interpreter_ops.hpp"
 #include <brass/interpreter/float_arith.hpp>
 #include <brass/mir/half_float.hpp>
 #include <brass/interpreter/twin_exit.hpp>
@@ -168,7 +169,6 @@ RuntimeValue FastInterpreter::execute_frame(FastFrame& frame) {
     } while (0)
 
 #if defined(__GNUC__) || defined(__clang__)
-#define BRASS_DIRECT_THREADED 1
     // Shared by every thread, and filled exactly once under a lock: filled
     // unguarded, a second thread's first call re-wrote every entry to
     // do_invalid_op while the first thread was already dispatching through
@@ -184,115 +184,67 @@ RuntimeValue FastInterpreter::execute_frame(FastFrame& frame) {
         std::lock_guard<std::mutex> table_lock(table_mutex);
         if (!table_inited.load(std::memory_order_relaxed)) {
         for (size_t i = 0; i < 256; ++i) dispatch_table[i] = &&do_invalid_op;
-#define TENTRY(op) dispatch_table[static_cast<size_t>(BytecodeOp::op)] = &&do_##op
-        TENTRY(nop); TENTRY(unreachable); TENTRY(iconst32); TENTRY(load_const);
-        TENTRY(patchable_const32); TENTRY(patchable_const64);
-        TENTRY(mov); TENTRY(mov_imm); TENTRY(sext64); TENTRY(zext64);
-        TENTRY(trunc32); TENTRY(trunc8); TENTRY(trunc16); TENTRY(sext8); TENTRY(sext16);
-        TENTRY(fptosi32); TENTRY(fptosi64);
-        TENTRY(fptosi32_f32); TENTRY(fptosi64_f32); TENTRY(sitofp_f64);
-        TENTRY(sitofp_f32); TENTRY(sitofp_f64_i64); TENTRY(sitofp_f32_i64);
-        TENTRY(fptrunc_f32); TENTRY(fpext_f64);
-        TENTRY(fptrunc_f16); TENTRY(fpext_f32_f16);
-        TENTRY(fptrunc_bf16); TENTRY(fpext_f32_bf16);
-        TENTRY(bitcast_i64_f64); TENTRY(bitcast_f64_i64);
-        TENTRY(add_i32); TENTRY(add_i64); TENTRY(sub_i32); TENTRY(sub_i64);
-        TENTRY(mul_i32); TENTRY(mul_i64); TENTRY(sdiv_i32); TENTRY(sdiv_i64);
-        TENTRY(udiv_i32); TENTRY(udiv_i64); TENTRY(smod_i32); TENTRY(smod_i64);
-        TENTRY(umod_i32); TENTRY(umod_i64); TENTRY(neg_i32); TENTRY(neg_i64);
-        TENTRY(add_f32); TENTRY(add_f64); TENTRY(sub_f32); TENTRY(sub_f64);
-        TENTRY(mul_f32); TENTRY(mul_f64); TENTRY(fdiv_f32); TENTRY(fdiv_f64);
-        TENTRY(neg_f32); TENTRY(neg_f64); TENTRY(fma_f32); TENTRY(fma_f64);
-        TENTRY(sqrt_f32); TENTRY(sqrt_f64); TENTRY(fabs_f32); TENTRY(fabs_f64);
-        TENTRY(floor_f32); TENTRY(floor_f64); TENTRY(ceil_f32); TENTRY(ceil_f64);
-        TENTRY(round_f32); TENTRY(round_f64); TENTRY(fmin_f32); TENTRY(fmin_f64);
-        TENTRY(fmax_f32); TENTRY(fmax_f64);
-        TENTRY(sadd_overflow_i32); TENTRY(sadd_overflow_i64);
-        TENTRY(ssub_overflow_i32); TENTRY(ssub_overflow_i64);
-        TENTRY(smul_overflow_i32); TENTRY(smul_overflow_i64);
-        TENTRY(uadd_overflow_i32); TENTRY(uadd_overflow_i64);
-        TENTRY(usub_overflow_i32); TENTRY(usub_overflow_i64);
-        TENTRY(umul_overflow_i32); TENTRY(umul_overflow_i64);
-        TENTRY(and_i32); TENTRY(and_i64); TENTRY(or_i32); TENTRY(or_i64);
-        TENTRY(xor_i32); TENTRY(xor_i64); TENTRY(shl_i32); TENTRY(shl_i64);
-        TENTRY(lshr_i32); TENTRY(lshr_i64); TENTRY(ashr_i32); TENTRY(ashr_i64);
-        TENTRY(not_i32); TENTRY(not_i64); TENTRY(clz_i32); TENTRY(clz_i64);
-        TENTRY(ctz_i32); TENTRY(ctz_i64); TENTRY(popcnt_i32); TENTRY(popcnt_i64);
-        TENTRY(eq_i32); TENTRY(eq_i64); TENTRY(eq_f32); TENTRY(eq_f64);
-        TENTRY(ne_i32); TENTRY(ne_i64); TENTRY(ne_f32); TENTRY(ne_f64);
-        TENTRY(slt_i32); TENTRY(slt_i64); TENTRY(ult_i32); TENTRY(ult_i64);
-        TENTRY(lt_f32); TENTRY(lt_f64); TENTRY(sle_i32); TENTRY(sle_i64);
-        TENTRY(ule_i32); TENTRY(ule_i64); TENTRY(le_f32); TENTRY(le_f64);
-        TENTRY(sgt_i32); TENTRY(sgt_i64); TENTRY(ugt_i32); TENTRY(ugt_i64);
-        TENTRY(gt_f32); TENTRY(gt_f64); TENTRY(sge_i32); TENTRY(sge_i64);
-        TENTRY(uge_i32); TENTRY(uge_i64); TENTRY(ge_f32); TENTRY(ge_f64);
-        TENTRY(select); TENTRY(load8); TENTRY(load16); TENTRY(load32); TENTRY(load64);
-        TENTRY(store8); TENTRY(store16); TENTRY(store32); TENTRY(store64); TENTRY(alloca_);
-        TENTRY(jump); TENTRY(jump_if); TENTRY(jump_if_not);
-        TENTRY(ret); TENTRY(ret_void); TENTRY(switch_);
-        TENTRY(call); TENTRY(call_indirect); TENTRY(patchable_call); TENTRY(func_addr);
-        TENTRY(safepoint); TENTRY(write_barrier); TENTRY(guard); TENTRY(resume_point);
-        TENTRY(pinned_tls_read); TENTRY(pinned_tls_write); TENTRY(read_sp);
-        TENTRY(throw_); TENTRY(invoke); TENTRY(landing_pad); TENTRY(resume);
-        TENTRY(coro_create); TENTRY(coro_suspend); TENTRY(coro_resume); TENTRY(coro_destroy);
-        TENTRY(vadd); TENTRY(vsub); TENTRY(vmul); TENTRY(vdiv); TENTRY(vfma); TENTRY(vneg);
-        TENTRY(vmin); TENTRY(vmax); TENTRY(vsqrt); TENTRY(vand); TENTRY(vor); TENTRY(vxor);
-        TENTRY(vnot); TENTRY(vload); TENTRY(vstore); TENTRY(vbroadcast);
-        TENTRY(vextract_lane); TENTRY(vinsert_lane); TENTRY(vshuffle); TENTRY(vzero);
-        TENTRY(vmov); TENTRY(index_addr);
-        TENTRY(br_eq_i32); TENTRY(br_ne_i32); TENTRY(br_slt_i32); TENTRY(br_sle_i32);
-        TENTRY(br_ult_i32); TENTRY(br_ule_i32); TENTRY(br_eq_i64); TENTRY(br_ne_i64);
-        TENTRY(br_slt_i64); TENTRY(br_sle_i64); TENTRY(br_ult_i64); TENTRY(br_ule_i64);
-        TENTRY(br_eq_f32); TENTRY(br_ne_f32); TENTRY(br_lt_f32); TENTRY(br_le_f32);
-        TENTRY(br_not_lt_f32); TENTRY(br_not_le_f32);
-        TENTRY(br_eq_f64); TENTRY(br_ne_f64); TENTRY(br_lt_f64); TENTRY(br_le_f64);
-        TENTRY(br_not_lt_f64); TENTRY(br_not_le_f64);
-        TENTRY(add_imm_i32); TENTRY(add_imm_i64);
-        TENTRY(load8_indexed); TENTRY(load16_indexed); TENTRY(load32_indexed); TENTRY(load64_indexed);
-        TENTRY(store8_indexed); TENTRY(store16_indexed); TENTRY(store32_indexed); TENTRY(store64_indexed);
-        TENTRY(atomic_op);
-#undef TENTRY
+#define BRASS_VM_OP(op) dispatch_table[static_cast<size_t>(BytecodeOp::op)] = &&do_##op;
+        BRASS_VM_OPS(BRASS_VM_OP)
+#undef BRASS_VM_OP
         table_inited.store(true, std::memory_order_release);
         }
     }
 
 #define OP_CASE(name) do_##name:
 #define DISPATCH() do { inst = *pc; goto *dispatch_table[inst & 0xFF]; } while (0)
+#define DISPATCH_FROM_HOT() DISPATCH()
     DISPATCH();
 #else
-#define BRASS_DIRECT_THREADED 0
-#define OP_CASE(name) case BytecodeOp::name:
-#define DISPATCH() do { inst = *pc; goto loop_start; } while (0)
+    // MSVC has no computed goto. The handlers loops are made of each end in a
+    // switch of their own, which compiles to a jump of its own; through the one
+    // jump the others share, every opcode would be predicted from the same
+    // branch, and how well depends on where the linker put it.
+#define OP_CASE(name) do_##name:
+#define BRASS_VM_OP(op) case BytecodeOp::op: goto do_##op;
+#define DISPATCH() do { inst = *pc; goto dispatch_any; } while (0)
+#define DISPATCH_FROM_HOT()                    \
+    do {                                       \
+        inst = *pc;                            \
+        switch (decode_op(inst)) {             \
+            BRASS_VM_HOT_OPS(BRASS_VM_OP)      \
+            default: goto dispatch_any;        \
+        }                                      \
+    } while (0)
 
     inst = *pc;
-loop_start:
-    switch (decode_op(inst))
+dispatch_any:
+    switch (decode_op(inst)) {
+        BRASS_VM_OPS(BRASS_VM_OP)
+        default: goto do_invalid_op;
+    }
 #endif
     {
 #define NEXT() do { ++pc; DISPATCH(); } while (0)
-#define JUMP_BY(off) do { const int32_t o_ = (off); if (o_ <= 0) BACKEDGE(o_); pc += o_; DISPATCH(); } while (0)
+#define NEXT_FROM_HOT() do { ++pc; DISPATCH_FROM_HOT(); } while (0)
+#define JUMP_BY(off) do { const int32_t o_ = (off); if (o_ <= 0) BACKEDGE(o_); pc += o_; DISPATCH_FROM_HOT(); } while (0)
 #define UN(name, expr) OP_CASE(name) { const uint64_t x = RB; RA = (expr); NEXT(); }
-#define BIN(name, T, expr) OP_CASE(name) { const T a = static_cast<T>(RB); const T b = static_cast<T>(RC); RA = (expr); NEXT(); }
+#define BIN(name, T, expr) OP_CASE(name) { const T a = static_cast<T>(RB); const T b = static_cast<T>(RC); RA = (expr); NEXT_FROM_HOT(); }
 #define BIN_F32(name, expr) OP_CASE(name) { const float a = get_f32(RB); const float b = get_f32(RC); RA = put_f32(expr); NEXT(); }
-#define BIN_F64(name, expr) OP_CASE(name) { const double a = get_f64(RB); const double b = get_f64(RC); RA = put_f64(expr); NEXT(); }
+#define BIN_F64(name, expr) OP_CASE(name) { const double a = get_f64(RB); const double b = get_f64(RC); RA = put_f64(expr); NEXT_FROM_HOT(); }
 #define CMP(name, T, op) OP_CASE(name) { RA = (static_cast<T>(RB) op static_cast<T>(RC)) ? 1 : 0; NEXT(); }
 #define CMP_F32(name, op) OP_CASE(name) { RA = (get_f32(RB) op get_f32(RC)) ? 1 : 0; NEXT(); }
 #define CMP_F64(name, op) OP_CASE(name) { RA = (get_f64(RB) op get_f64(RC)) ? 1 : 0; NEXT(); }
-#define BRANCH(name, T, op) OP_CASE(name) { if (static_cast<T>(RA) op static_cast<T>(RB)) JUMP_BY(decode_imm24(inst)); NEXT(); }
+#define BRANCH(name, T, op) OP_CASE(name) { if (static_cast<T>(RA) op static_cast<T>(RB)) JUMP_BY(decode_imm24(inst)); NEXT_FROM_HOT(); }
 #define BRANCH_F32(name, op) OP_CASE(name) { if (get_f32(RA) op get_f32(RB)) JUMP_BY(decode_imm24(inst)); NEXT(); }
 #define BRANCH_NOT_F32(name, op) OP_CASE(name) { if (!(get_f32(RA) op get_f32(RB))) JUMP_BY(decode_imm24(inst)); NEXT(); }
 #define BRANCH_F64(name, op) OP_CASE(name) { if (get_f64(RA) op get_f64(RB)) JUMP_BY(decode_imm24(inst)); NEXT(); }
 #define BRANCH_NOT_F64(name, op) OP_CASE(name) { if (!(get_f64(RA) op get_f64(RB))) JUMP_BY(decode_imm24(inst)); NEXT(); }
-#define LOAD(name, T) OP_CASE(name) { RA = load_unaligned<T>(static_cast<uintptr_t>(RB + static_cast<int64_t>(decode_imm24(inst)))); NEXT(); }
-#define STORE(name, T) OP_CASE(name) { store_unaligned<T>(static_cast<uintptr_t>(RB + static_cast<int64_t>(decode_imm24(inst))), RA); NEXT(); }
-#define LOAD_INDEXED(name, T) OP_CASE(name) { RA = load_unaligned<T>(static_cast<uintptr_t>(RB + RC * decode_d(inst))); NEXT(); }
-#define STORE_INDEXED(name, T) OP_CASE(name) { store_unaligned<T>(static_cast<uintptr_t>(RB + RC * decode_d(inst)), RA); NEXT(); }
+#define LOAD(name, T) OP_CASE(name) { RA = load_unaligned<T>(static_cast<uintptr_t>(RB + static_cast<int64_t>(decode_imm24(inst)))); NEXT_FROM_HOT(); }
+#define STORE(name, T) OP_CASE(name) { store_unaligned<T>(static_cast<uintptr_t>(RB + static_cast<int64_t>(decode_imm24(inst))), RA); NEXT_FROM_HOT(); }
+#define LOAD_INDEXED(name, T) OP_CASE(name) { RA = load_unaligned<T>(static_cast<uintptr_t>(RB + RC * decode_d(inst))); NEXT_FROM_HOT(); }
+#define STORE_INDEXED(name, T) OP_CASE(name) { store_unaligned<T>(static_cast<uintptr_t>(RB + RC * decode_d(inst)), RA); NEXT_FROM_HOT(); }
 
         OP_CASE(nop) { NEXT(); }
         OP_CASE(unreachable) { throw_interp_msg("Execution reached unreachable instruction"); }
 
-        OP_CASE(iconst32) { RA = decode_uimm32(inst); NEXT(); }
-        OP_CASE(load_const) { RA = fn.constants[decode_uimm32(inst)]; NEXT(); }
+        OP_CASE(iconst32) { RA = decode_uimm32(inst); NEXT_FROM_HOT(); }
+        OP_CASE(load_const) { RA = fn.constants[decode_uimm32(inst)]; NEXT_FROM_HOT(); }
         OP_CASE(patchable_const32) {
             const PatchConstSite& site = fn.patch_consts[decode_uimm32(inst)];
             RA = static_cast<uint32_t>(get_patched_const(site.symbol, site.default_value));
@@ -304,7 +256,7 @@ loop_start:
             NEXT();
         }
 
-        OP_CASE(mov) { RA = RB; NEXT(); }
+        OP_CASE(mov) { RA = RB; NEXT_FROM_HOT(); }
         OP_CASE(vmov) {
             RA = RB;
             if (frame.vector_regs) {
@@ -313,7 +265,7 @@ loop_start:
             }
             NEXT();
         }
-        OP_CASE(mov_imm) { RA = static_cast<uint64_t>(static_cast<int64_t>(decode_imm32(inst))); NEXT(); }
+        OP_CASE(mov_imm) { RA = static_cast<uint64_t>(static_cast<int64_t>(decode_imm32(inst))); NEXT_FROM_HOT(); }
 
         UN(sext64, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(x))))
         UN(zext64, static_cast<uint32_t>(x))
@@ -345,9 +297,9 @@ loop_start:
         BIN(sub_i64, uint64_t, a - b)
         BIN(mul_i32, uint32_t, static_cast<uint32_t>(a * b))
         BIN(mul_i64, uint64_t, a * b)
-        OP_CASE(add_imm_i32) { RA = static_cast<uint32_t>(static_cast<uint32_t>(RB) + static_cast<uint32_t>(decode_imm24(inst))); NEXT(); }
-        OP_CASE(add_imm_i64) { RA = RB + static_cast<uint64_t>(static_cast<int64_t>(decode_imm24(inst))); NEXT(); }
-        OP_CASE(index_addr) { RA = RB + RC * decode_d(inst); NEXT(); }
+        OP_CASE(add_imm_i32) { RA = static_cast<uint32_t>(static_cast<uint32_t>(RB) + static_cast<uint32_t>(decode_imm24(inst))); NEXT_FROM_HOT(); }
+        OP_CASE(add_imm_i64) { RA = RB + static_cast<uint64_t>(static_cast<int64_t>(decode_imm24(inst))); NEXT_FROM_HOT(); }
+        OP_CASE(index_addr) { RA = RB + RC * decode_d(inst); NEXT_FROM_HOT(); }
 
         OP_CASE(sdiv_i32) {
             const int32_t b = static_cast<int32_t>(RC);
@@ -496,7 +448,7 @@ loop_start:
                                 frame.vector_regs + static_cast<size_t>(decode_c(inst)) * kFastVecBytes, kFastVecBytes);
                 }
             }
-            NEXT();
+            NEXT_FROM_HOT();
         }
 
         LOAD(load8, uint8_t)
@@ -514,7 +466,7 @@ loop_start:
             const uintptr_t at_ = static_cast<uintptr_t>(RB + static_cast<int64_t>(decode_imm24(inst)));
             store_unaligned<uint64_t>(at_, v_);
             heap_->write_barrier_interior(at_, v_);
-            NEXT();
+            NEXT_FROM_HOT();
         }
         LOAD_INDEXED(load8_indexed, uint8_t)
         LOAD_INDEXED(load16_indexed, uint16_t)
@@ -528,7 +480,7 @@ loop_start:
             const uintptr_t at_ = static_cast<uintptr_t>(RB + RC * decode_d(inst));
             store_unaligned<uint64_t>(at_, v_);
             heap_->write_barrier_interior(at_, v_);
-            NEXT();
+            NEXT_FROM_HOT();
         }
 
         OP_CASE(alloca_) {
@@ -544,8 +496,8 @@ loop_start:
         }
 
         OP_CASE(jump) { JUMP_BY(decode_imm32(inst)); }
-        OP_CASE(jump_if) { if (RA != 0) JUMP_BY(decode_imm32(inst)); NEXT(); }
-        OP_CASE(jump_if_not) { if (RA == 0) JUMP_BY(decode_imm32(inst)); NEXT(); }
+        OP_CASE(jump_if) { if (RA != 0) JUMP_BY(decode_imm32(inst)); NEXT_FROM_HOT(); }
+        OP_CASE(jump_if_not) { if (RA == 0) JUMP_BY(decode_imm32(inst)); NEXT_FROM_HOT(); }
 
         BRANCH(br_eq_i32, uint32_t, ==) BRANCH(br_ne_i32, uint32_t, !=)
         BRANCH(br_slt_i32, int32_t, <) BRANCH(br_sle_i32, int32_t, <=)
@@ -746,16 +698,14 @@ loop_start:
             DISPATCH();
         }
 
-#if BRASS_DIRECT_THREADED
     do_invalid_op:
-#else
-        default:
-#endif
             throw_invalid_opcode(decode_op(inst), fn.name);
     }
     // Unreachable: every handler dispatches onward, returns, or throws.
 
 #undef NEXT
+#undef NEXT_FROM_HOT
+#undef DISPATCH_FROM_HOT
 #undef JUMP_BY
 #undef UN
 #undef BIN
@@ -774,6 +724,7 @@ loop_start:
 #undef LOAD_INDEXED
 #undef STORE_INDEXED
 #undef OP_CASE
+#undef BRASS_VM_OP
 #undef DISPATCH
 #undef BACKEDGE
 #undef RA
