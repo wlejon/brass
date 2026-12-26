@@ -347,7 +347,9 @@ bool extract_mir_spirv_equiv_vcs(
             }
         } else {
             ++uf_cong_attempts;
-            ok = (solve_nonzero(ctx, bad, 300).status == SolveOutcome::Unsat);
+            // One given up on leaves the two calls unrelated, and what is
+            // made of them then differs in a model no run has.
+            ok = (solve_nonzero(ctx, bad, 20000).status == SolveOutcome::Unsat);
         }
         uf_cong_cache[args_ne] = ok;
         if (ok) {
