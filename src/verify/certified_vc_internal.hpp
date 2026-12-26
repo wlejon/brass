@@ -1,11 +1,13 @@
 #pragma once
 
+#include <brass/core/parallel_for.hpp>
 #include <brass/verify/bv_solver.hpp>
 #include <brass/verify/bv_theories.hpp>
 #include <brass/verify/sat_proof.hpp>
 #include <brass/verify/smt_equiv.hpp>
 #include <brass/verify/verify_sha256.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -116,8 +118,8 @@ inline bool verify_vc_record_zero_sat(
         if (rec.cnf_sha256 != expected_cnf) {
             return fail_cert(err_out, "VC '" + expected_name + "' CNF SHA-256 does not match re-derived VC");
         }
-        const SatProof canon = canonicalize_sat_proof(rec.sat_proof);
-        const Sha256Digest actual_cnf = sha256_string(export_dimacs_cnf(canon));
+        // (DIMACS text has no clause ids, so the proof is hashed as it is.)
+        const Sha256Digest actual_cnf = sha256_string(export_dimacs_cnf(rec.sat_proof));
         if (actual_cnf != expected_cnf) {
             return fail_cert(err_out, "VC '" + expected_name + "' attached SatProof CNF does not match re-derived VC");
         }
@@ -214,6 +216,24 @@ struct ExpectedVcItem {
     bool is_counterexample_vc = false;
 };
 
+// Runs body(context, i) for each of `count` queries of `ctx`, a longer list on
+// several threads. (A context has a scratch cone its const functions write, so
+// a thread has a copy of the context to itself; node ids are the same in it.)
+template <typename Body>
+inline void for_each_vc(const BVContext& ctx, size_t count, Body&& body) {
+    const size_t threads = count < 4 ? 1 : resolve_thread_count(0);
+    std::vector<size_t> order(count);
+    for (size_t i = 0; i < count; ++i) order[i] = i;
+    parallel_for_each(order, threads, [&](size_t i) {
+        if (threads == 1) {
+            body(ctx, i);
+        } else {
+            const BVContext own = ctx;
+            body(own, i);
+        }
+    });
+}
+
 inline Sha256Digest compute_vc_list_smt2_sha256(
     const BVContext& ctx,
     const std::vector<ExpectedVcItem>& vcs,
@@ -254,13 +274,26 @@ inline bool verify_vc_list_result_zero_sat(
     if (cert.vcs.size() != expected_vcs.size()) {
         return fail_cert(err_out, "certificate VC count mismatch");
     }
+    struct Checked {
+        bool ok = false;
+        bool theory = false;
+        uint64_t steps = 0;
+        uint64_t hints = 0;
+        std::string error;
+    };
+    std::vector<Checked> checked(expected_vcs.size());
+    for_each_vc(ctx, expected_vcs.size(), [&](const BVContext& own, size_t i) {
+        Checked& c = checked[i];
+        c.ok = verify_vc_record_zero_sat(own, expected_vcs[i].name, expected_vcs[i].bad_cond, cert.vcs[i],
+                                         c.steps, c.hints, c.theory, &c.error);
+    });
     uint64_t total_steps = 0, total_hints = 0;
     bool expected_theory = false;
-    for (size_t i = 0; i < expected_vcs.size(); ++i) {
-        if (!verify_vc_record_zero_sat(ctx, expected_vcs[i].name, expected_vcs[i].bad_cond, cert.vcs[i],
-                                       total_steps, total_hints, expected_theory, err_out)) {
-            return false;
-        }
+    for (Checked& c : checked) {
+        if (!c.ok) return fail_cert(err_out, std::move(c.error));
+        total_steps += c.steps;
+        total_hints += c.hints;
+        expected_theory = expected_theory || c.theory;
     }
     if (cert.cert_kind != aggregate_vc_cert_kind(cert.vcs) ||
         cert.used_theory_lowering != expected_theory ||
@@ -282,9 +315,30 @@ inline CertifiedMirEquivResult solve_vc_list_certified_result(
     out.constructed_without_rewrites = opts.raw_no_rewrite;
     out.query_smt2_sha256 = compute_vc_list_smt2_sha256(ctx, expected_vcs, query_comment);
     const CertifiedSolveOptions copt = make_certified_solve_opts(opts);
+    // Every query is solved, up to the first that is not proved: what is
+    // reported is the same whatever order they end in.
+    struct Solved {
+        CertifiedSolveOutcome outcome;
+        MirEquivVcRecord record;
+    };
+    std::vector<Solved> all(expected_vcs.size());
+    std::atomic<size_t> first_unproved{expected_vcs.size()};
+    for_each_vc(ctx, expected_vcs.size(), [&](const BVContext& own, size_t i) {
+        if (i > first_unproved.load()) return;
+        const auto& vc = expected_vcs[i];
+        CertifiedSolveOutcome& solved = all[i].outcome;
+        solved = solve_nonzero_certified(own, vc.bad_cond, copt);
+        if (solved.status == SolveOutcome::Unsat && solved.independently_verified) {
+            all[i].record = build_vc_record(own, vc.name, vc.bad_cond, solved, opts.retain_sat_proof);
+            solved.sat_proof = SatProof{};
+            return;
+        }
+        size_t known = first_unproved.load();
+        while (i < known && !first_unproved.compare_exchange_weak(known, i)) {}
+    });
     for (size_t i = 0; i < expected_vcs.size(); ++i) {
         const auto& vc = expected_vcs[i];
-        CertifiedSolveOutcome solved = solve_nonzero_certified(ctx, vc.bad_cond, copt);
+        const CertifiedSolveOutcome& solved = all[i].outcome;
         out.used_theory_lowering = out.used_theory_lowering || solved.used_theory_lowering;
         if ((i == 0 || vc.is_counterexample_vc) && solved.status == SolveOutcome::Sat) {
             out.equiv = {EquivStatus::Counterexample, {}, format_cex(solved.model)};
@@ -304,7 +358,7 @@ inline CertifiedMirEquivResult solve_vc_list_certified_result(
             out.query_smt2_sha256 = Sha256Digest{};
             return out;
         }
-        MirEquivVcRecord rec = build_vc_record(ctx, vc.name, vc.bad_cond, solved, opts.retain_sat_proof);
+        MirEquivVcRecord& rec = all[i].record;
         out.proof_steps_checked += rec.proof_steps_checked;
         out.proof_hints_checked += rec.proof_hints_checked;
         out.vcs.push_back(std::move(rec));

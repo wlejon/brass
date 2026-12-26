@@ -200,9 +200,9 @@ Sha256Digest compute_certified_vc_cnf_sha256(
     (void)emit_vc_cnf_into_blaster(blaster, bad_cond, /*add_bit_split_disjunction=*/true);
     SatProof cnf = blaster.sat.extract_proof();
     cnf.steps.clear();
-    SatProof canon = canonicalize_sat_proof(cnf);
-    const Sha256Digest digest = sha256_string(export_dimacs_cnf(canon));
-    if (out_cnf) *out_cnf = std::move(canon);
+    // (DIMACS text has no clause ids, so it is the same before they are renumbered.)
+    const Sha256Digest digest = sha256_string(export_dimacs_cnf(cnf));
+    if (out_cnf) *out_cnf = canonicalize_sat_proof(cnf);
     return digest;
 }
 
