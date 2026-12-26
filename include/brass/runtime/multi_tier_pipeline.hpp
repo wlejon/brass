@@ -444,6 +444,14 @@ public:
     // failing would; else every later call through it deoptimizes.
     void note_carried_deopt(FunctionHandle& owner, const Function* compiled_from, void* owner_entry,
                             uint32_t resume_id);
+    // For code that finishes its failed guards itself
+    // (Tier2BuiltModule::self_contained_resumes), which this pipeline sees
+    // nothing of: `fn_name`'s tier-2 code keeps being left. Drops it, so the
+    // function may tier up again on feedback that has seen why, a bounded
+    // number of times (kMaxReoptimizations); after that the code stays, as
+    // leaving it is no worse than what else there is. Answers whether it was
+    // dropped. On the thread that left.
+    bool drop_left_code(std::string_view fn_name, uint32_t resume_id);
     uint64_t tier2_deopts() const noexcept { return tier2_deopts_.load(std::memory_order_relaxed); }
     uint64_t tier2_invalidations() const noexcept { return tier2_invalidations_.load(std::memory_order_relaxed); }
 
@@ -476,6 +484,8 @@ private:
     // Records a failure of guard `resume_id` in `handle`'s tier-2 code and
     // invalidates that code once the guard is judged mis-speculated.
     void charge_deopt(FunctionHandle& handle, FunctionDispatchTable& table, uint32_t resume_id);
+    // Calls of `handle` reach its lower tier's code from here on.
+    void drop_optimized(FunctionHandle& handle, TieringFeedback& fb, uint32_t resume_id);
     // Tier-1 code reaches a module function with no native entry through a
     // lazy stub that resolves to the callee's native entry. Claims `name`
     // (in progress) and compiles it into a node appended to `nodes`, whose

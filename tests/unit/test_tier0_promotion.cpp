@@ -212,6 +212,45 @@ TEST_CASE("Tier-0 promotion - a deopt lands in the interpreter and the function 
     CHECK_EQ(h->tier(), TierLevel::Tier2_Optimized);
 }
 
+TEST_CASE("Tier-0 promotion - code that keeps being left is dropped, and compiled again a few calls later") {
+    auto mod = parse_or_fail(kRejectedSrc);
+    FunctionDispatchTable prog;
+    MultiTierPipeline& p = prog.pipeline();
+    p.initialize(promote_at_ten());
+    FastInterpreter fast;
+    fast.set_dispatch_table(&prog);
+    fast.set_module(mod.get());
+    Function* f = mod->get_function("t0p_hot");
+    int64_t n = 0;
+    auto call = [&] {
+        CHECK_EQ(fast.run(*f, {RuntimeValue::from_i64(n)}).as_i64(), 3 * n + 1);
+        ++n;
+    };
+    CHECK(!p.drop_left_code("t0p_hot", 1));   // (no such function yet)
+    while (n < 12) call();
+    FunctionHandle* h = prog.find("t0p_hot");
+    REQUIRE(h != nullptr);
+    TieringFeedback& fb = prog.tiering().get_feedback("t0p_hot");
+    for (uint32_t round = 1; round <= kMaxReoptimizations; ++round) {
+        REQUIRE_EQ(h->tier(), TierLevel::Tier2_Optimized);
+        CHECK(p.drop_left_code("t0p_hot", 1));
+        CHECK_EQ(p.tier2_invalidations(), uint64_t{round});
+        CHECK_EQ(h->tier(), TierLevel::Tier0_Interpreter);
+        CHECK(!p.drop_left_code("t0p_hot", 1));   // nothing left to drop
+        // The lower tier runs whole calls before the function is asked for.
+        for (uint64_t k = 1; k < TieringFeedback::kHeldCalls; ++k) call();
+        CHECK_EQ(h->tier(), TierLevel::Tier0_Interpreter);
+        call();
+        call();
+        CHECK_EQ(h->tier(), TierLevel::Tier2_Optimized);
+        CHECK_EQ(fb.reoptimizations(), round);
+    }
+    // Enough: this code stays.
+    CHECK(!p.drop_left_code("t0p_hot", 1));
+    CHECK_EQ(h->tier(), TierLevel::Tier2_Optimized);
+    call();
+}
+
 TEST_CASE("Tier-0 promotion - a caller waits for a rejected callee no bridge can call") {
     // @t0p_wide has nine parameters (a native-to-Tier-0 bridge takes eight)
     // and tier 1 rejects it, so until it has tier-2 code of its own nothing

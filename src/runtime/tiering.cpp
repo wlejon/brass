@@ -111,6 +111,10 @@ void TieringFeedback::check_tier0_promotion(uint64_t n) noexcept {
     const uint64_t loops = backedge_count() - backedges_at_rejection_.load(std::memory_order_relaxed);
     if (n >= config_.invocation_tier2_threshold || loops >= config_.tier1_backedge_threshold) {
         if (registry().pipeline().promote_tier0(*this)) return;
+        if (tier2_held()) {
+            tierup_check_at_.store(n + 1, std::memory_order_relaxed);
+            return;
+        }
     }
     // Next at the interval, or at the invocation threshold if that comes
     // first.

@@ -825,7 +825,7 @@ void MultiTierPipeline::on_invocation(TieringFeedback& fb) {
 }
 
 void MultiTierPipeline::promote_tier1(TieringFeedback& fb, std::string_view fn_name, FunctionHandle* handle) {
-    if (fb.is_bailout_set() || config_.max_tier < TierLevel::Tier2_Optimized) return;
+    if (fb.is_bailout_set() || config_.max_tier < TierLevel::Tier2_Optimized || fb.tier2_held()) return;
     if (config_.enable_background_compile || tiering().is_background_compile_enabled()) {
         enqueue_tier2(fn_name, nullptr, handle);
     } else {

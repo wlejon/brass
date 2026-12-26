@@ -204,6 +204,26 @@ public:
     uint32_t record_reoptimization() noexcept { return reoptimizations_.fetch_add(1, std::memory_order_relaxed) + 1; }
     uint32_t reoptimizations() const noexcept { return reoptimizations_.load(std::memory_order_relaxed); }
     void clear_deopts() noexcept;
+    // The optimized code was dropped for what its feedback had not seen: the
+    // next one waits until the lower tier has run whole calls, for a loop
+    // asks at a call's beginning, where the call may look as it did before.
+    void hold_tier2() noexcept {
+        held_backedges_.store(backedge_count(), std::memory_order_relaxed);
+        held_calls_.store(invocation_count(), std::memory_order_release);
+    }
+    // Whether that wait is still on: kHeldCalls calls end it, or two that
+    // looped enough for one to have been a long one.
+    static constexpr uint64_t kHeldCalls = 16;
+    static constexpr uint64_t kHeldBackedges = uint64_t{1} << 16;
+    bool tier2_held() noexcept {
+        const uint64_t from = held_calls_.load(std::memory_order_acquire);
+        if (from == UINT64_MAX) return false;
+        const uint64_t calls = invocation_count() - from;
+        const uint64_t loops = backedge_count() - held_backedges_.load(std::memory_order_relaxed);
+        if (calls < kHeldCalls && (calls <= 2 || loops < kHeldBackedges)) return true;
+        held_calls_.store(UINT64_MAX, std::memory_order_relaxed);
+        return false;
+    }
 
     // Bail-out tracker
     bool is_bailout_set() const noexcept { return bailout_triggered_; }
@@ -273,6 +293,8 @@ private:
     // (UINT64_MAX: not wanted): a Tier 1 attempt that could not finish, or
     // a rejected function's next promotion check. Tier 1 retries made.
     std::atomic<uint64_t> tierup_check_at_{UINT64_MAX};
+    std::atomic<uint64_t> held_calls_{UINT64_MAX};  // hold_tier2; UINT64_MAX: not held
+    std::atomic<uint64_t> held_backedges_{0};
     std::atomic<uint32_t> tier1_retries_{0};
     std::atomic<bool> tier1_rejected_{false};
     // backedge_count() when the baseline tier rejected the function.

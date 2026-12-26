@@ -217,16 +217,7 @@ uint64_t MultiTierPipeline::resume_after_deopt(FunctionHandle& handle, const Deo
     return result.is_void() ? 0 : result.raw_bits();
 }
 
-void MultiTierPipeline::charge_deopt(FunctionHandle& handle, FunctionDispatchTable& table, uint32_t resume_id) {
-    TieringFeedback& fb = table.tiering().get_feedback(handle.name());
-    fb.record_deopt(resume_id);
-    if (handle.tier() != TierLevel::Tier2_Optimized || !fb.is_speculation_invalid(resume_id)) return;
-    // The speculation is wrong for this program: stop entering the
-    // optimized code. With a front pass, a recompile asks the front end
-    // again, and its feedback now records what failed here (the
-    // continuation ran the lower tier's path), so the function may tier
-    // up again, a bounded number of times. Otherwise tier 2 has no
-    // non-speculating variant to fall back to, and it never recompiles.
+void MultiTierPipeline::drop_optimized(FunctionHandle& handle, TieringFeedback& fb, uint32_t resume_id) {
     handle.invalidate_optimized();
     // Tier-1 callers reach tier-2 code through the function's lazy stub,
     // which may still jump to the dropped code: re-armed, it resolves to
@@ -238,6 +229,31 @@ void MultiTierPipeline::charge_deopt(FunctionHandle& handle, FunctionDispatchTab
     tier2_invalidations_.fetch_add(1, std::memory_order_relaxed);
     record_tier_instant(TierEventKind::Invalidate, handle.name());
     notify_invalidation(handle.name(), resume_id);
+}
+
+bool MultiTierPipeline::drop_left_code(std::string_view fn_name, uint32_t resume_id) {
+    FunctionHandle* handle = table_->find(fn_name);
+    if (!handle || handle->tier() != TierLevel::Tier2_Optimized) return false;
+    TieringFeedback& fb = table_->tiering().get_feedback(fn_name);
+    if (fb.is_bailout_set() || fb.reoptimizations() >= kMaxReoptimizations) return false;
+    fb.record_reoptimization();
+    fb.hold_tier2();
+    drop_optimized(*handle, fb, resume_id);
+    fb.check_tier_up_at_next_call();
+    return true;
+}
+
+void MultiTierPipeline::charge_deopt(FunctionHandle& handle, FunctionDispatchTable& table, uint32_t resume_id) {
+    TieringFeedback& fb = table.tiering().get_feedback(handle.name());
+    fb.record_deopt(resume_id);
+    if (handle.tier() != TierLevel::Tier2_Optimized || !fb.is_speculation_invalid(resume_id)) return;
+    // The speculation is wrong for this program: stop entering the
+    // optimized code. With a front pass, a recompile asks the front end
+    // again, and its feedback now records what failed here (the
+    // continuation ran the lower tier's path), so the function may tier
+    // up again, a bounded number of times. Otherwise tier 2 has no
+    // non-speculating variant to fall back to, and it never recompiles.
+    drop_optimized(handle, fb, resume_id);
     if (tier2_front_pass() && fb.record_reoptimization() <= kMaxReoptimizations) {
         fb.clear_deopts();
         fb.clear_bailout();

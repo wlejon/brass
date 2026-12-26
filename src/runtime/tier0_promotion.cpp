@@ -54,6 +54,7 @@ bool MultiTierPipeline::promote_tier0(TieringFeedback& fb) {
     // Native code installed some other way, or tier 2 rejected the function
     // already: it stays where it is.
     if (!handle || handle->has_native_entry() || handle->tier2_rejected()) return true;
+    if (fb.tier2_held()) return false;
     const bool background = config_.enable_background_compile || tiering().is_background_compile_enabled();
     const bool requested = background ? enqueue_tier2(fn_name, nullptr, handle) : compile_tier2_now(fn_name, handle);
     if (requested) stats_.tier0_promotions.fetch_add(1, std::memory_order_relaxed);
