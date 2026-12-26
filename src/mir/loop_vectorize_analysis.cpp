@@ -506,7 +506,15 @@ bool analyze_vectorizable_loop(
             return true;
         }
         if (cur->type() == Type::i32()) mop.index_is_i32 = true;
-        if (cur->type() != primary_iv_param->type()) return false;
+        // Of a 64-bit counter, its low half: what a loop shared out among
+        // threads adds its own first index to.
+        const auto low_half = [&](const Value* v) {
+            if (v->type() != Type::i32() || !v->is_instruction()) return false;
+            const Instruction* d = v->defining_instruction();
+            return d->opcode() == Opcode::trunc_i32 && d->operand(0) == primary_iv_param;
+        };
+        const Type index_type = cur->type();
+        if (index_type != primary_iv_param->type() && index_type != Type::i32()) return false;
 
         // Walk inward from `cur` toward `primary_iv_param`, collecting outer-to-inner steps.
         struct Step {
@@ -518,11 +526,17 @@ bool analyze_vectorizable_loop(
         std::vector<Step> steps;
         for (int depth = 0; depth < 6; ++depth) {
             if (cur == primary_iv_param) break;
+            if (cur && low_half(cur)) {
+                mop.truncates_iv = true;
+                if (loop.contains(cur->defining_instruction()->parent())) chain_insts.push_back(cur->defining_instruction());
+                cur = primary_iv_param;
+                break;
+            }
             if (!cur || !cur->is_instruction()) return false;
             Instruction* d = cur->defining_instruction();
             if (!d || !loop.contains(d->parent())) return false;
             if (d->opcode() != Opcode::add && d->opcode() != Opcode::sub) return false;
-            if (d->type() != primary_iv_param->type()) return false;
+            if (d->type() != index_type) return false;
             Value* lhs = d->operand(0);
             Value* rhs = d->operand(1);
             if (!lhs || !rhs) return false;

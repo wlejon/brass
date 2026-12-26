@@ -187,7 +187,7 @@ bool vectorize_loop(
     // Guard against 32-bit index wraparound on any affine i32 index expression.
     bool any_i32_affine = false;
     for (const auto& mop : vli.mem_ops) {
-        if (mop.index_is_i32 && !mop.i32_prefixes.empty()) {
+        if (mop.index_is_i32 && (mop.truncates_iv || !mop.i32_prefixes.empty())) {
             any_i32_affine = true;
             break;
         }
@@ -202,6 +202,12 @@ bool vectorize_loop(
             bool is_zext;
         };
         std::vector<CheckedPrefix> checked;
+        for (const auto& mop : vli.mem_ops) {
+            if (!mop.truncates_iv) continue;
+            Value* most = b.build_iconst_i64(INT32_MAX);
+            tc_guard = b.build_and(tc_guard, b.build_and(b.build_ule(lo_iv, most), b.build_ule(hi_iv, most)));
+            break;
+        }
         for (const auto& mop : vli.mem_ops) {
             if (!mop.index_is_i32) continue;
             for (const auto& [p_terms, p_const] : mop.i32_prefixes) {

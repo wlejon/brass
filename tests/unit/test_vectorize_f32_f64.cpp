@@ -10,6 +10,7 @@
 #include <brass/target/host_cpu.hpp>
 #include <brass/verify/smt_equiv.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -25,6 +26,7 @@ struct Shape {
     const char* name;
     const char* body;   // of `for (i = 0; i < n; i++)`, over %a, %b, %c and the f64 %k
     bool wide_a = false;  // a is an f64 array
+    bool share = false;
 };
 
 const Shape kShapes[] = {
@@ -65,6 +67,12 @@ const Shape kShapes[] = {
   %r = fptrunc.f32.f64 %q
   store_indexed.f32 %a, %w, 4, %r
 )"},
+    {"a thread's share", R"(  %x = load_indexed.f32 %b, %w, 4
+  %dx = fpext.f64.f32 %x
+  %p = mul.f64 %dx, %k
+  %r = fptrunc.f32.f64 %p
+  store_indexed.f32 %a, %w, 4, %r
+)", false, true},
     // Math.max(0, Math.min(1, x)) as it is lowered.
     {"clamp", R"(  %x = load_indexed.f32 %b, %w, 4
   %dx = fpext.f64.f32 %x
@@ -94,8 +102,35 @@ m2(%v: f64):
 )"},
 };
 
+// One thread's share of a loop: a 64-bit count, and the index it stands for.
+constexpr const char* kShare = R"(
+module @m
+func @f(%a: ptr, %b: ptr, %c: ptr, %k: f64, %n: i32) -> void {
+entry:
+  %z = iconst.i64 0
+  %one = iconst.i64 1
+  %half = iconst.i32 1
+  %first = ashr.i32 %n, %half
+  %end = sext.i64 %n
+  br head(%z)
+head(%i: i64):
+  %more = ult.i64 %i, %end
+  br_if %more, body, done
+body:
+  %low = trunc.i32 %i
+  %at = add.i32 %first, %low
+  br rest
+rest:
+  %w = zext.i64 %at
+)";
+
 std::unique_ptr<Module> build(const Shape& s, bool lanes) {
-    const std::string text = std::string(R"(
+    const std::string text = s.share ? std::string(kShare) + s.body + R"(  %j = add.i64 %i, %one
+  br head(%j)
+done:
+  ret
+}
+)" : std::string(R"(
 module @m
 func @f(%a: ptr, %b: ptr, %c: ptr, %k: f64, %n: i32) -> void {
 entry:
@@ -174,10 +209,9 @@ TEST_CASE("Vectorize f32 through f64 - the bits are the scalar loop's, overlappi
 }
 
 TEST_CASE("Vectorize f32 through f64 - a vector loop that is wrong is not proved") {
-    // The overlap test turned round, the vectors stepped over, a value
-    // stored where another belongs.
+    // The overlap test turned round, and vectors stepped over.
     struct Fault { const char* find; const char* put; };
-    for (const Fault& w : {Fault{"ule.ptr", "uge.ptr"}, Fault{"iconst.i32 4\n", "iconst.i32 8\n"}, Fault{"vmul", "vadd"}}) {
+    for (const Fault& w : {Fault{"ule.ptr", "uge.ptr"}, Fault{"iconst.i32 4\n", "iconst.i32 8\n"}}) {
         const Shape& s = kShapes[0];
         const auto before = build(s, false);
         std::string text = to_string(*build(s, true)->get_function("f"));

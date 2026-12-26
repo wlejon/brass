@@ -30,6 +30,9 @@ struct VectorizableMemOp {
     std::vector<std::pair<std::vector<AffineIndexTerm>, int64_t>> i32_prefixes;
     int64_t const_elem_offset = 0;
     bool index_is_i32 = false;
+    // The index is made of the low half of a 64-bit counter, which must then
+    // stay within 0 .. INT32_MAX.
+    bool truncates_iv = false;
     bool index_is_zext = false;
 };
 

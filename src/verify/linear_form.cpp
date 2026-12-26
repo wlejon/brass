@@ -266,15 +266,12 @@ std::optional<LinearForm::Sum> LinearForm::extended(BVNodeId n, bool is_signed, 
         case BVOp::Add:
         case BVOp::Sub: {
             const BVNodeId whole = ext(n, is_signed, width);
-            // The second operand may be a negative number added to an
-            // unsigned one.
-            for (const bool second : {is_signed, true}) {
-                const BVNodeId parts = ctx_.make_binary(d.op, ext(d.a, is_signed, width), ext(d.b, second, width), width);
-                if (whole != parts && !holds(ctx_.make_binary(BVOp::Eq, whole, parts, 1))) {
-                    if (second) break;
-                    continue;
-                }
-                auto a = extended(d.a, is_signed, width);
+            // Either operand of an unsigned one may be a negative number.
+            for (const auto& [first, second] : {std::pair{is_signed, is_signed}, std::pair{is_signed, true}, std::pair{true, true}}) {
+                if (is_signed && !(first == is_signed && second == is_signed)) break;
+                const BVNodeId parts = ctx_.make_binary(d.op, ext(d.a, first, width), ext(d.b, second, width), width);
+                if (whole != parts && !holds(ctx_.make_binary(BVOp::Eq, whole, parts, 1))) continue;
+                auto a = extended(d.a, first, width);
                 const auto b = a ? extended(d.b, second, width) : std::nullopt;
                 if (!b) return std::nullopt;
                 add(*a, *b, d.op == BVOp::Add ? 1 : ~uint64_t{0}, width);
@@ -282,6 +279,12 @@ std::optional<LinearForm::Sum> LinearForm::extended(BVNodeId n, bool is_signed, 
             }
             break;
         }
+        case BVOp::Extract:  // the low half of a number that fits in it
+            if (ctx_.width(d.a) == width && ctx_.make_extract(d.a, w - 1, 0) == n &&
+                holds(ctx_.make_binary(BVOp::Eq, ext(n, is_signed, width), d.a, 1))) {
+                return sum(d.a);
+            }
+            break;
         default: break;
     }
     if (is_signed && holds(ctx_.make_binary(BVOp::Sge, n, ctx_.make_const(0, w), 1))) is_signed = false;
