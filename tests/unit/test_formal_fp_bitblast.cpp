@@ -2,8 +2,11 @@
 
 #include "verify/bv_blast_fp.hpp"
 #include "verify/bv_cdcl_solver.hpp"
+#include <brass/mir/builder.hpp>
+#include <brass/mir/module.hpp>
 #include <brass/verify/bv_solver.hpp>
 #include <brass/verify/sat_proof.hpp>
+#include <brass/verify/smt_equiv.hpp>
 #include <brass/verify/verify_sha256.hpp>
 
 #include <cmath>
@@ -858,4 +861,44 @@ TEST_CASE("FormalBitblast: a sum with a finite constant is the machine's own, bi
     const BVNodeId next = ctx.make_binary(BVOp::FAdd, x, one, 64);
     CHECK_EQ(solve_nonzero(ctx, ctx.make_binary(BVOp::FLt, next, x, 1)).status, SolveOutcome::Unsat);
     CHECK_EQ(solve_nonzero(ctx, ctx.make_binary(BVOp::FEq, next, x, 1)).status, SolveOutcome::Sat);
+}
+
+TEST_CASE("Formal MIR Equiv: float smod/udiv/umod are unsupported rather than modeled as FSub") {
+    using namespace brass;
+    auto build_fp_bin = [](Module& mod, const char* name, Opcode op) -> Function* {
+        Function* fn = mod.create_function(name, Type::f64(), {Type::f64(), Type::f64()});
+        Builder b(*fn);
+        BasicBlock* e = b.append_block("entry");
+        b.position_at_end(e);
+        Value* a = b.add_block_param(e, Type::f64());
+        Value* c = b.add_block_param(e, Type::f64());
+        Value* r = nullptr;
+        switch (op) {
+            case Opcode::sub:  r = b.build_sub(a, c); break;
+            case Opcode::sdiv: r = b.build_sdiv(a, c); break;
+            case Opcode::udiv: r = b.build_udiv(a, c); break;
+            case Opcode::smod: r = b.build_smod(a, c); break;
+            case Opcode::umod: r = b.build_umod(a, c); break;
+            default: break;
+        }
+        b.build_ret(r);
+        fn->rebuild_cfg_predecessors();
+        return fn;
+    };
+
+    Module m_sub;
+    Function* f_sub = build_fp_bin(m_sub, "fp_sub", Opcode::sub);
+
+    for (Opcode unsupported : {Opcode::smod, Opcode::udiv, Opcode::umod}) {
+        Module m_op;
+        Function* f_op = build_fp_bin(m_op, "fp_op", unsupported);
+        EquivResult res = verify_mir_equivalence(*f_op, *f_sub);
+        CHECK_EQ(res.status, EquivStatus::Unsupported);
+        CHECK(!res.is_equivalent());
+    }
+
+    Module m_div1, m_div2;
+    Function* f_div1 = build_fp_bin(m_div1, "fp_div1", Opcode::sdiv);
+    Function* f_div2 = build_fp_bin(m_div2, "fp_div2", Opcode::sdiv);
+    CHECK(verify_mir_equivalence(*f_div1, *f_div2).is_equivalent());
 }

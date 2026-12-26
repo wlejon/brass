@@ -226,7 +226,13 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
             a = coerce_width(ctx, a, w, false);
             b = coerce_width(ctx, b, w, false);
             if (t0.is_float()) {
-                set_res(ctx.make_binary(op == Opcode::sdiv ? BVOp::FDiv : BVOp::FSub, a, b, w));
+                if (op != Opcode::sdiv) {
+                    out.supported = false;
+                    out.error_msg = "Unsupported float opcode in MIR equivalence checker: " +
+                                    std::string(opcode_name(op));
+                    return false;
+                }
+                set_res(ctx.make_binary(BVOp::FDiv, a, b, w));
             } else {
                 BVNodeId div_zero = ctx.make_binary(BVOp::Eq, b, ctx.make_const(0, w), 1);
                 BVNodeId trap_cond = div_zero;
