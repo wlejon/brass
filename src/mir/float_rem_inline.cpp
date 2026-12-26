@@ -217,7 +217,28 @@ size_t inline_float_rem(Function& fn) {
         // OR-ing the dividend's sign bit in makes a zero -0 for a negative
         // dividend, as fmod does, and changes nothing else.
         b.position_at_end(fast);
-        Value* rem = b.build_smod(ai.i64, di.i64);
+        Value* rem = nullptr;
+        if (di.is_const) {
+            rem = b.build_smod(ai.i64, di.i64);   // no division: a multiply or a mask
+        } else {
+            // An index being wrapped is seldom as far out as twice the
+            // divisor (`((k % n) + n) % n` never is), and then nothing is
+            // divided: for 0 <= a < 2d the remainder is a, or a - d. The bound
+            // on d keeps 2d, and so every such a, a positive integer.
+            Value* small = b.build_ult(b.build_sub(di.i64, b.build_iconst_i64(1)), b.build_iconst_i64(INT64_C(1) << 61));
+            Value* near = b.build_ult(ai.i64, b.build_shl(di.i64, b.build_iconst_i64(1)));
+            BasicBlock* once = b.append_block(prefix + "_near");
+            BasicBlock* divide = b.append_block(prefix + "_div");
+            BasicBlock* done = b.append_block(prefix + "_rem");
+            rem = b.add_block_param(done, Type::i64());
+            b.position_at_end(fast);
+            b.build_br_if(b.build_and(small, near), once, divide);
+            b.position_at_end(once);
+            b.build_br(done, {b.build_select(b.build_uge(ai.i64, di.i64), b.build_sub(ai.i64, di.i64), ai.i64)});
+            b.position_at_end(divide);
+            b.build_br(done, {b.build_smod(ai.i64, di.i64)});
+            b.position_at_end(done);
+        }
         Value* rem_bits = b.build_bitcast_i64_f64(b.build_sitofp_f64_i64(rem));
         Value* sign = b.build_and(b.build_bitcast_i64_f64(a), b.build_iconst_i64(INT64_MIN));
         b.build_br(cont, {b.build_bitcast_f64_i64(b.build_or(rem_bits, sign))});

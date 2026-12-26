@@ -3,6 +3,7 @@
 #include <brass/mir/builder.hpp>
 #include <brass/mir/float_rem_inline.hpp>
 #include <brass/mir/verifier.hpp>
+#include <brass/verify/bv_solver.hpp>
 #include <brass/codegen/jit_exec.hpp>
 #include <cmath>
 #include <cstdio>
@@ -90,6 +91,16 @@ TEST_CASE("Float rem inline - integer operands take the integer path, fmod's bit
     for (double a : vals) {
         for (double d : vals) expect(f(a, d), a, d);
         expect(g(a), a, 10.0);
+    }
+    // About the divisor's multiples, where the way without a division ends.
+    for (double d : {1.0, 3.0, 512.0, 513.0, 4503599627370497.0, 0x1p60, 0x1p61, 0x1p61 + 1024.0, 0x1p62}) {
+        const double step = std::nextafter(4.0 * d, inf) - 4.0 * d > 1.0 ? std::nextafter(4.0 * d, inf) - 4.0 * d : 1.0;
+        for (double m : {-2.0, -1.0, 0.0, 1.0, 2.0, 3.0}) {
+            for (double e : {-step, 0.0, step}) {
+                expect(f(m * d + e, d), m * d + e, d);
+                expect(f(m * d + e, -d), m * d + e, -d);
+            }
+        }
     }
     CHECK_EQ(mismatches, 0);
 
@@ -250,4 +261,27 @@ TEST_CASE("Float rem inline - hoists loop-invariant divisor check once into preh
         }
         CHECK(same(loop_rem(20, dv), want));
     }
+}
+
+TEST_CASE("Float rem inline - below twice the divisor the remainder is the dividend or one divisor less") {
+    using namespace brass::verify;
+    BVContext ctx;
+    const BVNodeId a = ctx.make_var("a", 64), d = ctx.make_var("d", 64);
+    const auto k = [&](uint64_t v) { return ctx.make_const(v, 64); };
+    const auto two = [&](BVOp op, BVNodeId x, BVNodeId y) { return ctx.make_binary(op, x, y, 64); };
+    const auto is = [&](BVOp op, BVNodeId x, BVNodeId y) { return ctx.make_binary(op, x, y, 1); };
+    const auto also = [&](BVNodeId x, BVNodeId y) { return ctx.make_binary(BVOp::And, x, y, 1); };
+    // The test the pass emits, with the bound on the divisor and without.
+    const BVNodeId near = is(BVOp::Ult, a, two(BVOp::Shl, d, k(1)));
+    const BVNodeId small = is(BVOp::Ult, two(BVOp::Sub, d, k(1)), k(uint64_t{1} << 61));
+    const BVNodeId rem = ctx.make_ite(is(BVOp::Uge, a, d), two(BVOp::Sub, a, d), a);
+    // a = q*d + rem with q 0 or 1 by its making; it is the signed remainder
+    // when a is no negative number and 0 <= rem < d.
+    const auto wrong = [&](BVNodeId when) {
+        const BVNodeId fits = also(also(is(BVOp::Sge, a, k(0)), is(BVOp::Sgt, d, k(0))),
+                                   also(is(BVOp::Sge, rem, k(0)), is(BVOp::Slt, rem, d)));
+        return also(when, ctx.make_unary(BVOp::Not, fits, 1));
+    };
+    CHECK_EQ(solve_nonzero(ctx, wrong(also(small, near)), 200000).status, SolveOutcome::Unsat);
+    CHECK_EQ(solve_nonzero(ctx, wrong(near), 200000).status, SolveOutcome::Sat);
 }
