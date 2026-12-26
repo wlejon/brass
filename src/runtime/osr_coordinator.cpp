@@ -242,7 +242,10 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
             // The count that brought the frame here is the function's, most of
             // it an earlier loop's: this one runs a little first, or it would
             // be compiled knowing nothing of what it does.
-            if (later && ++backedges_[loop_header] < std::min(kSeenFirst, threshold_)) return false;
+            if (later && ++backedges_[loop_header] < std::min(kSeenFirst, threshold_)) {
+                keep_values(fn, *loop_header, frame);
+                return false;
+            }
             auto slot = std::make_shared<Entry>();
             slot->header = loop_header;
             slot->slow = is_larger_than(fn, registry().default_config().slow_compile_instructions);

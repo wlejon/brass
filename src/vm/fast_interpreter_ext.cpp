@@ -269,10 +269,14 @@ bool FastInterpreter::handle_osr_backedge(FastFrame& frame, uint32_t target_pc, 
     auto& coordinator = dispatch_table().osr();
     const BytecodeFunction* bfn = frame.bfn;
     // Past the threshold, one backedge in 64 asks for the loop's OSR code
-    // (compiled in the background) and enters it once it is ready.
+    // (compiled in the background) and enters it once it is ready. Two others
+    // only show it what the loop's values are: a sum may be whole at every
+    // 64th round, and at no odd one.
     fb.count_backedge_fast();
     const uint64_t n = fb.backedge_count();
-    if (!frame.mir_fn || !bfn || n < coordinator.threshold() || (n & 63) != 0) return false;
+    const bool asks = n >= coordinator.threshold() && (n & 63) == 0;
+    const bool shows = n >= 64 && ((n & 63) == 21 || (n & 63) == 42);
+    if (!frame.mir_fn || !bfn || !(asks || shows)) return false;
     const uint32_t target_id = bfn->block_at_pc(target_pc);
     if (target_id == BytecodeFunction::kNoBlock) return false;
     // The header by id, in the body as it is now (built again if it was
@@ -284,6 +288,10 @@ bool FastInterpreter::handle_osr_backedge(FastFrame& frame, uint32_t target_pc, 
         target = frame.mir_fn->get_block_by_id(target_id);
         if (!target) return false;
         frame.mir_fn->pin_body();
+    }
+    if (shows) {
+        coordinator.watch(*frame.mir_fn, *target, frame);
+        return false;
     }
     // The frame is at its loop's header while the OSR code finishes it.
     frame.pc = target_pc;

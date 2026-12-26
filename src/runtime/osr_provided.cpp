@@ -106,6 +106,32 @@ std::optional<MultiTierPipeline::OsrExit> exit_at(const Function& fn, const Basi
 
 }  // namespace
 
+namespace {
+
+// By value id, the bits the frame holds.
+std::vector<uint64_t> values_of(const FastFrame& frame) {
+    std::vector<uint64_t> bits(frame.bfn->ssa_to_reg.size(), 0);
+    for (size_t id = 0; id < bits.size(); ++id) {
+        const BcReg r = frame.bfn->ssa_to_reg[id];
+        if (r != kNoReg && r < frame.num_registers) bits[id] = frame.registers[r];
+    }
+    return bits;
+}
+
+}  // namespace
+
+void OsrCoordinator::keep_values(const Function& fn, const BasicBlock& header, const FastFrame& frame) {
+    if (fn.source_values().empty() || !frame.bfn) return;
+    auto& watched = watched_[&header];
+    if (watched.size() < kWatchedFrames) watched.push_back(values_of(frame));
+}
+
+void OsrCoordinator::watch(const Function& fn, const BasicBlock& header, const FastFrame& frame) {
+    if (!enabled_ || !runs_program()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!released_) keep_values(fn, header, frame);
+}
+
 struct OsrCoordinator::ProvidedRequest {
     std::any snapshot;
     // By frame seen at the header, the bits of the value of each id.
@@ -119,17 +145,15 @@ std::shared_ptr<OsrCoordinator::ProvidedRequest> OsrCoordinator::request_provide
     const auto provider = registry().dispatch_table().pipeline().tier2_module_provider();
     if (!provider.snapshot_osr_on_mutator || !provider.build_osr_on_worker || !provider.osr_argument) return nullptr;
     auto request = std::make_shared<ProvidedRequest>();
-    std::vector<uint64_t> bits(frame.bfn->ssa_to_reg.size(), 0);
-    for (size_t id = 0; id < bits.size(); ++id) {
-        const BcReg r = frame.bfn->ssa_to_reg[id];
-        if (r != kNoReg && r < frame.num_registers) bits[id] = frame.registers[r];
-    }
+    std::vector<uint64_t> bits = values_of(frame);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto& seen = seen_[&header];
         if (seen.size() >= kMostSeen) return nullptr;
         seen.push_back(std::move(bits));
         request->seen = seen;
+        const auto& watched = watched_[&header];
+        request->seen.insert(request->seen.end(), watched.begin(), watched.end());
         entry.seen_kept = true;   // with the count: a drop meanwhile gives it back
     }
     request->snapshot = provider.snapshot_osr_on_mutator(fn.name());

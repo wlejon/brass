@@ -86,6 +86,10 @@ public:
     // entry is compiled, runs the rest of the frame's activation in it and
     // returns true with the activation's result in `out_result`. False: the
     // interpreter carries on with the loop.
+    // Keeps what a frame at a loop's header holds, for the code to be asked for
+    // there later; the first few frames only.
+    void watch(const Function& fn, const BasicBlock& header, const FastFrame& frame);
+
     bool try_osr_migration(FastInterpreter& interp, const Function& fn, BasicBlock* loop_header, FastFrame& frame,
                            RuntimeValue& out_result);
 
@@ -130,6 +134,7 @@ private:
     struct ProvidedRequest;
     std::shared_ptr<ProvidedRequest> request_provided(const Function& fn, const BasicBlock& header,
                                                       const FastFrame& frame, Entry& entry);
+    void keep_values(const Function& fn, const BasicBlock& header, const FastFrame& frame);  // watch, mutex_ held
     bool has_unseen_loops(const Function& fn, const BasicBlock& header, const ProvidedRequest& request) const;
     bool compile_provided(const Function& fn, const BasicBlock& header, ProvidedRequest& request,
                           const std::shared_ptr<Entry>& e);
@@ -160,10 +165,16 @@ private:
     // asked for, by value id: the first request's, and of each frame it was
     // then wrong for.
     std::unordered_map<const BasicBlock*, std::vector<std::vector<uint64_t>>> seen_;
+    // The frames looked at before a loop is asked for: one alone may hold a
+    // whole number where the next holds a fraction, and code made for it would
+    // not take that one.
+    static constexpr size_t kWatchedFrames = 8;
+    std::unordered_map<const BasicBlock*, std::vector<std::vector<uint64_t>>> watched_;
 
-    // The backedges to a loop header after the function's first loop that
-    // asked, up to the ones it runs before it asks too (try_osr_migration).
-    static constexpr uint64_t kSeenFirst = 200;
+    // The times a frame came to ask (one backedge in 64) at a loop header after
+    // the function's first loop that asked, up to the ones before it asks too
+    // (try_osr_migration).
+    static constexpr uint64_t kSeenFirst = 4;
     std::unordered_map<const BasicBlock*, uint64_t> backedges_;
 
     TieringRegistry* const registry_ = nullptr; // null: the default program
