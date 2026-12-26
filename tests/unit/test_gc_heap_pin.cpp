@@ -13,9 +13,11 @@
 
 #include "test_framework.hpp"
 
+#include <brass/brass.hpp>
 #include <brass/gc/code_stack_maps.hpp>
 #include <brass/gc/fiber.hpp>
 #include <brass/gc/heap.hpp>
+#include <brass/gc/runtime_gc.hpp>
 #include <brass/gc/stack_map.hpp>
 
 #include <cstdio>
@@ -563,6 +565,95 @@ TEST_CASE("gc::Heap pinning - a generated frame's dead slot pins nothing, its sa
         CHECK(hidden_intact(saved.hidden(), 5, 22));
         CHECK(hidden_intact(native.hidden(), 6, 23));
     }
+}
+
+// A list of n nodes made in compiled code, each naming the one before; the
+// last is all that is live in the loop, and nothing is once it returns.
+static std::unique_ptr<brass::Module> list_loop_module() {
+    using namespace brass;
+    auto mod = std::make_unique<Module>("pin_list_loop");
+    mod->add_external_symbol("brass_gc_alloc");
+    Builder b(*mod);
+    Function* fn = mod->create_function("make_list", Type::i64(), {Type::i64()});
+    b.set_function(fn);
+    BasicBlock* entry = b.append_block("entry");
+    Value* n = b.add_block_param(entry, Type::i64());
+    BasicBlock* head = b.create_block("head");
+    BasicBlock* body = b.create_block("body");
+    BasicBlock* exit = b.create_block("exit");
+    Value* zero = b.build_iconst_i64(0);
+    Value* one = b.build_iconst_i64(1);
+    Value* size = b.build_iconst_i64(16);
+    Value* mask = b.build_iconst_i64(2);
+    Value* tag = b.build_iconst_i32(1);
+    b.build_br(head, {zero, zero});
+
+    fn->append_block(head);
+    b.position_at_end(head);
+    Value* i = b.add_block_param(head, Type::i64());
+    Value* last = b.add_block_param(head, Type::gcref());
+    b.build_br_if(b.build_slt(i, n), body, {}, exit, {});
+
+    fn->append_block(body);
+    b.position_at_end(body);
+    Value* node = b.build_call("brass_gc_alloc", Type::gcref(), {size, mask, tag});
+    b.build_store(Type::i64(), node, 0, i);
+    b.build_store(Type::gcref(), node, 8, last);
+    b.build_br(head, {b.build_add(i, one), node});
+
+    fn->append_block(exit);
+    b.position_at_end(exit);
+    b.build_ret(i);
+    return mod;
+}
+
+// The same list made by C++ on `h`, whose collections are asked for from
+// another depth of the stack.
+PIN_TEST_NOINLINE static void make_list_here(Heap& h, int64_t n) {
+    uint64_t last = 0;
+    h.add_root(&last);
+    for (int64_t i = 0; i < n; ++i) {
+        const uintptr_t node = h.allocate_masked(16, 2, 1);
+        reinterpret_cast<int64_t*>(node)[0] = i;
+        reinterpret_cast<uint64_t*>(node)[1] = last;
+        last = node;
+    }
+    h.remove_root(&last);
+}
+
+TEST_CASE("gc::Heap pinning - what the last collection looked at does not keep a dead list for the next") {
+    HeapConfig config;
+    config.read_environment = false;
+    config.eden_bytes = size_t{8} << 20;
+    config.survivor_bytes = size_t{2} << 20;
+    Heap h(config);
+    HeapScope bind(h);
+    auto mod = list_loop_module();
+    brass::codegen::JitExecutionEngine jit;
+    jit.register_external_symbol("brass_gc_alloc", reinterpret_cast<void*>(&brass_gc_alloc));
+    jit.compile_and_load(*mod);
+    auto make_list = jit.get_function_ptr<int64_t (*)(int64_t)>("make_list");
+    CHECK(make_list != nullptr);
+    brass::brass_set_active_stack_maps(&jit.stack_maps());
+    // Eden holds several lists, so none is alive at two collections, and an
+    // object is promoted by the second it survives.
+    for (int i = 0; i < 120; ++i) CHECK_EQ(make_list(50000), int64_t{50000});
+    brass::brass_set_active_stack_maps(nullptr);
+    CHECK(h.stats().minor_collections >= 10);
+    CHECK_EQ(h.stats().promoted_bytes, uint64_t{0});
+
+    // By turns with C++ code that collects another heap.
+    Heap other(config);
+    for (int turn = 0; turn < 8; ++turn) {
+        {
+            HeapScope bind_other(other);
+            for (int i = 0; i < 30; ++i) make_list_here(other, 50000);
+        }
+        brass::brass_set_active_stack_maps(&jit.stack_maps());
+        for (int i = 0; i < 30; ++i) CHECK_EQ(make_list(50000), int64_t{50000});
+        brass::brass_set_active_stack_maps(nullptr);
+    }
+    CHECK_EQ(h.stats().promoted_bytes, uint64_t{0});
 }
 
 TEST_CASE("Stack maps - the slot area round-trips, and a version 1 map decodes with none") {

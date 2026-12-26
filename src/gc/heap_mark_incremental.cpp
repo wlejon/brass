@@ -508,7 +508,7 @@ bool Heap::start_marking() {
     if (s.mark_phase != MarkPhase::Idle) return false;
     const uint64_t t0 = detail::gc_now_ns();
     s.trigger = detail::GcTrigger::Incremental;
-    Collector::start_cycle(*this, false);
+    detail::at_scan_edge(s, [&] { Collector::start_cycle(*this, false); });
     note_pause(s, t0);
     return true;
 }
@@ -528,7 +528,7 @@ bool Heap::marking() const noexcept { return s_->mark_phase != MarkPhase::Idle; 
 void Heap::finish_marking() {
     HeapState& s = *s_;
     check_marking(s, "finish_marking");
-    Collector::finish_open_cycle(*this);
+    detail::at_scan_edge(s, [&] { Collector::finish_open_cycle(*this); });
     run_pending_finalizers();
 }
 

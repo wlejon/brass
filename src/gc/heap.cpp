@@ -637,10 +637,10 @@ void Heap::collect_at(CollectionKind kind, uintptr_t caller_fp, uintptr_t caller
                          "source or post-collection hook allocated or collected)");
     }
     MutatorFrame frame(s, caller_fp, caller_ip);
-    Collector::collect(*this, kind);
+    detail::at_scan_edge(s, [&] { Collector::collect(*this, kind); });
     if (kind == CollectionKind::Minor && s.full_requested) {
         s.trigger = detail::GcTrigger::OldGrowth;
-        Collector::collect(*this, CollectionKind::Full);
+        detail::at_scan_edge(s, [&] { Collector::collect(*this, CollectionKind::Full); });
     }
     run_pending_finalizers();
 }

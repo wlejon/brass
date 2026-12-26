@@ -24,8 +24,15 @@
 namespace brass::test {
 
 // Overwrites the stack below the caller's frame, where the frames it called
-// left their words.
-BRASS_TEST_NOINLINE inline void scrub_stack() {
+// left their words, and the four words at the bottom of the caller's own frame
+// that Windows x64 lets every function it calls keep its register arguments
+// in: they are this function's parameters.
+BRASS_TEST_NOINLINE inline void scrub_stack(volatile uint64_t a = 0, volatile uint64_t b = 0, volatile uint64_t c = 0,
+                                            volatile uint64_t d = 0) {
+    a = 0;
+    b = 0;
+    c = 0;
+    d = 0;
     volatile uint64_t words[16384];
     for (size_t i = 0; i < 16384; ++i) words[i] = 0;
     (void)words[0];

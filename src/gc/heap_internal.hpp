@@ -264,6 +264,9 @@ struct HeapState {
     // gathered at the start of each pause that visits the roots and visited
     // as roots by it (visit_roots), dropped at its end.
     std::vector<uintptr_t> stack_objects;
+    // Where the collector was entered (at_scan_edge): the stack from here up
+    // is the program's, and all the scan reads. 0 outside the collector.
+    uintptr_t scan_edge = 0;
     // The young objects the evacuation under way keeps in place (kGcPinned),
     // sorted, from the evacuation's start to the young spaces' reclaim.
     std::vector<uintptr_t> pinned;

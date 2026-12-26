@@ -10,6 +10,8 @@
 
 #include "heap_internal.hpp"
 
+#include <type_traits>
+
 namespace brass::gc::detail {
 
 struct WeakEntry {
@@ -215,7 +217,8 @@ inline constexpr size_t kPinChunkBytes = 32 * 1024;
 uintptr_t young_object_containing(HeapState& s, uintptr_t a) noexcept;
 // HeapState::stack_objects from every stack of the calling thread (each word
 // that, untagged or under a reference tag, names a young object's payload): the
-// running stack from here, the callee-saved registers included, and each
+// running stack from the collector's edge (at_scan_edge), the callee-saved
+// registers included, and each
 // switched-out fiber's from where it switched away, except the words of a
 // generated frame's slot area (FunctionStackMap::slot_area_lo/hi: its spill
 // slots and locals) and its listed frame-slot roots, in every frame append_frame_roots walks: those
@@ -225,6 +228,14 @@ uintptr_t young_object_containing(HeapState& s, uintptr_t a) noexcept;
 // visit_roots then marks; a minor needs only the young.
 enum class StackObjects { YoungOnly, WithOld };
 void gather_stack_objects(HeapState& s, StackObjects which);
+// Runs fn(ctx), a collection's work, with the program's callee-saved registers
+// stored in this call's frame and the scan's edge set below it, so that no
+// frame of the collector is read. Inside another at_scan_edge, just fn(ctx).
+void at_scan_edge(HeapState& s, void (*fn)(void*), void* ctx);
+template <typename F>
+void at_scan_edge(HeapState& s, F&& work) {
+    at_scan_edge(s, [](void* ctx) { (*static_cast<std::remove_reference_t<F>*>(ctx))(); }, &work);
+}
 // Evacuation `g` keeps the young ones in place: kGcPinned, onto
 // HeapState::pinned (which the caller pushes grey: they are roots).
 void pin_stack_objects(GcState& g);

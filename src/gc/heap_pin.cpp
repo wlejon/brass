@@ -5,9 +5,10 @@
 // them in. No stack map describes those frames, so a collection could not
 // update such a reference when it moved the object, and the reference would
 // name the dead copy afterwards. So every collection that moves young objects
-// first reads the words of the thread's stacks, from its own frame (the
-// callee-saved registers spilled where the scan sees them) to each stack's
-// base, and of each switched-out fiber's stack from where it switched away.
+// first reads the words of the thread's stacks, from where the collector was
+// entered (at_scan_edge, the callee-saved registers stored where the scan sees
+// them) to each stack's base, and of each switched-out fiber's stack from
+// where it switched away.
 // A word that, untagged or under one of the heap's reference tags, falls in
 // a young object's payload (its start or anywhere inside; not its header,
 // where the bounds of the spaces and of the object before it fall) names that
@@ -50,10 +51,12 @@
 // The scan is otherwise conservative: a word that merely looks like such a
 // reference (a number, a stale slot of a dead frame) keeps its object for
 // that collection too. It never makes anything unsound, only something live a
-// little longer. The collector keeps its own words out of what it reads: it
-// clears the stack below the collection's frame before the scan, and of the
-// registers it reads only the callee-saved integer ones, where a caller's
-// references can be; the rest are the collector's scratch.
+// little longer. The collector keeps its own words out of what it reads: the
+// scan starts above every frame of the collector's, whose slots may still
+// hold what the last collection put there (the list it copied, which would
+// live a collection longer, and be promoted), and of the registers it reads
+// only the callee-saved ones, where a caller's references can be; the rest
+// are the collector's scratch.
 
 #include "heap_collection.hpp"
 
@@ -163,26 +166,32 @@ void scan_words(void* context, uintptr_t lo, uintptr_t hi) {
     }
 }
 
-// The stacks from this frame up: below its caller's, whose spilled registers
-// it therefore reads. Keep `marker` on the real hardware stack under ASan
-// (never on ASan's heap-allocated FakeStack).
+// Sets the scan's edge at this frame, below its caller's, whose stored
+// registers the scan therefore reads, and runs the work below it. Keep
+// `marker` on the real hardware stack under ASan (never on ASan's
+// heap-allocated FakeStack).
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((no_sanitize("address")))
 #endif
-BRASS_PIN_NOINLINE void scan_from_here(StackScan& scan) {
+BRASS_PIN_NOINLINE void run_below_edge(HeapState& s, void (*fn)(void*), void* ctx) {
     volatile uintptr_t marker = 0;
-    for_each_thread_stack(reinterpret_cast<uintptr_t>(&marker), &scan_words, &scan);
+    struct Edge {
+        HeapState& s;
+        ~Edge() { s.scan_edge = 0; }
+    } edge{s};
+    s.scan_edge = reinterpret_cast<uintptr_t>(&marker);
+    fn(ctx);
     marker = 1;
 }
 
-// Puts the callee-saved registers in this frame, where scan_from_here reads
-// them: a reference a caller keeps only in a register is seen too. Keep
+// Puts the callee-saved registers in this frame, where the scan reads them: a
+// reference a caller keeps only in a register is seen too. Keep
 // `registers` on the real hardware stack under ASan (never on ASan's
-// heap-allocated FakeStack, which scan_from_here does not walk).
+// heap-allocated FakeStack, which the scan does not walk).
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((no_sanitize("address")))
 #endif
-BRASS_PIN_NOINLINE void scan_thread_stacks(StackScan& scan) {
+BRASS_PIN_NOINLINE void enter_collector(HeapState& s, void (*fn)(void*), void* ctx) {
 #if defined(_WIN32) && defined(_M_X64)
     // Only the callee-saved registers (integer plus XMM6..XMM15 on Win64,
     // where MSVC may hold 64-bit/128-bit aggregates across calls): whatever
@@ -203,9 +212,10 @@ BRASS_PIN_NOINLINE void scan_thread_stacks(StackScan& scan) {
         std::memcpy(&registers[8], &context.Xmm6, 10 * sizeof(M128A));
         SecureZeroMemory(&context, sizeof(context));
     }
-    scan_from_here(scan);
-    // The registers live until the scan has read them.
+    // The address given out before the call, and read after it: the registers
+    // are stored when the scan reads them.
     const void* volatile keep = registers;
+    run_below_edge(s, fn, ctx);
     (void)keep;
 #elif defined(_WIN32) && defined(_M_ARM64)
     uintptr_t registers[12];
@@ -217,8 +227,8 @@ BRASS_PIN_NOINLINE void scan_thread_stacks(StackScan& scan) {
         registers[11] = context.Lr;
         SecureZeroMemory(&context, sizeof(context));
     }
-    scan_from_here(scan);
     const void* volatile keep = registers;
+    run_below_edge(s, fn, ctx);
     (void)keep;
 #elif defined(__x86_64__)
     uintptr_t registers[6];
@@ -232,7 +242,7 @@ BRASS_PIN_NOINLINE void scan_thread_stacks(StackScan& scan) {
         :
         : "r"(registers)
         : "memory");
-    scan_from_here(scan);
+    run_below_edge(s, fn, ctx);
     __asm__ __volatile__("" : : "r"(registers) : "memory");
 #elif defined(__aarch64__)
     uintptr_t registers[12];
@@ -246,41 +256,33 @@ BRASS_PIN_NOINLINE void scan_thread_stacks(StackScan& scan) {
         :
         : "r"(registers)
         : "memory");
-    scan_from_here(scan);
+    run_below_edge(s, fn, ctx);
     __asm__ __volatile__("" : : "r"(registers) : "memory");
 #else
 #error "brass gc: no register capture for the stack scan on this architecture"
 #endif
 }
 
-// The collection's own work before the scan (a lazy sweep finished, a
-// verification) walked objects in frames as deep as the scan's, and the
-// scan's frames would read what those left in their slots the scan never
-// writes (the register context's unused parts, padding): the collector would
-// keep what it had just looked at. Cleared first, from below this frame's
-// caller.
-constexpr size_t kScanFrameWords = 1024;
-
-#if defined(__clang__) || defined(__GNUC__)
-__attribute__((no_sanitize("address")))
-#endif
-BRASS_PIN_NOINLINE void clear_scan_frames() {
-    volatile uint64_t words[kScanFrameWords];
-    for (size_t i = 0; i < kScanFrameWords; ++i) words[i] = 0;
-    (void)words[0];
-}
-
 } // namespace
 
+void at_scan_edge(HeapState& s, void (*fn)(void*), void* ctx) {
+    if (s.scan_edge != 0) fn(ctx);
+    else enter_collector(s, fn, ctx);
+}
+
 void gather_stack_objects(HeapState& s, StackObjects which) {
+    if (s.scan_edge == 0) {
+        // A verification or a graph walk a host asked for.
+        at_scan_edge(s, [&] { gather_stack_objects(s, which); });
+        return;
+    }
     s.stack_objects.clear();
     std::vector<uintptr_t> candidates;
     candidates.reserve(256);
     std::vector<Range> described;
     describe_generated_frames(s, described);
     StackScan scan{&s.heap, &candidates, which == StackObjects::WithOld, &described};
-    clear_scan_frames();
-    scan_thread_stacks(scan);
+    for_each_thread_stack(s.scan_edge, &scan_words, &scan);
     std::sort(candidates.begin(), candidates.end());
     candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
     // Each candidate to the object whose payload holds it
