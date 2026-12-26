@@ -287,10 +287,12 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
     // change, and take milliseconds (a loop nest's liveness, the region's
     // SSA repair), so they run on the worker, ahead of the compile, while
     // the interpreter carries on with the loop.
-    std::shared_ptr<ProvidedRequest> provided = request_provided(fn, header, frame);
-    if (provided) {
+    std::shared_ptr<ProvidedRequest> provided = request_provided(fn, header, frame, *e);
+    {
+        // Dropped meanwhile, by another thread's end: a later backedge asks.
         std::lock_guard<std::mutex> lock(mutex_);
-        e->seen_kept = true;
+        const auto it = entries_.find(&header);
+        if (it == entries_.end() || it->second != e) return;
     }
 
     // Enqueue the whole function's Tier-2 code HERE on the mutator thread

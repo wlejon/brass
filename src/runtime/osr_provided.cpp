@@ -92,7 +92,7 @@ std::optional<MultiTierPipeline::OsrExit> exit_at(const Function& fn, const Basi
     }
     for (const Value* v : needed) {
         if (const auto it = given.find(uncast(v)); it != given.end()) {
-            if (v->type().size_in_bytes() != 8) return std::nullopt;
+            if (v->type().size_in_bytes() > 8) return std::nullopt;
             out.values.emplace_back(v, it->second);
             continue;
         }
@@ -114,7 +114,7 @@ struct OsrCoordinator::ProvidedRequest {
 
 std::shared_ptr<OsrCoordinator::ProvidedRequest> OsrCoordinator::request_provided(const Function& fn,
                                                                                   const BasicBlock& header,
-                                                                                  const FastFrame& frame) {
+                                                                                  const FastFrame& frame, Entry& entry) {
     if (fn.source_values().empty() || !frame.bfn) return nullptr;
     const auto provider = registry().dispatch_table().pipeline().tier2_module_provider();
     if (!provider.snapshot_osr_on_mutator || !provider.build_osr_on_worker || !provider.osr_argument) return nullptr;
@@ -130,6 +130,7 @@ std::shared_ptr<OsrCoordinator::ProvidedRequest> OsrCoordinator::request_provide
         if (seen.size() >= kMostSeen) return nullptr;
         seen.push_back(std::move(bits));
         request->seen = seen;
+        entry.seen_kept = true;   // with the count: a drop meanwhile gives it back
     }
     request->snapshot = provider.snapshot_osr_on_mutator(fn.name());
     if (!request->snapshot.has_value()) return nullptr;

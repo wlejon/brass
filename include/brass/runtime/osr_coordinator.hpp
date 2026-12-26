@@ -129,7 +129,7 @@ private:
     // frame's values are not what the code was built to take.
     struct ProvidedRequest;
     std::shared_ptr<ProvidedRequest> request_provided(const Function& fn, const BasicBlock& header,
-                                                      const FastFrame& frame);
+                                                      const FastFrame& frame, Entry& entry);
     bool has_unseen_loops(const Function& fn, const BasicBlock& header, const ProvidedRequest& request) const;
     bool compile_provided(const Function& fn, const BasicBlock& header, ProvidedRequest& request,
                           const std::shared_ptr<Entry>& e);
