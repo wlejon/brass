@@ -377,6 +377,12 @@ void run_js_shapes_benchmarks(std::vector<BenchmarkResult>& results, const Ratch
         heap_config.survivor_bytes = size_t{2} << 20;
         heap_config.read_environment = false;
 
+        // Every sample starts with an empty eden. A collection copies the part of
+        // the list built so far, so what one costs is where in a round it falls,
+        // 0.9 to 4.5 ms a sample: started where the last sample left off, the
+        // two heaps drift apart, and a dear sample is divided by a cheap one.
+        const auto start_empty = [](gc::Heap& heap) { heap.collect(gc::CollectionKind::Minor); };
+
         // (a) Shadow-Stack Model
         ThreadShadowStack ss;
         gc::Heap ss_gc(heap_config);
@@ -396,9 +402,10 @@ void run_js_shapes_benchmarks(std::vector<BenchmarkResult>& results, const Ratch
                 std::cerr << "FATAL: gc_alloc_runner function pointer is null!\n";
                 std::abort();
             }
-            return [jit, &jit_gc, fn, num_nodes, gc_rounds]() {
+            return [jit, &jit_gc, fn, num_nodes, gc_rounds, start_empty]() {
                 gc::HeapScope bind(jit_gc);
                 brass_set_active_stack_maps(&jit->stack_maps());
+                start_empty(jit_gc);
                 int64_t res = 0;
                 for (size_t r = 0; r < gc_rounds; ++r) {
                     res = fn(num_nodes);
@@ -409,9 +416,10 @@ void run_js_shapes_benchmarks(std::vector<BenchmarkResult>& results, const Ratch
             };
         };
 
-        auto run_shadow = [&ss, &ss_gc, num_nodes, gc_rounds]() {
+        auto run_shadow = [&ss, &ss_gc, num_nodes, gc_rounds, start_empty]() {
             gc::HeapScope bind(ss_gc);
             brass_set_active_stack_maps(nullptr);
+            start_empty(ss_gc);
             int64_t res = 0;
             for (size_t r = 0; r < gc_rounds; ++r) {
                 res = shadow_stack_alloc_loop(num_nodes, ss);
