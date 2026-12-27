@@ -348,10 +348,13 @@ public:
         if (invalidation_observer_) invalidation_observer_(fn_name, resume_id);
     }
 
-    // Which functions tier 2 and OSR may optimize, asked on the program's
-    // thread each time one would be; the rest stay in the lower tiers. Unset:
-    // all. A host that looks for the function whose optimized code is wrong
-    // narrows it down with this. Set before the program runs.
+    // Which functions tier 2 and OSR may optimize, asked each time one would
+    // be, and when its baseline code is compiled, which counts its calls and
+    // backedges only if it may (so the answer for a name never changes, and
+    // may be asked for on a compiling thread); the rest stay in the lower
+    // tiers. Unset: all. For a host with functions that are not worth
+    // optimizing, or one that looks for the function whose optimized code is
+    // wrong. Set before the program runs.
     void set_optimize_filter(std::function<bool(std::string_view)> filter) { optimize_filter_ = std::move(filter); }
     bool may_optimize(std::string_view fn_name) const { return !optimize_filter_ || optimize_filter_(fn_name); }
     // The program waits for each tier-2 and OSR compile it asks for, so that

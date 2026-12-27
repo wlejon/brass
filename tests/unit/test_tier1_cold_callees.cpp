@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -430,6 +431,28 @@ entry:
     CHECK(h->native_entry() != nullptr);
     CHECK_EQ(h->tier(), TierLevel::Tier1_Baseline);
     CHECK(prog.tiering().get_feedback("tc_pw").tier1_retries() >= 1);
+}
+
+TEST_CASE("Tier-1 baseline code of a function kept out of tier 2 counts nothing") {
+    // The filter refuses @tc_f in one program and nothing in the other.
+    for (const bool refused : {false, true}) {
+        auto mod = parse_or_fail(kColdSrc);
+        FunctionDispatchTable prog;
+        if (refused) prog.pipeline().set_optimize_filter([](std::string_view name) { return name != "tc_f"; });
+        prog.pipeline().initialize(tier1_at_two(false));
+        const auto run = [&](int64_t x) {
+            CHECK_EQ(prog.pipeline().execute(*mod, "tc_f", {RuntimeValue::from_i64(x)}).as_i64(), cold_expected(x));
+        };
+        for (int64_t x : kColdArgs) run(x);
+        FunctionHandle* h = prog.find("tc_f");
+        REQUIRE(h != nullptr);
+        CHECK_EQ(h->tier(), TierLevel::Tier1_Baseline);
+        REQUIRE(h->native_entry() != nullptr);
+        const auto native = reinterpret_cast<int64_t (*)(int64_t)>(h->native_entry());
+        const uint64_t before = prog.tiering().get_feedback("tc_f").invocation_count();
+        for (int64_t x : {int64_t{1}, int64_t{2}, int64_t{3}}) CHECK_EQ(native(x), cold_expected(x));
+        CHECK_EQ(prog.tiering().get_feedback("tc_f").invocation_count() - before, refused ? uint64_t{0} : uint64_t{3});
+    }
 }
 
 #endif

@@ -304,7 +304,10 @@ codegen::BaselineCompiledFunction compile_baseline_aarch64(
     const int32_t frame_bytes = slot_bytes + copy_bytes + out_bytes;
 
     runtime::TieringRegistry& registry = tiering ? *tiering : runtime::TieringRegistry::instance();
-    runtime::TieringFeedback* feedback = osr_of || fn.name().empty() ? nullptr : &registry.get_feedback(fn.name());
+    // None for code the host keeps out of tier 2: it has nothing to count
+    // towards, so neither its calls nor its backedges are counted.
+    const bool counted = !osr_of && !fn.name().empty() && registry.pipeline().may_optimize(fn.name());
+    runtime::TieringFeedback* feedback = counted ? &registry.get_feedback(fn.name()) : nullptr;
 
     // Short branches whose label ends up out of reach are re-emitted long on
     // the next pass (CodeBuffer::relax_requests), as the optimizing tier

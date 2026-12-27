@@ -411,8 +411,11 @@ BaselineCompiledFunction BaselineJitCompiler::compile_as(const Function& fn, con
     // registry of the program this compiler publishes into, is resolved now
     // and baked in (the registry retires, never frees, feedback objects, and
     // lives as long as the program that owns this code). The hook reaches
-    // the program's pipeline through it.
-    if (counts && !fn.name().empty()) {
+    // the program's pipeline through it. Code the host keeps out of tier 2
+    // has nothing to count towards, and no hook.
+    const bool counted = counts && !fn.name().empty() &&
+                         dispatch_table().tiering().pipeline().may_optimize(fn.name());
+    if (counted) {
         runtime::TieringFeedback* feedback = &dispatch_table().tiering().get_feedback(fn.name());
         enc.movabs(target.is_windows() ? GPR::RCX : GPR::RDI, reinterpret_cast<uint64_t>(feedback));
         enc.movabs(GPR::R11, reinterpret_cast<uint64_t>(reinterpret_cast<void*>(&brass_tier1_record_invocation_fb)));
@@ -446,7 +449,7 @@ BaselineCompiledFunction BaselineJitCompiler::compile_as(const Function& fn, con
     // Tier-up by work: loop backedges count down the feedback's budget
     // (only for code whose program has a pipeline to tier it up).
     // Interrupt polls at the same backedges (Module::interrupt_poll).
-    const bool tier_up = counts && !fn.name().empty() && dispatch_table().tiering().pipeline().is_initialized();
+    const bool tier_up = counted && dispatch_table().tiering().pipeline().is_initialized();
     if (preserves_r13 && own.parent()->interrupt_poll()) {
         const Module::InterruptPoll& poll = own.parent()->interrupt_poll();
         emitter.interrupt_handler = resolve_symbol_in(own, poll.handler);
