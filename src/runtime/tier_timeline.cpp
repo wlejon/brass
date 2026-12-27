@@ -57,6 +57,8 @@ std::string_view to_string(TierEventKind kind) noexcept {
         case TierEventKind::OsrRequest: return "osr-request";
         case TierEventKind::OsrCompile: return "osr";
         case TierEventKind::OsrEnter: return "osr-enter";
+        case TierEventKind::OsrBridge: return "osr-bridge";
+        case TierEventKind::OsrBridgeEnter: return "osr-bridge-enter";
         case TierEventKind::Deopt: return "deopt";
         case TierEventKind::Invalidate: return "invalidate";
         case TierEventKind::FrontPass: return "front-pass";

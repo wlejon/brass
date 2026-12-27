@@ -298,15 +298,27 @@ bool BaselineJitCompiler::passes_prescan(const Function& fn, Target target) cons
 }
 
 BaselineCompiledFunction BaselineJitCompiler::compile(const Function& fn, Target target) {
+    return compile_as(fn, fn, target);
+}
+
+BaselineCompiledFunction BaselineJitCompiler::compile_osr_entry(const Function& entry, const Function& program_fn,
+                                                                Target target) {
+    return compile_as(entry, program_fn, target);
+}
+
+// `own` is the program's function `fn` is code of: itself, or the one whose
+// loop it enters.
+BaselineCompiledFunction BaselineJitCompiler::compile_as(const Function& fn, const Function& own, Target target) {
+    const bool counts = &fn == &own;
     // A lazy function's body is built by its first compile, and held while
     // it compiles.
     Module::BodyRead read(fn);
     if (target.is_aarch64()) {
-        return aarch64::compile_baseline_aarch64(fn, target, [this, &fn](std::string_view name) {
-            return resolve_symbol_in(fn, name);
-        }, &dispatch_table().tiering(), lazy_, [this, &fn](std::string_view name) {
-            return function_address_in(fn, name);
-        });
+        return aarch64::compile_baseline_aarch64(fn, target, [this, &own](std::string_view name) {
+            return resolve_symbol_in(own, name);
+        }, &dispatch_table().tiering(), lazy_, [this, &own](std::string_view name) {
+            return function_address_in(own, name);
+        }, counts ? nullptr : &own);
     }
 
     CallingConvention cc = CallingConvention::for_target(target);
@@ -400,7 +412,7 @@ BaselineCompiledFunction BaselineJitCompiler::compile(const Function& fn, Target
     // and baked in (the registry retires, never frees, feedback objects, and
     // lives as long as the program that owns this code). The hook reaches
     // the program's pipeline through it.
-    if (!fn.name().empty()) {
+    if (counts && !fn.name().empty()) {
         runtime::TieringFeedback* feedback = &dispatch_table().tiering().get_feedback(fn.name());
         enc.movabs(target.is_windows() ? GPR::RCX : GPR::RDI, reinterpret_cast<uint64_t>(feedback));
         enc.movabs(GPR::R11, reinterpret_cast<uint64_t>(reinterpret_cast<void*>(&brass_tier1_record_invocation_fb)));
@@ -418,14 +430,14 @@ BaselineCompiledFunction BaselineJitCompiler::compile(const Function& fn, Target
 
     X64BaselineEmitter emitter{
         buffer, enc, target, fn, slot_map, alloca_offsets, block_labels, fn_stack_map,
-        [this, &fn](std::string_view name) { return resolve_symbol_in(fn, name); },
+        [this, &own](std::string_view name) { return resolve_symbol_in(own, name); },
         frame_size, cc, fn_entry_label, gcref_slots, layout.tagged_slots, preserves_r13, lazy_.get()
     };
-    emitter.function_address = [this, &fn](std::string_view name) { return function_address_in(fn, name); };
+    emitter.function_address = [this, &own](std::string_view name) { return function_address_in(own, name); };
     // A coroutine body's descriptor in the program this compiler publishes
     // into: its frames resume in the body's best tier.
-    emitter.coro_body = [this, &fn](std::string_view name) -> void* {
-        const Function* body = fn.parent() ? fn.parent()->get_function(name) : nullptr;
+    emitter.coro_body = [this, &own](std::string_view name) -> void* {
+        const Function* body = own.parent() ? own.parent()->get_function(name) : nullptr;
         if (!body) return nullptr;
         return const_cast<runtime::CoroBody*>(&runtime::coro_body_of(*body, &dispatch_table()));
     };
@@ -434,10 +446,10 @@ BaselineCompiledFunction BaselineJitCompiler::compile(const Function& fn, Target
     // Tier-up by work: loop backedges count down the feedback's budget
     // (only for code whose program has a pipeline to tier it up).
     // Interrupt polls at the same backedges (Module::interrupt_poll).
-    const bool tier_up = !fn.name().empty() && dispatch_table().tiering().pipeline().is_initialized();
-    if (preserves_r13 && fn.parent()->interrupt_poll()) {
-        const Module::InterruptPoll& poll = fn.parent()->interrupt_poll();
-        emitter.interrupt_handler = resolve_symbol_in(fn, poll.handler);
+    const bool tier_up = counts && !fn.name().empty() && dispatch_table().tiering().pipeline().is_initialized();
+    if (preserves_r13 && own.parent()->interrupt_poll()) {
+        const Module::InterruptPoll& poll = own.parent()->interrupt_poll();
+        emitter.interrupt_handler = resolve_symbol_in(own, poll.handler);
         if (!emitter.interrupt_handler) {
             throw_unsupported(kX64BaselineStage, "unresolved interrupt poll handler " + std::string(poll.handler));
         }
@@ -517,7 +529,7 @@ BaselineCompiledFunction BaselineJitCompiler::compile(const Function& fn, Target
     }
     if (runs_here) {
         compiled.set_debug_registration(
-            debug::register_jit_code(debug::JitTier::Baseline, fn.name(), entry_ptr, code_bytes));
+            debug::register_jit_code(debug::JitTier::Baseline, own.name(), entry_ptr, code_bytes));
     }
     if (emitter.uses_lazy_stubs) compiled.set_link_keepalive(lazy_);
     compiled.set_lazy_call_symbols(std::move(emitter.lazy_call_symbols));

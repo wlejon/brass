@@ -155,6 +155,11 @@ public:
 
     BaselineCompiledFunction compile(const Function& fn);
     BaselineCompiledFunction compile(const Function& fn, Target target);
+    // An OSR entry function of `program_fn` (build_osr_entry_function, in a
+    // module of its own): what it names is looked up in program_fn's module,
+    // and it counts neither a call nor its backedges, being no call of the
+    // function's. A debugger and a profile see program_fn.
+    BaselineCompiledFunction compile_osr_entry(const Function& entry, const Function& program_fn, Target target);
     // Compiles and publishes every function of `mod`, which is taken to be
     // the whole program: a direct call whose callee is neither a function of
     // `mod` nor resolvable once the module's symbols are in is a hard error
@@ -196,6 +201,8 @@ public:
     bool passes_prescan(const Function& fn, Target target) const;
 
 private:
+    BaselineCompiledFunction compile_as(const Function& fn, const Function& own, Target target);
+
     Target target_;
     // Makes the stub of an installed module function and points it at the
     // handle's code; false where module functions do not shadow symbols.

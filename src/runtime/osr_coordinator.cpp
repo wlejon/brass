@@ -91,6 +91,7 @@ void OsrCoordinator::release_program() {
     std::lock_guard<std::mutex> lock(mutex_);
     entries_.clear();
     retired_.clear();
+    bridges_.clear();
     reoptimizations_.clear();
 }
 
@@ -136,6 +137,10 @@ void OsrCoordinator::stop_compiles(const std::function<void()>& cancel_others) {
             if (e->state.load(std::memory_order_acquire) == Entry::State::Compiling) dropped.push_back(e);
         }
         for (const auto& e : dropped) drop(e);
+        for (auto it = bridges_.begin(); it != bridges_.end();) {
+            const bool dropped_too = it->second->state.load(std::memory_order_acquire) == Entry::State::Compiling;
+            it = dropped_too ? bridges_.erase(it) : std::next(it);
+        }
     }
 }
 
@@ -148,6 +153,7 @@ void OsrCoordinator::drop(const std::shared_ptr<Entry>& e) {
         const auto seen = seen_.find(e->header);
         if (seen != seen_.end() && !seen->second.empty()) seen->second.pop_back();
     }
+    leave_bridges(e->header->parent());
     entries_.erase(it);
 }
 
@@ -210,6 +216,7 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
     if (!enabled_ || !loop_header || !runs_program()) return false;
     std::shared_ptr<Entry> e;
     bool start = false;
+    bool elsewhere = false;  // another loop's entry compiles: this one's is asked for after it
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (released_) return false;
@@ -236,33 +243,38 @@ bool OsrCoordinator::try_osr_migration(FastInterpreter&, const Function& fn, Bas
                     auto [known, fresh] = other->reached_from.emplace(loop_header, false);
                     if (fresh) known->second = block_reaches(*loop_header, *header);
                     if (!known->second) continue;
-                    return false;
+                    elsewhere = true;
+                    break;
                 }
             }
             // The count that brought the frame here is the function's, most of
             // it an earlier loop's: this one runs a little first, or it would
             // be compiled knowing nothing of what it does.
-            if (later && ++backedges_[loop_header] < std::min(kSeenFirst, threshold_)) {
+            if (!elsewhere && later && ++backedges_[loop_header] < std::min(kSeenFirst, threshold_)) {
                 keep_values(fn, *loop_header, frame);
                 return false;
             }
-            auto slot = std::make_shared<Entry>();
-            slot->header = loop_header;
-            slot->slow = is_larger_than(fn, registry().default_config().slow_compile_instructions);
-            it = entries_.emplace(loop_header, std::move(slot)).first;
-            start = true;
+            if (!elsewhere) {
+                auto slot = std::make_shared<Entry>();
+                slot->header = loop_header;
+                slot->slow = is_larger_than(fn, registry().default_config().slow_compile_instructions);
+                it = entries_.emplace(loop_header, std::move(slot)).first;
+                start = true;
+            }
         }
-        e = it->second;
+        if (!elsewhere) e = it->second;
     }
+    if (elsewhere) return try_bridge(fn, *loop_header, frame, out_result);
     if (start) {
         request_entry(fn, *loop_header, frame, e);
         if (e->slow) registry().get_feedback(fn.name()).check_tier_up_at_next_call();
-        return false;
+        // Its bridge is asked for with it.
+        return try_bridge(fn, *loop_header, frame, out_result);
     }
     const Entry::State st = e->state.load(std::memory_order_acquire);
     // (Compiling, the frame carries on with the loop: a wait here, of up to
     // 50 ms, sped up no loop of an idle machine, and cost an app's start 140 ms.)
-    if (st != Entry::State::Ready) return false;
+    if (st != Entry::State::Ready) return try_bridge(fn, *loop_header, frame, out_result);
     if (e->provided) return enter_provided(fn, frame, e, out_result);
     return enter(fn, frame, *e, out_result);
 }
@@ -275,6 +287,7 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
         {
             std::lock_guard<std::mutex> lock(mutex_);
             e->state.store(Entry::State::Failed, std::memory_order_release);
+            leave_bridges(&fn);
         }
     };
     FunctionDispatchTable& table = registry().dispatch_table();
@@ -338,6 +351,7 @@ void OsrCoordinator::request_entry(const Function& fn, const BasicBlock& header,
         if (stopped()) return;
         std::lock_guard<std::mutex> lock(mutex_);
         e->state.store(Entry::State::Failed, std::memory_order_release);
+        leave_bridges(&fn);
     };
     if (!CompilePool::shared().submit(this, kOsrPriority, std::move(job))) return fail("the compile pool refused the job");
     if (table.pipeline().waits_for_optimized()) CompilePool::shared().wait_owner(this);
@@ -364,14 +378,7 @@ std::unique_ptr<Module> OsrCoordinator::copy_entry(const Function& fn, const Bas
     // speculated call targets, every other program function declared.
     std::unique_ptr<Module> mod;
     try {
-        mod = std::make_unique<Module>(src->name());
-        mod->set_allow_fp_reassociation(src->allow_fp_reassociation());
-        mod->set_pinned_tls_register(src->pinned_tls_register());
-        mod->set_precise_stack_roots(src->precise_stack_roots());
-        mod->copy_declarations_from(*src);
-        // The copied positions keep their file and inlined-scope ids, which
-        // index the source's context (clone_function_module).
-        mod->debug_context() = src->debug_context();
+        mod = entry_module(*src);
         if (!build_osr_entry_function(e->plan, *mod, e->name, &why)) {
             timed.fail(why);
             return nullptr;
@@ -491,6 +498,7 @@ bool OsrCoordinator::compile_entry(const Function& fn, Module& copy, const std::
     {
         std::lock_guard<std::mutex> lock(mutex_);
         e.state.store(Entry::State::Ready, std::memory_order_release);
+        leave_bridges(&fn);
     }
     return true;
 }
@@ -541,15 +549,18 @@ bool OsrCoordinator::enter(const Function& fn, FastFrame& frame, const Entry& e,
     const std::vector<Type> params{Type::ptr()};
     const std::vector<RuntimeValue> args{RuntimeValue::from_ptr(buffer.data())};
     // Counted on entry: a throw can end the OSR call.
-    total_osr_migrations_++;
-    if (!e.entered.exchange(true, std::memory_order_relaxed)) record_tier_instant(TierEventKind::OsrEnter, fn.name());
+    const bool bridge = e.baseline != nullptr;
+    (bridge ? total_osr_bridges_ : total_osr_migrations_)++;
+    if (!e.entered.exchange(true, std::memory_order_relaxed)) {
+        record_tier_instant(bridge ? TierEventKind::OsrBridgeEnter : TierEventKind::OsrEnter, fn.name());
+    }
     RuntimeValue result;
     {
         HiddenFrame hidden(frame);
         result = invoke_native_address(e.entry, fn.return_type(), &params, args);
     }
     const uint64_t left = e.plan.can_leave() ? buffer[e.plan.left_slot()] : 0;
-    if (left != 1) {
+    if (left != 1 && !bridge) {
         // The loop is done (the call finished, or the frame goes on after
         // it), and the function's tier-2 code is on its way. The next call
         // waits for it only if it would otherwise run baseline code, which
@@ -578,22 +589,22 @@ bool OsrCoordinator::enter(const Function& fn, FastFrame& frame, const Entry& e,
             frame.registers[res.regs[j]] = register_bits(x.values[j]->type(), buffer[e.plan.exit_slot(j)]);
         }
         frame.osr_resume_pc = res.pc;
-        total_osr_exits_++;
+        if (!bridge) total_osr_exits_++;
         return false;
     }
     if (left == 0) {
         out_result = result;
         return true;
     }
-    // The code was invalidated and left at a backedge to the header with the
-    // loop's values in the buffer: the frame takes them back and goes on
-    // with the backedge, in the interpreter.
+    // The code was invalidated (or, a bridge, is no longer needed) and left at
+    // a backedge to the header with the loop's values in the buffer: the frame
+    // takes them back and goes on with the backedge, in the interpreter.
     for (size_t i = 0; i < n; ++i) {
         const auto& li = e.plan.live_ins[i];
         if (li.rematerialize) continue;
         frame.registers[regs[i]] = register_bits(li.value->type(), buffer[i]);
     }
-    total_osr_leaves_++;
+    if (!bridge) total_osr_leaves_++;
     return false;
 }
 

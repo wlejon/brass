@@ -297,6 +297,7 @@ bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& head
     {
         std::lock_guard<std::mutex> lock(mutex_);
         e.state.store(Entry::State::Ready, std::memory_order_release);
+        leave_bridges(&fn);
     }
     return true;
 }

@@ -286,9 +286,11 @@ codegen::BaselineCompiledFunction compile_baseline_aarch64(
     BaselineSymbolResolver resolver,
     runtime::TieringRegistry* tiering,
     std::shared_ptr<codegen::LazySymbolTable> lazy,
-    BaselineSymbolResolver function_address
+    BaselineSymbolResolver function_address,
+    const Function* osr_of
 ) {
     check_supported(fn, target);
+    const Function& own = osr_of ? *osr_of : fn;
 
     // 1. Frame: slots, the parallel-copy area and the outgoing arguments.
     const bool is_par_kernel = fn.name().find("_par_k_") != std::string_view::npos;
@@ -302,7 +304,7 @@ codegen::BaselineCompiledFunction compile_baseline_aarch64(
     const int32_t frame_bytes = slot_bytes + copy_bytes + out_bytes;
 
     runtime::TieringRegistry& registry = tiering ? *tiering : runtime::TieringRegistry::instance();
-    runtime::TieringFeedback* feedback = fn.name().empty() ? nullptr : &registry.get_feedback(fn.name());
+    runtime::TieringFeedback* feedback = osr_of || fn.name().empty() ? nullptr : &registry.get_feedback(fn.name());
 
     // Short branches whose label ends up out of reach are re-emitted long on
     // the next pass (CodeBuffer::relax_requests), as the optimizing tier
@@ -346,8 +348,8 @@ codegen::BaselineCompiledFunction compile_baseline_aarch64(
         // (only for code whose program has a pipeline to tier it up), so a
         // function called a few times that loops a lot reaches Tier 2.
         const bool tier_up = feedback && registry.pipeline().is_initialized();
-        if (preserves_tls && fn.parent()->interrupt_poll()) {
-            const Module::InterruptPoll& poll = fn.parent()->interrupt_poll();
+        if (preserves_tls && own.parent()->interrupt_poll()) {
+            const Module::InterruptPoll& poll = own.parent()->interrupt_poll();
             em.interrupt_handler = resolver ? resolver(poll.handler) : nullptr;
             if (!em.interrupt_handler) {
                 throw_unsupported(kA64BaselineStage, "unresolved interrupt poll handler " + std::string(poll.handler));
@@ -505,7 +507,7 @@ codegen::BaselineCompiledFunction compile_baseline_aarch64(
     }
     if (runs_here) {
         compiled.set_debug_registration(
-            debug::register_jit_code(debug::JitTier::Baseline, fn.name(), entry_ptr, code_bytes));
+            debug::register_jit_code(debug::JitTier::Baseline, own.name(), entry_ptr, code_bytes));
     }
     if (pass.uses_lazy_stubs) compiled.set_link_keepalive(lazy);
     compiled.set_lazy_call_symbols(std::move(pass.lazy_call_symbols));

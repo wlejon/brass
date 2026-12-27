@@ -28,6 +28,8 @@ struct OsrCoordinator::Entry {
     OsrEntryPlan plan;
     std::string name;
     std::shared_ptr<codegen::JitExecutionEngine> jit;
+    // A bridge's code (osr_bridge.cpp), in place of `jit`.
+    std::shared_ptr<codegen::BaselineCompiledFunction> baseline;
     void* entry = nullptr;
     const BasicBlock* header = nullptr;
     // A very large function's, whose compile takes long (holds_tier1).

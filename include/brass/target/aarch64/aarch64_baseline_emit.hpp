@@ -22,14 +22,16 @@ using BaselineSymbolResolver = std::function<void*(std::string_view)>;
 // resolve at compile time (a sibling compiled later); the compiled function
 // keeps the table alive. `function_address` gives a func_addr of a module
 // function its canonical address, the one every tier yields
-// (BaselineJitCompiler::function_address_in), or null.
+// (BaselineJitCompiler::function_address_in), or null. `osr_of`: `fn` is an
+// OSR entry of that function (BaselineJitCompiler::compile_osr_entry).
 codegen::BaselineCompiledFunction compile_baseline_aarch64(
     const Function& fn,
     Target target,
     BaselineSymbolResolver resolver = nullptr,
     runtime::TieringRegistry* tiering = nullptr,
     std::shared_ptr<codegen::LazySymbolTable> lazy = nullptr,
-    BaselineSymbolResolver function_address = nullptr
+    BaselineSymbolResolver function_address = nullptr,
+    const Function* osr_of = nullptr
 );
 
 // Throws UnsupportedOperation, before any code is emitted, for a function

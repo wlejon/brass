@@ -38,6 +38,8 @@ enum class TierEventKind : uint8_t {
     OsrRequest,    // the program's thread planning and copying a hot loop's OSR entry
     OsrCompile,    // optimizing and compiling that entry
     OsrEnter,      // a frame moved into an OSR entry (the first time per entry)
+    OsrBridge,     // baseline-compiling a loop's OSR entry, to run while the optimized one is made
+    OsrBridgeEnter,  // a frame moved into that code (the first time per loop)
     Deopt,         // a guard of tier-2 or OSR code failed and the call finished in Tier 0
     Invalidate,    // tier-2 or OSR code dropped after its speculation kept failing
     FrontPass,     // the front end's tier-2 speculation pass over one copy

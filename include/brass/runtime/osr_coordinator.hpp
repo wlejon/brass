@@ -113,10 +113,13 @@ public:
     // Frames that left OSR code by one of its loop's exits and went on at
     // the exit's block in the interpreter.
     uint64_t total_osr_exits() const noexcept { return total_osr_exits_.load(std::memory_order_relaxed); }
+    // Frames that ran a loop in its bridge; the three above count none of it.
+    uint64_t total_osr_bridges() const noexcept { return total_osr_bridges_.load(std::memory_order_relaxed); }
     void reset_stats() noexcept {
         total_osr_migrations_.store(0, std::memory_order_relaxed);
         total_osr_leaves_.store(0, std::memory_order_relaxed);
         total_osr_exits_.store(0, std::memory_order_relaxed);
+        total_osr_bridges_.store(0, std::memory_order_relaxed);
     }
 
 private:
@@ -154,12 +157,26 @@ private:
     void note_deopt(const std::shared_ptr<Entry>& e, uint32_t resume_id);
     bool enter(const Function& fn, FastFrame& frame, const Entry& e, RuntimeValue& out_result);
 
+    // Bridges (osr_bridge.cpp). Optimizing a large loop takes up to a second,
+    // and a frame in it was interpreted for all of it. The same entry function
+    // baseline-compiled takes milliseconds: a frame runs that while an entry
+    // of its function is being optimized, and leaves it at the loop's header
+    // (Entry::leave) when that is done, to ask again in the interpreter.
+    // Where the loop's own optimized code cannot be made, the bridge stays.
+    bool try_bridge(const Function& fn, const BasicBlock& header, FastFrame& frame, RuntimeValue& out_result);
+    void compile_bridge(const Function& fn, const BasicBlock& header, const std::shared_ptr<Entry>& bridge);
+    // Has the frames in `fn`'s bridges leave them. Under mutex_.
+    void leave_bridges(const Function* fn);
+    // A module for an OSR entry of a function of `src`, which it declares.
+    static std::unique_ptr<Module> entry_module(const Module& src);
+
     mutable std::mutex mutex_;
     bool released_ = false;
     std::unordered_map<const BasicBlock*, std::shared_ptr<Entry>> entries_;
     // Invalidated entries whose code frames may still be running, and how
     // many times each loop header's entry was replaced.
     std::vector<std::shared_ptr<Entry>> retired_;
+    std::unordered_map<const BasicBlock*, std::shared_ptr<Entry>> bridges_;  // by loop header
     std::unordered_map<const BasicBlock*, uint32_t> reoptimizations_;
     // The frames' values seen at a loop header when its provided code was
     // asked for, by value id: the first request's, and of each frame it was
@@ -193,6 +210,7 @@ private:
     std::atomic<uint64_t> total_osr_migrations_{0};
     std::atomic<uint64_t> total_osr_leaves_{0};
     std::atomic<uint64_t> total_osr_exits_{0};
+    std::atomic<uint64_t> total_osr_bridges_{0};
 };
 
 } // namespace brass::runtime
