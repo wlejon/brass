@@ -193,6 +193,13 @@ struct SymExecRegionConfig {
     std::function<bool(const Instruction* call, const std::vector<BVNodeId>& args, BVNodeId& cond,
                        std::vector<SymStore>& stores, BVNodeId& scalar, std::vector<BVNodeId>& lanes)>
         model_call_with_mem;
+    // With this, `invoke`, `landing_pad` and `throw` are executed too. Asked of
+    // an invoke once model_call_with_mem has modelled its call: under which
+    // condition the callee throws, and what. That way goes to the unwind
+    // target, whose landing pad has the value; the others go on. A `throw`, and
+    // no plain call, adds to SymExecOutput::thrown: of a callee that throws
+    // out of the function the model keeps its own account.
+    std::function<void(const Instruction* invoke, BVNodeId& throws, BVNodeId& thrown)> model_throw;
 };
 
 struct SymExecOutput {
@@ -207,6 +214,9 @@ struct SymExecOutput {
     BVNodeId sdiv_ovf_trapped = 0;
     BVNodeId returned = 0;
     BVNodeId ret_val = 0;
+    // Where the function ends in a `throw` of its own, and what it throws.
+    BVNodeId thrown = 0;
+    BVNodeId thrown_val = 0;
     std::vector<BVNodeId> ret_vec;
     std::vector<SymStore> stores;
     std::vector<SymGuardExit> guard_exits;

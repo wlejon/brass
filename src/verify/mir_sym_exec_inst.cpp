@@ -653,6 +653,55 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
             break;
         }
 
+        case Opcode::invoke: {
+            const Instruction* pad = inst->unwind_target().block ? inst->unwind_target().block->head() : nullptr;
+            std::vector<BVNodeId> call_args;
+            bool scalars = !inst->type().is_vector();
+            for (size_t i = 0; i < inst->operand_count(); ++i) {
+                scalars = scalars && inst->operand(i) && !inst->operand(i)->type().is_vector();
+                if (scalars) call_args.push_back(get_op(i));
+            }
+            BVNodeId scalar = UINT32_MAX;
+            std::vector<BVNodeId> lanes;
+            if (!region_cfg.model_throw || !region_cfg.model_call_with_mem || !scalars || !pad ||
+                pad->opcode() != Opcode::landing_pad ||
+                !region_cfg.model_call_with_mem(inst, call_args, cur_cond, out.stores, scalar, lanes)) {
+                out.supported = false;
+                out.error_msg = "Unsupported invoke in MIR equivalence checker: " + std::string(inst->symbol());
+                return false;
+            }
+            BVNodeId throws = ctx.make_const(0, 1);
+            BVNodeId thrown = ctx.make_const(0, 64);
+            region_cfg.model_throw(inst, throws, thrown);
+            auto caught = vals;
+            caught[pad->result()] = coerce_width(ctx, thrown, type_bv_width(pad->type()), false);
+            if (inst->result() && scalar != UINT32_MAX) set_res(scalar);
+            const BVNodeId goes_on = ctx.make_unary(BVOp::Not, throws, 1);
+            st.route_branch(bi, level, ctx.make_binary(BVOp::And, cur_cond, goes_on, 1), inst->normal_target(), vals, vec_vals);
+            st.route_branch(bi, level, ctx.make_binary(BVOp::And, cur_cond, throws, 1), inst->unwind_target(), caught, vec_vals);
+            break;
+        }
+
+        // Its value came with the edge that led here.
+        case Opcode::landing_pad:
+            if (!region_cfg.model_throw || !vals.count(inst->result())) {
+                out.supported = false;
+                out.error_msg = "Unsupported landing pad in MIR equivalence checker";
+                return false;
+            }
+            break;
+
+        case Opcode::throw_:
+            if (!region_cfg.model_throw) {
+                out.supported = false;
+                out.error_msg = "Unsupported opcode in MIR equivalence checker: " + std::string(opcode_name(op));
+                return false;
+            }
+            out.thrown_val = ctx.make_ite(cur_cond, coerce_width(ctx, get_op(0), 64, false), out.thrown_val);
+            out.thrown = ctx.make_binary(BVOp::Or, out.thrown, cur_cond, 1);
+            out.completed = ctx.make_binary(BVOp::Or, out.completed, cur_cond, 1);
+            break;
+
         case Opcode::switch_: {
             BVNodeId cond_v = get_op(0);
             Type ct = inst->operand(0) ? inst->operand(0)->type() : Type::i32();

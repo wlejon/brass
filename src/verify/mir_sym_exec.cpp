@@ -235,6 +235,7 @@ void compute_rpo(const BasicBlock* bb,
             case Opcode::br:
                 compute_rpo(term->branch_target().block, visited, postorder);
                 break;
+            case Opcode::invoke:
             case Opcode::br_if:
                 compute_rpo(term->false_target().block, visited, postorder);
                 compute_rpo(term->true_target().block, visited, postorder);
@@ -266,6 +267,8 @@ SymExecOutput symbolically_execute_mir_region(
     out.div_ub_trapped = ctx.make_const(0, 1);
     out.sdiv_ovf_trapped = ctx.make_const(0, 1);
     out.returned = ctx.make_const(0, 1);
+    out.thrown = ctx.make_const(0, 1);
+    out.thrown_val = ctx.make_const(0, 64);
     out.stores = region_cfg.initial_stores;
     uint32_t ret_w = type_bv_width(fn.return_type());
     out.ret_val = ret_w > 0 ? ctx.make_const(0, ret_w) : 0;
