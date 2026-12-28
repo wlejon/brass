@@ -465,6 +465,10 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
 
         case Opcode::load:
         case Opcode::load_indexed: {
+            if (region_cfg.value_given && region_cfg.value_given(inst, get_op(0))) {
+                set_res(ctx.make_var("given_" + std::to_string(ctx.nodes().size()), res_w));
+                break;
+            }
             BVNodeId addr = coerce_width(ctx, get_op(0), 64, false);
             if (op == Opcode::load_indexed) {
                 Type idx_t = inst->operand(1) ? inst->operand(1)->type() : Type::i64();

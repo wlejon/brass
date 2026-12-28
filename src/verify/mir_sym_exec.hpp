@@ -177,6 +177,10 @@ struct SymExecRegionConfig {
     // Called after every instruction runs (an instruction in an unrolled loop
     // once per unrolled visit); it may replace the instruction's result.
     std::function<void(SymInstEvent&)> on_instruction;
+    // True for a load whose value `on_instruction` gives: its result is then any
+    // value at all until it does, with no term made of what memory holds there,
+    // which after some stores is a large one.
+    std::function<bool(const Instruction* load, BVNodeId base)> value_given;
     // Gives the value of a call before the executor's own handling: true when
     // it modelled the call, with the result in `scalar` (a scalar result) or
     // `lanes` (a vector result). Calls it declines go to the executor, which
