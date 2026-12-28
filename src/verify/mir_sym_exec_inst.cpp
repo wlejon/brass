@@ -518,6 +518,15 @@ bool symbolically_execute_scalar_inst(SymScalarExecState& st, const Instruction*
             set_res(init_mem.eval_uninterpreted_call(ctx, inst->symbol(), {}, Type::ptr()));
             break;
 
+        // Through a register: only a model can say what it calls. Its operands
+        // are the address called, then the arguments.
+        case Opcode::call_indirect:
+            if (!region_cfg.model_call_with_mem) {
+                out.supported = false;
+                out.error_msg = "Unsupported opcode in MIR equivalence checker: " + std::string(opcode_name(op));
+                return false;
+            }
+            [[fallthrough]];
         case Opcode::call:
         case Opcode::patchable_call: {
             std::string_view sym = inst->symbol();
