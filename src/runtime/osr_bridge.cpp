@@ -16,8 +16,9 @@ namespace brass::runtime {
 
 namespace {
 
-// Ahead of the optimized entries: it is of use only before they are done.
-constexpr uint8_t kBridgePriority = 100;
+// Ahead of the optimized entries and eligible for the reserved worker
+// (kReservedPriority = 128): it is of use only before they are done.
+constexpr uint8_t kBridgePriority = 128;
 
 } // namespace
 
