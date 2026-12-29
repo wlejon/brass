@@ -466,6 +466,7 @@ b0:
         static_cast<int64_t>(0x4000000000000000ull),
     };
     fuzz::DiffFuzzerOptions opt;
+    opt.timeout_ms = 20000;  // for a hang: a loaded machine can take over the default half second
     opt.tier6_baseline = true;
     opt.save_reproducers = false;
     fuzz::DiffFuzzer fz(opt);

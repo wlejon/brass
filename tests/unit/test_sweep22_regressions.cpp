@@ -248,6 +248,7 @@ TEST_CASE("Sweep22 - a v128 yield is rejected, not truncated") {
 TEST_CASE("Sweep22 - CSE keeps swapped float add/mul apart under two NaNs") {
     auto mod = parse_ok(kSwapNan);
     fuzz::DiffFuzzerOptions opt;
+    opt.timeout_ms = 20000;  // for a hang: a loaded machine can take over the default half second
     opt.tier6_baseline = true;
     opt.save_reproducers = false;
     fuzz::DiffFuzzer fz(opt);

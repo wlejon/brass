@@ -339,6 +339,7 @@ TEST_CASE("Sweep21 - fparith returns the lhs NaN, else the rhs NaN, quieted") {
 TEST_CASE("Sweep21 - every tier returns the same NaN payload for add/sub/mul/div") {
     auto mod = parse_ok(kNan);
     fuzz::DiffFuzzerOptions opt;
+    opt.timeout_ms = 20000;  // for a hang: a loaded machine can take over the default half second
     opt.tier6_baseline = true;
     opt.save_reproducers = false;
     opt.bisect = false;

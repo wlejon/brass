@@ -19,6 +19,7 @@
 #pragma fp_contract(off)
 #endif
 
+#include <brass/runtime/pow_cases.hpp>
 #include <brass/runtime/fast_trig.hpp>
 #include <brass/target/host_cpu.hpp>
 
@@ -269,17 +270,11 @@ constexpr uint32_t kExpSignBias = 0x800u << 7;
 inline uint64_t bits(double x) noexcept { return std::bit_cast<uint64_t>(x); }
 inline double real(uint64_t b) noexcept { return std::bit_cast<double>(b); }
 
-// 0: not an integer, 1: an odd one, 2: an even one. `iy` is finite, not zero.
-inline int integer_kind(uint64_t iy) noexcept {
-    const int e = static_cast<int>(iy >> 52 & 0x7ff);
-    if (e < 0x3ff) return 0;
-    if (e > 0x3ff + 52) return 2;
-    const uint64_t unit = 1ULL << (0x3ff + 52 - e);
-    if (iy & (unit - 1)) return 0;
-    return (iy & unit) ? 1 : 2;
-}
-
-inline bool zero_inf_nan(uint64_t i) noexcept { return 2 * i - 1 >= 2 * kInfBits - 1; }
+// What pow_cases.hpp runs over here.
+struct Words {
+    using Word = uint64_t;
+    static Word word(uint64_t c) noexcept { return c; }
+};
 
 // scale * (1 + tmp) where scale's exponent may have left the range of a double.
 template <bool Hw>
@@ -344,27 +339,14 @@ BRASS_POW_INLINE double pow_with(double x, double y) noexcept {
     uint32_t topx = static_cast<uint32_t>(ix >> 52);
     const uint32_t topy = static_cast<uint32_t>(iy >> 52);
     uint32_t sign_bias = 0;
-    if (topx - 1u >= 0x7feu || (topy & 0x7ff) - 0x3beu >= 0x43eu - 0x3beu) [[unlikely]] {
-        if (zero_inf_nan(iy)) {
-            if (2 * iy == 0) return 1.0;        // x ** 0
-            if (ix == kOneBits) return 1.0;     // 1 ** y
-            if (2 * ix > 2 * kInfBits || 2 * iy > 2 * kInfBits) return x + y;
-            if (2 * ix == 2 * kOneBits) return 1.0;  // -1 ** +-inf
-            if ((2 * ix < 2 * kOneBits) == !(iy >> 63)) return 0.0;
-            return y * y;
-        }
-        if (zero_inf_nan(ix)) {
-            double x2 = x * x;
-            if ((ix >> 63) && integer_kind(iy) == 1) x2 = -x2;
-            return (iy >> 63) ? 1.0 / x2 : x2;
-        }
-        if (ix >> 63) {
-            const int kind = integer_kind(iy);
-            if (kind == 0) return real(0x7ff8000000000000ULL);
-            if (kind == 1) sign_bias = kExpSignBias;
-            ix &= ~kSignBit;
-            topx &= 0x7ff;
-        }
+    if (pow_may_be_a_case(ix, iy)) [[unlikely]] {
+        Words w;
+        const PowCase<uint64_t> found = pow_case(w, ix, iy);
+        if (found.answered) return real(found.answer);
+        if (found.negative) sign_bias = kExpSignBias;
+        ix &= ~kSignBit;
+        topx &= 0x7ff;
+        x = real(ix);
         if ((topy & 0x7ff) - 0x3beu >= 0x43eu - 0x3beu) {
             if (ix == kOneBits) return 1.0;
             if ((topy & 0x7ff) < 0x3be) return ix > kOneBits ? 1.0 + y : 1.0 - y;  // |y| < 2^-65
