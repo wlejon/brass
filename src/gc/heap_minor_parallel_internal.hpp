@@ -4,6 +4,7 @@
 // (heap_minor_parallel.cpp) and its tracer callbacks
 // (heap_minor_parallel_trace.cpp).
 
+#include <brass/core/atomic_ref.hpp>
 #include "heap_collection.hpp"
 
 #include <atomic>
@@ -89,7 +90,8 @@ struct alignas(kApart) Worker {
     [[nodiscard]] bool in_from(uintptr_t a) const noexcept {
         return a - eden_lo < eden_span ||
                a - from_lo < from_span ||
-               (a - to_lo < to_res_span && (header_of(a)->gc_bits & kGcResident) != 0);
+               (a - to_lo < to_res_span &&
+                (AtomicRef<uint8_t>(header_of(a)->gc_bits).load(std::memory_order_relaxed) & kGcResident) != 0);
     }
     [[nodiscard]] bool is_young(uintptr_t a) const noexcept { return a - young_lo < young_span; }
 };

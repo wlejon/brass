@@ -8,6 +8,7 @@
 // logging, verification, marking), down to Collector, the friend of
 // gc::Heap they reach it through.
 
+#include <brass/core/atomic_ref.hpp>
 #include "heap_internal.hpp"
 
 #include <type_traits>
@@ -41,17 +42,6 @@ LayoutId memento_layout() noexcept;
 // (heap_pretenure.cpp): after the evacuation, before the young spaces are
 // reclaimed. The sites it refused.
 uint32_t judge_probes(HeapState& s) noexcept;
-
-// The counter of the memento allocated right behind young object `object`
-// (`total` bytes with its header), or null. Only an object start can be one:
-// eden's starts are synced when mementos are on (minor), and a survivor
-// space's are the copies'.
-inline uint64_t* memento_counter(const HeapState& s, LayoutId layout, uintptr_t object, size_t total) noexcept {
-    const uintptr_t m = object + total;
-    if (!(s.in_eden(m) || s.in_survivor(0, m) || s.in_survivor(1, m)) || !s.young_start(m)) return nullptr;
-    if (header_of(m)->layout != layout) return nullptr;
-    return reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(*reinterpret_cast<const uint64_t*>(m)));
-}
 
 // The bytes each object taken from the grey stack may copy depth first, and
 // how deep (heap_collect.cpp, "A copy made just now").
@@ -147,9 +137,30 @@ struct GcState {
         return a - s.eden_lo < eden_top - s.eden_lo ||
                a - s.survivor_lo[from] < from_top - s.survivor_lo[from] ||
                (a - s.survivor_lo[to] < s.gc_to_resident_span &&
-                (header_of(a)->gc_bits & kGcResident) != 0);
+                (AtomicRef<uint8_t>(header_of(a)->gc_bits).load(std::memory_order_relaxed) & kGcResident) != 0);
     }
 };
+
+// The counter of the memento allocated right behind young object `object`
+// (`total` bytes with its header), or null. Constrained to stay inside the
+// same evacuated space below its collection top so contiguous to-space
+// `young_starts` and headers are never read concurrently with parallel copy().
+inline uint64_t* memento_counter(const GcState& g, LayoutId layout, uintptr_t object, size_t total) noexcept {
+    const HeapState& s = g.s;
+    const uintptr_t m = object + total;
+    if (s.in_eden(object)) {
+        if (m >= g.eden_top) return nullptr;
+    } else if (s.in_survivor(g.from, object)) {
+        if (m >= g.from_top) return nullptr;
+    } else {
+        // To-space residents: reclaim_young cleared all unpinned start bits
+        // around them, and reading into to-space races parallel copy().
+        return nullptr;
+    }
+    if (!s.young_start(m)) return nullptr;
+    if (header_of(m)->layout != layout) return nullptr;
+    return reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(*reinterpret_cast<const uint64_t*>(m)));
+}
 
 // Monotonic nanoseconds, for phase timing (heap_log.cpp).
 uint64_t gc_now_ns() noexcept;

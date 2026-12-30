@@ -372,9 +372,9 @@ inline uintptr_t old_allocate(Worker& w, size_t total) {
 
 // ---- copying ----
 
-BRASS_PAR_NOINLINE uint64_t* lookup_memento_slow(const HeapState& s, LayoutId layout, uintptr_t object,
+BRASS_PAR_NOINLINE uint64_t* lookup_memento_slow(const GcState& g, LayoutId layout, uintptr_t object,
                                                  size_t total) noexcept {
-    return memento_counter(s, layout, object, total);
+    return memento_counter(g, layout, object, total);
 }
 
 BRASS_PAR_NOINLINE void finish_memento_slow(HeapState& s, uint64_t* memento, bool promoted, uintptr_t dest,
@@ -386,6 +386,7 @@ BRASS_PAR_NOINLINE void finish_memento_slow(HeapState& s, uint64_t* memento, boo
     // Behind the copy, in this thread's buffer like it.
     copy_small_aligned(reinterpret_cast<void*>(dest + total),
                        reinterpret_cast<const void*>(object - kHeaderBytes + total), kMementoBytes);
+    reinterpret_cast<ObjectHeader*>(dest + total)->gc_bits = 0;
     s.set_young_start(dest + total + kHeaderBytes);
 }
 
@@ -418,7 +419,7 @@ uintptr_t copy(Worker& w, uintptr_t object, uint8_t bits) {
     const bool young_enough = !w.force_promote && age < g.tenure_age;
     uint64_t* memento = nullptr;
     if (g.memento_layout != kNoMemento) [[unlikely]] {
-        memento = lookup_memento_slow(s, g.memento_layout, object, total);
+        memento = lookup_memento_slow(g, g.memento_layout, object, total);
     }
     uintptr_t dest = young_enough ? survivor_allocate(w, memento ? total + kMementoBytes : total) : 0;
     const bool promoted = dest == 0;
@@ -691,9 +692,10 @@ void evacuate_parallel(GcState& g, PhaseClock& clock, unsigned threads) {
         gc_fatal("a parallel minor collection's survivor space is not aligned");
     }
     // Residents an earlier evacuation pinned there split the to-space.
-    pm.fragmented = g.to_frags.size() != 1 || g.to_frags[0].lo != to_lo;
     pm.survivor_top.store(to_lo);
     pm.survivor_end = to_lo + s.survivor_bytes;
+    pm.fragmented = s.gc_to_resident_span != 0 || g.to_frags.size() != 1 ||
+                    g.to_frags[0].lo != to_lo || g.to_frags[0].hi != pm.survivor_end;
     pm.handed_hi = to_lo;
     pm.buffer_bytes = std::clamp<size_t>((s.survivor_bytes / 64) & ~(kBufferAlign - 1), kBufferAlign, kBufferBytes);
 

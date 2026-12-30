@@ -98,7 +98,7 @@ uintptr_t evacuate_young(GcState& g, uintptr_t object) {
     const bool young_enough = age < g.tenure_age;
     uint64_t* memento = nullptr;
     if (g.memento_layout != kNoMemento) [[unlikely]] {
-        memento = memento_counter(s, g.memento_layout, object, total);
+        memento = memento_counter(g, g.memento_layout, object, total);
     }
     const size_t room = memento ? total + kMementoBytes : total;
     uintptr_t dest = young_enough ? to_space_allocate(g, room) : 0;
@@ -116,6 +116,7 @@ uintptr_t evacuate_young(GcState& g, uintptr_t object) {
         } else {
             copy_small_aligned(reinterpret_cast<void*>(dest + total),
                                reinterpret_cast<const void*>(object - kHeaderBytes + total), kMementoBytes);
+            reinterpret_cast<ObjectHeader*>(dest + total)->gc_bits = 0;
             s.set_young_start(dest + total + kHeaderBytes);
         }
     }

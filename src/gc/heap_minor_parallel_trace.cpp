@@ -67,7 +67,8 @@ inline void handle_run_hit(Tracer& t, Worker& w, uint64_t* slot, uint64_t word, 
     if (!ref_tag_matches(ref_tags, word)) return;
     bool from_hit = a - eden_lo < eden_span || a - from_lo < from_span;
     if (!from_hit && w.to_res_span != 0) [[unlikely]] {
-        from_hit = a - w.to_lo < w.to_res_span && (header_of(a)->gc_bits & kGcResident) != 0;
+        from_hit = a - w.to_lo < w.to_res_span &&
+                   (AtomicRef<uint8_t>(header_of(a)->gc_bits).load(std::memory_order_relaxed) & kGcResident) != 0;
     }
     if (from_hit) {
         const uint8_t b = AtomicRef<uint8_t>(header_of(a)->gc_bits).load(std::memory_order_acquire);
