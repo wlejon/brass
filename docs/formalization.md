@@ -1,6 +1,6 @@
 # Brass Formalization Architecture & Trusted Computing Base (TCB)
 
-This document defines the proof-carrying verification core of `brass` (`include/brass/verify/`, `src/verify/`), its minimal Trusted Computing Base (TCB), the independent proof certificates and protocol models verified across `brass`, `bronze`, and `bro`, and the remaining seams on the roadmap to end-to-end compiler formalization.
+This document defines the proof-carrying verification core of `brass` (`include/brass/verify/`, `src/verify/`), its minimal Trusted Computing Base (TCB), the independent proof certificates and protocol models verified across `brass`, `bronze`, and `bro`, and what is still trusted.
 
 ---
 
@@ -76,7 +76,7 @@ To shrink the SAT/LIA search TCB down to small, independently auditable checkers
 
 ---
 
-## 2. Current TCB Boundary & Remaining Formalization Seams
+## 2. Current TCB Boundary
 
 ### Checked by Minimal Standalone Verifiers Today
 - SAT UNSAT search & proof bundles (`CDCLSolver` -> standalone pure-C11 `brass-lrat-check` with FIPS 180-4 SHA-256 + `--bundle` manifest verifier + `verify_lrat_proof` / `verify_rup_proof`)
@@ -87,7 +87,7 @@ To shrink the SAT/LIA search TCB down to small, independently auditable checkers
 - Exhaustive small-width + special-class LRAT + direct `BitBlaster` CNF completeness conformance across all 39 integer `BVOp`s, `is_square`, Array/UF lowering, BV-to-LIA Simplex, IEEE-754 bit-level FP circuits, and x64/ARM64 symbolic encoders
 - Bounded exhaustive protocol models, direct real-code explorers, incremental layout oracle, Vulkan 3D scene frame-graph hazard prover, and RT audio protocol provers across all 5 repos
 
-### Still Trusted (Future Formalization Seams)
+### Still Trusted
 1. **Arbitrary-Width Lowering & General Symbolic FP Arithmetic (`bv_blast_*.cpp`, `bv_theories.cpp`, `bv_simplex_bv.cpp`)**: Validated via exhaustive small-width/special-class LRAT conformance, `BRASS_Z3_ORACLE`, and strict SAT model replay rather than emitting formal proof terms connecting arbitrary-width BV/FP/Array terms to CNF or linear inequalities; general unfolded symbolic FP arithmetic (`FAdd`/`FSub`/`FMul`/`FDiv`/`FSqrt`/`FFma`) outside exact integer subsets conservatively returns `Unknown` in raw certified mode.
-2. **Remaining Compiler & Runtime Seams**: Multi-tier `brass-opt --emit-proof-bundle` export (currently MIR-only from CLI), branching/heap Bronze IL-to-MIR lowering, stack maps & OSR/deopt state-map certification, SIMD/vectorization TV, PTX/MSL binary lowering, `proveLayout` ↔ `htmlayout` conformance, and `bronze` float/MaxSMT extensions (`solve_fn_ext.cpp`).
-3. **External Mechanized Proof Assistants**: `export_dimacs_cnf` + `export_lrat` are compatible with external formally verified checkers (`cake_lpr`, `lrat-check`) where installed; mechanizing `docs/semantics.md` and `docs/gc_contract.md` in Lean 4 / Rocq / TLA+ remains a future milestone.
+2. **Compiler & Runtime Parts Without Certificates**: branching/heap Bronze IL-to-MIR lowering, PTX/MSL binary lowering, `proveLayout` ↔ `htmlayout` conformance, and `bronze` float/MaxSMT extensions (`solve_fn_ext.cpp`).
+3. **External Mechanized Proof Assistants**: `export_dimacs_cnf` + `export_lrat` are compatible with external formally verified checkers (`cake_lpr`, `lrat-check`) where installed. `docs/semantics.md` and `docs/gc_contract.md` are prose: no proof assistant has them.
