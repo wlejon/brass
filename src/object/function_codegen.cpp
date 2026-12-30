@@ -155,6 +155,9 @@ std::unique_ptr<EmittedFunction> try_split_x64_function(
             cold_lines.push_back(le);
         }
     }
+    if (!hot_lines.empty() && (cold_lines.empty() || cold_lines.front().code_offset > 0)) {
+        cold_lines.insert(cold_lines.begin(), DebugLineEntry{0, hot_lines.back().loc});
+    }
     cold->debug_table.set_function_name(cold_name);
     cold->debug_table.set_prologue_size(0);
     cold->debug_table.set_decl_file(hot.debug_table.decl_file());
