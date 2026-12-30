@@ -10,6 +10,8 @@
 #include <brass/codegen/jit_unwind_apple.hpp>
 #include <brass/debug/jit_unwind_registry.hpp>
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -140,8 +142,143 @@ constexpr uintptr_t kUnwindBlindAlign = uintptr_t{1} << 32;
 // a different one, so running out means mmap is not behaving as above.
 constexpr int kMaxBlindBoundaries = 64;
 
+#if defined(MAP_FIXED_NOREPLACE) && UINTPTR_MAX > 0xffffffffULL
+// PR libgcc/119151 (unfixed in GCC 13.0-13.3 and 14.0-14.2, including stock
+// Ubuntu 24.04 libgcc-s1 14.2.0): unwind-dw2-btree leaves stale separator
+// fences S behind when __deregister_frame removes a leaf entry. Because
+// JitExecutionEngine places code at non-page-aligned L1i cache colors
+// (P + 64*m), Linux's top-down mmap immediately recycles freed page P to a
+// later BaselineJitCompiler block starting at offset 0, letting [P, P + len)
+// straddle S (P < S < P + len). btree_insert routes by base address only, so
+// _Unwind_Find_FDE misses PCs >= S and C++ exceptions hit std::terminate.
+//
+// Serve unhinted code allocations from a monotonically advancing VA cursor
+// stepping through fresh windows strictly below all previously used windows.
+// Freed blocks are still unmapped immediately (zero RAM cost), cache coloring
+// stays intact, and no new block ever straddles a historical separator.
+constexpr uintptr_t kWindowSizes[] = {
+    uintptr_t{16} << 30,
+    uintptr_t{4} << 30,
+    uintptr_t{1} << 30,
+    uintptr_t{256} << 20,
+};
+constexpr uintptr_t kMinWindowFloor = uintptr_t{256} << 20;
+constexpr uintptr_t kCollideSkipBytes = uintptr_t{64} << 20;
+
+struct MonotonicVaState {
+    std::mutex mu;
+    uintptr_t probe_top = 0;
+    uintptr_t window_base = 0;
+    uintptr_t va_cursor = 0;
+    uintptr_t va_limit = 0;
+};
+
+MonotonicVaState& monotonic_va_state() noexcept {
+    static auto* s = new MonotonicVaState();
+    return *s;
+}
+
+bool open_fresh_window_locked(MonotonicVaState& s, size_t bytes, size_t page_sz) noexcept {
+    if (s.probe_top == 0) {
+        void* p0 = mmap(nullptr, page_sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p0 == MAP_FAILED) return false;
+        munmap(p0, page_sz);
+        s.probe_top = reinterpret_cast<uintptr_t>(p0) & ~(page_sz - 1);
+    }
+    const uintptr_t base_ceiling = s.window_base ? s.window_base : s.probe_top;
+    const uintptr_t min_span = bytes + 2 * page_sz;
+    uintptr_t step_ceiling = base_ceiling;
+    constexpr uintptr_t kFirstStepBack = uintptr_t{16} << 30;
+    for (int step = 0; step < 10; ++step) {
+        for (uintptr_t win_sz : kWindowSizes) {
+            if (win_sz < min_span) continue;
+            if (step_ceiling <= win_sz + kMinWindowFloor) continue;
+            uintptr_t cand = (step_ceiling - win_sz) & ~(page_sz - 1);
+            if ((cand & (kUnwindBlindAlign - 1)) == 0) {
+                if (cand + page_sz >= step_ceiling || step_ceiling - (cand + page_sz) < bytes) continue;
+                cand += page_sz;
+            }
+            errno = 0;
+            void* probe = mmap(reinterpret_cast<void*>(cand), page_sz, PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (probe == MAP_FAILED) {
+                if (errno == ENOMEM) return false;
+                continue;
+            }
+            const bool exact = reinterpret_cast<uintptr_t>(probe) == cand;
+            munmap(probe, page_sz);
+            if (!exact) return false;
+            s.window_base = cand;
+            s.va_cursor = cand;
+            s.va_limit = step_ceiling;
+            return true;
+        }
+        // Step strictly downward past large reservations (e.g. ASan/TSan gaps or
+        // huge weight-file mmaps) instead of wedging at the same ceiling.
+        const uintptr_t step_back = kFirstStepBack << std::min(step, 8);
+        if (step_ceiling <= step_back + kMinWindowFloor) return false;
+        step_ceiling -= step_back;
+    }
+    return false;
+}
+
+uint8_t* map_code_monotonic(size_t bytes, size_t page_sz) noexcept {
+    MonotonicVaState& s = monotonic_va_state();
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        uintptr_t target = 0;
+        {
+            std::lock_guard<std::mutex> lock(s.mu);
+            if (s.va_cursor == 0 || s.va_cursor > s.va_limit || bytes > s.va_limit - s.va_cursor) {
+                if (!open_fresh_window_locked(s, bytes, page_sz)) return nullptr;
+            }
+            target = s.va_cursor;
+            const uintptr_t rem = target & (kUnwindBlindAlign - 1);
+            const uintptr_t to_blind = (rem == 0) ? 0 : (kUnwindBlindAlign - rem);
+            if (to_blind < bytes) {
+                // Skip past the 4 GiB blind boundary without straddling it.
+                if (to_blind > UINTPTR_MAX - target || page_sz > UINTPTR_MAX - (target + to_blind)) {
+                    s.va_cursor = s.va_limit;
+                    continue;
+                }
+                target = target + to_blind + page_sz;
+                if (target > s.va_limit || bytes > s.va_limit - target) {
+                    s.va_cursor = s.va_limit;
+                    continue;
+                }
+            }
+            s.va_cursor = target + bytes;
+        }
+        errno = 0;
+        void* p = mmap(reinterpret_cast<void*>(target), bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != MAP_FAILED) {
+            if (reinterpret_cast<uintptr_t>(p) == target) return static_cast<uint8_t*>(p);
+            // Kernel ignored MAP_FIXED_NOREPLACE; fall back to standard loop.
+            munmap(p, bytes);
+            return nullptr;
+        }
+        if (errno == ENOMEM) return nullptr;
+        const uintptr_t skip_step = kCollideSkipBytes << std::min(attempt, 8);
+        std::lock_guard<std::mutex> lock(s.mu);
+        if (target <= UINTPTR_MAX - skip_step) {
+            const uintptr_t skip = target + skip_step;
+            if (skip > s.va_cursor) s.va_cursor = (skip <= s.va_limit) ? skip : s.va_limit;
+        } else {
+            s.va_cursor = s.va_limit;
+        }
+    }
+    return nullptr;
+}
+#endif
+
 uint8_t* map_code_read_write(size_t bytes, const void* address_hint) noexcept {
     const size_t page_sz = jit_system_page_size();
+    if (bytes == 0 || bytes > kUnwindBlindAlign - page_sz) return nullptr;
+#if defined(MAP_FIXED_NOREPLACE) && UINTPTR_MAX > 0xffffffffULL
+    if (!address_hint) {
+        if (uint8_t* p = map_code_monotonic(bytes, page_sz)) return p;
+    }
+#endif
     void* hint = const_cast<void*>(address_hint);
     for (int boundaries = 0; boundaries < kMaxBlindBoundaries; ++boundaries) {
         void* p = mmap(hint, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -169,6 +306,7 @@ uint8_t* map_code_read_write(size_t bytes, const void* address_hint) noexcept {
 JitMemoryBlock::JitMemoryBlock(size_t size, const void* address_hint) {
     if (size == 0) return;
     size_t page_sz = jit_system_page_size();
+    if (size > SIZE_MAX - (page_sz - 1)) return;
     size_t page_aligned = (size + page_sz - 1) & ~(page_sz - 1);
 #if defined(_WIN32)
     ptr_ = static_cast<uint8_t*>(
@@ -418,6 +556,7 @@ bool JitMemoryBlock::make_read_write() {
 DataMemoryBlock::DataMemoryBlock(size_t size, void* address_hint) {
     if (size == 0) return;
     size_t page_sz = jit_system_page_size();
+    if (size > SIZE_MAX - (page_sz - 1)) return;
     size_t page_aligned = (size + page_sz - 1) & ~(page_sz - 1);
 #if defined(_WIN32)
     ptr_ = static_cast<uint8_t*>(VirtualAlloc(address_hint, page_aligned, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));

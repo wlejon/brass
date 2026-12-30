@@ -750,8 +750,10 @@ void patch32(std::vector<uint8_t>& v, size_t at, uint32_t x) {
     for (int i = 0; i < 4; ++i) v[at + i] = static_cast<uint8_t>(x >> (8 * i));
 }
 
-// The .eh_frame for a forwarder of `code_size` bytes at `fn`, to be placed at `table`.
-std::vector<uint8_t> forwarder_eh_frame(uintptr_t fn, uint32_t code_size, uintptr_t table) {
+// The .eh_frame for a forwarder of `code_size` bytes at `fn` (optionally
+// preceded by `prologue_nops` NOP bytes), to be placed at `table`.
+std::vector<uint8_t> forwarder_eh_frame(uintptr_t fn, uint32_t code_size, uintptr_t table,
+                                        uint32_t prologue_nops = 0) {
     std::vector<uint8_t> v;
     put32(v, 0);                      // CIE length, patched
     put32(v, 0);                      // CIE id
@@ -771,8 +773,18 @@ std::vector<uint8_t> forwarder_eh_frame(uintptr_t fn, uint32_t code_size, uintpt
     put32(v, static_cast<uint32_t>(v.size()));        // CIE pointer: back to offset 0
     const size_t pc_field = v.size();
     put32(v, static_cast<uint32_t>(fn - (table + pc_field)));
-    put32(v, code_size);
+    put32(v, prologue_nops + code_size);
     v.push_back(0);                                   // augmentation data length
+    if (prologue_nops > 0) {
+#if defined(__x86_64__)
+        v.push_back(0x03);                            // DW_CFA_advance_loc2
+        v.push_back(static_cast<uint8_t>(prologue_nops & 0xff));
+        v.push_back(static_cast<uint8_t>((prologue_nops >> 8) & 0xff));
+#else
+        v.push_back(0x02);                            // DW_CFA_advance_loc1 (scaled by kCodeAlign = 4)
+        v.push_back(static_cast<uint8_t>(prologue_nops / kCodeAlign));
+#endif
+    }
     v.insert(v.end(), std::begin(kFdeInsns), std::end(kFdeInsns));
     while ((v.size() - fde) % 8 != 4) v.push_back(0); // DW_CFA_nop
     patch32(v, fde, static_cast<uint32_t>(v.size() - fde - 4));
@@ -824,6 +836,76 @@ TEST_CASE("JIT unwind - no code block holds a 4 GiB boundary, whose FDE libgcc w
         caught = e.value;
     }
     CHECK_EQ(caught, int64_t{5000});
+}
+
+// PR libgcc/119151 (unfixed in stock Ubuntu 24.04 libgcc-s1 14.2.0): removing
+// FDEs at non-page-aligned cache colors leaves stale separators S in libgcc's
+// unwind-dw2-btree. If a later block reuses that freed page starting at offset
+// 0 and spans past S, _Unwind_Find_FDE misses PCs >= S and throws terminate.
+TEST_CASE("JIT unwind - recycled blocks do not straddle freed libgcc B-tree separators") {
+    const size_t page = codegen::jit_system_page_size();
+    REQUIRE(page >= 4096);
+
+    auto write_forwarder = [](uint8_t* dst, uint32_t prologue_nops) -> uint32_t {
+#if defined(__x86_64__)
+        std::memset(dst, 0x90, prologue_nops);
+        std::memcpy(dst + prologue_nops, kForwarder, sizeof(kForwarder));
+        return static_cast<uint32_t>(sizeof(kForwarder));
+#else
+        for (uint32_t j = 0; j < prologue_nops / 4; ++j) {
+            constexpr uint32_t kNop = 0xd503201fu;
+            std::memcpy(dst + j * 4, &kNop, sizeof(kNop));
+        }
+        std::memcpy(dst + prologue_nops, kForwarderWords, sizeof(kForwarderWords));
+        return static_cast<uint32_t>(sizeof(kForwarderWords));
+#endif
+    };
+
+    std::vector<std::pair<uintptr_t, uintptr_t>> retired;
+    {
+        std::vector<codegen::JitMemoryBlock> seed;
+        seed.reserve(32);
+        for (size_t i = 0; i < 32; ++i) {
+            codegen::JitMemoryBlock block(2 * page);
+            REQUIRE(block.is_valid());
+            const auto at = reinterpret_cast<uintptr_t>(block.data());
+            const uint32_t off = static_cast<uint32_t>(64 * ((i % 7) + 1));
+            const uint32_t body = write_forwarder(block.data() + off, 0);
+            const auto eh = forwarder_eh_frame(at + off, body, at + page);
+            std::memcpy(block.data() + page, eh.data(), eh.size());
+            REQUIRE(block.make_executable_read_only(page));
+            REQUIRE(block.register_unwind_info(page, 1));
+            retired.emplace_back(at, at + block.size());
+            seed.push_back(std::move(block));
+        }
+    } // deregisters and unmaps all 32 color-offset blocks
+
+    constexpr uint32_t kPrologueNops = 256;
+    for (size_t i = 0; i < 16; ++i) {
+        codegen::JitMemoryBlock block(2 * page);
+        REQUIRE(block.is_valid());
+        const auto at = reinterpret_cast<uintptr_t>(block.data());
+        const uintptr_t end = at + block.size();
+        for (const auto& [old_start, old_end] : retired) {
+            CHECK(!(at < old_end && old_start < end));
+        }
+        const uint32_t body = write_forwarder(block.data(), kPrologueNops);
+        const auto eh = forwarder_eh_frame(at, body, at + page, kPrologueNops);
+        std::memcpy(block.data() + page, eh.data(), eh.size());
+        REQUIRE(block.make_executable_read_only(page));
+        REQUIRE(block.register_unwind_info(page, 1));
+        REQUIRE(_Unwind_FindEnclosingFunction(block.data() + kPrologueNops + 4) == block.data());
+
+        auto forward = reinterpret_cast<ForwarderFn>(block.data());
+        CHECK_EQ(forward(&host_maybe_throw, 41), int64_t{42});
+        int64_t caught = 0;
+        try {
+            (void)forward(&host_maybe_throw, 5000 + static_cast<int64_t>(i));
+        } catch (const HostError& e) {
+            caught = e.value;
+        }
+        CHECK_EQ(caught, 5000 + static_cast<int64_t>(i));
+    }
 }
 
 #endif
