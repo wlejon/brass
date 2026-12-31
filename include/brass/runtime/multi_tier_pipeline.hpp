@@ -451,7 +451,7 @@ public:
     // (Tier2BuiltModule::self_contained_resumes), which this pipeline sees
     // nothing of: `fn_name`'s tier-2 code keeps being left. Drops it, so the
     // function may tier up again on feedback that has seen why, a bounded
-    // number of times (kMaxReoptimizations); after that the code stays, as
+    // number of times (kMaxLeftDrops); after that the code stays, as
     // leaving it is no worse than what else there is. Answers whether it was
     // dropped. On the thread that left.
     bool drop_left_code(std::string_view fn_name, uint32_t resume_id);

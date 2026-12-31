@@ -231,7 +231,7 @@ TEST_CASE("Tier-0 promotion - code that keeps being left is dropped, and compile
     FunctionHandle* h = prog.find("t0p_hot");
     REQUIRE(h != nullptr);
     TieringFeedback& fb = prog.tiering().get_feedback("t0p_hot");
-    for (uint32_t round = 1; round <= kMaxReoptimizations; ++round) {
+    for (uint32_t round = 1; round <= kMaxLeftDrops; ++round) {
         REQUIRE_EQ(h->tier(), TierLevel::Tier2_Optimized);
         CHECK(p.drop_left_code("t0p_hot", 1));
         CHECK_EQ(p.tier2_invalidations(), uint64_t{round});
@@ -243,7 +243,8 @@ TEST_CASE("Tier-0 promotion - code that keeps being left is dropped, and compile
         call();
         call();
         CHECK_EQ(h->tier(), TierLevel::Tier2_Optimized);
-        CHECK_EQ(fb.reoptimizations(), round);
+        CHECK_EQ(fb.left_drops(), round);
+        CHECK_EQ(fb.reoptimizations(), 0u);
     }
     // Enough: this code stays.
     CHECK(!p.drop_left_code("t0p_hot", 1));

@@ -46,6 +46,12 @@ inline constexpr uint64_t DEOPT_THRESHOLD = 5;
 // Times a program with a tier-2 front pass recompiles a function whose
 // tier-2 code was invalidated, before it stays in the lower tiers.
 inline constexpr uint32_t kMaxReoptimizations = 3;
+// Times code that finishes its own failed guards is dropped for being left
+// (MultiTierPipeline::drop_left_code). A long-running program keeps meeting new
+// cases, and code that stays although it is left at every call runs its generic
+// copy for good, so there are more of these; the front end asks for each only
+// after more leaves than for the one before, which is what bounds their cost.
+inline constexpr uint32_t kMaxLeftDrops = 10;
 
 struct TieringConfig {
     uint64_t invocation_tier1_threshold = INVOCATION_TIER1_THRESHOLD;
@@ -203,6 +209,8 @@ public:
     // included, and the deopt counts cleared for the next code's guards.
     uint32_t record_reoptimization() noexcept { return reoptimizations_.fetch_add(1, std::memory_order_relaxed) + 1; }
     uint32_t reoptimizations() const noexcept { return reoptimizations_.load(std::memory_order_relaxed); }
+    void record_left_drop() noexcept { left_drops_.fetch_add(1, std::memory_order_relaxed); }
+    uint32_t left_drops() const noexcept { return left_drops_.load(std::memory_order_relaxed); }
     void clear_deopts() noexcept;
     // The optimized code was dropped for what its feedback had not seen: the
     // next one waits until the lower tier has run whole calls, for a loop
@@ -304,6 +312,7 @@ private:
     std::atomic<int64_t> tier1_backedge_budget_{kTier1BackedgeBudget};
     std::atomic<uint64_t> deopt_count_{0};
     std::atomic<uint32_t> reoptimizations_{0};
+    std::atomic<uint32_t> left_drops_{0};
     // Keyed backedges and guard failures are rare (OSR and deopt paths).
     mutable std::mutex maps_mutex_;
     std::unordered_map<uint32_t, uint64_t> loop_backedges_;

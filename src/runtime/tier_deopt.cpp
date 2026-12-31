@@ -235,8 +235,8 @@ bool MultiTierPipeline::drop_left_code(std::string_view fn_name, uint32_t resume
     FunctionHandle* handle = table_->find(fn_name);
     if (!handle || handle->tier() != TierLevel::Tier2_Optimized) return false;
     TieringFeedback& fb = table_->tiering().get_feedback(fn_name);
-    if (fb.is_bailout_set() || fb.reoptimizations() >= kMaxReoptimizations) return false;
-    fb.record_reoptimization();
+    if (fb.is_bailout_set() || fb.left_drops() >= kMaxLeftDrops) return false;
+    fb.record_left_drop();
     fb.hold_tier2();
     drop_optimized(*handle, fb, resume_id);
     fb.check_tier_up_at_next_call();
