@@ -142,6 +142,9 @@ private:
     std::vector<Relocation> relocations_;
     std::vector<size_t> label_positions_;
     std::vector<LabelFixup> pending_fixups_;
+    std::vector<uint32_t> pending_next_;
+    std::vector<uint32_t> label_fixup_head_;
+    size_t unresolved_fixup_count_ = 0;
     uint32_t next_label_id_ = 1;
     uint32_t short_branch_sites_ = 0;
     std::vector<uint32_t> long_branch_sites_;   // sorted

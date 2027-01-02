@@ -100,21 +100,24 @@ uint32_t LinearScanAllocator::next_use(const AllocPiece& p, uint32_t pos, bool r
 // the body and carried round the back edge has no use after a position late
 // in the body, and by next use alone looked the best one to evict, for a
 // reload at every back edge, over a value idle until after the loop.
-uint32_t LinearScanAllocator::needed_again(const AllocPiece& h, uint32_t pos) const {
+uint32_t LinearScanAllocator::needed_again_with_span(const AllocPiece& h, uint32_t pos,
+                                                     const BlockSpan* span) const {
     const uint32_t u = next_use(h, pos, true);
-    const uint32_t si = span_at_or_before(pos);
-    if (si == kNever) return u;
-    const BlockSpan& s = spans_[si];
-    if (s.depth == 0 || pos > s.loop_to) return u;
-    if (u != kNever && u <= s.loop_to) return u;
-    if (!piece_covers(h, s.loop_to)) return u;
+    if (!span || span->depth == 0 || pos > span->loop_to) return u;
+    if (u != kNever && u <= span->loop_to) return u;
+    if (!piece_covers(h, span->loop_to)) return u;
     const auto& uses = h.base->use_positions;
-    auto a = std::lower_bound(uses.begin(), uses.end(), s.loop_from,
+    auto a = std::lower_bound(uses.begin(), uses.end(), span->loop_from,
         [](const UsePosition& x, uint32_t v) { return x.inst_id < v; });
     for (; a != uses.end() && a->inst_id < pos; ++a) {
-        if (a->requires_reg) return s.loop_to;
+        if (a->requires_reg) return span->loop_to;
     }
     return u;
+}
+
+uint32_t LinearScanAllocator::needed_again(const AllocPiece& h, uint32_t pos) const {
+    const uint32_t si = span_at_or_before(pos);
+    return needed_again_with_span(h, pos, si == kNever ? nullptr : &spans_[si]);
 }
 
 uint32_t LinearScanAllocator::last_use_at_or_before(const AllocPiece& p, uint32_t pos) const {
@@ -161,6 +164,46 @@ uint32_t LinearScanAllocator::first_intersection(const AllocPiece& a, const Allo
             if (y.it->end > x1) return kNever;
             y.advance_to(x1);
         }
+    }
+    return kNever;
+}
+
+uint32_t LinearScanAllocator::first_intersection_tracked(uint32_t a_idx, const AllocPiece& b,
+                                                         uint32_t b_seg_idx, uint32_t limit) const {
+    const AllocPiece& a = pieces_[a_idx];
+    const uint32_t lo_bound = std::max(a.start, b.start);
+    const uint32_t hi_bound = std::min(std::min(a.end, b.end), limit);
+    if (lo_bound >= hi_bound) return kNever;
+    const auto& asegs = a.base->segments;
+    const auto& bsegs = b.base->segments;
+    if (asegs.size() == 1 && bsegs.size() == 1) {
+        const uint32_t a1 = std::max(asegs[0].start, a.from), a2 = std::min(asegs[0].end, a.to);
+        const uint32_t b1 = std::max(bsegs[0].start, b.from), b2 = std::min(bsegs[0].end, b.to);
+        if (a1 < a2 && b1 < b2 && a1 < b2 && b1 < a2) {
+            const uint32_t hit = std::max(a1, b1);
+            return hit < limit ? hit : kNever;
+        }
+        return kNever;
+    }
+    auto adv = [](auto& it, auto end, uint32_t pos) {
+        if (it == end || it->end > pos) return;
+        if (end - it > 8) it = std::lower_bound(it, end, pos, [](const LiveRangeSegment& s, uint32_t v) { return s.end <= v; });
+        else while (it != end && it->end <= pos) ++it;
+    };
+    auto ait = asegs.begin() + std::min<size_t>(piece_track_[a_idx].seg_idx, asegs.size());
+    auto bit = bsegs.begin() + std::min<size_t>(b_seg_idx, bsegs.size());
+    adv(ait, asegs.end(), lo_bound);
+    adv(bit, bsegs.end(), lo_bound);
+    while (ait != asegs.end() && ait->start <= a.to && bit != bsegs.end() && bit->start <= b.to) {
+        const uint32_t x1 = std::max(ait->start, a.from), y1 = std::max(bit->start, b.from);
+        if (x1 >= hi_bound || y1 >= hi_bound) return kNever;
+        const uint32_t x2 = std::min(ait->end, a.to), y2 = std::min(bit->end, b.to);
+        if (x1 < y2 && y1 < x2) {
+            const uint32_t hit = std::max(x1, y1);
+            return hit < limit ? hit : kNever;
+        }
+        if (x2 <= y1) { if (ait->end > y1) return kNever; adv(ait, asegs.end(), y1); }
+        else { if (bit->end > x1) return kNever; adv(bit, bsegs.end(), x1); }
     }
     return kNever;
 }
@@ -278,11 +321,13 @@ uint32_t LinearScanAllocator::split_position(uint32_t lo, uint32_t hi) const {
     // Not between two branches of a block to one target: a move there is
     // seen by the later one only, and the edge reads the value where the
     // first one is (mark_unsplittable_live_ins).
-    auto w = std::upper_bound(no_split_windows_.begin(), no_split_windows_.end(), best,
-        [](uint32_t v, const std::pair<uint32_t, uint32_t>& x) { return v < x.first; });
-    if (w != no_split_windows_.begin() && best < (w - 1)->second) {
-        const uint32_t q = (w - 1)->first - 1;
-        return q >= lo ? q : kNever;
+    if (!no_split_windows_.empty()) {
+        auto w = std::upper_bound(no_split_windows_.begin(), no_split_windows_.end(), best,
+            [](uint32_t v, const std::pair<uint32_t, uint32_t>& x) { return v < x.first; });
+        if (w != no_split_windows_.begin() && best < (w - 1)->second) {
+            const uint32_t q = (w - 1)->first - 1;
+            return q >= lo ? q : kNever;
+        }
     }
     return best;
 }
@@ -478,14 +523,17 @@ void LinearScanAllocator::evict_from(uint32_t idx, uint32_t pos, std::vector<uin
     spill_and_requeue(right, pos, unhandled);
 }
 
-bool LinearScanAllocator::try_allocate_free(uint32_t idx, std::vector<uint32_t>& unhandled) {
+bool LinearScanAllocator::try_allocate_free(uint32_t idx, std::vector<uint32_t>& unhandled,
+                                            uint32_t (&hard_q)[32], HintRegs& hints) {
     const AllocPiece p = pieces_[idx];
+    const uint32_t p_seg_idx = piece_track_[idx].seg_idx;
     const VReg v = p.vreg();
     const auto& pool = v.is_gpr() ? available_gprs_ : available_xmms_;
 
+    reg_limits(p, hard_q);
+    for (uint32_t& m : hard_q) m = limit_before(m);
     uint32_t max_q[32];
-    reg_limits(p, max_q);
-    for (uint32_t& m : max_q) m = limit_before(m);
+    std::copy(hard_q, hard_q + 32, max_q);
     const int cls = class_index(v.reg_class);
     for (PReg r : pool) {
         const uint8_t rc = r.code;
@@ -500,7 +548,7 @@ bool LinearScanAllocator::try_allocate_free(uint32_t idx, std::vector<uint32_t>&
         for (uint32_t a : inactive_reg_[cls][rc]) {
             const uint32_t next_pos = piece_track_[a].next_pos;
             if (next_pos >= cap || next_pos >= p.end) continue;
-            const uint32_t c = first_intersection(pieces_[a], p, cap);
+            const uint32_t c = first_intersection_tracked(a, p, p_seg_idx, cap);
             if (c != kNever && c < cap) {
                 cap = c;
                 max_q[rc] = c;
@@ -509,7 +557,7 @@ bool LinearScanAllocator::try_allocate_free(uint32_t idx, std::vector<uint32_t>&
         }
     }
 
-    const HintRegs hints = hint_regs(p);
+    hints = hint_regs(p);
     auto whole = [&](PReg r) { return max_q[r.code] >= p.end; };
     for (PReg r : hints) {
         if (whole(r)) { assign(idx, r); return true; }
@@ -546,61 +594,55 @@ bool LinearScanAllocator::try_allocate_free(uint32_t idx, std::vector<uint32_t>&
     return true;
 }
 
-void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& unhandled) {
+void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& unhandled,
+                                           uint32_t (&hard_q)[32], const HintRegs& hints) {
     const AllocPiece p = pieces_[idx];
+    const uint32_t p_seg_idx = piece_track_[idx].seg_idx;
     const VReg v = p.vreg();
     const auto& pool = v.is_gpr() ? available_gprs_ : available_xmms_;
     const bool whole_only = unsplittable_[v.id] != 0;
 
-    uint32_t hard_q[32];
-    reg_limits(p, hard_q);
-    for (uint32_t& m : hard_q) m = limit_before(m);
     uint32_t use_q[32];
     std::copy(hard_q, hard_q + 32, use_q);
     double whole_cost[32] = {};
-    std::vector<uint32_t> holders[32];
+    const uint32_t start_si = span_at_or_before(p.start);
+    const BlockSpan* start_span = start_si == kNever ? nullptr : &spans_[start_si];
     const int cls = class_index(v.reg_class);
     auto check_holder = [&](uint32_t a, uint8_t r) {
         const AllocPiece& other = pieces_[a];
-        const uint32_t c = first_intersection(other, p);
+        const uint32_t c = first_intersection_tracked(a, p, p_seg_idx);
         if (c == kNever) return;
         if (unsplittable_[other.vreg().id]) {
             if (whole_only) {
                 whole_cost[r] += whole_life_cost_[other.vreg().id];
-                holders[r].push_back(a);
+                holders_buf_[r].push_back({a, kNever});
             } else if (only_copied_[other.vreg().id]) {
-                holders[r].push_back(a);
+                holders_buf_[r].push_back({a, kNever});
             } else {
                 hard_q[r] = std::min(hard_q[r], c);
                 use_q[r] = std::min(use_q[r], c);
             }
         } else {
-            holders[r].push_back(a);
-            use_q[r] = std::min(use_q[r], needed_again(other, p.start));
+            const uint32_t again = whole_only ? kNever : needed_again_with_span(other, p.start, start_span);
+            holders_buf_[r].push_back({a, again});
+            use_q[r] = std::min(use_q[r], again);
         }
     };
     for (PReg r : pool) {
         const uint8_t rc = r.code;
         if (rc >= 32) continue;
+        holders_buf_[rc].clear();
+        if (whole_only ? (hard_q[rc] < p.end) : (hard_q[rc] <= p.start)) continue;
         const uint32_t cov = covering_reg_[cls][rc];
         if (cov != kNever) check_holder(cov, rc);
         for (uint32_t a : inactive_reg_[cls][rc]) {
+            if (!whole_only && hard_q[rc] <= p.start) break;
             if (piece_track_[a].next_pos >= p.end) continue;
             check_holder(a, rc);
         }
     }
 
-    const HintRegs hints = hint_regs(p);
     if (whole_only) {
-        // The value takes a register for its whole life, over holders that
-        // cost less to spill than it does, or its slot. A whole life in the
-        // slot costs a load at each read that needs a register and a store
-        // at each definition, weighed by loop depth however long the value
-        // lives: per unit of length (spill_weight), a table base read
-        // throughout a long function weighed less than a value read twice in
-        // a few instructions, and lost the callee-saved register it had been
-        // given (settle_call_spanning) to it, setProgram reloading it 52
-        // times a draw.
         PReg best{};
         double best_cost = whole_life_cost_[v.id];
         auto consider = [&](PReg r) {
@@ -615,65 +657,54 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
             w.reg = PReg{};
             return;
         }
-        for (uint32_t a : holders[best.code]) evict_from(a, p.start, unhandled);
+        for (const HolderInfo& he : holders_buf_[best.code]) evict_from(he.idx, p.start, unhandled);
         assign(idx, best);
         return;
     }
 
-    // The register whose holders cost least to evict, each cost weighed by
-    // the depth of the loop it is paid in: a reload where the holder is
-    // needed again, and a store where it is split off (evict_from), unless
-    // its slot already holds its value (a value defined once, before the
-    // loop this is in: store elimination wrote it there). Among equals, the
-    // one needed furthest away. Only a register whose holders are not needed
-    // before this value's first use is a candidate.
     auto weight = [this](uint32_t pos) { return weight_at(pos); };
-    // A move at a split opening a block runs on the edges into it: the
-    // depth of entering the block.
     auto weight_split = [&](uint32_t q) {
         const uint32_t si = span_at_or_before(q + 1);
         if (si != kNever && spans_[si].start == q + 1) return level_weight(spans_[si].entry_level);
         return weight(q);
     };
-    // The block this piece starts in; a piece split off at a block boundary
-    // starts in the gap before the next block, and belongs to that one (the
-    // gap itself reads as depth 0).
     uint32_t depth_here = 0;
-    uint32_t loop_to = kNever; // the back edge of the loop it starts in
+    uint32_t loop_to = kNever;
     {
-        const uint32_t si = span_at_or_before(p.start);
         const BlockSpan* s = nullptr;
-        if (si != kNever && p.start <= spans_[si].end) s = &spans_[si];
-        else if (si == kNever && !spans_.empty()) s = &spans_[0];
-        else if (si != kNever && si + 1 < spans_.size()) s = &spans_[si + 1];
+        if (start_span && p.start <= start_span->end) s = start_span;
+        else if (start_si == kNever && !spans_.empty()) s = &spans_[0];
+        else if (start_si != kNever && start_si + 1 < spans_.size()) s = &spans_[start_si + 1];
         if (s != nullptr) {
             depth_here = s->depth;
             if (s->depth > 0) loop_to = s->loop_to;
         }
     }
     const uint32_t first = next_use(p, p.start, true);
-    // The loop the value is next read in.
     const uint32_t depth_use = first == kNever ? depth_here : liveness_.get_loop_depth_at(first);
+    double own_cost = 0;
+    if (depth_use > 0 && first != kNever) {
+        own_cost = weight(first);
+        const uint32_t def = def_pos_[v.id];
+        if (def == kNever || liveness_.get_loop_depth_at(def) >= depth_use) own_cost += weight(first);
+    }
     double cost[32] = {};
-    bool invariant_only[32];
-    for (int r = 0; r < 32; ++r) {
-        invariant_only[r] = !holders[r].empty();
-        for (uint32_t a : holders[r]) {
-            const AllocPiece& h = pieces_[a];
+    bool invariant_only[32] = {};
+    for (PReg pr : pool) {
+        const int r = pr.code;
+        if (r >= 32 || hard_q[r] <= p.start) continue;
+        if (use_q[r] < first && depth_use == 0) continue;
+        const auto& hlist = holders_buf_[r];
+        invariant_only[r] = !hlist.empty();
+        for (const HolderInfo& he : hlist) {
+            if (use_q[r] < first && (!invariant_only[r] || cost[r] >= own_cost)) break;
+            const AllocPiece& h = pieces_[he.idx];
             if (unsplittable_[h.vreg().id]) {
-                // Its whole life in the slot: its definition stores there
-                // and each copy loads from there, or from nowhere when the
-                // parameter shares the slot. Among more such values than
-                // there are registers (a run of loads joined at a block,
-                // each boxed for its parameter), that is two accesses at
-                // most, where a value the scan would evict instead (the
-                // address every one of those loads reads) is reloaded at
-                // each of them.
                 invariant_only[r] = false;
                 for (const UsePosition& u : h.base->use_positions) cost[r] += weight(u.inst_id);
                 continue;
             }
-            const uint32_t again = needed_again(h, p.start);
+            const uint32_t again = he.again;
             if (again != kNever) cost[r] += weight(again);
             const uint32_t def = def_pos_[h.vreg().id];
             const uint32_t def_depth = def == kNever ? kNever : liveness_.get_loop_depth_at(def);
@@ -683,28 +714,11 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
             const uint32_t lo = std::max(h.start + 1, last == kNever ? 0u : last + 1);
             const uint32_t q = lo <= p.start ? split_position(lo, p.start) : kNever;
             double store = q == kNever ? weight(p.start) : weight_split(q);
-            // A value the loop carries round its back edge (an accumulator,
-            // a counter), split off before the loop, waits in its slot at the
-            // loop header, so the back edge stores it every iteration: the
-            // split's own store outside the loop is not what it costs.
             if (again != kNever && loop_to != kNever && piece_covers(h, loop_to)) {
                 store = std::max(store, weight(again));
             }
             cost[r] += store;
         }
-    }
-    // A register whose holders are needed before this value's first use is
-    // normally out of reach, except when every holder is invariant in the
-    // loop this value lives in: an invariant waits in its slot for the price
-    // of a load at each use (often folded into the instruction), while a
-    // value the loop defines, left in its slot, pays a load at its use and a
-    // store where it is defined, every iteration. So a loop-carried value
-    // (an accumulator) takes an invariant's register when that is cheaper.
-    double own_cost = 0;
-    if (depth_use > 0 && first != kNever && !whole_only) {
-        own_cost = weight(first);
-        const uint32_t def = def_pos_[v.id];
-        if (def == kNever || liveness_.get_loop_depth_at(def) >= depth_use) own_cost += weight(first);
     }
     PReg best{};
     uint32_t best_use = 0;
@@ -725,19 +739,7 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
         spill_and_requeue(idx, p.start, unhandled);
         return;
     }
-    // A value already in its slot (its piece before this one waits there,
-    // and this one does not start by defining it) is read from the slot at
-    // its next use when taking a register would pay back less than it
-    // costs. Taking it, the holder is reloaded before its own next use (and
-    // stored here, if dirty); not taking it, each read of this value before
-    // then is a load. Each is weighed by the depth of the loop it runs in:
-    // a counter of an outer loop, idle through an inner one, gives up its
-    // register to a value the inner loop reads, and a value read once
-    // stays in its slot over one the same loop needs. Each use gets its own
-    // try, and a free register is always taken (try_allocate_free). An
-    // invariant's register (best_use before first) was already weighed
-    // against this value's whole per-iteration cost above.
-    if (!whole_only && first > p.start && best_use >= first) {
+    if (first > p.start && best_use >= first) {
         const auto& list = vreg_pieces_[v.id];
         const bool waits_in_slot = std::any_of(list.begin(), list.end(), [&](uint32_t i) {
             return i != idx && pieces_[i].to == p.from && pieces_[i].spilled;
@@ -747,7 +749,6 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
             [](const UsePosition& u, uint32_t x) { return u.inst_id < x; });
         const bool starts_with_def = it != uses.end() && it->inst_id <= p.to && it->is_def;
         if (waits_in_slot && !starts_with_def) {
-            // A value the loop redefines is also stored every iteration.
             double stay = own_cost > weight(first) ? own_cost - weight(first) : 0;
             bool fixed = false;
             for (; it != uses.end() && it->inst_id < best_use && it->inst_id <= p.to; ++it) {
@@ -761,7 +762,6 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
         }
     }
     if (hard_q[best.code] < p.end) {
-        // Blocked later on: hold the register up to there.
         const uint32_t q = hard_q[best.code] > first ? split_position(first + 1, hard_q[best.code]) : kNever;
         if (q == kNever || q <= p.start || q >= p.end) {
             spill_and_requeue(idx, p.start, unhandled);
@@ -770,8 +770,8 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
         push_unhandled(unhandled, split_piece(idx, q));
     }
     const AllocPiece assigned_piece = pieces_[idx];
-    for (uint32_t a : holders[best.code]) {
-        if (first_intersection(pieces_[a], assigned_piece) != kNever) evict_from(a, p.start, unhandled);
+    for (const HolderInfo& he : holders_buf_[best.code]) {
+        if (first_intersection(pieces_[he.idx], assigned_piece) != kNever) evict_from(he.idx, p.start, unhandled);
     }
     assign(idx, best);
 }
@@ -930,7 +930,11 @@ void LinearScanAllocator::run_scan() {
             pieces_[idx].spilled = true;
             continue;
         }
-        if (!try_allocate_free(idx, unhandled)) allocate_blocked(idx, unhandled);
+        uint32_t hard_q[32];
+        HintRegs hints;
+        if (!try_allocate_free(idx, unhandled, hard_q, hints)) {
+            allocate_blocked(idx, unhandled, hard_q, hints);
+        }
     }
 }
 

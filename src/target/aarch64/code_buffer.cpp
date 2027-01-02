@@ -82,6 +82,7 @@ Label CodeBuffer::create_label() {
     uint32_t id = next_label_id_++;
     if (label_positions_.size() <= id) {
         label_positions_.resize(id + 1, static_cast<size_t>(-1));
+        label_fixup_head_.resize(id + 1, UINT32_MAX);
     }
     return Label{ id };
 }
@@ -97,70 +98,76 @@ void CodeBuffer::bind(Label label) {
     size_t target_offset = bytes_.size();
     label_positions_[label.id] = target_offset;
 
-    // Resolve any pending forward fixups for this label
-    for (auto it = pending_fixups_.begin(); it != pending_fixups_.end(); ) {
-        if (it->label_id == label.id) {
-            int64_t disp = static_cast<int64_t>(target_offset) - static_cast<int64_t>(it->patch_offset);
+    // Resolve pending forward fixups for this label in O(k) via intrusive list.
+    uint32_t idx = label.id < label_fixup_head_.size() ? label_fixup_head_[label.id] : UINT32_MAX;
+    if (label.id < label_fixup_head_.size()) {
+        label_fixup_head_[label.id] = UINT32_MAX;
+    }
+    while (idx != UINT32_MAX) {
+        const uint32_t next_idx = pending_next_[idx];
+        LabelFixup& fix = pending_fixups_[idx];
+        --unresolved_fixup_count_;
+        int64_t disp = static_cast<int64_t>(target_offset) - static_cast<int64_t>(fix.patch_offset);
 
-            uint32_t curr_inst = static_cast<uint32_t>(bytes_[it->patch_offset + 0]) |
-                                (static_cast<uint32_t>(bytes_[it->patch_offset + 1]) << 8) |
-                                (static_cast<uint32_t>(bytes_[it->patch_offset + 2]) << 16) |
-                                (static_cast<uint32_t>(bytes_[it->patch_offset + 3]) << 24);
+        uint32_t curr_inst = static_cast<uint32_t>(bytes_[fix.patch_offset + 0]) |
+                            (static_cast<uint32_t>(bytes_[fix.patch_offset + 1]) << 8) |
+                            (static_cast<uint32_t>(bytes_[fix.patch_offset + 2]) << 16) |
+                            (static_cast<uint32_t>(bytes_[fix.patch_offset + 3]) << 24);
 
-            if (it->kind == FixupKind::Branch26) {
-                // 26-bit word displacement (+/- 128MB)
-                int64_t word_disp = disp >> 2;
-                if (word_disp < -(1 << 25) || word_disp > ((1 << 25) - 1)) {
-                    throw std::runtime_error("CodeBuffer::bind: Branch26 displacement out of range");
-                }
-                uint32_t imm26 = static_cast<uint32_t>(word_disp) & 0x03FFFFFFu;
-                curr_inst = (curr_inst & ~0x03FFFFFFu) | imm26;
-                patch32(it->patch_offset, curr_inst);
-            } else if (it->kind == FixupKind::CondBranch19) {
-                // 19-bit word displacement (+/- 1MB)
-                int64_t word_disp = disp >> 2;
-                if (word_disp < -(1 << 18) || word_disp > ((1 << 18) - 1)) {
-                    if (it->branch_site == 0) {
-                        throw std::runtime_error("CodeBuffer::bind: CondBranch19 displacement out of range");
-                    }
-                    relax_requests_.push_back(it->branch_site);
-                    it = pending_fixups_.erase(it);
-                    continue;
-                }
-                uint32_t imm19 = static_cast<uint32_t>(word_disp) & 0x0007FFFFu;
-                curr_inst = (curr_inst & ~(0x0007FFFFu << 5)) | (imm19 << 5);
-                patch32(it->patch_offset, curr_inst);
-            } else if (it->kind == FixupKind::TestBranch14) {
-                // 14-bit word displacement (+/- 32KB)
-                int64_t word_disp = disp >> 2;
-                if (word_disp < -(1 << 13) || word_disp > ((1 << 13) - 1)) {
-                    if (it->branch_site == 0) {
-                        throw std::runtime_error("CodeBuffer::bind: TestBranch14 displacement out of range");
-                    }
-                    relax_requests_.push_back(it->branch_site);
-                    it = pending_fixups_.erase(it);
-                    continue;
-                }
-                uint32_t imm14 = static_cast<uint32_t>(word_disp) & 0x00003FFFu;
-                curr_inst = (curr_inst & ~(0x00003FFFu << 5)) | (imm14 << 5);
-                patch32(it->patch_offset, curr_inst);
-            } else if (it->kind == FixupKind::Adr21) {
-                // 21-bit byte displacement (+/- 1MB)
-                if (disp < -(1 << 20) || disp > ((1 << 20) - 1)) {
-                    throw std::runtime_error("CodeBuffer::bind: Adr21 displacement out of range");
-                }
-                uint32_t imm21 = static_cast<uint32_t>(disp) & 0x001FFFFFu;
-                uint32_t immlo = imm21 & 0x3u;
-                uint32_t immhi = (imm21 >> 2) & 0x0007FFFFu;
-                curr_inst = (curr_inst & ~(0x3u << 29)) | (immlo << 29);
-                curr_inst = (curr_inst & ~(0x0007FFFFu << 5)) | (immhi << 5);
-                patch32(it->patch_offset, curr_inst);
+        if (fix.kind == FixupKind::Branch26) {
+            // 26-bit word displacement (+/- 128MB)
+            int64_t word_disp = disp >> 2;
+            if (word_disp < -(1 << 25) || word_disp > ((1 << 25) - 1)) {
+                throw std::runtime_error("CodeBuffer::bind: Branch26 displacement out of range");
             }
-
-            it = pending_fixups_.erase(it);
-        } else {
-            ++it;
+            uint32_t imm26 = static_cast<uint32_t>(word_disp) & 0x03FFFFFFu;
+            curr_inst = (curr_inst & ~0x03FFFFFFu) | imm26;
+            patch32(fix.patch_offset, curr_inst);
+        } else if (fix.kind == FixupKind::CondBranch19) {
+            // 19-bit word displacement (+/- 1MB)
+            int64_t word_disp = disp >> 2;
+            if (word_disp < -(1 << 18) || word_disp > ((1 << 18) - 1)) {
+                if (fix.branch_site == 0) {
+                    throw std::runtime_error("CodeBuffer::bind: CondBranch19 displacement out of range");
+                }
+                relax_requests_.push_back(fix.branch_site);
+                idx = next_idx;
+                continue;
+            }
+            uint32_t imm19 = static_cast<uint32_t>(word_disp) & 0x0007FFFFu;
+            curr_inst = (curr_inst & ~(0x0007FFFFu << 5)) | (imm19 << 5);
+            patch32(fix.patch_offset, curr_inst);
+        } else if (fix.kind == FixupKind::TestBranch14) {
+            // 14-bit word displacement (+/- 32KB)
+            int64_t word_disp = disp >> 2;
+            if (word_disp < -(1 << 13) || word_disp > ((1 << 13) - 1)) {
+                if (fix.branch_site == 0) {
+                    throw std::runtime_error("CodeBuffer::bind: TestBranch14 displacement out of range");
+                }
+                relax_requests_.push_back(fix.branch_site);
+                idx = next_idx;
+                continue;
+            }
+            uint32_t imm14 = static_cast<uint32_t>(word_disp) & 0x00003FFFu;
+            curr_inst = (curr_inst & ~(0x00003FFFu << 5)) | (imm14 << 5);
+            patch32(fix.patch_offset, curr_inst);
+        } else if (fix.kind == FixupKind::Adr21) {
+            // 21-bit byte displacement (+/- 1MB)
+            if (disp < -(1 << 20) || disp > ((1 << 20) - 1)) {
+                throw std::runtime_error("CodeBuffer::bind: Adr21 displacement out of range");
+            }
+            uint32_t imm21 = static_cast<uint32_t>(disp) & 0x001FFFFFu;
+            uint32_t immlo = imm21 & 0x3u;
+            uint32_t immhi = (imm21 >> 2) & 0x0007FFFFu;
+            curr_inst = (curr_inst & ~(0x3u << 29)) | (immlo << 29);
+            curr_inst = (curr_inst & ~(0x0007FFFFu << 5)) | (immhi << 5);
+            patch32(fix.patch_offset, curr_inst);
         }
+        idx = next_idx;
+    }
+    if (unresolved_fixup_count_ == 0 && !pending_fixups_.empty()) {
+        pending_fixups_.clear();
+        pending_next_.clear();
     }
 }
 
@@ -188,8 +195,13 @@ void CodeBuffer::record_label_fixup(Label label, size_t patch_offset, FixupKind 
     }
     if (label.id >= label_positions_.size()) {
         label_positions_.resize(label.id + 1, static_cast<size_t>(-1));
+        label_fixup_head_.resize(label.id + 1, UINT32_MAX);
     }
+    const uint32_t idx = static_cast<uint32_t>(pending_fixups_.size());
     pending_fixups_.push_back(LabelFixup{ patch_offset, kind, label.id, branch_site });
+    pending_next_.push_back(label_fixup_head_[label.id]);
+    label_fixup_head_[label.id] = idx;
+    ++unresolved_fixup_count_;
 }
 
 bool CodeBuffer::is_long_branch_site(uint32_t site) const noexcept {
@@ -234,6 +246,9 @@ void CodeBuffer::clear() {
     relocations_.clear();
     label_positions_.clear();
     pending_fixups_.clear();
+    pending_next_.clear();
+    label_fixup_head_.clear();
+    unresolved_fixup_count_ = 0;
     next_label_id_ = 1;
     short_branch_sites_ = 0;
     long_branch_sites_.clear();

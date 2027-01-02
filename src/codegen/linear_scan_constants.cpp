@@ -240,18 +240,22 @@ LinearScanAllocator::HintRegs LinearScanAllocator::hint_regs(const AllocPiece& p
     }
     // 2. CFG predecessor block's end register for `v` when `p` starts at a
     //    block entry: picking it directly eliminates the incoming edge move/xchg.
-    auto sp = std::lower_bound(spans_.begin(), spans_.end(), p.from,
-                               [](const BlockSpan& s, uint32_t x) { return s.start < x; });
-    if (sp != spans_.end() && sp->block &&
-        (sp->start == p.from || sp->start == p.from + 1 || sp->start == p.start)) {
-        for (const LirBlock* pred : sp->block->predecessors) {
-            if (!pred || pred->instructions.empty()) continue;
-            const uint32_t e = liveness_.block_liveness(pred).end_id;
-            auto vit = std::upper_bound(list.begin(), list.end(), e,
-                                        [this](uint32_t x, uint32_t i) { return x < pieces_[i].from; });
-            if (vit == list.begin()) continue;
-            const AllocPiece& q = pieces_[*(vit - 1)];
-            if (e <= q.to && &q != &p && !q.spilled && q.reg.is_valid()) add(q.reg);
+    if (!spans_.empty()) {
+        const uint32_t si = span_at_or_before(p.from);
+        const size_t sp_idx = si == UINT32_MAX ? 0u : (spans_[si].start == p.from ? si : static_cast<size_t>(si) + 1u);
+        if (sp_idx < spans_.size()) {
+            const BlockSpan* sp = &spans_[sp_idx];
+            if (sp->block && (sp->start == p.from || sp->start == p.from + 1 || sp->start == p.start)) {
+                for (const LirBlock* pred : sp->block->predecessors) {
+                    if (!pred || pred->instructions.empty()) continue;
+                    const uint32_t e = liveness_.block_liveness(pred).end_id;
+                    auto vit = std::upper_bound(list.begin(), list.end(), e,
+                                                [this](uint32_t x, uint32_t i) { return x < pieces_[i].from; });
+                    if (vit == list.begin()) continue;
+                    const AllocPiece& q = pieces_[*(vit - 1)];
+                    if (e <= q.to && &q != &p && !q.spilled && q.reg.is_valid()) add(q.reg);
+                }
+            }
         }
     }
     // Helper: true if any clipped segment of piece `q` touches `p`'s start
@@ -269,61 +273,48 @@ LinearScanAllocator::HintRegs LinearScanAllocator::hint_regs(const AllocPiece& p
         }
         return false;
     };
-    auto copy_priority = [&](uint32_t a, uint32_t b, uint32_t& out_level) -> bool {
-        auto cp = copy_positions_.find(copy_key(a, b));
-        if (cp == copy_positions_.end() || cp->second.empty()) return false;
-        uint32_t best = 0;
-        for (uint32_t pos : cp->second) best = std::max(best, level_at(pos));
-        out_level = best;
-        return true;
-    };
     // 3. Direct copy & exact segment-endpoint partners (weighted by loop level
     //    so hot backedge ParallelCopy hints beat cold preheader moves and LEA
     //    temporaries). Also follow 2-hop copy chains (e.g., branch arm ->
     //    unassigned latch param -> allocated loop-header param).
-    const auto c = coalesce_hints_.find(v.id);
-    if (c != coalesce_hints_.end()) {
-        struct RankedHint {
-            uint32_t tier;   // 3 = direct copy touching boundary, 2 = 2-hop copy, 1 = LEA-base touching boundary
-            uint32_t level;
-            PReg reg;
-        };
-        std::vector<RankedHint> ranked;
-        ranked.reserve(c->second.size() * 2);
-        for (VReg partner : c->second) {
+    const bool has_ch = v.id < coalesce_hints_.size() && !coalesce_hints_[v.id].empty();
+    if (has_ch) {
+        const auto& ch = coalesce_hints_[v.id];
+        ranked_hints_buf_.clear();
+        ranked_hints_buf_.reserve(ch.size() * 2);
+        for (const CoalesceHint& h : ch) {
+            const VReg partner = h.partner;
             if (partner.id >= vreg_pieces_.size()) continue;
-            uint32_t lvl = 0;
-            const bool is_copy = copy_priority(v.id, partner.id, lvl);
+            const bool is_copy = h.is_copy;
+            const uint32_t lvl = h.max_copy_level;
             bool partner_has_reg = false;
             for (uint32_t i : vreg_pieces_[partner.id]) {
                 const AllocPiece& q = pieces_[i];
                 if (q.spilled || !q.reg.is_valid()) continue;
                 partner_has_reg = true;
                 if (piece_touches_boundary(q, p)) {
-                    ranked.push_back({is_copy ? 3u : 1u, lvl, q.reg});
+                    ranked_hints_buf_.push_back({is_copy ? 3u : 1u, lvl, q.reg});
                 }
             }
-            if (is_copy && !partner_has_reg) {
-                auto c2 = coalesce_hints_.find(partner.id);
-                if (c2 != coalesce_hints_.end()) {
-                    for (VReg hop : c2->second) {
-                        if (hop.id == v.id || hop.id >= vreg_pieces_.size()) continue;
-                        uint32_t lvl2 = 0;
-                        if (!copy_priority(partner.id, hop.id, lvl2)) continue;
-                        for (uint32_t j : vreg_pieces_[hop.id]) {
-                            const AllocPiece& r = pieces_[j];
-                            if (r.spilled || !r.reg.is_valid()) continue;
-                            ranked.push_back({2u, std::max(lvl, lvl2), r.reg});
-                        }
+            if (is_copy && !partner_has_reg && partner.id < coalesce_hints_.size()) {
+                for (const CoalesceHint& h2 : coalesce_hints_[partner.id]) {
+                    const VReg hop = h2.partner;
+                    if (!h2.is_copy || hop.id == v.id || hop.id >= vreg_pieces_.size()) continue;
+                    const uint32_t lvl2 = h2.max_copy_level;
+                    for (uint32_t j : vreg_pieces_[hop.id]) {
+                        const AllocPiece& r = pieces_[j];
+                        if (r.spilled || !r.reg.is_valid()) continue;
+                        ranked_hints_buf_.push_back({2u, std::max(lvl, lvl2), r.reg});
                     }
                 }
             }
         }
-        std::stable_sort(ranked.begin(), ranked.end(), [](const RankedHint& a, const RankedHint& b) {
-            if (a.tier != b.tier) return a.tier > b.tier;
-            return a.level > b.level;
-        });
-        for (const RankedHint& rh : ranked) add(rh.reg);
+        std::stable_sort(ranked_hints_buf_.begin(), ranked_hints_buf_.end(),
+                         [](const RankedHint& a, const RankedHint& b) {
+                             if (a.tier != b.tier) return a.tier > b.tier;
+                             return a.level > b.level;
+                         });
+        for (const RankedHint& rh : ranked_hints_buf_) add(rh.reg);
     }
     // 4. Fixed register uses inside `p` and fixed_preg_hints_ (including
     //    unassigned direct copy partners' fixed hints).
@@ -331,23 +322,30 @@ LinearScanAllocator::HintRegs LinearScanAllocator::hint_regs(const AllocPiece& p
     auto it = std::lower_bound(uses.begin(), uses.end(), p.from,
         [](const UsePosition& u, uint32_t x) { return u.inst_id < x; });
     for (; it != uses.end() && it->inst_id <= p.to; ++it) add(it->fixed_reg);
-    if (auto f = fixed_preg_hints_.find(v.id); f != fixed_preg_hints_.end()) {
-        for (PReg r : f->second) add(r);
+    if (v.id < fixed_preg_hints_.size()) {
+        for (PReg r : fixed_preg_hints_[v.id]) add(r);
     }
-    if (c != coalesce_hints_.end()) {
-        for (VReg partner : c->second) {
-            uint32_t lvl = 0;
-            if (!copy_priority(v.id, partner.id, lvl)) continue;
-            if (auto f2 = fixed_preg_hints_.find(partner.id); f2 != fixed_preg_hints_.end()) {
-                for (PReg r : f2->second) add(r);
+    if (has_ch) {
+        for (const CoalesceHint& h : coalesce_hints_[v.id]) {
+            if (!h.is_copy) continue;
+            if (h.partner.id < fixed_preg_hints_.size()) {
+                for (PReg r : fixed_preg_hints_[h.partner.id]) add(r);
             }
         }
     }
     // 5. Overlapping coalesce partners (primary copies/LEA-base first, then weak LEA-index).
-    auto add_overlapping = [&](const ScratchMap<uint32_t, std::vector<VReg>>& map) {
-        auto cm = map.find(v.id);
-        if (cm == map.end()) return;
-        for (VReg partner : cm->second) {
+    if (has_ch) {
+        for (const CoalesceHint& h : coalesce_hints_[v.id]) {
+            if (h.partner.id >= vreg_pieces_.size()) continue;
+            for (uint32_t i : vreg_pieces_[h.partner.id]) {
+                const AllocPiece& q = pieces_[i];
+                if (q.spilled || !q.reg.is_valid()) continue;
+                if (q.start <= p.end + 1 && p.start <= q.end + 1) add(q.reg);
+            }
+        }
+    }
+    if (v.id < coalesce_weak_hints_.size()) {
+        for (VReg partner : coalesce_weak_hints_[v.id]) {
             if (partner.id >= vreg_pieces_.size()) continue;
             for (uint32_t i : vreg_pieces_[partner.id]) {
                 const AllocPiece& q = pieces_[i];
@@ -355,9 +353,7 @@ LinearScanAllocator::HintRegs LinearScanAllocator::hint_regs(const AllocPiece& p
                 if (q.start <= p.end + 1 && p.start <= q.end + 1) add(q.reg);
             }
         }
-    };
-    add_overlapping(coalesce_hints_);
-    add_overlapping(coalesce_weak_hints_);
+    }
     return hints;
 }
 

@@ -82,14 +82,24 @@ void LinearScanAllocator::init_register_pools() {
 }
 
 void LinearScanAllocator::build_coalesce_hints() {
-    coalesce_hints_.clear();
-    coalesce_weak_hints_.clear();
+    const size_t nv = fn_.vreg_table.size();
+    coalesce_hints_.assign(nv, {});
+    coalesce_weak_hints_.assign(nv, {});
     copy_positions_.clear();
     auto note_copy = [this](VReg a, VReg b, uint32_t at) {
         copy_positions_[copy_key(a.id, b.id)].push_back(at);
     };
-    fixed_preg_hints_.clear();
+    fixed_preg_hints_.assign(nv, {});
     vreg_at_preg_hints_.clear();
+    auto add_hint = [&](VReg a, VReg b) {
+        if (a.id < nv && b.id < nv) {
+            coalesce_hints_[a.id].push_back(CoalesceHint{b, 0, false});
+            coalesce_hints_[b.id].push_back(CoalesceHint{a, 0, false});
+        }
+    };
+    auto add_fixed = [&](VReg v, PReg r) {
+        if (v.id < nv) fixed_preg_hints_[v.id].push_back(r);
+    };
     for (const auto& block : fn_.blocks) {
         for (const auto& inst : block->instructions) {
             if (inst->opcode == LirOpcode::Mov || inst->opcode == LirOpcode::Mov32 ||
@@ -103,15 +113,14 @@ void LinearScanAllocator::build_coalesce_hints() {
                         VReg dst = def.vreg_val;
                         VReg src = use.vreg_val;
                         if (dst.reg_class == src.reg_class && dst.id != src.id) {
-                            coalesce_hints_[dst.id].push_back(src);
-                            coalesce_hints_[src.id].push_back(dst);
+                            add_hint(dst, src);
                             note_copy(dst, src, inst->id);
                         }
                     } else if (def.is_vreg() && use.is_preg()) {
-                        fixed_preg_hints_[def.vreg_val.id].push_back(use.preg_val);
+                        add_fixed(def.vreg_val, use.preg_val);
                         vreg_at_preg_hints_.emplace((static_cast<uint64_t>(def.vreg_val.id) << 32) | inst->id, use.preg_val);
                     } else if (def.is_preg() && use.is_vreg()) {
-                        fixed_preg_hints_[use.vreg_val.id].push_back(def.preg_val);
+                        add_fixed(use.vreg_val, def.preg_val);
                         vreg_at_preg_hints_.emplace((static_cast<uint64_t>(use.vreg_val.id) << 32) | inst->id, def.preg_val);
                     }
                 }
@@ -124,15 +133,14 @@ void LinearScanAllocator::build_coalesce_hints() {
                         VReg dst = def.vreg_val;
                         VReg src = use.vreg_val;
                         if (dst.reg_class == src.reg_class && dst.id != src.id) {
-                            coalesce_hints_[dst.id].push_back(src);
-                            coalesce_hints_[src.id].push_back(dst);
+                            add_hint(dst, src);
                             note_copy(dst, src, inst->id);
                         }
                     } else if (def.is_vreg() && use.is_preg()) {
-                        fixed_preg_hints_[def.vreg_val.id].push_back(use.preg_val);
+                        add_fixed(def.vreg_val, use.preg_val);
                         vreg_at_preg_hints_.emplace((static_cast<uint64_t>(def.vreg_val.id) << 32) | inst->id, use.preg_val);
                     } else if (def.is_preg() && use.is_vreg()) {
-                        fixed_preg_hints_[use.vreg_val.id].push_back(def.preg_val);
+                        add_fixed(use.vreg_val, def.preg_val);
                         vreg_at_preg_hints_.emplace((static_cast<uint64_t>(use.vreg_val.id) << 32) | inst->id, def.preg_val);
                     }
                 }
@@ -142,15 +150,35 @@ void LinearScanAllocator::build_coalesce_hints() {
                 const auto& mem = inst->uses[0].mem_val;
                 if (mem.base_vreg.is_valid() && dst.reg_class == mem.base_vreg.reg_class && dst.id != mem.base_vreg.id &&
                     (!mem.index_vreg.is_valid() || (mem.scale == x64::Scale::One && mem.disp == 0))) {
-                    coalesce_hints_[dst.id].push_back(mem.base_vreg);
-                    coalesce_hints_[mem.base_vreg.id].push_back(dst);
+                    add_hint(dst, mem.base_vreg);
                 }
                 if (mem.index_vreg.is_valid() && mem.base_vreg.is_valid() &&
                     mem.scale == x64::Scale::One && mem.disp == 0 &&
                     dst.reg_class == mem.index_vreg.reg_class && dst.id != mem.index_vreg.id &&
                     mem.index_vreg.id != mem.base_vreg.id) {
-                    coalesce_weak_hints_[dst.id].push_back(mem.index_vreg);
-                    coalesce_weak_hints_[mem.index_vreg.id].push_back(dst);
+                    if (dst.id < nv && mem.index_vreg.id < nv) {
+                        coalesce_weak_hints_[dst.id].push_back(mem.index_vreg);
+                        coalesce_weak_hints_[mem.index_vreg.id].push_back(dst);
+                    }
+                }
+            }
+        }
+    }
+    if (!copy_positions_.empty()) {
+        ScratchMap<uint64_t, uint32_t> copy_level;
+        copy_level.reserve(copy_positions_.size());
+        for (const auto& [key, positions] : copy_positions_) {
+            if (positions.empty()) continue;
+            uint32_t best = 0;
+            for (uint32_t pos : positions) best = std::max(best, level_at(pos));
+            copy_level.emplace(key, best);
+        }
+        for (size_t v = 0; v < nv; ++v) {
+            for (CoalesceHint& h : coalesce_hints_[v]) {
+                if (auto it = copy_level.find(copy_key(static_cast<uint32_t>(v), h.partner.id));
+                    it != copy_level.end()) {
+                    h.is_copy = true;
+                    h.max_copy_level = it->second;
                 }
             }
         }
@@ -546,9 +574,9 @@ static void trim_unused_scratch_saves(LirFunction& fn, uint32_t allocated_callee
 void LinearScanAllocator::allocate() {
     // 0. Build coalescing hints & detect calls
     collect_constant_vregs();
+    build_block_spans();
     build_coalesce_hints();
     build_constraint_index();
-    build_block_spans();
     std::vector<uint32_t> copy_ids;  // ParallelCopy positions, ascending
     for (const auto& block : fn_.blocks) {
         for (const auto& inst : block->instructions) {

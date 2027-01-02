@@ -91,16 +91,21 @@ private:
     uint32_t used_callee_xmms_ = 0;
     size_t next_spill_slot_ = 0;
 
-    ScratchMap<uint32_t, std::vector<VReg>> coalesce_hints_;
+    struct CoalesceHint {
+        VReg partner;
+        uint32_t max_copy_level = 0;
+        bool is_copy = false;
+    };
+    std::vector<std::vector<CoalesceHint>> coalesce_hints_;
     // Weak coalesce hints (e.g., LEA index operand) considered after copy/base hints.
-    ScratchMap<uint32_t, std::vector<VReg>> coalesce_weak_hints_;
+    std::vector<std::vector<VReg>> coalesce_weak_hints_;
     // Per unordered pair of values, the positions of the copies between them
     // (a Mov or a ParallelCopy entry), which slot_of lets them meet at.
     ScratchMap<uint64_t, std::vector<uint32_t>> copy_positions_;
     static uint64_t copy_key(uint32_t a, uint32_t b) noexcept {
         return a < b ? (uint64_t{a} << 32) | b : (uint64_t{b} << 32) | a;
     }
-    ScratchMap<uint32_t, std::vector<PReg>> fixed_preg_hints_;
+    std::vector<std::vector<PReg>> fixed_preg_hints_;
     std::unordered_multimap<uint64_t, PReg> vreg_at_preg_hints_;
 
     // Per register class, the instructions that can block a register for a
@@ -237,10 +242,27 @@ private:
     void build_coalesce_hints();
     void build_constraint_index();
     void build_block_spans();
-    // The position by which a holder of a register needs its value again,
-    // seen from `pos`: its next use, or, for one read earlier in the loop
-    // around `pos` and live at its end, that end (the next iteration).
+    struct HolderInfo {
+        uint32_t idx;
+        uint32_t again;
+    };
+    std::vector<HolderInfo> holders_buf_[32];
+    struct RankedHint {
+        uint32_t tier;
+        uint32_t level;
+        PReg reg;
+    };
+    mutable std::vector<RankedHint> ranked_hints_buf_;
+    // A piece's preferred registers, in order of preference, each once. Held
+    // inline: one is built for every piece the scan takes.
+    struct HintRegs {
+        PReg regs[32];
+        uint32_t count = 0;
+        const PReg* begin() const { return regs; }
+        const PReg* end() const { return regs + count; }
+    };
     uint32_t needed_again(const AllocPiece& holder, uint32_t pos) const;
+    uint32_t needed_again_with_span(const AllocPiece& holder, uint32_t pos, const BlockSpan* span) const;
     void compute_held_pregs(const LirBlock& block, std::vector<InstConstraints>& out) const;
     // True for a vector value that no callee-saved register holds in full:
     // AAPCS64 preserves only the low 64 bits of V8..V15, Win64 only the low
@@ -264,6 +286,8 @@ private:
     uint32_t last_use_at_or_before(const AllocPiece& p, uint32_t pos) const;
     uint32_t first_intersection(const AllocPiece& a, const AllocPiece& b,
                                 uint32_t limit = UINT32_MAX) const;
+    uint32_t first_intersection_tracked(uint32_t a_idx, const AllocPiece& b, uint32_t b_seg_idx,
+                                        uint32_t limit = UINT32_MAX) const;
     // The last position a piece may reach while holding `reg`: one before
     // the first instruction in it that clobbers or pins the register
     // (UINT32_MAX when none does).
@@ -281,16 +305,10 @@ private:
     void untrack_piece(uint32_t idx);
     void advance_active_to(uint32_t pos);
     void assign(uint32_t idx, PReg reg);
-    bool try_allocate_free(uint32_t idx, std::vector<uint32_t>& unhandled);
-    void allocate_blocked(uint32_t idx, std::vector<uint32_t>& unhandled);
-    // A piece's preferred registers, in order of preference, each once. Held
-    // inline: one is built for every piece the scan takes.
-    struct HintRegs {
-        PReg regs[32];
-        uint32_t count = 0;
-        const PReg* begin() const { return regs; }
-        const PReg* end() const { return regs + count; }
-    };
+    bool try_allocate_free(uint32_t idx, std::vector<uint32_t>& unhandled,
+                           uint32_t (&hard_q)[32], HintRegs& hints);
+    void allocate_blocked(uint32_t idx, std::vector<uint32_t>& unhandled,
+                          uint32_t (&hard_q)[32], const HintRegs& hints);
     HintRegs hint_regs(const AllocPiece& p) const;
 
     // linear_scan_resolve.cpp: moves where a value changes location, between
