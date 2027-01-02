@@ -79,6 +79,19 @@ void LinearScanAllocator::init_register_pools() {
             available_xmms_.push_back(PReg::xmm(static_cast<XMM>(i)));
         }
     }
+    for (int cls = 0; cls < 2; ++cls) {
+        const auto& pool = cls == 0 ? available_gprs_ : available_xmms_;
+        pool_mask_[cls] = 0;
+        alloc_order_[cls].clear();
+        alloc_order_[cls].reserve(pool.size());
+        for (PReg r : pool) {
+            if (r.code < 32) pool_mask_[cls] |= (1u << r.code);
+            if (!is_callee_saved(r)) alloc_order_[cls].push_back(r);
+        }
+        for (PReg r : pool) {
+            if (is_callee_saved(r)) alloc_order_[cls].push_back(r);
+        }
+    }
 }
 
 void LinearScanAllocator::build_coalesce_hints() {
@@ -91,6 +104,7 @@ void LinearScanAllocator::build_coalesce_hints() {
     };
     fixed_preg_hints_.assign(nv, {});
     vreg_at_preg_hints_.clear();
+    has_preg_hint_.assign(nv, 0);
     auto add_hint = [&](VReg a, VReg b) {
         if (a.id < nv && b.id < nv) {
             coalesce_hints_[a.id].push_back(CoalesceHint{b, 0, false});
@@ -100,50 +114,36 @@ void LinearScanAllocator::build_coalesce_hints() {
     auto add_fixed = [&](VReg v, PReg r) {
         if (v.id < nv) fixed_preg_hints_[v.id].push_back(r);
     };
+    auto add_vreg_at_preg = [&](VReg v, uint32_t inst_id, PReg r) {
+        vreg_at_preg_hints_.push_back({(static_cast<uint64_t>(v.id) << 32) | inst_id, r});
+        if (v.id < nv) has_preg_hint_[v.id] = 1;
+    };
+    auto record_copy_pair = [&](const LirOperand& def, const LirOperand& use, uint32_t inst_id) {
+        if (def.is_vreg() && use.is_vreg()) {
+            if (def.vreg_val.reg_class == use.vreg_val.reg_class && def.vreg_val.id != use.vreg_val.id) {
+                add_hint(def.vreg_val, use.vreg_val);
+                note_copy(def.vreg_val, use.vreg_val, inst_id);
+            }
+        } else if (def.is_vreg() && use.is_preg()) {
+            add_fixed(def.vreg_val, use.preg_val);
+            add_vreg_at_preg(def.vreg_val, inst_id, use.preg_val);
+        } else if (def.is_preg() && use.is_vreg()) {
+            add_fixed(use.vreg_val, def.preg_val);
+            add_vreg_at_preg(use.vreg_val, inst_id, def.preg_val);
+        }
+    };
     for (const auto& block : fn_.blocks) {
         for (const auto& inst : block->instructions) {
             if (inst->opcode == LirOpcode::Mov || inst->opcode == LirOpcode::Mov32 ||
                 inst->opcode == LirOpcode::Movsd || inst->opcode == LirOpcode::Movss ||
                 inst->opcode == LirOpcode::Movaps || inst->opcode == LirOpcode::Vmovaps ||
                 inst->opcode == LirOpcode::Vmovups) {
-                if (inst->defs.size() >= 1 && inst->uses.size() >= 1) {
-                    const auto& def = inst->defs[0];
-                    const auto& use = inst->uses[0];
-                    if (def.is_vreg() && use.is_vreg()) {
-                        VReg dst = def.vreg_val;
-                        VReg src = use.vreg_val;
-                        if (dst.reg_class == src.reg_class && dst.id != src.id) {
-                            add_hint(dst, src);
-                            note_copy(dst, src, inst->id);
-                        }
-                    } else if (def.is_vreg() && use.is_preg()) {
-                        add_fixed(def.vreg_val, use.preg_val);
-                        vreg_at_preg_hints_.emplace((static_cast<uint64_t>(def.vreg_val.id) << 32) | inst->id, use.preg_val);
-                    } else if (def.is_preg() && use.is_vreg()) {
-                        add_fixed(use.vreg_val, def.preg_val);
-                        vreg_at_preg_hints_.emplace((static_cast<uint64_t>(use.vreg_val.id) << 32) | inst->id, def.preg_val);
-                    }
-                }
+                if (inst->defs.size() >= 1 && inst->uses.size() >= 1)
+                    record_copy_pair(inst->defs[0], inst->uses[0], inst->id);
             } else if (inst->opcode == LirOpcode::ParallelCopy) {
-                size_t n = std::min(inst->defs.size(), inst->uses.size());
-                for (size_t i = 0; i < n; ++i) {
-                    const auto& def = inst->defs[i];
-                    const auto& use = inst->uses[i];
-                    if (def.is_vreg() && use.is_vreg()) {
-                        VReg dst = def.vreg_val;
-                        VReg src = use.vreg_val;
-                        if (dst.reg_class == src.reg_class && dst.id != src.id) {
-                            add_hint(dst, src);
-                            note_copy(dst, src, inst->id);
-                        }
-                    } else if (def.is_vreg() && use.is_preg()) {
-                        add_fixed(def.vreg_val, use.preg_val);
-                        vreg_at_preg_hints_.emplace((static_cast<uint64_t>(def.vreg_val.id) << 32) | inst->id, use.preg_val);
-                    } else if (def.is_preg() && use.is_vreg()) {
-                        add_fixed(use.vreg_val, def.preg_val);
-                        vreg_at_preg_hints_.emplace((static_cast<uint64_t>(use.vreg_val.id) << 32) | inst->id, def.preg_val);
-                    }
-                }
+                const size_t n = std::min(inst->defs.size(), inst->uses.size());
+                for (size_t i = 0; i < n; ++i)
+                    record_copy_pair(inst->defs[i], inst->uses[i], inst->id);
             } else if (inst->opcode == LirOpcode::Lea && inst->defs.size() == 1 &&
                        inst->defs[0].is_vreg() && inst->uses.size() == 1 && inst->uses[0].is_mem()) {
                 VReg dst = inst->defs[0].vreg_val;
@@ -206,6 +206,10 @@ void LinearScanAllocator::build_coalesce_hints() {
         dedup(coalesce_hints_[v], [](const CoalesceHint& h) { return h.partner.id; });
         dedup(coalesce_weak_hints_[v], [](VReg r) { return r.id; });
         dedup(fixed_preg_hints_[v], [](PReg r) { return (static_cast<uint32_t>(r.reg_class) << 8) | r.code; });
+    }
+    if (vreg_at_preg_hints_.size() > 1) {
+        std::stable_sort(vreg_at_preg_hints_.begin(), vreg_at_preg_hints_.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
     }
 }
 

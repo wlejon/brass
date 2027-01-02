@@ -244,20 +244,22 @@ uint32_t LinearScanAllocator::first_intersection_tracked(uint32_t a_idx, const A
 uint32_t LinearScanAllocator::own_fixed_regs(const AllocPiece& p, uint32_t pos) const {
     const VReg v = p.vreg();
     uint32_t own = 0;
-    const auto& uses = p.base->use_positions;
-    auto it = std::lower_bound(uses.begin(), uses.end(), pos,
-        [](const UsePosition& u, uint32_t x) { return u.inst_id < x; });
-    for (; it != uses.end() && it->inst_id == pos; ++it) {
-        if (it->fixed_reg.is_valid() && it->fixed_reg.reg_class == v.reg_class && it->fixed_reg.code < 32) {
-            own |= (1u << it->fixed_reg.code);
+    if (p.base->has_fixed_use) {
+        const auto& uses = p.base->use_positions;
+        auto it = std::lower_bound(uses.begin(), uses.end(), pos,
+            [](const UsePosition& u, uint32_t x) { return u.inst_id < x; });
+        for (; it != uses.end() && it->inst_id == pos; ++it) {
+            if (it->fixed_reg.is_valid() && it->fixed_reg.reg_class == v.reg_class && it->fixed_reg.code < 32)
+                own |= (1u << it->fixed_reg.code);
         }
     }
-    if (!vreg_at_preg_hints_.empty()) {
-        auto [h_beg, h_end] = vreg_at_preg_hints_.equal_range((static_cast<uint64_t>(v.id) << 32) | pos);
-        for (auto h = h_beg; h != h_end; ++h) {
-            if (h->second.is_valid() && h->second.reg_class == v.reg_class && h->second.code < 32) {
+    if (v.id < has_preg_hint_.size() && has_preg_hint_[v.id]) {
+        const uint64_t key = (static_cast<uint64_t>(v.id) << 32) | pos;
+        auto h = std::lower_bound(vreg_at_preg_hints_.begin(), vreg_at_preg_hints_.end(), key,
+                                  [](const auto& e, uint64_t k) { return e.first < k; });
+        for (; h != vreg_at_preg_hints_.end() && h->first == key; ++h) {
+            if (h->second.is_valid() && h->second.reg_class == v.reg_class && h->second.code < 32)
                 own |= (1u << h->second.code);
-            }
         }
     }
     return own;
@@ -292,10 +294,7 @@ void LinearScanAllocator::reg_limits(const AllocPiece& p, uint32_t out[32]) cons
     const VReg v = p.vreg();
     const int cls = class_index(v.reg_class);
     const bool wide = cls == 1 ? fpr_wider_than_callee_saved(v) : v.is_gcref;
-    uint32_t pool_mask = 0;
-    for (PReg r : (cls == 0 ? available_gprs_ : available_xmms_)) {
-        if (r.code < 32) pool_mask |= (1u << r.code);
-    }
+    const uint32_t pool_mask = pool_mask_[cls];
     for (int r = 0; r < 32; ++r) out[r] = kNever;
     const uint32_t blocked = always_blocked(p) & pool_mask;
     for (uint32_t m = blocked; m; m &= m - 1) out[std::countr_zero(m)] = 0;
@@ -304,8 +303,11 @@ void LinearScanAllocator::reg_limits(const AllocPiece& p, uint32_t out[32]) cons
     const auto& ids = constrained_ids_[cls];
     const auto& words = constraint_words_[cls];
     if (ids.empty()) return;
+    const size_t cur = constrained_cursor_[cls];
     for (SegCursor s(p); s.valid() && remaining; s.next()) {
-        size_t i = static_cast<size_t>(std::lower_bound(ids.begin(), ids.end(), s.lo()) - ids.begin());
+        const size_t base = (cur < ids.size() && s.lo() >= ids[cur]) ? cur : 0;
+        if (base == cur && s.hi() < ids[cur]) continue;
+        size_t i = static_cast<size_t>(std::lower_bound(ids.begin() + base, ids.end(), s.lo()) - ids.begin());
         const size_t iend = static_cast<size_t>(std::upper_bound(ids.begin() + i, ids.end(), s.hi()) - ids.begin());
         while (i < iend && remaining) {
             i = first_constrained(cls, wide, i, iend, remaining);
@@ -565,56 +567,53 @@ bool LinearScanAllocator::try_allocate_free(uint32_t idx, std::vector<uint32_t>&
 
     reg_limits(p, hard_q);
     for (uint32_t& m : hard_q) m = limit_before(m);
-    uint32_t max_q[32];
-    std::copy(hard_q, hard_q + 32, max_q);
     const int cls = class_index(v.reg_class);
-    for (PReg r : pool) {
-        const uint8_t rc = r.code;
-        if (rc >= 32) continue;
-        uint32_t cap = max_q[rc];
-        if (p.start >= cap) continue;
-        const uint32_t cov = covering_reg_[cls][rc];
-        if (cov != kNever) {
-            if (p.start < p.end) max_q[rc] = p.start;
-            continue;
-        }
-        for (uint32_t a : inactive_reg_[cls][rc]) {
-            const uint32_t next_pos = piece_track_[a].next_pos;
-            if (next_pos >= cap || next_pos >= p.end) continue;
-            const uint32_t c = first_intersection_tracked(a, p, p_seg_idx, cap);
-            if (c != kNever && c < cap) {
-                cap = c;
-                max_q[rc] = c;
-                if (p.start >= cap) break;
+    uint32_t max_q[32];
+    uint32_t computed = 0;
+    auto get_max_q = [&](uint8_t rc) -> uint32_t {
+        if (rc >= 32) return 0;
+        const uint32_t bit = 1u << rc;
+        if (computed & bit) return max_q[rc];
+        computed |= bit;
+        uint32_t cap = hard_q[rc];
+        if (p.start < cap) {
+            if (covering_reg_[cls][rc] != kNever) {
+                if (p.start < p.end) cap = p.start;
+            } else {
+                for (uint32_t a : inactive_reg_[cls][rc]) {
+                    const uint32_t np = piece_track_[a].next_pos;
+                    if (np >= cap || np >= p.end) continue;
+                    const uint32_t c = first_intersection_tracked(a, p, p_seg_idx, cap);
+                    if (c != kNever && c < cap) {
+                        cap = c;
+                        if (p.start >= cap) break;
+                    }
+                }
             }
         }
-    }
+        return max_q[rc] = cap;
+    };
 
     hints = hint_regs(p);
-    auto whole = [&](PReg r) { return max_q[r.code] >= p.end; };
     for (PReg r : hints) {
-        if (whole(r)) { assign(idx, r); return true; }
+        if (get_max_q(r.code) >= p.end) { assign(idx, r); return true; }
     }
-    for (int callee = 0; callee < 2; ++callee) {
-        for (PReg r : pool) {
-            if (is_callee_saved(r) == (callee == 1) && whole(r)) { assign(idx, r); return true; }
-        }
+    for (PReg r : alloc_order_[cls]) {
+        if (get_max_q(r.code) >= p.end) { assign(idx, r); return true; }
     }
     if (unsplittable_[v.id]) return false;
 
-    // A register free for a prefix that holds a use: keep it there.
     PReg best{};
     uint32_t best_q = 0;
-    // A hinted register free past the next use is kept over one free for
-    // longer: it saves a copy here, and costs a split at its conflict where
-    // the other's came later.
     const uint32_t u = next_use(p, p.start, true);
     for (PReg r : hints) {
-        if (max_q[r.code] > best_q) { best = r; best_q = max_q[r.code]; }
+        const uint32_t q = get_max_q(r.code);
+        if (q > best_q) { best = r; best_q = q; }
     }
     if (u == kNever || best_q <= u) {
         for (PReg r : pool) {
-            if (max_q[r.code] > best_q) { best = r; best_q = max_q[r.code]; }
+            const uint32_t q = get_max_q(r.code);
+            if (q > best_q) { best = r; best_q = q; }
         }
     }
     if (!best.is_valid() || best_q <= p.start) return false;
@@ -960,6 +959,7 @@ void LinearScanAllocator::run_scan() {
         return x.seq > y.seq;
     };
     scan_pos_ = 0;
+    constrained_cursor_[0] = constrained_cursor_[1] = 0;
     while (!unhandled.empty()) {
         std::pop_heap(unhandled.begin(), unhandled.end(), later);
         const uint32_t idx = unhandled.back();
@@ -969,6 +969,11 @@ void LinearScanAllocator::run_scan() {
             throw std::logic_error("register allocation: scan cursor moved backwards in " + fn_.name);
         }
         scan_pos_ = pos;
+        for (int c = 0; c < 2; ++c) {
+            const auto& ids = constrained_ids_[c];
+            size_t& cur = constrained_cursor_[c];
+            while (cur < ids.size() && ids[cur] < pos) ++cur;
+        }
         advance_active_to(pos);
         const VReg v = pieces_[idx].vreg();
         // A GC reference that is not split and lives across a call stays in

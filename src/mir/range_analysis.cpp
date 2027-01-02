@@ -567,6 +567,7 @@ void RangeAnalysis::enter_dominator_block(
 ) {
     auto set_range = [&](const Value* val, const ValueRange& r) {
         if (ValueRange* cur = current_ranges.find(val)) {
+            if (*cur == r) return;
             rollback.emplace_back(val, *cur);
             *cur = r;
         } else {
@@ -720,6 +721,31 @@ void RangeAnalysis::run_analysis(Function& fn, const DominatorTree& dom, const L
         }
     }
 
+    bool has_backedge = false;
+    bool has_single_pred_br_if = false;
+    {
+        DenseIdMap<BasicBlock, uint32_t> rpo_pos(fn.current_next_block_id());
+        for (size_t i = 0; i < rpo.size(); ++i) rpo_pos.insert(rpo[i], static_cast<uint32_t>(i));
+        for (size_t i = 0; i < rpo.size(); ++i) {
+            const BasicBlock* bb = rpo[i];
+            if (!has_backedge) {
+                for (const BasicBlock* s : bb->successors()) {
+                    if (!s) continue;
+                    const uint32_t* sp = rpo_pos.find(s);
+                    if (sp && *sp <= static_cast<uint32_t>(i)) { has_backedge = true; break; }
+                }
+            }
+            if (!has_single_pred_br_if && bb->predecessors().size() == 1) {
+                const BasicBlock* pred = bb->predecessors()[0];
+                const Instruction* term = pred ? pred->terminator() : nullptr;
+                if (term && term->opcode() == Opcode::br_if &&
+                    term->true_target().block != term->false_target().block) {
+                    has_single_pred_br_if = true;
+                }
+            }
+        }
+    }
+
     // Pass 1: Forward evaluation of instructions and block parameters in RPO.
     constexpr size_t kWidenAfter = 4;
     constexpr size_t kMaxIterations = 64;
@@ -806,7 +832,7 @@ void RangeAnalysis::run_analysis(Function& fn, const DominatorTree& dom, const L
                 }
             }
         }
-        if (!changed) {
+        if (!changed || !has_backedge) {
             converged = true;
             break;
         }
@@ -821,7 +847,7 @@ void RangeAnalysis::run_analysis(Function& fn, const DominatorTree& dom, const L
     infer_loop_induction_variables(loops);
 
     // Pass 3: Path-sensitive refinement across dominator tree.
-    if (fn.entry_block()) {
+    if (fn.entry_block() && !(converged && !has_backedge && !has_single_pred_br_if && block_ranges_.empty())) {
         pass3_initial_ranges_ = global_ranges_;
         visit_.reserve(fn.current_next_block_id());
         last_staged_.reserve(fn.current_next_value_id());

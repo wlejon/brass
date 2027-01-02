@@ -381,44 +381,60 @@ bool PeepholeOptimizer::eliminate_load_after_store(LirBlock& block) {
 }
 
 bool PeepholeOptimizer::eliminate_dead_moves(LirBlock& block) {
-    bool changed = false;
     const size_t n = block.instructions.size();
-    for (size_t i = 0; i < n; ++i) {
-        const auto& inst = *block.instructions[i];
-        if (is_protected(inst)) continue;
-
-        bool is_pure_move = (inst.opcode == LirOpcode::Mov || inst.opcode == LirOpcode::Mov32 ||
-                             inst.opcode == LirOpcode::Movsd || inst.opcode == LirOpcode::Movss ||
-                             inst.opcode == LirOpcode::Movaps || inst.opcode == LirOpcode::Vmovaps ||
-                             inst.opcode == LirOpcode::Vmovups ||
-                             inst.opcode == LirOpcode::Movabs || inst.opcode == LirOpcode::Movsx8 ||
-                             inst.opcode == LirOpcode::Movsx16 || inst.opcode == LirOpcode::Movsxd ||
-                             inst.opcode == LirOpcode::Movzx8 || inst.opcode == LirOpcode::Movzx16) &&
-                            inst.defs.size() == 1 && inst.defs[0].is_preg();
-        if (!is_pure_move) continue;
-
-        PReg target_reg = inst.defs[0].preg_val;
-        bool is_dead = false;
-
-        for (size_t j = i + 1; j < n && j - i <= kScanWindow; ++j) {
-            const auto& candidate = *block.instructions[j];
-            if (uses_register(candidate, target_reg)) {
-                break;
-            }
-            if (candidate.is_call() || candidate.is_branch() || candidate.is_terminator() || is_protected(candidate)) {
-                break;
-            }
-            // Only a full-width redefinition kills the value: an 8- or
-            // 16-bit write keeps the rest of the register.
-            if (candidate.defs.size() >= 1 && candidate.defs[0].is_preg() && candidate.defs[0].preg_val == target_reg &&
-                candidate.defs[0].size >= 4) {
-                is_dead = true;
-                break;
+    if (n <= 1) return false;
+    auto reg_cls = [](PReg r) noexcept -> int {
+        if (!r.is_valid() || r.code >= 32) return -1;
+        return r.is_gpr() ? 0 : (r.reg_class == RegClass::XMM) ? 1 : -1;
+    };
+    uint32_t next_full_def[2][32];
+    for (auto& row : next_full_def) std::fill(std::begin(row), std::end(row), UINT32_MAX);
+    auto clear_all = [&] {
+        for (auto& row : next_full_def) std::fill(std::begin(row), std::end(row), UINT32_MAX);
+    };
+    auto clear_reg = [&](PReg r) {
+        const int c = reg_cls(r);
+        if (c >= 0) next_full_def[c][r.code] = UINT32_MAX;
+    };
+    bool changed = false;
+    for (size_t j = n; j-- > 0;) {
+        const auto& inst = *block.instructions[j];
+        const bool prot = is_protected(inst);
+        bool kill = false;
+        if (!prot && inst.defs.size() == 1 && inst.defs[0].is_preg() &&
+            (inst.opcode == LirOpcode::Mov || inst.opcode == LirOpcode::Mov32 ||
+             inst.opcode == LirOpcode::Movsd || inst.opcode == LirOpcode::Movss ||
+             inst.opcode == LirOpcode::Movaps || inst.opcode == LirOpcode::Vmovaps ||
+             inst.opcode == LirOpcode::Vmovups || inst.opcode == LirOpcode::Movabs ||
+             inst.opcode == LirOpcode::Movsx8 || inst.opcode == LirOpcode::Movsx16 ||
+             inst.opcode == LirOpcode::Movsxd || inst.opcode == LirOpcode::Movzx8 ||
+             inst.opcode == LirOpcode::Movzx16)) {
+            const PReg tr = inst.defs[0].preg_val;
+            const int c = reg_cls(tr);
+            if (c >= 0 && next_full_def[c][tr.code] != UINT32_MAX &&
+                next_full_def[c][tr.code] - static_cast<uint32_t>(j) <= kScanWindow) {
+                kill = true;
             }
         }
-
-        if (is_dead) {
-            block.instructions[i].reset();
+        if (inst.is_call() || inst.is_branch() || inst.is_terminator() || prot) {
+            clear_all();
+        } else {
+            if (!inst.defs.empty() && inst.defs[0].is_preg() && inst.defs[0].size >= 4) {
+                const int c = reg_cls(inst.defs[0].preg_val);
+                if (c >= 0) next_full_def[c][inst.defs[0].preg_val.code] = static_cast<uint32_t>(j);
+            }
+            if (!inst.ignores_uses()) {
+                for (const auto& u : inst.uses) {
+                    if (u.is_preg()) clear_reg(u.preg_val);
+                    else if (u.is_mem()) { clear_reg(u.mem_val.base_preg); clear_reg(u.mem_val.index_preg); }
+                }
+            }
+            for (const auto& d : inst.defs) {
+                if (d.is_mem()) { clear_reg(d.mem_val.base_preg); clear_reg(d.mem_val.index_preg); }
+            }
+        }
+        if (kill) {
+            block.instructions[j].reset();
             stats_.dead_moves_eliminated++;
             changed = true;
         }
@@ -912,7 +928,7 @@ bool PeepholeOptimizer::optimize_block(LirBlock& block, size_t block_index) {
     changed |= eliminate_load_after_store(block);
     changed |= eliminate_dead_parallel_copy_defs(block);
     changed |= eliminate_dead_moves(block);
-    changed |= bitcast_through_slots(block);
+    if (fn_.frame.num_spill_slots > 0 || fn_.frame.has_stack_args) changed |= bitcast_through_slots(block);
     changed |= simplify_arithmetic(block);
     if (lir_arch(fn_) == Arch::x64) changed |= fold_setcc_test_jcc(block);
     changed |= simplify_branches(block, block_index);
@@ -940,10 +956,34 @@ bool PeepholeOptimizer::run_pass() {
 
 PeepholeStats PeepholeOptimizer::run() {
     constexpr size_t kMaxPasses = 8;
+    const size_t n = fn_.blocks.size();
+    std::vector<uint8_t> dirty(n, 1);
     for (size_t pass = 0; pass < kMaxPasses; ++pass) {
-        if (!run_pass()) {
-            break;
+        bool changed = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (!dirty[i]) continue;
+            dirty[i] = 0;
+            if (optimize_block(*fn_.blocks[i], i)) {
+                changed = true;
+                dirty[i] = 1;
+                if (i + 1 < n) dirty[i + 1] = 1;
+            }
         }
+        bool has_spills = false;
+        std::vector<char> zext_inherits;
+        const std::vector<char> inherits = compute_fallthrough_only(has_spills, zext_inherits);
+        bool cross = false;
+        if (has_spills) {
+            cross |= eliminate_store_after_load(inherits);
+            cross |= reuse_scratch_reloads(inherits);
+        }
+        cross |= eliminate_redundant_zext32(zext_inherits);
+        cross |= eliminate_redundant_compares(inherits);
+        if (cross) {
+            changed = true;
+            std::fill(dirty.begin(), dirty.end(), uint8_t{1});
+        }
+        if (!changed) break;
     }
     return stats_;
 }

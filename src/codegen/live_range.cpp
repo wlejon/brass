@@ -76,6 +76,7 @@ void LiveInterval::shorten_start(uint32_t from_id) {
 }
 
 void LiveInterval::add_use_pos(uint32_t id, bool is_def, bool requires_reg, PReg fixed) {
+    if (fixed.is_valid()) has_fixed_use = true;
     use_positions.push_back(UsePosition{id, is_def, requires_reg, fixed});
     start_id = std::min(start_id, id);
     end_id = std::max(end_id, id);

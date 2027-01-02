@@ -44,6 +44,7 @@ public:
     PReg assigned_preg;
     int32_t assigned_spill_slot = -1;
     bool spans_call = false;
+    bool has_fixed_use = false;
     uint32_t max_loop_depth = 0;
     PReg register_hint;
     VReg coalesce_partner;

@@ -210,11 +210,10 @@ FusedBranchInfo invert_fused_branch(FusedBranchInfo info) noexcept {
     return info;
 }
 
-BranchFusionPlan plan_branch_fusions(const LirBlock& block) {
+void plan_branch_fusions(const LirBlock& block, BranchFusionPlan& plan) {
     const size_t n = block.instructions.size();
-    BranchFusionPlan plan;
     plan.skip_inst.assign(n, 0);
-    plan.fused.resize(n);
+    plan.fused.assign(n, FusedBranchInfo{});
 
     for (size_t j = 1; j < n; ++j) {
         const LirInst& jcc = *block.instructions[j];
@@ -314,7 +313,6 @@ BranchFusionPlan plan_branch_fusions(const LirBlock& block) {
         plan.skip_inst[prod_idx] = 1;
         plan.fused[j] = info;
     }
-    return plan;
 }
 
 } // namespace
@@ -357,9 +355,18 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
     AArch64FrameLayout::compute_layout(frame_, fn_.calling_conv);
     begin_constant_pool();
 
+    size_t total_insts = 0;
+    uint32_t max_block_id = 0;
+    for (const auto& block : fn_.blocks) {
+        total_insts += block->instructions.size();
+        if (block->id > max_block_id) max_block_id = block->id;
+    }
+    buffer_.reserve(total_insts * 8 + 64);
+    block_labels_dense_.assign(max_block_id < 65536 ? size_t{max_block_id} + 1 : 0, aarch64::Label{});
+
     // 2. Create labels for all blocks
     for (const auto& block : fn_.blocks) {
-        block_labels_[block->id] = buffer_.create_label();
+        block_label(block->id) = buffer_.create_label();
     }
 
     // 3. Emit prologue at entry
@@ -369,6 +376,8 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
     // 4. Emit blocks
     const BranchThreading threading(fn_);
     threading_ = &threading;
+    BranchFusionPlan plan;
+    std::vector<uint8_t> paired_consumed;
     auto emits_nothing = [&](size_t i) {
         const auto& ins = fn_.blocks[i]->instructions;
         if (threading.skipped(i) || ins.empty()) return true;
@@ -381,7 +390,7 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
     for (size_t b_idx = 0; b_idx < fn_.blocks.size(); ++b_idx) {
         const auto& block = fn_.blocks[b_idx];
         if (threading.skipped(b_idx)) {
-            buffer_.bind(block_labels_[block->id]);
+            buffer_.bind(block_label(block->id));
             continue;
         }
         if (b_idx > 0) {
@@ -391,7 +400,7 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
                 buffer_.align(16);
             }
         }
-        buffer_.bind(block_labels_[block->id]);
+        buffer_.bind(block_label(block->id));
         result.block_offsets[block->id] = buffer_.size();
 
         if (block->is_landing_pad) {
@@ -426,8 +435,8 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
         const size_t n_insts = block->instructions.size();
         const ClosingBranches closing = closing_branches(fn_, b_idx);
         const size_t limit = n_insts - closing.count;
-        const BranchFusionPlan plan = plan_branch_fusions(*block);
-        std::vector<uint8_t> paired_consumed(limit, 0);
+        plan_branch_fusions(*block, plan);
+        paired_consumed.assign(limit, 0);
 
         for (size_t i_idx = 0; i_idx < limit; ++i_idx) {
             if (plan.skip_inst[i_idx] || paired_consumed[i_idx]) continue;
@@ -442,7 +451,7 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
             }
             if (inst.opcode == LirOpcode::Jcc && plan.fused[i_idx].kind != FusedBranchKind::None) {
                 const uint32_t target = threading.target(inst.uses[0].label_id);
-                emit_fused_branch(plan.fused[i_idx], block_labels_[target]);
+                emit_fused_branch(plan.fused[i_idx], block_label(target));
                 continue;
             }
             if (try_emit_load_store_pair(*block, i_idx, limit, plan.skip_inst, paired_consumed)) {
@@ -467,17 +476,17 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
             const FusedBranchInfo fb = plan.fused[jcc_idx];
 
             if (falls_to(false_target)) {
-                if (fb.kind != FusedBranchKind::None) emit_fused_branch(fb, block_labels_[true_target]);
-                else enc_.b(to_aarch64_cond(jcc.condition), block_labels_[true_target]);
+                if (fb.kind != FusedBranchKind::None) emit_fused_branch(fb, block_label(true_target));
+                else enc_.b(to_aarch64_cond(jcc.condition), block_label(true_target));
                 prev_falls_through = true;
             } else if (falls_to(true_target)) {
-                if (fb.kind != FusedBranchKind::None) emit_fused_branch(invert_fused_branch(fb), block_labels_[false_target]);
-                else enc_.b(to_aarch64_cond(invert(jcc.condition)), block_labels_[false_target]);
+                if (fb.kind != FusedBranchKind::None) emit_fused_branch(invert_fused_branch(fb), block_label(false_target));
+                else enc_.b(to_aarch64_cond(invert(jcc.condition)), block_label(false_target));
                 prev_falls_through = true;
             } else {
-                if (fb.kind != FusedBranchKind::None) emit_fused_branch(fb, block_labels_[true_target]);
-                else enc_.b(to_aarch64_cond(jcc.condition), block_labels_[true_target]);
-                enc_.b(block_labels_[false_target]);
+                if (fb.kind != FusedBranchKind::None) emit_fused_branch(fb, block_label(true_target));
+                else enc_.b(to_aarch64_cond(jcc.condition), block_label(true_target));
+                enc_.b(block_label(false_target));
                 prev_falls_through = false;
             }
         } else if (closing.count == 1) {
@@ -487,7 +496,7 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
             }
             const uint32_t target = threading.target(closing.other);
             if (!falls_to(target)) {
-                enc_.b(block_labels_[target]);
+                enc_.b(block_label(target));
                 prev_falls_through = false;
             } else {
                 prev_falls_through = true;

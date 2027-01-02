@@ -72,6 +72,32 @@ BranchThreading::BranchThreading(const LirFunction& fn) {
     skip_.assign(n, 0);
     head_.assign(n, 0);
     if (n == 0) return;
+    if (n == 1) {
+        const LirBlock& b0 = *fn.blocks[0];
+        bool depths_known = fn.loop_depths_computed || b0.loop_depth > 0;
+        bool entered_out = !depths_known;
+        if (depths_known) {
+            for (const LirBlock* p : b0.predecessors) {
+                if (p && p->loop_depth < b0.loop_depth) { entered_out = true; break; }
+            }
+        }
+        if (entered_out) {
+            const ClosingBranches c = closing_branches(fn, 0);
+            const size_t body = b0.instructions.size() - c.count;
+            for (size_t k = 0; k < body; ++k) {
+                const LirInst& inst = *b0.instructions[k];
+                if (!inst.is_branch()) continue;
+                for (const auto& u : inst.uses) {
+                    if (u.is_label() && u.label_id == b0.id) { head_[0] = 1; break; }
+                }
+                if (head_[0]) break;
+            }
+            if (!head_[0] && c.count > 0 && ((c.conditional && c.taken == b0.id) || c.other == b0.id)) {
+                head_[0] = 1;
+            }
+        }
+        return;
+    }
     std::vector<uint32_t> pos(forward_.size(), UINT32_MAX);
     for (size_t i = 0; i < n; ++i) pos[fn.blocks[i]->id] = static_cast<uint32_t>(i);
 

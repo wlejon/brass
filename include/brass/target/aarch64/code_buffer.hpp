@@ -71,11 +71,15 @@ public:
         bytes_.push_back(static_cast<uint8_t>((val >> 8) & 0xFF));
     }
 
+    void reserve(size_t n) { bytes_.reserve(n); }
+
     void emit32(uint32_t val) {
-        bytes_.push_back(static_cast<uint8_t>(val & 0xFF));
-        bytes_.push_back(static_cast<uint8_t>((val >> 8) & 0xFF));
-        bytes_.push_back(static_cast<uint8_t>((val >> 16) & 0xFF));
-        bytes_.push_back(static_cast<uint8_t>((val >> 24) & 0xFF));
+        const size_t n = bytes_.size();
+        bytes_.resize(n + 4);
+        bytes_[n] = static_cast<uint8_t>(val & 0xFF);
+        bytes_[n + 1] = static_cast<uint8_t>((val >> 8) & 0xFF);
+        bytes_[n + 2] = static_cast<uint8_t>((val >> 16) & 0xFF);
+        bytes_[n + 3] = static_cast<uint8_t>((val >> 24) & 0xFF);
     }
 
     void emit64(uint64_t val) {

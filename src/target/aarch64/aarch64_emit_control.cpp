@@ -404,13 +404,13 @@ void AArch64EmitContext::emit_control_instruction(const LirInst& inst) {
     switch (inst.opcode) {
         case LirOpcode::Jmp: {
             const uint32_t id = threading_ ? threading_->target(inst.uses[0].label_id) : inst.uses[0].label_id;
-            enc_.b(block_labels_[id]);
+            enc_.b(block_label(id));
             break;
         }
 
         case LirOpcode::Jcc: {
             const uint32_t id = threading_ ? threading_->target(inst.uses[0].label_id) : inst.uses[0].label_id;
-            enc_.b(to_aarch64_cond(inst.condition), block_labels_[id]);
+            enc_.b(to_aarch64_cond(inst.condition), block_label(id));
             break;
         }
 

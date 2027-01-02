@@ -1,4 +1,5 @@
 #include "bounds_check_elim_internal.hpp"
+#include <array>
 #include <brass/mir/builder.hpp>
 #include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/memory_ssa.hpp>
@@ -176,6 +177,18 @@ public:
     }
 
     bool run() {
+        bool any_branch_or_guard = false;
+        for (const BasicBlock* bb : fn_.blocks()) {
+            if (!bb) continue;
+            for (const Instruction* inst : *bb) {
+                if (inst && (inst->opcode() == Opcode::guard || inst->opcode() == Opcode::br_if)) {
+                    any_branch_or_guard = true;
+                    break;
+                }
+            }
+            if (any_branch_or_guard) break;
+        }
+        if (!any_branch_or_guard) return false;
         struct Marks {
             size_t facts;
             size_t loads;
@@ -334,17 +347,48 @@ private:
         return true;
     }
 
+    static bool is_canon_opcode(Opcode op) noexcept {
+        switch (op) {
+            case Opcode::sext_i64: case Opcode::zext_i64: case Opcode::load:
+            case Opcode::lshr: case Opcode::ashr: case Opcode::shl:
+            case Opcode::add: case Opcode::sub: case Opcode::mul:
+            case Opcode::and_: case Opcode::xor_: return true;
+            default: return false;
+        }
+    }
+
     const Value* canonicalize(const Value* v, const BasicBlock* bb, int depth = 0) const {
         if (depth == 0) {
-            canon_memo_.clear();
+            if (!v || !v->is_instruction()) return v;
+            const Instruction* d = v->defining_instruction();
+            if (!d || !is_canon_opcode(d->opcode())) return v;
+            if (++canon_gen_ == 0) {
+                for (CanonSlot& s : canon_memo_) s.gen = 0;
+                canon_gen_ = 1;
+            }
             canon_budget_ = 64;
         }
         if (!v || depth > 4 || canon_budget_ <= 0) return v;
         const CanonKey key{v, bb, depth};
-        if (auto it = canon_memo_.find(key); it != canon_memo_.end()) return it->second;
+        const size_t mask = canon_memo_.size() - 1;
+        size_t slot = CanonKeyHash{}(key) & mask;
+        for (size_t step = 0; step <= mask; ++step) {
+            CanonSlot& cs = canon_memo_[slot];
+            if (cs.gen != canon_gen_) break;
+            if (cs.key == key) return cs.val;
+            slot = (slot + 1) & mask;
+        }
         --canon_budget_;
         const Value* c = canonicalize_uncached(v, bb, depth);
-        canon_memo_.emplace(key, c);
+        size_t wslot = CanonKeyHash{}(key) & mask;
+        for (size_t step = 0; step <= mask; ++step) {
+            CanonSlot& ws = canon_memo_[wslot];
+            if (ws.gen != canon_gen_ || ws.key == key) {
+                ws = {key, c, canon_gen_};
+                break;
+            }
+            wslot = (wslot + 1) & mask;
+        }
         return c;
     }
 
@@ -367,8 +411,8 @@ private:
             const auto bucket = load_index_.find(load_key(d));
             if (bucket == load_index_.end()) return v;
             int scanned = 0;
-            for (auto it = bucket->second.rbegin(); it != bucket->second.rend() && scanned < 32 && canon_budget_ > 0; ++it, ++scanned) {
-                const Instruction* dl = dom_loads_[*it];
+            for (size_t cur_i = bucket->second; cur_i != kNone && scanned < 32 && canon_budget_ > 0; cur_i = prev_load_[cur_i], ++scanned) {
+                const Instruction* dl = dom_loads_[cur_i];
                 if (dl == d) continue;
                 if (canonicalize(dl->operand(0), dl->parent(), depth + 1) == c_base && is_load_preserved(dl, d)) {
                     return dl->result();
@@ -385,8 +429,8 @@ private:
             const auto bucket = expr_index_.find(ExprKey{d->opcode(), d->type(), c0});
             if (bucket == expr_index_.end()) return v;
             int scanned = 0;
-            for (auto it = bucket->second.rbegin(); it != bucket->second.rend() && scanned < 32; ++it, ++scanned) {
-                const DomExpr& de = dom_exprs_[*it];
+            for (size_t cur_i = bucket->second; cur_i != kNone && scanned < 32; cur_i = prev_expr_[cur_i], ++scanned) {
+                const DomExpr& de = dom_exprs_[cur_i];
                 int64_t de_const = 0;
                 if (de.op1 == c1 || (has_c1 && bce_get_const_int(de.op1, de_const) && de_const == c1_const)) {
                     return de.result;
@@ -863,26 +907,37 @@ private:
             return h ^ (tag + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
         }
     };
+    static constexpr size_t kNone = SIZE_MAX;
     void push_load(const Instruction* l) {
-        load_index_[load_key(l)].push_back(dom_loads_.size());
+        const size_t idx = dom_loads_.size();
+        auto [it, inserted] = load_index_.emplace(load_key(l), idx);
+        prev_load_.push_back(inserted ? kNone : it->second);
+        it->second = idx;
         dom_loads_.push_back(l);
     }
     void push_expr(const DomExpr& e) {
-        expr_index_[ExprKey{e.op, e.type, e.op0}].push_back(dom_exprs_.size());
+        const size_t idx = dom_exprs_.size();
+        auto [it, inserted] = expr_index_.emplace(ExprKey{e.op, e.type, e.op0}, idx);
+        prev_expr_.push_back(inserted ? kNone : it->second);
+        it->second = idx;
         dom_exprs_.push_back(e);
     }
     void truncate_loads(size_t n) {
         while (dom_loads_.size() > n) {
-            auto it = load_index_.find(load_key(dom_loads_.back()));
-            it->second.pop_back();
+            const size_t idx = dom_loads_.size() - 1;
+            auto it = load_index_.find(load_key(dom_loads_[idx]));
+            it->second = prev_load_[idx];
+            prev_load_.pop_back();
             dom_loads_.pop_back();
         }
     }
     void truncate_exprs(size_t n) {
         while (dom_exprs_.size() > n) {
-            const DomExpr& e = dom_exprs_.back();
+            const size_t idx = dom_exprs_.size() - 1;
+            const DomExpr& e = dom_exprs_[idx];
             auto it = expr_index_.find(ExprKey{e.op, e.type, e.op0});
-            it->second.pop_back();
+            it->second = prev_expr_[idx];
+            prev_expr_.pop_back();
             dom_exprs_.pop_back();
         }
     }
@@ -894,8 +949,10 @@ private:
     };
     std::vector<PartitionFact> partitions_;
     mutable std::optional<MemorySSA> mssa_;
-    std::unordered_map<uint64_t, std::vector<size_t>> load_index_;
-    std::unordered_map<ExprKey, std::vector<size_t>, ExprKeyHash> expr_index_;
+    std::unordered_map<uint64_t, size_t> load_index_;
+    std::vector<size_t> prev_load_;
+    std::unordered_map<ExprKey, size_t, ExprKeyHash> expr_index_;
+    std::vector<size_t> prev_expr_;
     std::vector<const Instruction*> non_call_writers_;
     bool has_calls_ = false;
     mutable bool calls_built_ = false;
@@ -903,7 +960,13 @@ private:
     bool users_built_ = false;
     DenseIdMap<Value, std::vector<Instruction*>> users_;
 
-    mutable std::unordered_map<CanonKey, const Value*, CanonKeyHash> canon_memo_;
+    struct CanonSlot {
+        CanonKey key{nullptr, nullptr, 0};
+        const Value* val = nullptr;
+        uint32_t gen = 0;
+    };
+    mutable std::array<CanonSlot, 256> canon_memo_{};
+    mutable uint32_t canon_gen_ = 1;
     mutable std::unordered_map<std::pair<const Instruction*, const Instruction*>, bool, PairHash> preserved_memo_;
     mutable int canon_budget_ = 0;
 };

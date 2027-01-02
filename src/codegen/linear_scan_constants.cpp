@@ -332,10 +332,12 @@ LinearScanAllocator::HintRegs LinearScanAllocator::hint_regs(const AllocPiece& p
     }
     // 4. Fixed register uses inside `p` and fixed_preg_hints_ (including
     //    unassigned direct copy partners' fixed hints).
-    const auto& uses = p.base->use_positions;
-    auto it = std::lower_bound(uses.begin(), uses.end(), p.from,
-        [](const UsePosition& u, uint32_t x) { return u.inst_id < x; });
-    for (; it != uses.end() && it->inst_id <= p.to; ++it) add(it->fixed_reg);
+    if (p.base->has_fixed_use) {
+        const auto& uses = p.base->use_positions;
+        auto it = std::lower_bound(uses.begin(), uses.end(), p.from,
+            [](const UsePosition& u, uint32_t x) { return u.inst_id < x; });
+        for (; it != uses.end() && it->inst_id <= p.to; ++it) add(it->fixed_reg);
+    }
     if (v.id < fixed_preg_hints_.size()) {
         for (PReg r : fixed_preg_hints_[v.id]) add(r);
     }

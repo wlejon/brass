@@ -400,7 +400,16 @@ bool PeepholeOptimizer::eliminate_store_after_load(const std::vector<char>& inhe
     // Slots ever read at a width other than 4 bytes cannot skip an 8-byte
     // spill-back after a 4-byte reload, because upper bits [32..63] in the
     // slot might still differ from the zero-extended reload.
-    std::unordered_set<int32_t> wide_read_slots;
+    std::vector<uint8_t> wide_dense;
+    std::unordered_set<int32_t> wide_overflow;
+    auto mark_wide = [&](int32_t slot) {
+        if (slot >= 0 && slot < 65536) {
+            if (static_cast<size_t>(slot) >= wide_dense.size()) wide_dense.resize(static_cast<size_t>(slot) + 1, 0);
+            wide_dense[static_cast<size_t>(slot)] = 1;
+        } else {
+            wide_overflow.insert(slot);
+        }
+    };
     for (const auto& b : fn_.blocks) {
         for (const auto& ip : b->instructions) {
             if (!ip) continue;
@@ -408,16 +417,20 @@ bool PeepholeOptimizer::eliminate_store_after_load(const std::vector<char>& inhe
                 for (size_t m = 0; m < ip->uses.size(); ++m) {
                     const LirOperand& u = ip->uses[m];
                     if (u.is_spill_slot() && (u.size != 4 || (m < ip->defs.size() && ip->defs[m].size != 4))) {
-                        wide_read_slots.insert(u.spill_slot);
+                        mark_wide(u.spill_slot);
                     }
                 }
             } else {
                 for (const LirOperand& u : ip->uses) {
-                    if (u.is_spill_slot() && u.size != 4) wide_read_slots.insert(u.spill_slot);
+                    if (u.is_spill_slot() && u.size != 4) mark_wide(u.spill_slot);
                 }
             }
         }
     }
+    auto is_wide_read = [&](int32_t slot) noexcept {
+        if (slot >= 0 && static_cast<size_t>(slot) < wide_dense.size()) return wide_dense[static_cast<size_t>(slot)] != 0;
+        return !wide_overflow.empty() && wide_overflow.count(slot) != 0;
+    };
     auto aliases_slot_mem = [&](const LirOperand& d, int32_t slot) noexcept {
         return ::brass::codegen::aliases_slot_mem(d, slot, fp, sp);
     };
@@ -437,7 +450,7 @@ bool PeepholeOptimizer::eliminate_store_after_load(const std::vector<char>& inhe
             if (h.reg == reg && h.slot == slot && h.is_gpr == is_gpr) {
                 if (h.def_sz == reg_sz && h.slot_sz == slot_sz && h.is_32_gpr == is_32_gpr) return true;
                 if (is_gpr && h.is_32_gpr && h.def_sz == 4 && h.slot_sz == 4 &&
-                    !is_32_gpr && reg_sz == 8 && slot_sz == 8 && !wide_read_slots.count(slot)) {
+                    !is_32_gpr && reg_sz == 8 && slot_sz == 8 && !is_wide_read(slot)) {
                     return true;
                 }
             }

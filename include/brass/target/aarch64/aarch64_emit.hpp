@@ -75,7 +75,12 @@ private:
     aarch64::AArch64Encoder enc_;
     std::vector<codegen::SafepointRecord> safepoints_;
     std::vector<StackMapRecord> stack_map_records_;
+    std::vector<aarch64::Label> block_labels_dense_;
     std::unordered_map<uint32_t, aarch64::Label> block_labels_;
+    aarch64::Label& block_label(uint32_t id) {
+        if (id < block_labels_dense_.size()) return block_labels_dense_[id];
+        return block_labels_[id];
+    }
     std::vector<runtime::PatchSite> patch_sites_;
     std::unordered_map<int32_t, uint64_t> constant_slot_values_;
     std::unordered_map<uint64_t, aarch64::Label> pool_labels_;

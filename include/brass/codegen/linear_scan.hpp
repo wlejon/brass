@@ -86,6 +86,8 @@ private:
 
     std::vector<PReg> available_gprs_;
     std::vector<PReg> available_xmms_;
+    uint32_t pool_mask_[2] = {0, 0};
+    std::vector<PReg> alloc_order_[2];
 
     uint32_t used_callee_gprs_ = 0;
     uint32_t used_callee_xmms_ = 0;
@@ -106,7 +108,8 @@ private:
         return a < b ? (uint64_t{a} << 32) | b : (uint64_t{b} << 32) | a;
     }
     std::vector<std::vector<PReg>> fixed_preg_hints_;
-    std::unordered_multimap<uint64_t, PReg> vreg_at_preg_hints_;
+    ScratchVector<std::pair<uint64_t, PReg>> vreg_at_preg_hints_;
+    ScratchVector<uint8_t> has_preg_hint_;
 
     // Per register class, the instructions that can block a register for a
     // value live across them, in id order: `clob` are clobbers, registers
@@ -192,6 +195,7 @@ private:
     std::vector<RegEvent> reg_events_;
     uint32_t next_seq_ = 0;
     uint32_t scan_pos_ = 0;
+    size_t constrained_cursor_[2] = {0, 0};
 
     struct BlockSpan {
         const LirBlock* block = nullptr;
