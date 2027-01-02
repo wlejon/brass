@@ -223,13 +223,13 @@ ObjectFile ModuleCompiler::compile_impl(const Module& mod, bool consume) {
         if (fns.size() > 256 && thread_is_background()) give_back_freed_memory();
         const Function& fn = *fns[i];
         if (function_cache_) {
-            std::string wrap_callee;
+            cache::FunctionCacheMapping mapping;
             const cache::CacheKey key =
-                cache::compute_function_cache_key(mod, fn, cfg, pure_leaves_ptr, &wrap_callee);
+                cache::compute_function_cache_key(mod, fn, cfg, pure_leaves_ptr, &mapping);
             if (key.valid) {
                 if (auto art = function_cache_->get(key)) {
                     if (auto decoded = cache::decode_emitted_function(
-                            art->bytes("fn"), cfg.cc, fn.name(), wrap_callee)) {
+                            art->bytes("fn"), cfg.cc, fn.name(), mapping)) {
                         emitted[i] = std::move(*decoded);
                         maybe_release(fn);
                         return;
@@ -238,7 +238,7 @@ ObjectFile ModuleCompiler::compile_impl(const Module& mod, bool consume) {
                 emitted[i] = detail::compile_function(mod, fn, cfg);
                 if (emitted[i].emitted && emitted[i].companions.empty()) {
                     const std::vector<uint8_t> blob =
-                        cache::encode_emitted_function(emitted[i], mod.debug_context(), fn.name(), wrap_callee);
+                        cache::encode_emitted_function(emitted[i], mod.debug_context(), fn.name(), mapping);
                     function_cache_->put(key, {cache::BlobRef("fn", blob)});
                 }
                 maybe_release(fn);

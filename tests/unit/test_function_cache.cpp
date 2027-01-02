@@ -300,3 +300,76 @@ TEST_CASE("FunctionCache: exception scopes survive cache hit") {
     REQUIRE(et1->scopes()[0].end_offset == et2->scopes()[0].end_offset);
     REQUIRE(et1->scopes()[0].landing_pad_offset == et2->scopes()[0].landing_pad_offset);
 }
+
+TEST_CASE("FunctionCache: cross-unit module-local symbol remapping hits and rewrites relocations") {
+    TempDirGuard tmp{make_temp_dir("xmod")};
+    cache::ArtifactCache fn_cache(tmp.dir, 16ULL * 1024 * 1024, /*shard_subdirs=*/true);
+
+    auto make_unit = [](const char* unit_tag, const char* helper_name, const char* caller_name) {
+        auto mod = std::make_unique<Module>(unit_tag);
+        const std::string wb = std::string("__bronze_wb_stub_") + unit_tag;
+        const std::string ic = std::string("__bronze_ic_table_") + unit_tag;
+        const std::string str_sym = std::string("__bronze_str_") + unit_tag;
+        mod->set_write_barrier_symbol(wb);
+        mod->define_string_symbol(str_sym, "shared_lit");
+
+        Function* helper = mod->create_function(helper_name, Type::i64(), {Type::i64()});
+        {
+            Builder b(*mod);
+            b.set_function(helper);
+            BasicBlock* e = b.append_block("entry");
+            Value* x = b.add_block_param(e, Type::i64());
+            b.position_at_end(e);
+            b.build_ret(b.build_add(x, b.build_iconst_i64(1)));
+        }
+
+        Function* fn = mod->create_function(caller_name, Type::i64(), {Type::i64()});
+        {
+            Builder b(*mod);
+            b.set_function(fn);
+            BasicBlock* e = b.append_block("entry");
+            Value* x = b.add_block_param(e, Type::i64());
+            b.position_at_end(e);
+            Value* tbl = b.build_func_addr(ic);
+            Value* lit = b.build_func_addr(str_sym);
+            Value* r = b.build_call(helper_name, Type::i64(), {x});
+            Value* w = b.build_call(wb, Type::i64(), {tbl, lit});
+            b.build_ret(b.build_add(r, w));
+        }
+        return mod;
+    };
+
+    auto m1 = make_unit("u1", "mod1.helper", "mod1.caller");
+    object::ModuleCompiler mc(Target::host());
+    mc.set_function_cache(&fn_cache);
+    object::ObjectFile o1 = mc.compile(*m1);
+    REQUIRE(fn_cache.stats().stores == 2);
+    REQUIRE(fn_cache.stats().hits == 0);
+
+    auto m2 = make_unit("u2", "mod99.helper", "mod99.caller");
+    object::ObjectFile o2 = mc.compile(*m2);
+    // Both helper and caller must hit across distinct module-local names & symbols!
+    REQUIRE(fn_cache.stats().stores == 2);
+    REQUIRE(fn_cache.stats().hits == 2);
+
+    const auto* t1 = o1.get_section(".text");
+    const auto* t2 = o2.get_section(".text");
+    REQUIRE(t1 != nullptr && t2 != nullptr);
+    REQUIRE(t1->data == t2->data);
+
+    // Every relocation in m2 must reference u2 / mod99 names, never u1 / mod1.
+    bool saw_helper = false, saw_wb = false, saw_ic = false, saw_str = false;
+    for (const auto& rel : t2->relocations) {
+        const auto& sym = rel.symbol_name;
+        REQUIRE(sym.find("u1") == std::string::npos);
+        REQUIRE(sym.find("mod1") == std::string::npos);
+        if (sym.find("mod99.helper") != std::string::npos) saw_helper = true;
+        if (sym.find("__bronze_wb_stub_u2") != std::string::npos) saw_wb = true;
+        if (sym.find("__bronze_ic_table_u2") != std::string::npos) saw_ic = true;
+        if (sym.find("__bronze_str_u2") != std::string::npos) saw_str = true;
+    }
+    REQUIRE(saw_helper);
+    REQUIRE(saw_wb);
+    REQUIRE(saw_ic);
+    REQUIRE(saw_str);
+}

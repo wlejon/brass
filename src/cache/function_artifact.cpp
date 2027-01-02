@@ -108,36 +108,92 @@ struct SymSubst {
     std::string fn_entry_cell;
     std::string wrap_callee;
     std::string wrap_entry_cell;
+    std::string wb_stub;
+    const std::vector<std::string>* syms = nullptr;
+    std::unordered_map<std::string_view, std::string> sym_to_ph;
 
-    SymSubst(std::string_view fn, std::string_view wrap)
+    SymSubst(std::string_view fn, const FunctionCacheMapping& mapping)
         : fn_name(fn),
           fn_cold(std::string(fn) + ".cold"),
           fn_hot(std::string(fn) + ".hot"),
           fn_entry_cell(std::string(kEntryCellPrefix) + std::string(fn)),
-          wrap_callee(wrap),
-          wrap_entry_cell(wrap.empty() ? std::string{} : std::string(kEntryCellPrefix) + std::string(wrap)) {}
+          wrap_callee(mapping.wrap_callee),
+          wrap_entry_cell(mapping.wrap_callee.empty()
+                              ? std::string{}
+                              : std::string(kEntryCellPrefix) + mapping.wrap_callee),
+          wb_stub(mapping.wb_stub),
+          syms(&mapping.syms) {
+        sym_to_ph.reserve(mapping.syms.size());
+        for (size_t i = 0; i < mapping.syms.size(); ++i) {
+            sym_to_ph.emplace(mapping.syms[i], "<SYM" + std::to_string(i) + ">");
+        }
+    }
 
     std::string_view to_placeholder(std::string_view s) const noexcept {
         if (s.empty()) return s;
         if (s == fn_name) return "<SELF>";
-        if (s == fn_cold) return "<SELF>.cold";
-        if (s == fn_hot) return "<SELF>.hot";
         if (s == fn_entry_cell) return "__bronze_entry_<SELF>";
         if (!wrap_callee.empty()) {
             if (s == wrap_callee) return "<WRAP_CALLEE>";
             if (s == wrap_entry_cell) return "__bronze_entry_<WRAP_CALLEE>";
         }
+        if (!wb_stub.empty() && s == wb_stub) return "<WB_STUB>";
+        if (auto it = sym_to_ph.find(s); it != sym_to_ph.end()) return it->second;
+        if (s == fn_cold) return "<SELF>.cold";
+        if (s == fn_hot) return "<SELF>.hot";
         return s;
     }
 
-    std::string from_placeholder(const std::string& s) const {
+    std::string from_placeholder(const std::string& s, bool& ok) const {
         if (s == "<SELF>") return fn_name;
         if (s == "<SELF>.cold") return fn_cold;
         if (s == "<SELF>.hot") return fn_hot;
         if (s == "__bronze_entry_<SELF>") return fn_entry_cell;
-        if (!wrap_callee.empty()) {
-            if (s == "<WRAP_CALLEE>") return wrap_callee;
-            if (s == "__bronze_entry_<WRAP_CALLEE>") return wrap_entry_cell;
+        if (s == "<WRAP_CALLEE>") {
+            if (wrap_callee.empty()) {
+                ok = false;
+                return {};
+            }
+            return wrap_callee;
+        }
+        if (s == "__bronze_entry_<WRAP_CALLEE>") {
+            if (wrap_callee.empty()) {
+                ok = false;
+                return {};
+            }
+            return wrap_entry_cell;
+        }
+        if (s == "<WB_STUB>") {
+            if (wb_stub.empty()) {
+                ok = false;
+                return {};
+            }
+            return wb_stub;
+        }
+        if (s.size() > 5 && s.compare(0, 4, "<SYM") == 0 && s.back() == '>') {
+            if (s.size() > 6 && s[4] == '0') {
+                ok = false;
+                return {};
+            }
+            size_t idx = 0;
+            for (size_t i = 4; i + 1 < s.size(); ++i) {
+                const char c = s[i];
+                if (c < '0' || c > '9') {
+                    ok = false;
+                    return {};
+                }
+                const size_t digit = static_cast<size_t>(c - '0');
+                if (idx > (SIZE_MAX - digit) / 10) {
+                    ok = false;
+                    return {};
+                }
+                idx = idx * 10 + digit;
+            }
+            if (!syms || idx >= syms->size()) {
+                ok = false;
+                return {};
+            }
+            return (*syms)[idx];
         }
         return s;
     }
@@ -359,7 +415,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     out.emitted = r.b();
     out.alignment = r.u32();
     out.symbol_binding = static_cast<object::SymbolBinding>(r.u8());
-    out.local_alias_name = sub.from_placeholder(r.str());
+    out.local_alias_name = sub.from_placeholder(r.str(), r.ok);
     out.code = r.bytes();
 
     const uint32_t reloc_n = r.count(21);
@@ -369,15 +425,15 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
         auto& rel = out.relocations[i];
         rel.offset = static_cast<size_t>(r.u64());
         rel.kind = static_cast<object::RelocKind>(r.u8());
-        rel.symbol_name = sub.from_placeholder(r.str());
+        rel.symbol_name = sub.from_placeholder(r.str(), r.ok);
         rel.addend = r.i64();
         rel.symbol_index = 0;
         if (!r.ok || rel.offset >= out.code.size()) return false;
     }
 
     object::CompiledFunctionInfo& cfi = out.info;
-    cfi.name = sub.from_placeholder(r.str());
-    cfi.cold_parent = sub.from_placeholder(r.str());
+    cfi.name = sub.from_placeholder(r.str(), r.ok);
+    cfi.cold_parent = sub.from_placeholder(r.str(), r.ok);
     cfi.text_size = static_cast<size_t>(r.u64());
     cfi.prologue_size = static_cast<size_t>(r.u64());
     cfi.return_type = Type(static_cast<TypeKind>(r.u8()));
@@ -439,7 +495,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
 
     // FunctionStackMap
     FunctionStackMap& sm = cfi.stack_map;
-    sm.function_name = sub.from_placeholder(r.str());
+    sm.function_name = sub.from_placeholder(r.str(), r.ok);
     sm.code_size = r.u32();
     sm.slot_area_lo = r.i32();
     sm.slot_area_hi = r.i32();
@@ -482,18 +538,18 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     cfi.patch_sites.resize(ps_n);
     for (uint32_t i = 0; i < ps_n; ++i) {
         auto& ps = cfi.patch_sites[i];
-        ps.name = sub.from_placeholder(r.str());
+        ps.name = sub.from_placeholder(r.str(), r.ok);
         ps.kind = static_cast<runtime::PatchKind>(r.u8());
         ps.code_offset = static_cast<size_t>(r.u64());
         ps.imm_offset = static_cast<size_t>(r.u64());
         ps.inst_size = static_cast<size_t>(r.u64());
         ps.initial_value = r.i64();
-        ps.target_symbol = sub.from_placeholder(r.str());
+        ps.target_symbol = sub.from_placeholder(r.str(), r.ok);
         if (!r.ok) return false;
     }
 
     // ExceptionTable
-    const std::string et_name = sub.from_placeholder(r.str());
+    const std::string et_name = sub.from_placeholder(r.str(), r.ok);
     const uint32_t et_code_sz = r.u32();
     runtime::FunctionExceptionTable et(et_name, 0, et_code_sz);
     et.set_frame_size(r.u32());
@@ -536,7 +592,7 @@ bool read_one_emitted(Reader& r, object::detail::EmittedFunction& out,
     st.load_after_store_eliminated = r.u64();
 
     // FunctionDebugTable
-    out.debug_table.set_function_name(sub.from_placeholder(r.str()));
+    out.debug_table.set_function_name(sub.from_placeholder(r.str(), r.ok));
     out.debug_table.set_code_size(r.u32());
     out.debug_table.set_decl_file(r.u32());
     out.debug_table.set_decl_line(r.u32());
@@ -575,8 +631,8 @@ std::vector<uint8_t> encode_emitted_function(
     const object::detail::EmittedFunction& emitted,
     const DebugContext& src_debug,
     std::string_view fn_name,
-    std::string_view wrap_callee) {
-    SymSubst sub(fn_name, wrap_callee);
+    const FunctionCacheMapping& mapping) {
+    SymSubst sub(fn_name, mapping);
     LocalDebugBuilder dbg(src_debug);
 
     Writer body;
@@ -610,7 +666,7 @@ std::optional<object::detail::EmittedFunction> decode_emitted_function(
     std::span<const uint8_t> bytes,
     const CallingConvention& cc,
     std::string_view fn_name,
-    std::string_view wrap_callee) {
+    const FunctionCacheMapping& mapping) {
     Reader r(bytes);
     const uint32_t magic = r.u32();
     const uint32_t version = r.u32();
@@ -634,7 +690,7 @@ std::optional<object::detail::EmittedFunction> decode_emitted_function(
     }
     if (!r.ok) return std::nullopt;
 
-    SymSubst sub(fn_name, wrap_callee);
+    SymSubst sub(fn_name, mapping);
     object::detail::EmittedFunction out;
     if (!read_one_emitted(r, out, cc, sub)) return std::nullopt;
 
