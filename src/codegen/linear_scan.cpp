@@ -183,6 +183,30 @@ void LinearScanAllocator::build_coalesce_hints() {
             }
         }
     }
+    auto dedup = [](auto& vec, auto key_fn) {
+        if (vec.size() <= 1) return;
+        size_t out = 0;
+        if (vec.size() <= 16) {
+            for (size_t i = 0; i < vec.size(); ++i) {
+                const auto k = key_fn(vec[i]);
+                bool dup = false;
+                for (size_t j = 0; j < out; ++j) if (key_fn(vec[j]) == k) { dup = true; break; }
+                if (!dup) vec[out++] = vec[i];
+            }
+        } else {
+            std::unordered_set<uint32_t> seen;
+            seen.reserve(vec.size());
+            for (size_t i = 0; i < vec.size(); ++i) {
+                if (seen.insert(key_fn(vec[i])).second) vec[out++] = vec[i];
+            }
+        }
+        vec.resize(out);
+    };
+    for (size_t v = 0; v < nv; ++v) {
+        dedup(coalesce_hints_[v], [](const CoalesceHint& h) { return h.partner.id; });
+        dedup(coalesce_weak_hints_[v], [](VReg r) { return r.id; });
+        dedup(fixed_preg_hints_[v], [](PReg r) { return (static_cast<uint32_t>(r.reg_class) << 8) | r.code; });
+    }
 }
 
 uint8_t LinearScanAllocator::shuffle_tag(ShuffleCause cause, VReg v) const {

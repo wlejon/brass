@@ -78,6 +78,10 @@ uint32_t LinearScanAllocator::new_piece(const LiveInterval* base, uint32_t from,
     pieces_.push_back(p);
     PieceTrack tr;
     tr.seg_idx = static_cast<uint32_t>(first - segs.begin());
+    const auto& uses = base->use_positions;
+    tr.use_idx = static_cast<uint32_t>(
+        std::lower_bound(uses.begin(), uses.end(), from,
+                         [](const UsePosition& u, uint32_t v) { return u.inst_id < v; }) - uses.begin());
     piece_track_.push_back(tr);
     return static_cast<uint32_t>(pieces_.size() - 1);
 }
@@ -107,6 +111,35 @@ uint32_t LinearScanAllocator::needed_again_with_span(const AllocPiece& h, uint32
     if (u != kNever && u <= span->loop_to) return u;
     if (!piece_covers(h, span->loop_to)) return u;
     const auto& uses = h.base->use_positions;
+    auto a = std::lower_bound(uses.begin(), uses.end(), span->loop_from,
+        [](const UsePosition& x, uint32_t v) { return x.inst_id < v; });
+    for (; a != uses.end() && a->inst_id < pos; ++a) {
+        if (a->requires_reg) return span->loop_to;
+    }
+    return u;
+}
+
+uint32_t LinearScanAllocator::needed_again_tracked(uint32_t a_idx, uint32_t pos, const BlockSpan* span) {
+    const AllocPiece& h = pieces_[a_idx];
+    PieceTrack& tr = piece_track_[a_idx];
+    const auto& uses = h.base->use_positions;
+    if (tr.use_idx < uses.size() && uses[tr.use_idx].inst_id < pos) {
+        auto it = uses.begin() + static_cast<std::ptrdiff_t>(tr.use_idx);
+        if (uses.end() - it > 8) {
+            it = std::lower_bound(it, uses.end(), pos,
+                                  [](const UsePosition& x, uint32_t v) { return x.inst_id < v; });
+        } else {
+            while (it != uses.end() && it->inst_id < pos) ++it;
+        }
+        tr.use_idx = static_cast<uint32_t>(it - uses.begin());
+    }
+    while (tr.use_idx < uses.size() && uses[tr.use_idx].inst_id <= h.to && !uses[tr.use_idx].requires_reg) {
+        ++tr.use_idx;
+    }
+    const uint32_t u = (tr.use_idx < uses.size() && uses[tr.use_idx].inst_id <= h.to) ? uses[tr.use_idx].inst_id : kNever;
+    if (!span || span->depth == 0 || pos > span->loop_to) return u;
+    if (u != kNever && u <= span->loop_to) return u;
+    if (!piece_covers(h, span->loop_to)) return u;
     auto a = std::lower_bound(uses.begin(), uses.end(), span->loop_from,
         [](const UsePosition& x, uint32_t v) { return x.inst_id < v; });
     for (; a != uses.end() && a->inst_id < pos; ++a) {
@@ -602,11 +635,37 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
     const auto& pool = v.is_gpr() ? available_gprs_ : available_xmms_;
     const bool whole_only = unsplittable_[v.id] != 0;
 
+    auto weight = [this](uint32_t pos) { return weight_at(pos); };
+    const uint32_t start_si = span_at_or_before(p.start);
+    const BlockSpan* start_span = start_si == kNever ? nullptr : &spans_[start_si];
+    uint32_t depth_here = 0;
+    uint32_t loop_to = kNever;
+    if (!whole_only) {
+        const BlockSpan* s = nullptr;
+        if (start_span && p.start <= start_span->end) s = start_span;
+        else if (start_si == kNever && !spans_.empty()) s = &spans_[0];
+        else if (start_si != kNever && start_si + 1 < spans_.size()) s = &spans_[start_si + 1];
+        if (s != nullptr) {
+            depth_here = s->depth;
+            if (s->depth > 0) loop_to = s->loop_to;
+        }
+    }
+    const uint32_t first = whole_only ? kNever : next_use(p, p.start, true);
+    if (!whole_only && first == kNever) {
+        spill_and_requeue(idx, p.start, unhandled);
+        return;
+    }
+    const uint32_t depth_use = (whole_only || first == kNever) ? depth_here : liveness_.get_loop_depth_at(first);
+    double own_cost = 0;
+    if (!whole_only && depth_use > 0) {
+        own_cost = weight(first);
+        const uint32_t def = def_pos_[v.id];
+        if (def == kNever || liveness_.get_loop_depth_at(def) >= depth_use) own_cost += weight(first);
+    }
+
     uint32_t use_q[32];
     std::copy(hard_q, hard_q + 32, use_q);
     double whole_cost[32] = {};
-    const uint32_t start_si = span_at_or_before(p.start);
-    const BlockSpan* start_span = start_si == kNever ? nullptr : &spans_[start_si];
     const int cls = class_index(v.reg_class);
     auto check_holder = [&](uint32_t a, uint8_t r) {
         const AllocPiece& other = pieces_[a];
@@ -623,7 +682,7 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
                 use_q[r] = std::min(use_q[r], c);
             }
         } else {
-            const uint32_t again = whole_only ? kNever : needed_again_with_span(other, p.start, start_span);
+            const uint32_t again = whole_only ? kNever : needed_again_tracked(a, p.start, start_span);
             holders_buf_[r].push_back({a, again});
             use_q[r] = std::min(use_q[r], again);
         }
@@ -635,8 +694,9 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
         if (whole_only ? (hard_q[rc] < p.end) : (hard_q[rc] <= p.start)) continue;
         const uint32_t cov = covering_reg_[cls][rc];
         if (cov != kNever) check_holder(cov, rc);
+        if (!whole_only && (hard_q[rc] <= p.start || (depth_use == 0 && use_q[rc] < first))) continue;
         for (uint32_t a : inactive_reg_[cls][rc]) {
-            if (!whole_only && hard_q[rc] <= p.start) break;
+            if (!whole_only && (hard_q[rc] <= p.start || (depth_use == 0 && use_q[rc] < first))) break;
             if (piece_track_[a].next_pos >= p.end) continue;
             check_holder(a, rc);
         }
@@ -662,32 +722,11 @@ void LinearScanAllocator::allocate_blocked(uint32_t idx, std::vector<uint32_t>& 
         return;
     }
 
-    auto weight = [this](uint32_t pos) { return weight_at(pos); };
     auto weight_split = [&](uint32_t q) {
         const uint32_t si = span_at_or_before(q + 1);
         if (si != kNever && spans_[si].start == q + 1) return level_weight(spans_[si].entry_level);
         return weight(q);
     };
-    uint32_t depth_here = 0;
-    uint32_t loop_to = kNever;
-    {
-        const BlockSpan* s = nullptr;
-        if (start_span && p.start <= start_span->end) s = start_span;
-        else if (start_si == kNever && !spans_.empty()) s = &spans_[0];
-        else if (start_si != kNever && start_si + 1 < spans_.size()) s = &spans_[start_si + 1];
-        if (s != nullptr) {
-            depth_here = s->depth;
-            if (s->depth > 0) loop_to = s->loop_to;
-        }
-    }
-    const uint32_t first = next_use(p, p.start, true);
-    const uint32_t depth_use = first == kNever ? depth_here : liveness_.get_loop_depth_at(first);
-    double own_cost = 0;
-    if (depth_use > 0 && first != kNever) {
-        own_cost = weight(first);
-        const uint32_t def = def_pos_[v.id];
-        if (def == kNever || liveness_.get_loop_depth_at(def) >= depth_use) own_cost += weight(first);
-    }
     double cost[32] = {};
     bool invariant_only[32] = {};
     for (PReg pr : pool) {

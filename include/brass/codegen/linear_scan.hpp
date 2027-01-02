@@ -174,6 +174,7 @@ private:
     std::vector<double> whole_life_cost_;
     struct PieceTrack {
         uint32_t seg_idx = 0;
+        uint32_t use_idx = 0;
         uint32_t next_pos = UINT32_MAX;
         uint32_t inactive_pos = UINT32_MAX;
         uint32_t gen = 0;
@@ -263,6 +264,7 @@ private:
     };
     uint32_t needed_again(const AllocPiece& holder, uint32_t pos) const;
     uint32_t needed_again_with_span(const AllocPiece& holder, uint32_t pos, const BlockSpan* span) const;
+    uint32_t needed_again_tracked(uint32_t a_idx, uint32_t pos, const BlockSpan* span);
     void compute_held_pregs(const LirBlock& block, std::vector<InstConstraints>& out) const;
     // True for a vector value that no callee-saved register holds in full:
     // AAPCS64 preserves only the low 64 bits of V8..V15, Win64 only the low

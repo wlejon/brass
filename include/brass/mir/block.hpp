@@ -151,6 +151,28 @@ public:
 
     SuccessorList successors() const;
 
+    // Iterates successor blocks without constructing a SuccessorList in the
+    // common br/br_if/invoke cases.
+    template <typename Fn>
+    void for_each_successor(Fn&& fn) const {
+        Instruction* term = terminator();
+        if (!term) return;
+        const Opcode op = term->opcode();
+        if (op == Opcode::br) {
+            if (BasicBlock* b = term->branch_target().block) fn(b);
+        } else if (op == Opcode::br_if) {
+            if (BasicBlock* t = term->true_target().block) fn(t);
+            if (BasicBlock* f = term->false_target().block) fn(f);
+        } else if (op == Opcode::invoke) {
+            BasicBlock* n = term->normal_target().block;
+            BasicBlock* u = term->unwind_target().block;
+            if (n) fn(n);
+            if (u && u != n) fn(u);
+        } else if (op == Opcode::switch_) {
+            for (BasicBlock* s : successors()) fn(s);
+        }
+    }
+
     InstructionIterator begin() noexcept { return InstructionIterator(head_); }
     InstructionIterator end() noexcept { return InstructionIterator(nullptr); }
     InstructionIterator begin() const noexcept { return InstructionIterator(head_); }

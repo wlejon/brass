@@ -264,12 +264,26 @@ LinearScanAllocator::HintRegs LinearScanAllocator::hint_regs(const AllocPiece& p
     auto piece_touches_boundary = [](const AllocPiece& q, const AllocPiece& piece) -> bool {
         if (q.end == piece.start || q.start == piece.end) return true;
         if (!q.base) return false;
-        for (const auto& seg : q.base->segments) {
-            if (seg.end <= q.from) continue;
-            if (seg.start >= q.to) break;
-            const uint32_t s = std::max(seg.start, q.from);
-            const uint32_t e = std::min(seg.end, q.to);
-            if (e == piece.start || s == piece.end) return true;
+        const auto& segs = q.base->segments;
+        if (segs.empty()) return false;
+        if (piece.start > q.from && piece.start <= q.to) {
+            auto it = std::lower_bound(segs.begin(), segs.end(), piece.start,
+                [](const LiveRangeSegment& s, uint32_t v) { return s.end < v; });
+            if (it != segs.end() && it->end > q.from && it->start < q.to &&
+                std::min(it->end, q.to) == piece.start) {
+                return true;
+            }
+        }
+        if (piece.end >= q.from && piece.end < q.to) {
+            auto it = std::upper_bound(segs.begin(), segs.end(), piece.end,
+                [](uint32_t v, const LiveRangeSegment& s) { return v < s.start; });
+            if (it != segs.begin()) {
+                const auto& seg = *(it - 1);
+                if (seg.end > q.from && seg.start < q.to &&
+                    std::max(seg.start, q.from) == piece.end) {
+                    return true;
+                }
+            }
         }
         return false;
     };

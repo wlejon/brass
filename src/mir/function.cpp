@@ -412,11 +412,10 @@ void Function::rebuild_cfg_predecessors() {
     // thousands of predecessors made quadratic.
     for (BasicBlock* bb : blocks_) {
         if (!bb) continue;
-        for (BasicBlock* succ : bb->successors()) {
-            if (!succ) continue;
+        bb->for_each_successor([bb](BasicBlock* succ) {
             std::vector<BasicBlock*>& preds = succ->predecessors();
             if (preds.empty() || preds.back() != bb) preds.push_back(bb);
-        }
+        });
     }
 }
 

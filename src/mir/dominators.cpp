@@ -63,16 +63,16 @@ void DominatorTree::build(const Function& fn) {
     succ_list.reserve(fn.block_count() * 2);
     for (size_t head = 0; head < reachable_blocks_.size(); ++head) {
         succ_start.push_back(static_cast<uint32_t>(succ_list.size()));
-        for (const BasicBlock* succ : reachable_blocks_[head]->successors()) {
-            if (!succ) continue;
-            const int next = static_cast<int>(reachable_blocks_.size());
-            if (block_idx_.insert(succ, next)) {
+        reachable_blocks_[head]->for_each_successor([&](const BasicBlock* succ) {
+            if (const int* existing = block_idx_.find(succ)) {
+                succ_list.push_back(*existing);
+            } else {
+                const int next = static_cast<int>(reachable_blocks_.size());
+                block_idx_.insert(succ, next);
                 reachable_blocks_.push_back(succ);
                 succ_list.push_back(next);
-            } else {
-                succ_list.push_back(*block_idx_.find(succ));
             }
-        }
+        });
     }
     succ_start.push_back(static_cast<uint32_t>(succ_list.size()));
 
@@ -109,19 +109,21 @@ void DominatorTree::build(const Function& fn) {
         rpo_num[u] = --rpo_count;
     }
 
-    // Each reachable block's reachable predecessors by number, in
-    // predecessors() order.
+    // Build reachable predecessors by transposing (succ_start, succ_list).
     std::vector<uint32_t> pred_start(static_cast<size_t>(n) + 1, 0);
-    std::vector<int> pred_list;
-    pred_list.reserve(succ_list.size());
+    for (int v : succ_list) {
+        ++pred_start[static_cast<size_t>(v) + 1];
+    }
     for (int b = 0; b < n; ++b) {
-        pred_start[b] = static_cast<uint32_t>(pred_list.size());
-        for (const BasicBlock* pred : reachable_blocks_[b]->predecessors()) {
-            if (!pred) continue;
-            if (const int* found = block_idx_.find(pred)) pred_list.push_back(*found);
+        pred_start[static_cast<size_t>(b) + 1] += pred_start[static_cast<size_t>(b)];
+    }
+    std::vector<int> pred_list(succ_list.size());
+    std::vector<uint32_t> cursor(pred_start.begin(), pred_start.begin() + n);
+    for (int u = 0; u < n; ++u) {
+        for (uint32_t k = succ_start[u]; k < succ_start[u + 1]; ++k) {
+            pred_list[cursor[static_cast<size_t>(succ_list[k])]++] = u;
         }
     }
-    pred_start[n] = static_cast<uint32_t>(pred_list.size());
 
     // 3. Iterative Dominators (Cooper-Harvey-Kennedy)
     idom_.assign(n, -1);
