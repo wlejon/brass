@@ -116,69 +116,6 @@ bool aliases_slot_mem(const LirOperand& d, int32_t slot, PReg fp, PReg sp) noexc
 
 }  // namespace
 
-// Which blocks are entered only by falling through from the block laid out
-// just before them: no branch anywhere names them, they are not the entry,
-// a resume entry, a landing pad or a call's unwind target, their recorded
-// predecessors (where kept) are that block alone, and the block before them ends
-// in a conditional branch (a guard's `jcc` to its exit), a jump to them, or
-// no terminator at all. What a scratch register holds at the end of the one
-// block before is what it holds at their start.
-static std::vector<char> fallthrough_only(const LirFunction& fn) {
-    const size_t n = fn.blocks.size();
-    std::vector<char> only(n, 0);
-    std::unordered_map<uint32_t, uint32_t> branch_refs;   // block id -> branches naming it
-    std::unordered_set<uint32_t> unwind_targets;
-    for (const auto& b : fn.blocks) {
-        for (const auto& inst : b->instructions) {
-            if (!inst) continue;
-            if (inst->is_branch()) {
-                for (const auto& u : inst->uses) {
-                    if (u.is_label()) ++branch_refs[u.label_id];
-                }
-            }
-            if (inst->unwind_block_id != UINT32_MAX) unwind_targets.insert(inst->unwind_block_id);
-        }
-    }
-    // A resume entry (a deopt or suspension resuming here) is entered from
-    // outside, like a landing pad.
-    for (const auto& rp : fn.resume_entries) unwind_targets.insert(rp.second);
-    for (size_t k = 1; k < n; ++k) {
-        const LirBlock& prev = *fn.blocks[k - 1];
-        const LirBlock& cur = *fn.blocks[k];
-        if (cur.is_landing_pad || unwind_targets.count(cur.id)) continue;
-        // The CFG edges, where kept, must agree: one predecessor, the block before.
-        if (!cur.predecessors.empty() && (cur.predecessors.size() != 1 || cur.predecessors[0] != &prev)) continue;
-        const LirInst* last = nullptr;
-        for (auto it = prev.instructions.rbegin(); it != prev.instructions.rend(); ++it) {
-            if (*it) {
-                last = it->get();
-                break;
-            }
-        }
-        uint32_t refs = 0;
-        if (auto it = branch_refs.find(cur.id); it != branch_refs.end()) refs = it->second;
-        bool falls_in = false;
-        if (!last || !last->is_terminator()) {
-            falls_in = refs == 0;
-        } else if (last->opcode == LirOpcode::Jcc) {
-            uint32_t tail_jcc_refs = 0;
-            for (auto it = prev.instructions.rbegin(); it != prev.instructions.rend(); ++it) {
-                if (!*it) continue;
-                if ((*it)->opcode != LirOpcode::Jcc) break;
-                for (const auto& u : (*it)->uses) {
-                    if (u.is_label() && u.label_id == cur.id) ++tail_jcc_refs;
-                }
-            }
-            falls_in = refs == tail_jcc_refs;
-        } else if (last->opcode == LirOpcode::Jmp && !last->uses.empty() && last->uses[0].is_label() &&
-                   last->uses[0].label_id == cur.id) {
-            falls_in = refs == 1;
-        }
-        only[k] = falls_in ? 1 : 0;
-    }
-    return only;
-}
-
 bool PeepholeOptimizer::is_untracked_emitter_scratch(PReg reg) const noexcept {
     if (!reg.is_valid()) return true;
     if (fn_.calling_conv.target().is_aarch64()) {
@@ -211,7 +148,7 @@ bool PeepholeOptimizer::implicitly_clobbers_scratch(const LirInst& inst, PReg re
     return false;
 }
 
-bool PeepholeOptimizer::reuse_scratch_reloads() {
+bool PeepholeOptimizer::reuse_scratch_reloads(const std::vector<char>& inherits) {
     const bool a64 = fn_.calling_conv.target().is_aarch64();
     std::array<Held, 6> held;
     if (a64) {
@@ -233,7 +170,6 @@ bool PeepholeOptimizer::reuse_scratch_reloads() {
         }
     };
 
-    const std::vector<char> inherits = fallthrough_only(fn_);
     bool changed = false;
     for (size_t bi = 0; bi < fn_.blocks.size(); ++bi) {
         LirBlock& block = *fn_.blocks[bi];
@@ -440,7 +376,7 @@ bool erase_pcopy_entries(LirInst& pc, const std::vector<bool>& drop) {
 
 }  // namespace
 
-bool PeepholeOptimizer::eliminate_store_after_load() {
+bool PeepholeOptimizer::eliminate_store_after_load(const std::vector<char>& inherits) {
     const bool a64 = fn_.calling_conv.target().is_aarch64();
     const PReg fp = a64 ? PReg::aarch64_gpr(aarch64::GPR::X29) : PReg::gpr(x64::GPR::RBP);
     const PReg sp = a64 ? PReg::aarch64_gpr(aarch64::GPR::SP) : PReg::gpr(x64::GPR::RSP);
@@ -524,7 +460,6 @@ bool PeepholeOptimizer::eliminate_store_after_load() {
         std::erase_if(held, [&](const HeldSlot& h) { return aliases_slot_mem(d, h.slot); });
     };
 
-    const std::vector<char> inherits = fallthrough_only(fn_);
     bool changed = false;
     for (size_t bi = 0; bi < fn_.blocks.size(); ++bi) {
         if (!inherits[bi]) held.clear();
@@ -749,12 +684,11 @@ bool PeepholeOptimizer::eliminate_dead_parallel_copy_defs(LirBlock& block) {
     return changed;
 }
 
-bool PeepholeOptimizer::eliminate_redundant_compares() {
+bool PeepholeOptimizer::eliminate_redundant_compares(const std::vector<char>& inherits) {
     const Arch arch = lir_arch(fn_);
     const bool a64 = arch == Arch::aarch64;
     const PReg fp = a64 ? PReg::aarch64_gpr(aarch64::GPR::X29) : PReg::gpr(x64::GPR::RBP);
     const PReg sp = a64 ? PReg::aarch64_gpr(aarch64::GPR::SP) : PReg::gpr(x64::GPR::RSP);
-    const std::vector<char> inherits = fallthrough_only(fn_);
 
     auto is_pure_compare = [this](const LirInst& inst) noexcept {
         if (is_protected(inst) || inst.resume_id != 0 || inst.safepoint_id != 0 || inst.is_patchable ||

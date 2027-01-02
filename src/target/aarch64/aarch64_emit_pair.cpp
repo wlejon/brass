@@ -187,8 +187,9 @@ bool ranges_disjoint(int64_t off1, uint8_t sz1, int64_t off2, uint8_t sz2) {
     return end1 <= off2 || end2 <= off1;
 }
 
-bool can_reorder_load_before(const PairCandidate& b, const std::vector<PairCandidate>& intervening) {
-    for (const PairCandidate& k : intervening) {
+bool can_reorder_load_before(const PairCandidate& b, const PairCandidate* intervening, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const PairCandidate& k = intervening[i];
         if (k.base != GPR::FP && k.base != b.base) return false;
         if (!b.is_fpr && b.gpr == k.base) return false;
         if (!k.is_fpr && k.gpr == b.base) return false;
@@ -197,8 +198,9 @@ bool can_reorder_load_before(const PairCandidate& b, const std::vector<PairCandi
     return true;
 }
 
-bool can_reorder_store_before(const PairCandidate& b, const std::vector<PairCandidate>& intervening) {
-    for (const PairCandidate& k : intervening) {
+bool can_reorder_store_before(const PairCandidate& b, const PairCandidate* intervening, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const PairCandidate& k = intervening[i];
         if (k.base != b.base) return false;
         if (!ranges_disjoint(k.offset, k.size, b.offset, b.size)) return false;
     }
@@ -218,7 +220,8 @@ bool AArch64EmitContext::try_emit_load_store_pair(const LirBlock& block,
     // If the first load overwrites the base register, pairing changes the base read by later ops.
     if (a->is_load && !a->is_fpr && a->gpr == a->base) return false;
 
-    std::vector<PairCandidate> intervening;
+    PairCandidate intervening[4];
+    size_t intervening_count = 0;
     const size_t scan_end = std::min(limit, start_idx + 5);
     for (size_t j = start_idx + 1; j < scan_end; ++j) {
         if (skip_inst[j] || consumed[j]) continue;
@@ -244,9 +247,9 @@ bool AArch64EmitContext::try_emit_load_store_pair(const LirBlock& block,
 
         if (match && a->is_load) {
             if (same_reg(*a, *b)) match = false;
-            else if (!can_reorder_load_before(*b, intervening)) match = false;
+            else if (!can_reorder_load_before(*b, intervening, intervening_count)) match = false;
         } else if (match && !a->is_load) {
-            if (!can_reorder_store_before(*b, intervening)) match = false;
+            if (!can_reorder_store_before(*b, intervening, intervening_count)) match = false;
         }
 
         if (match) {
@@ -276,7 +279,7 @@ bool AArch64EmitContext::try_emit_load_store_pair(const LirBlock& block,
             return true;
         }
 
-        intervening.push_back(*b);
+        if (intervening_count < 4) intervening[intervening_count++] = *b;
     }
 
     return false;

@@ -926,10 +926,15 @@ bool PeepholeOptimizer::run_pass() {
     }
     // After the block passes, which can forward a store into a reload or
     // drop a jump, and over the layout as it now stands.
-    changed |= eliminate_store_after_load();
-    changed |= reuse_scratch_reloads();
-    changed |= eliminate_redundant_zext32();
-    changed |= eliminate_redundant_compares();
+    bool has_spills = false;
+    std::vector<char> zext_inherits;
+    const std::vector<char> inherits = compute_fallthrough_only(has_spills, zext_inherits);
+    if (has_spills) {
+        changed |= eliminate_store_after_load(inherits);
+        changed |= reuse_scratch_reloads(inherits);
+    }
+    changed |= eliminate_redundant_zext32(zext_inherits);
+    changed |= eliminate_redundant_compares(inherits);
     return changed;
 }
 

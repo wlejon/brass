@@ -24,25 +24,6 @@ AArch64ISel::ImmIntInfo AArch64ISel::get_imm_int_info(const Value* val) const {
     return {};
 }
 
-bool AArch64ISel::is_value_dead_after(
-    const Function& mir_fn,
-    const BasicBlock& bb,
-    const Instruction* inst,
-    const Value* val
-) const {
-    (void)mir_fn;
-    if (!val) return false;
-    auto it = use_count_.find(val);
-    if (it == use_count_.end() || it->second == 0) return true;
-    auto sit = use_span_.find(val);
-    if (sit == use_span_.end() || sit->second.multi_bb_or_non_op || sit->second.single_bb != &bb) {
-        return false;
-    }
-    auto oit = inst_order_.find(inst);
-    if (oit == inst_order_.end()) return false;
-    return oit->second >= sit->second.last_inst_idx;
-}
-
 // Which instructions the selector does not lower on their own.
 //
 // Only three kinds are skipped, and for each the consumers that absorb them
@@ -59,31 +40,19 @@ bool AArch64ISel::is_value_dead_after(
 // ended up with no register.
 void AArch64ISel::analyze_function(const Function& mir_fn) {
     use_count_.clear();
-    use_span_.clear();
-    inst_order_.clear();
     skipped_insts_.clear();
     remat_cmps_.clear();
 
     auto note_non_op_use = [&](const Value* v) {
         if (!v) return;
         use_count_[v]++;
-        use_span_[v].multi_bb_or_non_op = true;
     };
 
-    uint32_t inst_idx = 0;
     for (const auto* bb : mir_fn.blocks()) {
         for (const auto* inst : *bb) {
-            const uint32_t cur_idx = inst_idx++;
-            inst_order_.emplace(inst, cur_idx);
             for (const auto* op : inst->operands()) {
                 if (!op) continue;
                 use_count_[op]++;
-                ValueUseSpan& sp = use_span_[op];
-                if (!sp.multi_bb_or_non_op) {
-                    if (!sp.single_bb) sp.single_bb = bb;
-                    else if (sp.single_bb != bb) sp.multi_bb_or_non_op = true;
-                    sp.last_inst_idx = cur_idx;
-                }
             }
             for (const auto* arg : inst->branch_target().args) note_non_op_use(arg);
             for (const auto* arg : inst->true_target().args) note_non_op_use(arg);
@@ -154,7 +123,8 @@ void AArch64ISel::analyze_function(const Function& mir_fn) {
     auto count_direct = [&](const MemFold& mf, std::initializer_list<const Value*> operands) {
         for (const Value* op : operands) {
             if (!op) continue;
-            for (const auto* fi : mf.folded_instructions) {
+            for (uint8_t k = 0; k < mf.folded_count; ++k) {
+                const auto* fi = mf.folded_instructions[k];
                 if (fi && fi->result() == op && fi->opcode() == Opcode::add) {
                     folded_uses[op]++;
                     break;

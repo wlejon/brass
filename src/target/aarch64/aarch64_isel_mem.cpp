@@ -57,8 +57,8 @@ AArch64ISel::MemFold AArch64ISel::match_address(const Value* ptr, int32_t offset
             is_legal_aarch64_imm_offset(new_disp, access_size)) {
             fold.disp = static_cast<int32_t>(new_disp);
             fold.base_val = op0;
-            fold.folded_instructions.push_back(def);
-            if (imm1.def_inst) fold.folded_instructions.push_back(imm1.def_inst);
+            fold.add_folded(def);
+            if (imm1.def_inst) fold.add_folded(imm1.def_inst);
 
             if (fold.disp == 0 && op0 && op0->is_instruction()) {
                 const Instruction* def0 = op0->defining_instruction();
@@ -79,9 +79,9 @@ AArch64ISel::MemFold AArch64ISel::match_address(const Value* ptr, int32_t offset
                                         fold.base_val = a0;
                                         fold.index_val = s_def->operand(0);
                                         fold.scale = sc;
-                                        fold.folded_instructions.push_back(def0);
-                                        fold.folded_instructions.push_back(s_def);
-                                        if (s_imm.def_inst) fold.folded_instructions.push_back(s_imm.def_inst);
+                                        fold.add_folded(def0);
+                                        fold.add_folded(s_def);
+                                        if (s_imm.def_inst) fold.add_folded(s_imm.def_inst);
                                         return fold;
                                     }
                                 }
@@ -90,7 +90,7 @@ AArch64ISel::MemFold AArch64ISel::match_address(const Value* ptr, int32_t offset
                         fold.base_val = a0;
                         fold.index_val = a1;
                         fold.scale = Scale::One;
-                        fold.folded_instructions.push_back(def0);
+                        fold.add_folded(def0);
                         return fold;
                     }
                 }
@@ -103,8 +103,8 @@ AArch64ISel::MemFold AArch64ISel::match_address(const Value* ptr, int32_t offset
             is_legal_aarch64_imm_offset(new_disp, access_size)) {
             fold.disp = static_cast<int32_t>(new_disp);
             fold.base_val = op1;
-            fold.folded_instructions.push_back(def);
-            if (imm0.def_inst) fold.folded_instructions.push_back(imm0.def_inst);
+            fold.add_folded(def);
+            if (imm0.def_inst) fold.add_folded(imm0.def_inst);
             return fold;
         }
     } else if (offset == 0 && !imm0.is_imm && !imm1.is_imm && fold_two_register_sum(def, ptr, user_bb)) {
@@ -118,9 +118,9 @@ AArch64ISel::MemFold AArch64ISel::match_address(const Value* ptr, int32_t offset
                         fold.base_val = op0;
                         fold.index_val = s_def->operand(0);
                         fold.scale = sc;
-                        fold.folded_instructions.push_back(def);
-                        fold.folded_instructions.push_back(s_def);
-                        if (s_imm.def_inst) fold.folded_instructions.push_back(s_imm.def_inst);
+                        fold.add_folded(def);
+                        fold.add_folded(s_def);
+                        if (s_imm.def_inst) fold.add_folded(s_imm.def_inst);
                         return fold;
                     }
                 }
@@ -129,7 +129,7 @@ AArch64ISel::MemFold AArch64ISel::match_address(const Value* ptr, int32_t offset
         fold.base_val = op0;
         fold.index_val = op1;
         fold.scale = Scale::One;
-        fold.folded_instructions.push_back(def);
+        fold.add_folded(def);
     }
     return fold;
 }
@@ -159,8 +159,8 @@ AArch64ISel::MemFold AArch64ISel::match_indexed_address(const Value* base, const
                     is_legal_aarch64_imm_offset(new_disp, access_size)) {
                     fold.disp = static_cast<int32_t>(new_disp);
                     fold.index_val = def->operand(0);
-                    fold.folded_instructions.push_back(def);
-                    if (imm1.def_inst) fold.folded_instructions.push_back(imm1.def_inst);
+                    fold.add_folded(def);
+                    if (imm1.def_inst) fold.add_folded(imm1.def_inst);
                 }
             } else if (imm0.is_imm && imm0.fits_i32) {
                 int64_t new_disp = static_cast<int64_t>(fold.disp) + imm0.val * sc;
@@ -168,8 +168,8 @@ AArch64ISel::MemFold AArch64ISel::match_indexed_address(const Value* base, const
                     is_legal_aarch64_imm_offset(new_disp, access_size)) {
                     fold.disp = static_cast<int32_t>(new_disp);
                     fold.index_val = def->operand(1);
-                    fold.folded_instructions.push_back(def);
-                    if (imm0.def_inst) fold.folded_instructions.push_back(imm0.def_inst);
+                    fold.add_folded(def);
+                    if (imm0.def_inst) fold.add_folded(imm0.def_inst);
                 }
             }
         }
@@ -187,8 +187,8 @@ AArch64ISel::MemFold AArch64ISel::match_indexed_address(const Value* base, const
                     is_legal_aarch64_imm_offset(new_disp, access_size)) {
                     fold.disp = static_cast<int32_t>(new_disp);
                     fold.base_val = def->operand(0);
-                    fold.folded_instructions.push_back(def);
-                    if (imm1.def_inst) fold.folded_instructions.push_back(imm1.def_inst);
+                    fold.add_folded(def);
+                    if (imm1.def_inst) fold.add_folded(imm1.def_inst);
                 }
             } else if (imm0.is_imm && imm0.fits_i32) {
                 int64_t new_disp = static_cast<int64_t>(fold.disp) + imm0.val;
@@ -196,8 +196,8 @@ AArch64ISel::MemFold AArch64ISel::match_indexed_address(const Value* base, const
                     is_legal_aarch64_imm_offset(new_disp, access_size)) {
                     fold.disp = static_cast<int32_t>(new_disp);
                     fold.base_val = def->operand(1);
-                    fold.folded_instructions.push_back(def);
-                    if (imm0.def_inst) fold.folded_instructions.push_back(imm0.def_inst);
+                    fold.add_folded(def);
+                    if (imm0.def_inst) fold.add_folded(imm0.def_inst);
                 }
             }
         }

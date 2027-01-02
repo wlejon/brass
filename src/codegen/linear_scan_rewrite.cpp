@@ -375,7 +375,12 @@ void LinearScanAllocator::rewrite_instructions() {
         }
         return nullptr;
     };
-    std::unordered_map<uint32_t, int32_t> save_slots;  // (class, code, size) -> slot
+    int32_t save_slots[2][32][3];
+    for (auto& cls : save_slots) {
+        for (auto& reg_row : cls) {
+            for (int32_t& s : reg_row) s = -1;
+        }
+    }
     // A save right after the previous instruction's restore of the same
     // register would store what the slot still holds: the restore goes
     // instead (the instruction overwrites the register), and `at_index`, the
@@ -389,9 +394,9 @@ void LinearScanAllocator::rewrite_instructions() {
         if (h == nullptr) return;
         const VReg v = h->vreg();
         const uint8_t sz = r.is_gpr() ? uint8_t{8} : static_cast<uint8_t>(std::max<uint8_t>(v.size, 8));
-        const uint32_t key = (r.is_gpr() ? 0u : 1u) << 16 | uint32_t{r.code} << 8 | sz;
-        auto [it, fresh] = save_slots.emplace(key, -1);
-        if (fresh) it->second = allocate_spill_slot(false, sz);
+        const size_t sz_idx = sz == 8 ? 0 : (sz == 16 ? 1 : 2);
+        int32_t& slot = save_slots[r.is_gpr() ? 0 : 1][r.code][sz_idx];
+        if (slot < 0) slot = allocate_spill_slot(false, sz);
         const LirOpcode op = r.is_gpr() ? LirOpcode::Mov
                              : sz == 32 ? LirOpcode::Vmovups
                              : sz == 16 ? LirOpcode::Movaps
@@ -399,20 +404,20 @@ void LinearScanAllocator::rewrite_instructions() {
         const LirInst* prev = at_index > 0 ? out[at_index - 1].get() : nullptr;
         if (prev != nullptr && prev->opcode == op && prev->defs.size() == 1 && prev->uses.size() == 1 &&
             prev->defs[0].is_preg() && prev->defs[0].preg_val == r && prev->uses[0].is_spill_slot() &&
-            prev->uses[0].spill_slot == it->second) {
+            prev->uses[0].spill_slot == slot) {
             out.erase(out.begin() + static_cast<std::ptrdiff_t>(at_index - 1));
             --at_index;
         } else {
             auto save = std::make_unique<LirInst>(op);
             save->shuffle = shuffle_tag(ShuffleCause::ScratchSave, v);
-            save->add_def(LirOperand::slot(it->second, sz));
+            save->add_def(LirOperand::slot(slot, sz));
             save->add_use(LirOperand::preg(r, sz));
             out.insert(out.begin() + static_cast<std::ptrdiff_t>(at_index), std::move(save));
         }
         auto restore = std::make_unique<LirInst>(op);
         restore->shuffle = shuffle_tag(ShuffleCause::ScratchSave, v);
         restore->add_def(LirOperand::preg(r, sz));
-        restore->add_use(LirOperand::slot(it->second, sz));
+        restore->add_use(LirOperand::slot(slot, sz));
         out.push_back(std::move(restore));
     };
 
@@ -422,6 +427,10 @@ void LinearScanAllocator::rewrite_instructions() {
     std::vector<std::unique_ptr<LirInst>> rewritten;
     std::vector<char> orig_use_is_xmm;
     std::vector<VReg> orig_use_vregs;
+    std::vector<int32_t> scratch_slots;
+    std::vector<int32_t> orig_slot_indices;
+    std::vector<PReg> busy_registers;
+    std::vector<PReg> assigned_use_scratches;
     for (const auto& block : fn_.blocks) {
         rewritten.clear();
         rewritten.reserve(block->instructions.size());
@@ -685,13 +694,13 @@ void LinearScanAllocator::rewrite_instructions() {
                     // Take the scratch after those the uses take (the loop below
                     // takes them first, in the same order), so the instruction
                     // needs no more scratches than it has operands to spill.
-                    std::vector<int32_t> slots;
+                    scratch_slots.clear();
                     for (size_t i = 0; i < inst->uses.size(); ++i) {
                         const LirOperand& u = inst->uses[i];
                         if (!u.is_spill_slot() || u.spill_slot == original_spill_def.spill_slot || !use_is_xmm(i)) continue;
-                        if (std::find(slots.begin(), slots.end(), u.spill_slot) == slots.end()) slots.push_back(u.spill_slot);
+                        if (std::find(scratch_slots.begin(), scratch_slots.end(), u.spill_slot) == scratch_slots.end()) scratch_slots.push_back(u.spill_slot);
                     }
-                    size_t skip = slots.size();
+                    size_t skip = scratch_slots.size();
                     for (PReg r : xmm_scratches) {
                         if (is_named(r)) continue;
                         if (skip-- == 0) { def_scratch = r; break; }
@@ -703,13 +712,13 @@ void LinearScanAllocator::rewrite_instructions() {
                     // Take the scratch after those the uses take (the loop below
                     // takes them first, in the same order), so the instruction
                     // needs no more scratches than it has GPR operands to spill.
-                    std::vector<int32_t> slots;
+                    scratch_slots.clear();
                     for (size_t i = 0; i < inst->uses.size(); ++i) {
                         const LirOperand& u = inst->uses[i];
                         if (!u.is_spill_slot() || u.spill_slot == original_spill_def.spill_slot || use_is_xmm(i)) continue;
-                        if (std::find(slots.begin(), slots.end(), u.spill_slot) == slots.end()) slots.push_back(u.spill_slot);
+                        if (std::find(scratch_slots.begin(), scratch_slots.end(), u.spill_slot) == scratch_slots.end()) scratch_slots.push_back(u.spill_slot);
                     }
-                    size_t skip = slots.size();
+                    size_t skip = scratch_slots.size();
                     for (PReg r : gpr_scratches) {
                         if ((base_reloaded && r == base_scratch_reg) || (idx_reloaded && r == idx_scratch_reg) ||
                             is_named(r)) {
@@ -748,14 +757,14 @@ void LinearScanAllocator::rewrite_instructions() {
             // Handle any remaining spill uses with scratch registers:
             // GPR: R10/R11/R15/R14 (x64) or X14/X15/X12/X13 (AArch64)
             // XMM: XMM14/XMM15/XMM13/XMM12 (x64) or V28/V29/V26/V27 (AArch64)
-            std::vector<int32_t> orig_slot_indices(inst->uses.size(), -1);
+            orig_slot_indices.assign(inst->uses.size(), -1);
             for (size_t i = 0; i < inst->uses.size(); ++i) {
                 if (inst->uses[i].is_spill_slot()) {
                     orig_slot_indices[i] = inst->uses[i].spill_slot;
                 }
             }
 
-            std::vector<PReg> busy_registers;
+            busy_registers.clear();
             if (base_reloaded) {
                 busy_registers.push_back(base_scratch_reg);
             }
@@ -771,7 +780,7 @@ void LinearScanAllocator::rewrite_instructions() {
                 }
             }
 
-            std::vector<PReg> assigned_use_scratches;
+            assigned_use_scratches.clear();
 
             // A guard exit (x64 and AArch64 alike) copies each state value
             // from wherever it lives (its spill slot is frame-pointer
@@ -877,7 +886,13 @@ void LinearScanAllocator::rewrite_instructions() {
                 store_back->shuffle = shuffle_tag(ShuffleCause::SpillDef, def_vreg);
                 store_back->add_def(LirOperand::slot(original_spill_def.spill_slot, sz));
                 store_back->add_use(LirOperand::preg(def_scratch, sz));
-                def_scratch_stores_.insert(store_back.get());
+                const LirInst* prev = rewritten.empty() ? nullptr : rewritten.back().get();
+                if (prev &&
+                    (((prev->opcode == LirOpcode::Movabs || prev->opcode == LirOpcode::Mov) &&
+                      prev->uses.size() == 1 && prev->uses[0].is_imm_int()) ||
+                     (prev->opcode == LirOpcode::Movsd && prev->uses.size() == 1 && prev->uses[0].is_imm_float()))) {
+                    def_scratch_stores_.insert(store_back.get());
+                }
                 rewritten.push_back(std::move(store_back));
             }
             for (PReg r : assigned_use_scratches) save_moves(r, at, rewritten, inst_start);

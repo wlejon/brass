@@ -288,7 +288,8 @@ void LinearScanAllocator::reorder_spill_slots() {
     };
     auto add_vreg = [&](VReg v, uint32_t at, double w) {
         if (!v.is_valid()) return;
-        const LirOperand loc = location_at(v, at, 8);
+        if (v.id >= vreg_slot_.size() || vreg_slot_[v.id] < 0) return;
+    const LirOperand loc = location_at(v, at, 8);
         if (loc.is_spill_slot()) add_slot(loc.spill_slot, w);
     };
 
@@ -667,7 +668,7 @@ void LinearScanAllocator::clear_dead_callee_gprs_at_calls(uint32_t final_callee_
     const uint32_t r14 = cc_.target().is_aarch64() ? 0u : brass::x64::reg_mask(brass::x64::GPR::R14);
     const uint32_t r15 = cc_.target().is_aarch64() ? 0u : brass::x64::reg_mask(brass::x64::GPR::R15);
     auto in_gpr_slot = [&](VReg v, uint32_t inst_id) {
-        if (!v.is_valid() || !v.is_gpr()) return false;
+        if (!v.is_valid() || !v.is_gpr() || v.id >= vreg_slot_.size() || vreg_slot_[v.id] < 0) return false;
         const LirOperand loc = location_at(v, inst_id, 8);
         return loc.is_spill_slot() && loc.spill_slot >= 0;
     };

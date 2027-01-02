@@ -1,6 +1,7 @@
 #include <brass/codegen/peephole.hpp>
 #include <brass/codegen/lir_flags.hpp>
 #include <brass/target/x64/x64_operands.hpp>
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -54,56 +55,95 @@ bool is_implicit_scratch_gpr(bool a64, PReg r) noexcept {
     return r.code == 10 || r.code == 11;
 }
 
-std::vector<char> fallthrough_only_zext(const LirFunction& fn) {
-    const size_t n = fn.blocks.size();
+}  // namespace
+
+std::vector<char> PeepholeOptimizer::compute_fallthrough_only(bool& has_spills, std::vector<char>& zext_only) const {
+    const size_t n = fn_.blocks.size();
     std::vector<char> only(n, 0);
-    std::unordered_map<uint32_t, uint32_t> branch_refs;
-    std::unordered_set<uint32_t> unwind_targets;
-    for (const auto& b : fn.blocks) {
+    zext_only.assign(n, 0);
+    has_spills = false;
+
+    uint32_t max_id = 0;
+    for (const auto& b : fn_.blocks) max_id = std::max(max_id, b->id);
+    const bool dense = max_id < 65536;
+    std::vector<uint32_t> d_refs;
+    std::vector<uint8_t> d_unwind;
+    std::unordered_map<uint32_t, uint32_t> m_refs;
+    std::unordered_set<uint32_t> m_unwind;
+    if (dense) {
+        d_refs.assign(size_t(max_id) + 1, 0);
+        d_unwind.assign(size_t(max_id) + 1, 0);
+    }
+    auto add_ref = [&](uint32_t id) {
+        if (dense) { if (id <= max_id) ++d_refs[id]; } else ++m_refs[id];
+    };
+    auto add_unwind = [&](uint32_t id) {
+        if (dense) { if (id <= max_id) d_unwind[id] = 1; } else m_unwind.insert(id);
+    };
+    auto get_ref = [&](uint32_t id) -> uint32_t {
+        if (dense) return id <= max_id ? d_refs[id] : 0u;
+        auto it = m_refs.find(id);
+        return it != m_refs.end() ? it->second : 0u;
+    };
+    auto is_unwind = [&](uint32_t id) -> bool {
+        if (dense) return id <= max_id && d_unwind[id] != 0;
+        return m_unwind.count(id) != 0;
+    };
+
+    for (const auto& b : fn_.blocks) {
         for (const auto& inst : b->instructions) {
             if (!inst) continue;
-            if (inst->is_branch()) {
-                for (const auto& u : inst->uses) {
-                    if (u.is_label()) ++branch_refs[u.label_id];
+            if (!has_spills) {
+                for (const auto& d : inst->defs) if (d.is_spill_slot()) { has_spills = true; break; }
+                if (!has_spills) {
+                    for (const auto& u : inst->uses) if (u.is_spill_slot()) { has_spills = true; break; }
                 }
             }
-            if (inst->unwind_block_id != UINT32_MAX) unwind_targets.insert(inst->unwind_block_id);
+            if (inst->is_branch()) {
+                for (const auto& u : inst->uses) if (u.is_label()) add_ref(u.label_id);
+            }
+            if (inst->unwind_block_id != UINT32_MAX) add_unwind(inst->unwind_block_id);
         }
     }
-    for (const auto& rp : fn.resume_entries) unwind_targets.insert(rp.second);
+    for (const auto& rp : fn_.resume_entries) add_unwind(rp.second);
+
     for (size_t k = 1; k < n; ++k) {
-        const LirBlock& prev = *fn.blocks[k - 1];
-        const LirBlock& cur = *fn.blocks[k];
-        if (cur.is_landing_pad || unwind_targets.count(cur.id)) continue;
+        const LirBlock& prev = *fn_.blocks[k - 1];
+        const LirBlock& cur = *fn_.blocks[k];
+        if (cur.is_landing_pad || is_unwind(cur.id)) continue;
         if (!cur.predecessors.empty() && (cur.predecessors.size() != 1 || cur.predecessors[0] != &prev)) continue;
         const LirInst* last = nullptr;
         for (auto it = prev.instructions.rbegin(); it != prev.instructions.rend(); ++it) {
-            if (*it) {
-                last = it->get();
-                break;
-            }
+            if (*it) { last = it->get(); break; }
         }
-        uint32_t refs = 0;
-        if (auto it = branch_refs.find(cur.id); it != branch_refs.end()) refs = it->second;
+        const uint32_t refs = get_ref(cur.id);
         bool falls_in = false;
-        if (!last || (!last->is_branch() && !last->is_terminator())) {
+        bool z_falls_in = false;
+        if (!last || !last->is_terminator()) {
             falls_in = (refs == 0);
+            z_falls_in = (!last || !last->is_branch()) && (refs == 0);
         } else if (last->opcode == LirOpcode::Jcc) {
-            falls_in = (refs == 0);
+            uint32_t tail_jcc_refs = 0;
+            for (auto it = prev.instructions.rbegin(); it != prev.instructions.rend(); ++it) {
+                if (!*it) continue;
+                if ((*it)->opcode != LirOpcode::Jcc) break;
+                for (const auto& u : (*it)->uses) if (u.is_label() && u.label_id == cur.id) ++tail_jcc_refs;
+            }
+            falls_in = (refs == tail_jcc_refs);
+            z_falls_in = (refs == 0);
         } else if (last->opcode == LirOpcode::Jmp && !last->uses.empty() && last->uses[0].is_label() &&
                    last->uses[0].label_id == cur.id) {
             falls_in = (refs == 1);
+            z_falls_in = (refs == 1);
         }
         if (falls_in) only[k] = 1;
+        if (z_falls_in) zext_only[k] = 1;
     }
     return only;
 }
 
-}  // namespace
-
-bool PeepholeOptimizer::eliminate_redundant_zext32() {
+bool PeepholeOptimizer::eliminate_redundant_zext32(const std::vector<char>& inherits) {
     const bool a64 = fn_.calling_conv.target().is_aarch64();
-    const std::vector<char> inherits = fallthrough_only_zext(fn_);
     uint32_t zext_mask = 0;
     bool changed = false;
 

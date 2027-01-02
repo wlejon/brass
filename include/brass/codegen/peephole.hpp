@@ -48,7 +48,8 @@ private:
     bool eliminate_redundant_moves(LirBlock& block);
     bool propagate_copies(LirBlock& block);
     bool eliminate_load_after_store(LirBlock& block);
-    bool eliminate_store_after_load();
+    std::vector<char> compute_fallthrough_only(bool& has_spills, std::vector<char>& zext_only) const;
+    bool eliminate_store_after_load(const std::vector<char>& inherits);
     bool eliminate_dead_parallel_copy_defs(LirBlock& block);
     bool eliminate_dead_moves(LirBlock& block);
     bool bitcast_through_slots(LirBlock& block);
@@ -56,11 +57,11 @@ private:
     // (peephole_reload.cpp, which also lists the audited implicit writers).
     // Function-wide: a block entered only by falling through keeps what the
     // block before it left.
-    bool reuse_scratch_reloads();
+    bool reuse_scratch_reloads(const std::vector<char>& inherits);
     bool reuse_scratch_reloads_block(LirBlock& block, std::array<ScratchHeld, 6>& held, PReg r11, PReg fp, PReg sp);
     bool simplify_arithmetic(LirBlock& block);
-    bool eliminate_redundant_zext32();
-    bool eliminate_redundant_compares();
+    bool eliminate_redundant_zext32(const std::vector<char>& inherits);
+    bool eliminate_redundant_compares(const std::vector<char>& inherits);
     bool fold_setcc_test_jcc(LirBlock& block);
     bool simplify_branches(LirBlock& block, size_t block_index);
 

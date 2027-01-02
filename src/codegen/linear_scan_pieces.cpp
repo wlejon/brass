@@ -851,6 +851,8 @@ void LinearScanAllocator::settle_call_spanning(std::vector<uint32_t>& unhandled)
         // One call in a loop is a call an iteration.
         if (liveness_.get_loop_depth_at(at) > 0) calls.push_back(at);
     }
+    uint32_t max_span_level = 0;
+    for (const BlockSpan& s : spans_) max_span_level = std::max(max_span_level, s.level);
     struct Cand {
         uint32_t idx;
         double weight;
@@ -885,8 +887,12 @@ void LinearScanAllocator::settle_call_spanning(std::vector<uint32_t>& unhandled)
         // values that loop reads, and they were stored and reloaded each
         // iteration.
         bool idle_in_hotter = false;
-        for (const BlockSpan& s : spans_) {
-            if (s.level > use_level && piece_covers(p, s.start)) { idle_in_hotter = true; break; }
+        if (max_span_level > use_level) {
+            auto it = std::lower_bound(spans_.begin(), spans_.end(), p.start,
+                [](const BlockSpan& s, uint32_t pos) { return s.start < pos; });
+            for (; it != spans_.end() && it->start <= p.end; ++it) {
+                if (it->level > use_level && piece_covers(p, it->start)) { idle_in_hotter = true; break; }
+            }
         }
         // A GC reference stays whole across its calls: its slot is where a
         // collection finds it.
@@ -922,8 +928,10 @@ void LinearScanAllocator::settle_call_spanning(std::vector<uint32_t>& unhandled)
         }
     }
     if (taken.empty()) return;
+    std::vector<uint8_t> is_taken(pieces_.size(), 0);
+    for (uint32_t t : taken) is_taken[t] = 1;
     unhandled.erase(std::remove_if(unhandled.begin(), unhandled.end(), [&](uint32_t i) {
-        return std::find(taken.begin(), taken.end(), i) != taken.end();
+        return is_taken[i] != 0;
     }), unhandled.end());
     std::make_heap(unhandled.begin(), unhandled.end(), [this](uint32_t a, uint32_t b) {
         const AllocPiece& x = pieces_[a];

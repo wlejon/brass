@@ -46,13 +46,6 @@ private:
     std::unordered_map<const Value*, codegen::VReg> val_to_vreg_;
     std::unordered_map<const Value*, VRegPair> val_to_vreg_pair_;
     std::unordered_map<const Value*, uint32_t> use_count_;
-    struct ValueUseSpan {
-        const BasicBlock* single_bb = nullptr;
-        uint32_t last_inst_idx = 0;
-        bool multi_bb_or_non_op = false;
-    };
-    std::unordered_map<const Value*, ValueUseSpan> use_span_;
-    std::unordered_map<const Instruction*, uint32_t> inst_order_;
     // Values every use of which is the address operand of a load or store.
     std::unordered_set<const Value*> address_only_;
     std::unordered_set<const Instruction*> skipped_insts_;
@@ -129,7 +122,11 @@ private:
         const Value* index_val = nullptr;
         x64::Scale scale = x64::Scale::One;
         int32_t disp = 0;
-        std::vector<const Instruction*> folded_instructions;
+        const Instruction* folded_instructions[6]{};
+        uint8_t folded_count = 0;
+        void add_folded(const Instruction* inst) noexcept {
+            if (inst && folded_count < 6) folded_instructions[folded_count++] = inst;
+        }
     };
 
     ImmIntInfo get_imm_int_info(const Value* val) const;
@@ -141,7 +138,6 @@ private:
     MemFold match_indexed_address(const Value* base, const Value* index, x64::Scale scale, int32_t offset,
                                   uint8_t access_size) const;
     codegen::LirOperand legalize_mem_operand(const MemFold& mf, uint8_t sz, codegen::LirBlock& lir_bb);
-    bool is_value_dead_after(const Function& mir_fn, const BasicBlock& bb, const Instruction* inst, const Value* val) const;
     void analyze_function(const Function& mir_fn);
     bool is_elidable_materialization(const Instruction& inst) const;
     void eliminate_dead_materializations();
