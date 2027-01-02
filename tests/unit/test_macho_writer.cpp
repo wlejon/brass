@@ -9,8 +9,13 @@
 #include <brass/target/aot_linker.hpp>
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 #include <string>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 using namespace brass;
 using namespace brass::object;
@@ -593,4 +598,227 @@ TEST_CASE("Mach-O Writer - LC_BUILD_VERSION carries the requested or resolved pl
         cmd += read_u32(cmd + 4);
     }
     CHECK(found);
+}
+
+TEST_CASE("Mach-O Dylib Writer - zero-tail .data splits into S_ZEROFILL __bss") {
+    constexpr size_t kTailBytes = 128 * 1024;
+    constexpr uint64_t kInitVal = 0x123456789ABCDEF0ULL;
+    constexpr size_t kTailSymOffset = 64 * 1024;
+
+    for (const Target target : {Target::x64_macos(), Target::aarch64_macos()}) {
+        Module mod("test_macho_bss");
+        Function* fn = mod.create_function("read_bss_pair", Type::i64(), {});
+        mod.add_external_symbol("init_word");
+        mod.add_external_symbol("bss_word");
+        Builder b(mod);
+        b.set_function(fn);
+        b.append_block("entry");
+        Value* init_addr = b.build_func_addr("init_word");
+        Value* tail_addr = b.build_func_addr("bss_word");
+        Value* init_v = b.build_load(Type::i64(), init_addr, 0);
+        Value* tail_v = b.build_load(Type::i64(), tail_addr, 0);
+        b.build_ret(b.build_add(init_v, tail_v));
+        fn->rebuild_cfg_predecessors();
+        REQUIRE(verify_function(*fn));
+
+        ObjectFile obj = compile_module_to_object(mod, target);
+        auto& data = obj.get_or_create_section(
+            ".data", SectionKind::Data, SectionFlags::Read | SectionFlags::Write | SectionFlags::Alloc, 8);
+        const int32_t data_idx = obj.get_section_index(".data");
+        REQUIRE(data_idx >= 0);
+        data.data.assign(16 + kTailBytes, 0);
+        std::memcpy(data.data.data(), &kInitVal, sizeof(kInitVal));
+        obj.add_symbol({"init_word", data_idx, 0, 8, SymbolBinding::Global, SymbolType::Object});
+        obj.add_symbol({"bss_word", data_idx, kTailSymOffset, 8, SymbolBinding::Global, SymbolType::Object});
+
+        MachODylibOptions opts;
+        opts.export_all_functions = true;
+        opts.explicit_exports = {"init_word", "bss_word"};
+        std::string err;
+        std::vector<uint8_t> dylib = MachODylibWriter::emit(obj, opts, &err);
+        CHECK_EQ(err, std::string());
+        REQUIRE(!dylib.empty());
+        CHECK(dylib.size() < 64u * 1024u);
+
+        const uint32_t ncmds = read_u32(dylib.data() + 16);
+        const uint8_t* cmd = dylib.data() + 32;
+        bool saw_data_sec = false;
+        bool saw_bss_sec = false;
+        uint64_t data_vmend = 0;
+        uint64_t data_filesize = 0;
+        uint64_t data_vmsize = 0;
+        uint64_t linkedit_vmaddr = 0;
+        uint64_t data_vaddr = 0;
+        uint64_t data_sec_size = 0;
+        uint64_t bss_vaddr = 0;
+        uint32_t sect_ord_base = 1;
+        uint8_t data_ordinal = 0;
+        uint8_t bss_ordinal = 0;
+        uint32_t symoff = 0, nsyms = 0, stroff = 0;
+        for (uint32_t i = 0; i < ncmds; ++i) {
+            if (read_u32(cmd) == macho::LC_SEGMENT_64) {
+                char segname[17] = {};
+                std::memcpy(segname, cmd + 8, 16);
+                const uint64_t seg_vmaddr = read_u64(cmd + 24);
+                const uint64_t seg_vmsize = read_u64(cmd + 32);
+                const uint64_t seg_filesize = read_u64(cmd + 48);
+                const uint32_t nsects = read_u32(cmd + 64);
+                if (std::strcmp(segname, "__DATA") == 0) {
+                    data_vmend = seg_vmaddr + seg_vmsize;
+                    data_vmsize = seg_vmsize;
+                    data_filesize = seg_filesize;
+                    const uint8_t* sec = cmd + 72;
+                    for (uint32_t s = 0; s < nsects; ++s, sec += 80) {
+                        char sectname[17] = {};
+                        std::memcpy(sectname, sec, 16);
+                        const uint64_t sec_addr = read_u64(sec + 32);
+                        const uint64_t sec_size = read_u64(sec + 40);
+                        const uint32_t sec_fileoff = read_u32(sec + 48);
+                        const uint32_t sec_flags = read_u32(sec + 64);
+                        if (std::strcmp(sectname, "__data") == 0) {
+                            saw_data_sec = true;
+                            data_vaddr = sec_addr;
+                            data_sec_size = sec_size;
+                            data_ordinal = static_cast<uint8_t>(sect_ord_base + s);
+                            CHECK(sec_size > 0);
+                            CHECK(sec_fileoff > 0);
+                        } else if (std::strcmp(sectname, "__bss") == 0) {
+                            saw_bss_sec = true;
+                            bss_vaddr = sec_addr;
+                            bss_ordinal = static_cast<uint8_t>(sect_ord_base + s);
+                            CHECK_EQ(sec_flags & 0xFFu, macho::S_ZEROFILL);
+                            CHECK_EQ(sec_fileoff, 0u);
+                            CHECK(sec_size >= 120u * 1024u);
+                        }
+                    }
+                } else if (std::strcmp(segname, "__LINKEDIT") == 0) {
+                    linkedit_vmaddr = seg_vmaddr;
+                }
+                sect_ord_base += nsects;
+            } else if (read_u32(cmd) == macho::LC_SYMTAB) {
+                symoff = read_u32(cmd + 8);
+                nsyms = read_u32(cmd + 12);
+                stroff = read_u32(cmd + 16);
+            }
+            cmd += read_u32(cmd + 4);
+        }
+        CHECK(saw_data_sec);
+        CHECK(saw_bss_sec);
+        CHECK_EQ(bss_vaddr, data_vaddr + data_sec_size);
+        CHECK(data_vmsize > data_filesize);
+        CHECK(linkedit_vmaddr >= data_vmend);
+        // Verify n_sect mapping in LC_SYMTAB for head (__data) and tail (__bss).
+        bool checked_init_sect = false, checked_tail_sect = false;
+        for (uint32_t i = 0; i < nsyms; ++i) {
+            const uint8_t* nl = dylib.data() + symoff + static_cast<size_t>(i) * 16;
+            const uint32_t strx = read_u32(nl);
+            const uint8_t n_sect = nl[5];
+            const char* name = reinterpret_cast<const char*>(dylib.data() + stroff + strx);
+            if (std::strcmp(name, "_init_word") == 0) {
+                CHECK_EQ(n_sect, data_ordinal);
+                checked_init_sect = true;
+            } else if (std::strcmp(name, "_bss_word") == 0) {
+                CHECK_EQ(n_sect, bss_ordinal);
+                checked_tail_sect = true;
+            }
+        }
+        CHECK(checked_init_sect);
+        CHECK(checked_tail_sect);
+
+#if defined(__APPLE__)
+        if (target == Target::host()) {
+            const std::filesystem::path tmp =
+                std::filesystem::temp_directory_path() /
+                ("brass_test_macho_bss_" + std::to_string(getpid()) + ".dylib");
+            struct ScopedRm {
+                std::filesystem::path p;
+                ~ScopedRm() { std::filesystem::remove(p); }
+            } rm{tmp};
+            std::filesystem::remove(tmp);
+            MachODylibWriter writer(obj, opts);
+            REQUIRE(writer.write_to_file(tmp.string()));
+            void* handle = dlopen(tmp.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!handle) std::fprintf(stderr, "dlopen failed: %s\n", dlerror() ? dlerror() : "unknown");
+            REQUIRE(handle != nullptr);
+            auto* fn_ptr = reinterpret_cast<uint64_t (*)()>(dlsym(handle, "read_bss_pair"));
+            auto* init_ptr = reinterpret_cast<uint64_t*>(dlsym(handle, "init_word"));
+            auto* tail_ptr = reinterpret_cast<uint64_t*>(dlsym(handle, "bss_word"));
+            REQUIRE(fn_ptr != nullptr);
+            REQUIRE(init_ptr != nullptr);
+            REQUIRE(tail_ptr != nullptr);
+            CHECK_EQ(*init_ptr, kInitVal);
+            CHECK_EQ(*tail_ptr, 0ULL);
+            CHECK_EQ(fn_ptr(), kInitVal);
+            *tail_ptr = 42ULL;
+            CHECK_EQ(fn_ptr(), kInitVal + 42ULL);
+            dlclose(handle);
+        }
+#endif
+    }
+}
+
+TEST_CASE("Mach-O Dylib Writer - EH personality in __DATA_CONST keeps __bss split") {
+    const char* src = R"(module @dylib_eh_bss
+func @eb_thrower(%x: i64) -> i64 {
+b0:
+  throw %x
+}
+func @eb_catcher(%x: i64) -> i64 {
+b0:
+  %v = invoke.i64 @eb_thrower(%x), ok, bad
+ok:
+  ret %v
+bad:
+  %e = landing_pad.i64
+  ret %e
+}
+)";
+    DiagnosticReporter diag;
+    auto mod = parse_module(src, &diag);
+    REQUIRE(mod != nullptr);
+    REQUIRE(verify_module(*mod, &diag));
+    ObjectFile obj = compile_module_to_object(*mod, Target::aarch64_macos());
+    auto& data = obj.get_or_create_section(
+        ".data", SectionKind::Data, SectionFlags::Read | SectionFlags::Write | SectionFlags::Alloc, 8);
+    data.data.assign(16 + 128u * 1024u, 0);
+    const uint64_t head = 0x55AAULL;
+    std::memcpy(data.data.data(), &head, sizeof(head));
+
+    ImportLibrary rt{"@rpath/libbrass_rt.dylib", {"brass_sysv_personality"}};
+    for (const auto& s : obj.symbols) {
+        if (s.section_index == SECTION_UNDEF) rt.symbols.push_back(s.name);
+    }
+    MachODylibOptions opts;
+    opts.imports.push_back(rt);
+    std::string err;
+    std::vector<uint8_t> dylib = MachODylibWriter::emit(obj, opts, &err);
+    CHECK_EQ(err, std::string());
+    REQUIRE(!dylib.empty());
+    CHECK(dylib.size() < 64u * 1024u);
+
+    const uint32_t ncmds = read_u32(dylib.data() + 16);
+    const uint8_t* cmd = dylib.data() + 32;
+    bool saw_const = false, saw_bss = false;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        if (read_u32(cmd) == macho::LC_SEGMENT_64) {
+            char segname[17] = {};
+            std::memcpy(segname, cmd + 8, 16);
+            const uint32_t nsects = read_u32(cmd + 64);
+            const uint8_t* sec = cmd + 72;
+            for (uint32_t s = 0; s < nsects; ++s, sec += 80) {
+                char sectname[17] = {};
+                std::memcpy(sectname, sec, 16);
+                if (std::strcmp(segname, "__DATA_CONST") == 0 && std::strcmp(sectname, "__const") == 0) {
+                    saw_const = true;
+                }
+                if (std::strcmp(segname, "__DATA") == 0 && std::strcmp(sectname, "__bss") == 0) {
+                    saw_bss = true;
+                    CHECK_EQ(read_u32(sec + 64) & 0xFFu, macho::S_ZEROFILL);
+                }
+            }
+        }
+        cmd += read_u32(cmd + 4);
+    }
+    CHECK(saw_const);
+    CHECK(saw_bss);
 }

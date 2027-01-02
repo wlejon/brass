@@ -372,3 +372,67 @@ TEST_CASE("PE DLL Writer - ARM64 Machine Type and Relocations") {
     uint32_t export_rva = read_u32(opt_hdr + 112);
     CHECK(export_rva > 0);
 }
+
+TEST_CASE("PE DLL Writer - zero-tail .data trims raw bytes while preserving VirtualSize") {
+    constexpr size_t kTailBytes = 128 * 1024;
+    for (const Target target : {Target::x64_windows(), Target::aarch64_windows()}) {
+        Module mod("test_pe_bss");
+        Function* fn = mod.create_function("pe_bss_fn", Type::i64(), {});
+        Builder b(mod);
+        b.set_function(fn);
+        b.append_block("entry");
+        b.build_ret(b.build_iconst_i64(7));
+        fn->rebuild_cfg_predecessors();
+        REQUIRE(verify_function(*fn));
+
+        object::ObjectFile obj = object::compile_module_to_object(mod, target);
+        auto& data = obj.get_or_create_section(
+            ".data", object::SectionKind::Data,
+            object::SectionFlags::Read | object::SectionFlags::Write | object::SectionFlags::Alloc, 8);
+        data.data.assign(16 + kTailBytes, 0);
+        const uint64_t val = 0xCAFEBABE11223344ULL;
+        std::memcpy(data.data.data(), &val, sizeof(val));
+
+        PeDllOptions opts;
+        opts.module_name = "test_pe_bss.dll";
+        opts.image_base = 0x180000000ULL;
+        std::string err;
+        std::vector<uint8_t> dll = PeDllWriter::emit(obj, opts, &err);
+        CHECK_EQ(err, std::string());
+        REQUIRE(!dll.empty());
+        CHECK(dll.size() < 32u * 1024u);
+
+        const uint32_t pe_offset = read_u32(dll.data() + 0x3C);
+        const uint8_t* file_hdr = dll.data() + pe_offset + 4;
+        const uint16_t num_sections = read_u16(file_hdr + 2);
+        const uint8_t* opt_hdr = file_hdr + 20;
+        const uint32_t size_of_image = read_u32(opt_hdr + 56);
+        const uint8_t* sec_hdrs = opt_hdr + 240;
+
+        bool saw_data = false;
+        uint32_t data_end_rva = 0;
+        for (uint16_t i = 0; i < num_sections; ++i) {
+            const uint8_t* sec = sec_hdrs + i * 40;
+            char name[9] = {};
+            std::memcpy(name, sec, 8);
+            const uint32_t virtual_size = read_u32(sec + 8);
+            const uint32_t rva = read_u32(sec + 12);
+            const uint32_t raw_size = read_u32(sec + 16);
+            const uint32_t raw_ptr = read_u32(sec + 20);
+            if (std::strcmp(name, ".data") == 0) {
+                saw_data = true;
+                CHECK(virtual_size >= kTailBytes);
+                CHECK(raw_size < 4096u);
+                CHECK(virtual_size > raw_size);
+                CHECK(size_of_image >= rva + virtual_size);
+                uint64_t got = 0;
+                std::memcpy(&got, dll.data() + raw_ptr, sizeof(got));
+                CHECK_EQ(got, 0xCAFEBABE11223344ULL);
+                data_end_rva = (rva + virtual_size + 0xFFFu) & ~0xFFFu;
+            } else if (saw_data) {
+                CHECK(rva >= data_end_rva);
+            }
+        }
+        CHECK(saw_data);
+    }
+}

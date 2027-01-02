@@ -16,7 +16,7 @@
 //   __TEXT        __text, __stubs, __eh_frame
 //   __DATA_CONST  __got, __const          (SG_READ_ONLY: writable while dyld
 //                                          binds, read-only afterwards)
-//   __DATA        __data
+//   __DATA        __data, __bss
 //   __LINKEDIT    rebase + bind opcodes, export trie, symbol table,
 //                 indirect symbol table, string table
 //
@@ -61,6 +61,7 @@ struct Placed {
     uint8_t segment = 0;     // LC_SEGMENT_64 index
     uint8_t ordinal = 0;     // 1-based section number
     uint64_t vaddr = 0;
+    uint64_t vmsize = 0;
     uint32_t fileoff = 0;
     uint32_t align_log2 = 4;
     uint32_t flags = macho::S_REGULAR;
@@ -115,9 +116,9 @@ std::vector<uint8_t> MachODylibWriter::write() {
     // brass_sysv_personality, as the ELF shared-object writer does. Without
     // the personality a BrassException (every TypeError a runtime helper or
     // a native raises) passed through the image's frames uncaught. The LSDAs
-    // join the read-only data (__DATA_CONST,__const) and the personality
-    // word the writable data, which dyld binds; both are sections this
-    // writer places.
+    // and personality word join the read-only data (__DATA_CONST,__const,
+    // which dyld binds while writable and then marks read-only), leaving
+    // .data's zero tail relocation-free for __bss.
     if (!working_obj.functions.empty() && !working_obj.get_section(".eh_frame")) {
         auto first_of_kind = [&](SectionKind kind, const char* fallback) -> std::string {
             for (const auto& s : working_obj.sections) {
@@ -129,15 +130,13 @@ std::vector<uint8_t> MachODylibWriter::write() {
                               : working_obj.get_section(".rdata") ? std::string(".rdata")
                               : working_obj.get_section("__const") ? std::string("__const")
                                                                    : first_of_kind(SectionKind::RoData, ".rodata");
-        std::string data_name =
-            working_obj.get_section(".data") ? std::string(".data") : first_of_kind(SectionKind::Data, ".data");
         auto& eh = working_obj.get_or_create_section(
             ".eh_frame", SectionKind::EhFrame, SectionFlags::Read | SectionFlags::Alloc, 8);
         ElfCfiBuilder::build_eh_frame(working_obj, eh, /*with_personality=*/true);
         ElfCfiBuilder::fold_section(working_obj, ElfCfiBuilder::kLsdaSection, ro_name, SectionKind::RoData,
                                     SectionFlags::Read | SectionFlags::Alloc);
-        ElfCfiBuilder::fold_section(working_obj, ElfCfiBuilder::kPersonalitySection, data_name, SectionKind::Data,
-                                    SectionFlags::Read | SectionFlags::Write | SectionFlags::Alloc);
+        ElfCfiBuilder::fold_section(working_obj, ElfCfiBuilder::kPersonalitySection, ro_name, SectionKind::RoData,
+                                    SectionFlags::Read | SectionFlags::Alloc);
     }
 
     // ---- the object's sections ---------------------------------------------
@@ -252,9 +251,37 @@ std::vector<uint8_t> MachODylibWriter::write() {
         }
         if (has_const) add_section(const_seg, "__const", macho::S_REGULAR, 4, const_sec);
     }
+    size_t data_idx = SIZE_MAX;
+    size_t bss_idx = SIZE_MAX;
+    uint64_t data_split = 0;
     if (has_data) {
+        size_t keep = 0;
+        for (size_t i = data_sec->data.size(); i > 0; --i) {
+            if (data_sec->data[i - 1] != 0) {
+                keep = i;
+                break;
+            }
+        }
+        for (const auto& r : data_sec->relocations) {
+            const size_t width = (r.kind == RelocKind::Abs64 ? 8u : 4u);
+            if (r.offset <= data_sec->data.size() && width <= data_sec->data.size() - r.offset) {
+                keep = std::max(keep, static_cast<size_t>(r.offset) + width);
+            } else if (r.offset < data_sec->data.size()) {
+                keep = data_sec->data.size();
+            }
+        }
+        keep = static_cast<size_t>(align_up(keep, 16));
+        if (keep > data_sec->data.size()) keep = data_sec->data.size();
+        if (keep == 0) keep = std::min<size_t>(data_sec->data.size(), 16);
+        const bool split_bss = data_sec->data.size() > keep && (data_sec->data.size() - keep) >= 64;
         const size_t data_seg = add_segment("__DATA", macho::VM_PROT_READ | macho::VM_PROT_WRITE, 0);
-        add_section(data_seg, "__data", macho::S_REGULAR, 4, data_sec);
+        data_idx = add_section(data_seg, "__data", macho::S_REGULAR, 4, data_sec);
+        if (split_bss) {
+            data_split = keep;
+            placed[data_idx].data.resize(keep);
+            bss_idx = add_section(data_seg, "__bss", macho::S_ZEROFILL, 4, nullptr);
+            placed[bss_idx].vmsize = data_sec->data.size() - keep;
+        }
     }
     const size_t linkedit_seg = add_segment("__LINKEDIT", macho::VM_PROT_READ, 0);
 
@@ -281,25 +308,42 @@ std::vector<uint8_t> MachODylibWriter::write() {
     // ---- layout ------------------------------------------------------------
     // Room after the load commands so codesign can append LC_CODE_SIGNATURE
     // without moving __text.
-    uint32_t cursor = std::max(1024u, static_cast<uint32_t>(align_up(32 + sizeofcmds + 256, 16)));
+    uint32_t file_cursor = std::max(1024u, static_cast<uint32_t>(align_up(32 + sizeofcmds + 256, 16)));
+    uint64_t vm_cursor = file_cursor;
     for (size_t s = 0; s < segments.size(); ++s) {
         Segment& seg = segments[s];
         if (s == linkedit_seg) break;
-        seg.fileoff = (s == text_seg) ? 0 : cursor;
-        seg.vmaddr = base + seg.fileoff;
+        seg.fileoff = (s == text_seg) ? 0 : file_cursor;
+        seg.vmaddr = base + ((s == text_seg) ? 0 : vm_cursor);
         for (size_t idx : seg.sections) {
             Placed& p = placed[idx];
-            cursor = static_cast<uint32_t>(align_up(cursor, uint64_t{1} << p.align_log2));
-            p.fileoff = cursor;
-            p.vaddr = base + cursor;
-            cursor += static_cast<uint32_t>(p.data.size());
+            const uint64_t align = uint64_t{1} << p.align_log2;
+            if ((p.flags & 0xFFu) == macho::S_ZEROFILL) {
+                vm_cursor = align_up(vm_cursor, align);
+                p.fileoff = 0;
+                p.vaddr = base + vm_cursor;
+                vm_cursor += p.vmsize;
+            } else {
+                file_cursor = static_cast<uint32_t>(align_up(file_cursor, align));
+                vm_cursor = align_up(vm_cursor, align);
+                p.fileoff = file_cursor;
+                p.vaddr = base + vm_cursor;
+                p.vmsize = p.data.size();
+                file_cursor += static_cast<uint32_t>(p.data.size());
+                vm_cursor += p.vmsize;
+            }
         }
-        cursor = static_cast<uint32_t>(align_up(cursor, page_size));
-        seg.filesize = cursor - seg.fileoff;
-        seg.vmsize = seg.filesize;
+        file_cursor = static_cast<uint32_t>(align_up(file_cursor, page_size));
+        vm_cursor = align_up(vm_cursor, page_size);
+        seg.filesize = file_cursor - seg.fileoff;
+        seg.vmsize = (base + vm_cursor) - seg.vmaddr;
     }
-    segments[linkedit_seg].fileoff = cursor;
-    segments[linkedit_seg].vmaddr = base + cursor;
+    if (bss_idx != SIZE_MAX && placed[bss_idx].vaddr != placed[data_idx].vaddr + data_split) {
+        error_ = "internal: __bss virtual address is not contiguous with __data split";
+        return {};
+    }
+    segments[linkedit_seg].fileoff = file_cursor;
+    segments[linkedit_seg].vmaddr = base + vm_cursor;
 
     auto placed_for = [&](std::string_view source) -> const Placed* {
         for (const auto& p : placed) {
@@ -435,7 +479,9 @@ std::vector<uint8_t> MachODylibWriter::write() {
         const auto& src_sec = working_obj.sections[static_cast<size_t>(sym.section_index)];
         const Placed* ps = placed_for(src_sec.name);
         Nlist64 nl;
-        nl.n_sect = ps->ordinal;
+        nl.n_sect = (bss_idx != SIZE_MAX && data_sec && src_sec.name == data_sec->name && sym.value >= data_split)
+                        ? placed[bss_idx].ordinal
+                        : ps->ordinal;
         nl.n_value = vaddr;
         if (should_export(sym)) {
             const std::string underscored = macho_name(sym.name);
@@ -519,7 +565,7 @@ std::vector<uint8_t> MachODylibWriter::write() {
             write_fixed_string(cmds, p.sectname, 16);
             write_fixed_string(cmds, p.segname, 16);
             write_u64(cmds, p.vaddr);
-            write_u64(cmds, p.data.size());
+            write_u64(cmds, p.vmsize);
             write_u32(cmds, p.fileoff);
             write_u32(cmds, p.align_log2);
             write_u32(cmds, 0);   // reloff

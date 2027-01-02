@@ -140,7 +140,32 @@ std::vector<uint8_t> PeDllWriter::write() {
         add_section(".pdata", SCN_RDATA, s->data, s->relocations);
     }
     if (const auto* s = working_obj.get_section(".data")) {
-        add_section(".data", SCN_DATA, s->data, s->relocations);
+        size_t keep = 0;
+        for (size_t i = s->data.size(); i > 0; --i) {
+            if (s->data[i - 1] != 0) {
+                keep = i;
+                break;
+            }
+        }
+        for (const auto& r : s->relocations) {
+            const size_t width = (r.kind == object::RelocKind::Abs64 ? 8u : 4u);
+            if (r.offset <= s->data.size() && width <= s->data.size() - r.offset) {
+                keep = std::max(keep, static_cast<size_t>(r.offset) + width);
+            } else if (r.offset < s->data.size()) {
+                keep = s->data.size();
+            }
+        }
+        keep = std::max<size_t>(keep, std::min<size_t>(s->data.size(), 16));
+        if (keep > s->data.size()) keep = s->data.size();
+        const bool trim_tail = s->data.size() > align_up(keep, FILE_ALIGN);
+        PeSectionMeta m;
+        m.name = ".data";
+        m.characteristics = SCN_DATA;
+        m.virtual_size = static_cast<uint32_t>(s->data.size());
+        m.data = trim_tail ? std::vector<uint8_t>(s->data.begin(), s->data.begin() + static_cast<std::ptrdiff_t>(keep))
+                           : s->data;
+        m.relocations = s->relocations;
+        sections.push_back(std::move(m));
     }
     // Placeholder .idata, sized now and filled once RVAs exist. Writable:
     // the loader stores the resolved addresses into the IAT inside it.
@@ -177,7 +202,7 @@ std::vector<uint8_t> PeDllWriter::write() {
     for (auto& sec : sections) {
         sec.rva = cur_rva;
         sec.file_offset = cur_file_offset;
-        sec.raw_size = static_cast<uint32_t>(align_up(sec.virtual_size, FILE_ALIGN));
+        sec.raw_size = static_cast<uint32_t>(align_up(sec.data.size(), FILE_ALIGN));
         cur_rva = static_cast<uint32_t>(align_up(cur_rva + std::max(sec.virtual_size, 1u), SECTION_ALIGN));
         cur_file_offset += sec.raw_size;
     }
