@@ -1,6 +1,7 @@
 #include <brass/codegen/instruction_scheduler.hpp>
 #include <brass/codegen/lir_flags.hpp>
 #include <algorithm>
+#include <bit>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -93,10 +94,8 @@ static void get_instruction_reg_usage(const LirInst& inst, bool is_pre_ra, RegUs
                 }
             }
         }
-        for (uint8_t c = 0; c < 32; ++c) {
-            if (inst.clobbered_gprs & (1u << c)) usage.defs_gpr++;
-            if (inst.clobbered_xmms & (1u << c)) usage.defs_xmm++;
-        }
+        usage.defs_gpr += static_cast<uint32_t>(std::popcount(inst.clobbered_gprs));
+        usage.defs_xmm += static_cast<uint32_t>(std::popcount(inst.clobbered_xmms));
         if (!inst.ignores_uses()) {
             for (const auto& u : inst.uses) {
                 if (u.is_preg() && u.preg_val.is_valid()) {
@@ -138,9 +137,8 @@ struct BlockScheduler {
     std::vector<uint32_t> ready_queue;
     std::vector<uint32_t> ready_cycle;
     std::vector<uint8_t> in_ready_queue;
+    std::vector<uint8_t> feeds_tail_copy;
     std::vector<uint32_t> scheduled_order;
-    std::vector<uint32_t> ready_now;
-    std::vector<Score> scores;
     std::vector<std::unique_ptr<LirInst>> reordered;
 
     SchedStats run(LirBlock& block, const SchedOptions& opts);
@@ -167,11 +165,21 @@ SchedStats BlockScheduler::run(LirBlock& block, const SchedOptions& opts) {
 
     // Each register the block reads becomes a dense index (the usage lists
     // hold those), with how many reads of it are still to be scheduled.
+    // Post-RA physical register codes (< 32) map directly to slots 0..63.
     dense.clear();
-    remaining_uses.clear();
+    if (is_pre_ra) {
+        remaining_uses.clear();
+    } else {
+        remaining_uses.assign(64, 0);
+    }
     if (node_usage.size() < n) node_usage.resize(n);
     auto to_dense = [&](std::vector<uint32_t>& regs, uint64_t reg_class) {
         for (uint32_t& reg : regs) {
+            if (!is_pre_ra && reg < 32) {
+                reg = static_cast<uint32_t>((reg_class << 5) | reg);
+                remaining_uses[reg]++;
+                continue;
+            }
             auto [it, fresh] = dense.try_emplace((reg_class << 32) | reg, static_cast<uint32_t>(remaining_uses.size()));
             if (fresh) remaining_uses.push_back(0);
             reg = it->second;
@@ -188,8 +196,9 @@ SchedStats BlockScheduler::run(LirBlock& block, const SchedOptions& opts) {
     // Pre-RA: avoid hoisting a backedge-copy source definition (e.g., `%ni = lea [%i + 1]`)
     // above other reads of its input (`%i`), which would create a live-range overlap and
     // force a redundant backedge move on every loop iteration.
-    std::vector<uint8_t> feeds_tail_copy(n, 0);
+    bool any_feeds_tail_copy = false;
     if (is_pre_ra && n >= 2) {
+        feeds_tail_copy.assign(n, 0);
         std::unordered_set<uint64_t> tail_copy_srcs;
         for (size_t i = n; i-- > 0;) {
             const LirInst& li = *dag.node(i).inst;
@@ -215,6 +224,7 @@ SchedStats BlockScheduler::run(LirBlock& block, const SchedOptions& opts) {
                         uint64_t cls = d.vreg_val.is_gpr() ? 0ULL : 1ULL;
                         if (tail_copy_srcs.count((cls << 32) | d.vreg_val.id)) {
                             feeds_tail_copy[i] = 1;
+                            any_feeds_tail_copy = true;
                             break;
                         }
                     }
@@ -242,44 +252,17 @@ SchedStats BlockScheduler::run(LirBlock& block, const SchedOptions& opts) {
     size_t live_xmms = 0;
 
     while (!ready_queue.empty()) {
-        // 1. Check which ready nodes are ready at current_cycle, noting the
-        // earliest cycle any becomes ready in the same pass.
-        ready_now.clear();
-        uint32_t min_r = UINT32_MAX;
-        for (uint32_t u : ready_queue) {
-            if (ready_cycle[u] <= current_cycle) {
-                ready_now.push_back(u);
-            } else {
-                min_r = std::min(min_r, ready_cycle[u]);
-            }
-        }
-
-        // 2. If nothing ready at current_cycle, advance current_cycle to min ready_cycle
-        if (ready_now.empty()) {
-            if (min_r > current_cycle && min_r != UINT32_MAX) {
-                stats.stalls_hidden += (min_r - current_cycle);
-                current_cycle = min_r;
-            }
-            for (uint32_t u : ready_queue) {
-                if (ready_cycle[u] <= current_cycle) {
-                    ready_now.push_back(u);
-                }
-            }
-        }
-
-        // 3. Priority heuristics selection
+        // Priority heuristics selection in a single pass over ready_queue.
+        // compare_nodes ends with strict total-order tie-breaker id_a < id_b,
+        // so the chosen node is independent of ready_queue order.
         bool pressure_high = (live_gprs >= opts.gpr_pressure_threshold) ||
                              (live_xmms >= opts.xmm_pressure_threshold);
 
-        // The pressure delta is read only under high pressure; counting
-        // the kills of every ready node at every step otherwise was most of
-        // scheduling a big block.
-        scores.clear();
-        for (uint32_t node_idx : ready_now) {
+        auto eval_score = [&](uint32_t node_idx) -> Score {
             const auto& sn = dag.node(node_idx);
             const auto& ru = node_usage[node_idx];
             bool defer_be = false;
-            if (feeds_tail_copy[node_idx]) {
+            if (any_feeds_tail_copy && feeds_tail_copy[node_idx]) {
                 for (uint32_t reg : ru.uses_gpr) {
                     if (remaining_uses[reg] > 1) { defer_be = true; break; }
                 }
@@ -296,8 +279,8 @@ SchedStats BlockScheduler::run(LirBlock& block, const SchedOptions& opts) {
                 for (uint32_t reg : ru.uses_xmm) kills += remaining_uses[reg] == 1;
                 delta = static_cast<int32_t>(ru.defs_gpr + ru.defs_xmm) - kills;
             }
-            scores.push_back({sn.inst->is_terminator(), defer_be, delta, sn.height, sn.is_load, sn.id});
-        }
+            return {sn.inst->is_terminator(), defer_be, delta, sn.height, sn.is_load, sn.id};
+        };
 
         auto compare_nodes = [&](const Score& a, const Score& b) -> bool {
             auto [term_a, defer_a, delta_a, height_a, is_load_a, id_a] = a;
@@ -343,7 +326,43 @@ SchedStats BlockScheduler::run(LirBlock& block, const SchedOptions& opts) {
             return id_a < id_b;
         };
 
-        const uint32_t chosen = std::min_element(scores.begin(), scores.end(), compare_nodes)->id;
+        bool has_best = false;
+        Score best_score{};
+        size_t best_pos = 0;
+        uint32_t min_r = UINT32_MAX;
+        for (size_t pos = 0; pos < ready_queue.size(); ++pos) {
+            const uint32_t u = ready_queue[pos];
+            if (ready_cycle[u] <= current_cycle) {
+                const Score s = eval_score(u);
+                if (!has_best || compare_nodes(s, best_score)) {
+                    best_score = s;
+                    best_pos = pos;
+                    has_best = true;
+                }
+            } else {
+                min_r = std::min(min_r, ready_cycle[u]);
+            }
+        }
+
+        if (!has_best) {
+            if (min_r > current_cycle && min_r != UINT32_MAX) {
+                stats.stalls_hidden += (min_r - current_cycle);
+                current_cycle = min_r;
+            }
+            for (size_t pos = 0; pos < ready_queue.size(); ++pos) {
+                const uint32_t u = ready_queue[pos];
+                if (ready_cycle[u] <= current_cycle) {
+                    const Score s = eval_score(u);
+                    if (!has_best || compare_nodes(s, best_score)) {
+                        best_score = s;
+                        best_pos = pos;
+                        has_best = true;
+                    }
+                }
+            }
+        }
+
+        const uint32_t chosen = best_score.id;
 
         // Check if load was hoisted
         if (dag.node(chosen).is_load && chosen > scheduled_order.size()) {
@@ -353,10 +372,9 @@ SchedStats BlockScheduler::run(LirBlock& block, const SchedOptions& opts) {
             stats.pressure_throttles++;
         }
 
-        // Remove from ready queue
-        // A node is queued once (in_ready_queue), so erasing its one entry
-        // keeps the order the rest were queued in.
-        ready_queue.erase(std::find(ready_queue.begin(), ready_queue.end(), chosen));
+        // Remove from ready queue in O(1) via swap-pop (selection is order-independent).
+        ready_queue[best_pos] = ready_queue.back();
+        ready_queue.pop_back();
         scheduled_order.push_back(chosen);
 
         // Update register live counts and remaining uses

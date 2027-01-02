@@ -1,6 +1,8 @@
 #include <brass/codegen/sched_dag.hpp>
 #include <brass/codegen/lir_flags.hpp>
 #include <algorithm>
+#include <bit>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -56,9 +58,7 @@ static bool instruction_writes_memory(const LirInst& inst) noexcept {
     return false;
 }
 
-uint32_t get_instruction_latency(const LirInst& inst) {
-    bool has_mem_load = instruction_reads_memory(inst);
-
+static uint32_t get_instruction_latency_impl(const LirInst& inst, bool has_mem_load) {
     switch (inst.opcode) {
         case LirOpcode::KeepAlive:
             return 0;
@@ -294,55 +294,12 @@ uint32_t get_instruction_latency(const LirInst& inst) {
     }
 }
 
-struct MemoryRef {
-    bool is_spill_slot = false;
-    int32_t spill_slot_idx = -1;
-    bool is_rbp_spill = false;
-    int32_t rbp_offset = 0;
-    bool is_heap_or_other = false;
-    bool has_base = false;
-    VReg base_vreg;
-    PReg base_preg;
-    int32_t disp = 0;
-    bool has_index = false;
-    uint8_t size = 8;
-};
-
-static std::vector<MemoryRef> get_memory_refs(const LirInst& inst, PReg frame_pointer) {
-    std::vector<MemoryRef> refs;
-
-    auto check_op = [&](const LirOperand& op) {
-        if (op.is_spill_slot()) {
-            MemoryRef r;
-            r.is_spill_slot = true;
-            r.spill_slot_idx = op.spill_slot;
-            r.size = op.size;
-            refs.push_back(r);
-        } else if (op.is_mem()) {
-            MemoryRef r;
-            r.size = op.size;
-            r.disp = op.mem_val.disp;
-            r.has_index = op.mem_val.has_index();
-            if (op.mem_val.base_preg == frame_pointer) {
-                r.is_rbp_spill = true;
-                r.rbp_offset = op.mem_val.disp;
-            } else {
-                r.is_heap_or_other = true;
-                r.has_base = op.mem_val.has_base();
-                r.base_vreg = op.mem_val.base_vreg;
-                r.base_preg = op.mem_val.base_preg;
-            }
-            refs.push_back(r);
-        }
-    };
-
-    for (const auto& d : inst.defs) check_op(d);
-    for (const auto& u : inst.uses) check_op(u);
-
-    return refs;
+uint32_t get_instruction_latency(const LirInst& inst) {
+    return get_instruction_latency_impl(inst, instruction_reads_memory(inst));
 }
 
-static bool may_memory_alias(const std::vector<MemoryRef>& refs_a, const std::vector<MemoryRef>& refs_b) {
+static bool may_memory_alias(std::span<const SchedDAG::MemoryRef> refs_a,
+                             std::span<const SchedDAG::MemoryRef> refs_b) {
     if (refs_a.empty() || refs_b.empty()) {
         return false;
     }
@@ -424,12 +381,12 @@ void SchedDAG::build_nodes() {
         SchedNode& node = nodes_[i];
         node.id = static_cast<uint32_t>(i);
         node.inst = block_->instructions[i].get();
-        node.latency = get_instruction_latency(*node.inst);
-        node.height = 0;
-        node.depth = 0;
         node.is_pre_ra = is_pre_ra_;
         node.is_load = instruction_reads_memory(*node.inst);
         node.is_store = instruction_writes_memory(*node.inst);
+        node.latency = get_instruction_latency_impl(*node.inst, node.is_load);
+        node.height = 0;
+        node.depth = 0;
         node.is_barrier = is_scheduling_barrier(*node.inst);
         node.preds.clear();
         node.succs.clear();
@@ -474,156 +431,169 @@ void SchedDAG::add_edge(uint32_t from, uint32_t to, EdgeKind kind, uint32_t late
 void SchedDAG::build_register_dependencies() {
     size_t n = nodes_.size();
 
-    // Virtual register tracking
+    // Virtual register tracking (allocated only for pre-RA blocks).
     std::unordered_map<uint32_t, uint32_t> last_def_vreg;
     std::unordered_map<uint32_t, std::vector<uint32_t>> last_uses_vreg;
 
-    // Physical register tracking, indexed by (reg_class << 8 | code)
+    // Physical register tracking, indexed by (reg_class << 8 | code), reset in O(touched).
     constexpr uint32_t kNoDef = UINT32_MAX;
-    constexpr size_t kPregKeys = 2u << 8;
-    std::vector<uint32_t> last_def_preg(kPregKeys, kNoDef);
-    // The reads of each register since its last def, newest first, as lists
-    // threaded through use_links.
-    struct UseLink {
-        uint32_t node;
-        uint32_t next;
+    if (++preg_stamp_cur_ == 0) {
+        preg_stamp_.fill(0);
+        preg_stamp_cur_ = 1;
+    }
+    auto touch_preg = [&](uint32_t pkey) {
+        if (preg_stamp_[pkey] != preg_stamp_cur_) {
+            preg_stamp_[pkey] = preg_stamp_cur_;
+            last_def_preg_[pkey] = kNoDef;
+            last_use_preg_[pkey] = kNoDef;
+        }
     };
-    std::vector<UseLink> use_links;
-    std::vector<uint32_t> last_use_preg(kPregKeys, kNoDef);
-
-    std::vector<uint32_t> uses_vregs;
-    std::vector<uint32_t> uses_pregs;
-    std::vector<uint32_t> defs_vregs;
-    std::vector<uint32_t> defs_pregs;
+    use_links_.clear();
 
     for (uint32_t j = 0; j < n; ++j) {
         const auto& inst = *nodes_[j].inst;
 
         // 1. Collect VReg and PReg uses
-        uses_vregs.clear();
-        uses_pregs.clear();
+        if (is_pre_ra_) uses_vregs_.clear();
+        uses_pregs_.clear();
 
         if (!inst.ignores_uses()) {
             for (const auto& u : inst.uses) {
-                if (u.is_vreg() && u.vreg_val.is_valid()) {
-                    uses_vregs.push_back(u.vreg_val.id);
+                if (is_pre_ra_ && u.is_vreg() && u.vreg_val.is_valid()) {
+                    uses_vregs_.push_back(u.vreg_val.id);
                 }
                 if (u.is_preg() && u.preg_val.is_valid()) {
-                    uses_pregs.push_back((static_cast<uint32_t>(u.preg_val.reg_class) << 8) | u.preg_val.code);
+                    uses_pregs_.push_back((static_cast<uint32_t>(u.preg_val.reg_class) << 8) | u.preg_val.code);
                 }
                 if (u.is_mem()) {
-                    if (u.mem_val.base_vreg.is_valid()) uses_vregs.push_back(u.mem_val.base_vreg.id);
-                    if (u.mem_val.index_vreg.is_valid()) uses_vregs.push_back(u.mem_val.index_vreg.id);
+                    if (is_pre_ra_) {
+                        if (u.mem_val.base_vreg.is_valid()) uses_vregs_.push_back(u.mem_val.base_vreg.id);
+                        if (u.mem_val.index_vreg.is_valid()) uses_vregs_.push_back(u.mem_val.index_vreg.id);
+                    }
                     if (u.mem_val.base_preg.is_valid()) {
-                        uses_pregs.push_back((static_cast<uint32_t>(u.mem_val.base_preg.reg_class) << 8) | u.mem_val.base_preg.code);
+                        uses_pregs_.push_back((static_cast<uint32_t>(u.mem_val.base_preg.reg_class) << 8) | u.mem_val.base_preg.code);
                     }
                     if (u.mem_val.index_preg.is_valid()) {
-                        uses_pregs.push_back((static_cast<uint32_t>(u.mem_val.index_preg.reg_class) << 8) | u.mem_val.index_preg.code);
+                        uses_pregs_.push_back((static_cast<uint32_t>(u.mem_val.index_preg.reg_class) << 8) | u.mem_val.index_preg.code);
                     }
                 }
             }
         }
         for (const auto& d : inst.defs) {
             if (d.is_mem()) {
-                if (d.mem_val.base_vreg.is_valid()) uses_vregs.push_back(d.mem_val.base_vreg.id);
-                if (d.mem_val.index_vreg.is_valid()) uses_vregs.push_back(d.mem_val.index_vreg.id);
+                if (is_pre_ra_) {
+                    if (d.mem_val.base_vreg.is_valid()) uses_vregs_.push_back(d.mem_val.base_vreg.id);
+                    if (d.mem_val.index_vreg.is_valid()) uses_vregs_.push_back(d.mem_val.index_vreg.id);
+                }
                 if (d.mem_val.base_preg.is_valid()) {
-                    uses_pregs.push_back((static_cast<uint32_t>(d.mem_val.base_preg.reg_class) << 8) | d.mem_val.base_preg.code);
+                    uses_pregs_.push_back((static_cast<uint32_t>(d.mem_val.base_preg.reg_class) << 8) | d.mem_val.base_preg.code);
                 }
                 if (d.mem_val.index_preg.is_valid()) {
-                    uses_pregs.push_back((static_cast<uint32_t>(d.mem_val.index_preg.reg_class) << 8) | d.mem_val.index_preg.code);
+                    uses_pregs_.push_back((static_cast<uint32_t>(d.mem_val.index_preg.reg_class) << 8) | d.mem_val.index_preg.code);
                 }
             }
         }
         if (!inst.ignores_uses()) {
             for (const auto& c : inst.use_constraints) {
                 if (c.has_fixed_preg && c.fixed_preg.is_valid()) {
-                    uses_pregs.push_back((static_cast<uint32_t>(c.fixed_preg.reg_class) << 8) | c.fixed_preg.code);
+                    uses_pregs_.push_back((static_cast<uint32_t>(c.fixed_preg.reg_class) << 8) | c.fixed_preg.code);
                 }
             }
         }
 
         // Apply VReg uses
-        for (uint32_t vid : uses_vregs) {
-            auto def_it = last_def_vreg.find(vid);
-            if (def_it != last_def_vreg.end()) {
-                add_edge(def_it->second, j, EdgeKind::RAW, nodes_[def_it->second].latency);
+        if (is_pre_ra_) {
+            for (uint32_t vid : uses_vregs_) {
+                auto def_it = last_def_vreg.find(vid);
+                if (def_it != last_def_vreg.end()) {
+                    add_edge(def_it->second, j, EdgeKind::RAW, nodes_[def_it->second].latency);
+                }
+                last_uses_vreg[vid].push_back(j);
             }
-            last_uses_vreg[vid].push_back(j);
         }
 
         // Apply PReg uses
-        for (uint32_t pkey : uses_pregs) {
-            const uint32_t def = last_def_preg[pkey];
+        for (uint32_t pkey : uses_pregs_) {
+            touch_preg(pkey);
+            const uint32_t def = last_def_preg_[pkey];
             if (def != kNoDef) {
                 add_edge(def, j, EdgeKind::RAW, nodes_[def].latency);
             }
-            use_links.push_back({j, last_use_preg[pkey]});
-            last_use_preg[pkey] = static_cast<uint32_t>(use_links.size() - 1);
+            use_links_.push_back({j, last_use_preg_[pkey]});
+            last_use_preg_[pkey] = static_cast<uint32_t>(use_links_.size() - 1);
         }
 
         // 2. Collect VReg and PReg defs
-        defs_vregs.clear();
-        defs_pregs.clear();
+        if (is_pre_ra_) defs_vregs_.clear();
+        defs_pregs_.clear();
 
         for (const auto& d : inst.defs) {
-            if (d.is_vreg() && d.vreg_val.is_valid()) {
-                defs_vregs.push_back(d.vreg_val.id);
+            if (is_pre_ra_ && d.is_vreg() && d.vreg_val.is_valid()) {
+                defs_vregs_.push_back(d.vreg_val.id);
             }
             if (d.is_preg() && d.preg_val.is_valid()) {
-                defs_pregs.push_back((static_cast<uint32_t>(d.preg_val.reg_class) << 8) | d.preg_val.code);
+                defs_pregs_.push_back((static_cast<uint32_t>(d.preg_val.reg_class) << 8) | d.preg_val.code);
             }
         }
         for (const auto& c : inst.def_constraints) {
             if (c.has_fixed_preg && c.fixed_preg.is_valid()) {
-                defs_pregs.push_back((static_cast<uint32_t>(c.fixed_preg.reg_class) << 8) | c.fixed_preg.code);
+                defs_pregs_.push_back((static_cast<uint32_t>(c.fixed_preg.reg_class) << 8) | c.fixed_preg.code);
             }
         }
-        for (uint8_t c = 0; c < 32; ++c) {
-            if (inst.clobbered_gprs & (1u << c)) {
-                defs_pregs.push_back((static_cast<uint32_t>(RegClass::GPR) << 8) | c);
+        if (uint32_t m = inst.clobbered_gprs) {
+            while (m) {
+                const uint32_t c = static_cast<uint32_t>(std::countr_zero(m));
+                m &= m - 1;
+                defs_pregs_.push_back((static_cast<uint32_t>(RegClass::GPR) << 8) | c);
             }
-            if (inst.clobbered_xmms & (1u << c)) {
-                defs_pregs.push_back((static_cast<uint32_t>(RegClass::XMM) << 8) | c);
+        }
+        if (uint32_t m = inst.clobbered_xmms) {
+            while (m) {
+                const uint32_t c = static_cast<uint32_t>(std::countr_zero(m));
+                m &= m - 1;
+                defs_pregs_.push_back((static_cast<uint32_t>(RegClass::XMM) << 8) | c);
             }
         }
 
         // Apply VReg defs
-        for (uint32_t vid : defs_vregs) {
-            auto u_it = last_uses_vreg.find(vid);
-            if (u_it != last_uses_vreg.end()) {
-                for (uint32_t u_node : u_it->second) {
-                    if (u_node != j) {
-                        add_edge(u_node, j, EdgeKind::WAR, 0);
+        if (is_pre_ra_) {
+            for (uint32_t vid : defs_vregs_) {
+                auto u_it = last_uses_vreg.find(vid);
+                if (u_it != last_uses_vreg.end()) {
+                    for (uint32_t u_node : u_it->second) {
+                        if (u_node != j) {
+                            add_edge(u_node, j, EdgeKind::WAR, 0);
+                        }
                     }
+                    u_it->second.clear();
                 }
-                u_it->second.clear();
+                auto def_it = last_def_vreg.find(vid);
+                if (def_it != last_def_vreg.end()) {
+                    add_edge(def_it->second, j, EdgeKind::WAW, 1);
+                }
+                last_def_vreg[vid] = j;
             }
-            auto def_it = last_def_vreg.find(vid);
-            if (def_it != last_def_vreg.end()) {
-                add_edge(def_it->second, j, EdgeKind::WAW, 1);
-            }
-            last_def_vreg[vid] = j;
         }
 
         // Apply PReg defs
-        for (uint32_t pkey : defs_pregs) {
-            for (uint32_t l = last_use_preg[pkey]; l != kNoDef; l = use_links[l].next) {
-                if (use_links[l].node != j) {
-                    add_edge(use_links[l].node, j, EdgeKind::WAR, 0);
+        for (uint32_t pkey : defs_pregs_) {
+            touch_preg(pkey);
+            for (uint32_t l = last_use_preg_[pkey]; l != kNoDef; l = use_links_[l].next) {
+                if (use_links_[l].node != j) {
+                    add_edge(use_links_[l].node, j, EdgeKind::WAR, 0);
                 }
             }
-            last_use_preg[pkey] = kNoDef;
-            if (last_def_preg[pkey] != kNoDef) {
-                add_edge(last_def_preg[pkey], j, EdgeKind::WAW, 1);
+            last_use_preg_[pkey] = kNoDef;
+            if (last_def_preg_[pkey] != kNoDef) {
+                add_edge(last_def_preg_[pkey], j, EdgeKind::WAW, 1);
             }
-            last_def_preg[pkey] = j;
+            last_def_preg_[pkey] = j;
         }
     }
 
     // Condition flags tracking
     int32_t last_flag_def = -1;
-    std::vector<uint32_t> last_flag_uses;
+    last_flag_uses_.clear();
 
     for (uint32_t j = 0; j < n; ++j) {
         const auto& inst = *nodes_[j].inst;
@@ -633,15 +603,15 @@ void SchedDAG::build_register_dependencies() {
             if (last_flag_def >= 0) {
                 add_edge(static_cast<uint32_t>(last_flag_def), j, EdgeKind::RAW, 1);
             }
-            last_flag_uses.push_back(j);
+            last_flag_uses_.push_back(j);
         }
         if (lir_writes_flags(inst, arch_)) {
-            for (uint32_t u_node : last_flag_uses) {
+            for (uint32_t u_node : last_flag_uses_) {
                 if (u_node != j) {
                     add_edge(u_node, j, EdgeKind::WAR, 0);
                 }
             }
-            last_flag_uses.clear();
+            last_flag_uses_.clear();
             if (last_flag_def >= 0) {
                 add_edge(static_cast<uint32_t>(last_flag_def), j, EdgeKind::WAW, 1);
             }
@@ -656,26 +626,60 @@ void SchedDAG::build_memory_dependencies() {
     // that holds heap pointers.
     const PReg frame_pointer =
         arch_ == Arch::aarch64 ? PReg::aarch64_gpr(aarch64::GPR::X29) : PReg::gpr(x64::GPR::RBP);
-    std::vector<uint32_t> mem;
-    std::vector<std::vector<MemoryRef>> refs(nodes_.size());
+    mem_nodes_.clear();
+    mem_refs_.clear();
+    mem_ref_off_.clear();
+    mem_ref_off_.push_back(0);
+    auto append_op = [&](const LirOperand& op) {
+        if (op.is_spill_slot()) {
+            MemoryRef r;
+            r.is_spill_slot = true;
+            r.spill_slot_idx = op.spill_slot;
+            r.size = op.size;
+            mem_refs_.push_back(r);
+        } else if (op.is_mem()) {
+            MemoryRef r;
+            r.size = op.size;
+            r.disp = op.mem_val.disp;
+            r.has_index = op.mem_val.has_index();
+            if (op.mem_val.base_preg == frame_pointer) {
+                r.is_rbp_spill = true;
+                r.rbp_offset = op.mem_val.disp;
+            } else {
+                r.is_heap_or_other = true;
+                r.has_base = op.mem_val.has_base();
+                r.base_vreg = op.mem_val.base_vreg;
+                r.base_preg = op.mem_val.base_preg;
+            }
+            mem_refs_.push_back(r);
+        }
+    };
     for (uint32_t i = 0; i < nodes_.size(); ++i) {
         if (!nodes_[i].is_load && !nodes_[i].is_store) continue;
-        mem.push_back(i);
-        refs[i] = get_memory_refs(*nodes_[i].inst, frame_pointer);
+        mem_nodes_.push_back(i);
+        const LirInst& inst = *nodes_[i].inst;
+        for (const auto& d : inst.defs) append_op(d);
+        for (const auto& u : inst.uses) append_op(u);
+        mem_ref_off_.push_back(static_cast<uint32_t>(mem_refs_.size()));
     }
+    if (mem_nodes_.size() < 2) return;
 
-    for (size_t a = 0; a < mem.size(); ++a) {
-        const uint32_t i = mem[a];
+    for (size_t a = 0; a < mem_nodes_.size(); ++a) {
+        const uint32_t i = mem_nodes_[a];
         const bool i_reads = nodes_[i].is_load;
         const bool i_writes = nodes_[i].is_store;
+        const std::span<const MemoryRef> refs_i(
+            mem_refs_.data() + mem_ref_off_[a], mem_ref_off_[a + 1] - mem_ref_off_[a]);
 
-        for (size_t b = a + 1; b < mem.size(); ++b) {
-            const uint32_t j = mem[b];
+        for (size_t b = a + 1; b < mem_nodes_.size(); ++b) {
+            const uint32_t j = mem_nodes_[b];
             const bool j_reads = nodes_[j].is_load;
             const bool j_writes = nodes_[j].is_store;
             if (!i_writes && !j_writes) continue; // two reads are never ordered
 
-            if (may_memory_alias(refs[i], refs[j])) {
+            const std::span<const MemoryRef> refs_j(
+                mem_refs_.data() + mem_ref_off_[b], mem_ref_off_[b + 1] - mem_ref_off_[b]);
+            if (may_memory_alias(refs_i, refs_j)) {
                 if (i_writes && j_reads) {
                     // Store -> Load hazard (RAW)
                     add_edge(i, j, EdgeKind::MemRAW, 4);
@@ -701,32 +705,28 @@ void SchedDAG::build_barrier_dependencies() {
     // surely as a direct edge. A rule's all-pairs edges made a block's DAG
     // cubic to build (every edge added was searched for among its node's).
 
-    // 1. Barrier-to-barrier ordering (Calls, Safepoints, GuardExits must
-    // strictly preserve relative order): each barrier after the one before.
-    int64_t prev_barrier = -1;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (!nodes_[i].is_barrier) continue;
-        if (prev_barrier >= 0) add_edge(static_cast<uint32_t>(prev_barrier), i, EdgeKind::Barrier, 1);
-        prev_barrier = i;
-    }
-
-    // 2. Full barriers (Safepoints and GuardExits require exact program state;
-    // cannot reorder across them). An invoke's call is one too: its landing
-    // pad is entered from the call itself, so everything before it must be
-    // done when it raises (a value the pad reads, computed after the call,
-    // would be computed only on the normal path), and nothing after it may run
-    // first (a def moved above it could overwrite a register the pad reads).
-    // Everything from the previous full barrier on precedes one, and it
-    // precedes everything up to the next; a node beyond reaches it through them.
     auto is_full_barrier = [&](uint32_t i) {
         const LirInst& inst = *nodes_[i].inst;
         return inst.opcode == LirOpcode::Safepoint || inst.opcode == LirOpcode::GuardExit ||
                inst.opcode == LirOpcode::ParallelCopy || inst.is_invoke || is_atomic_lir(inst.opcode);
     };
-    std::vector<uint32_t> full;
+
+    // Pass 1: chain barrier-to-barrier (rule 1, needed before rule 2 queries
+    // existing edges) while collecting full barriers, calls, and first terminator.
+    full_barriers_.clear();
+    call_barriers_.clear();
+    uint32_t first_term_idx = static_cast<uint32_t>(n);
+    int64_t prev_barrier = -1;
     for (uint32_t i = 0; i < n; ++i) {
-        if (is_full_barrier(i)) full.push_back(i);
+        if (nodes_[i].is_barrier) {
+            if (prev_barrier >= 0) add_edge(static_cast<uint32_t>(prev_barrier), i, EdgeKind::Barrier, 1);
+            prev_barrier = i;
+        }
+        if (is_full_barrier(i)) full_barriers_.push_back(i);
+        if (nodes_[i].inst->is_call()) call_barriers_.push_back(i);
+        if (first_term_idx == n && nodes_[i].inst->is_terminator()) first_term_idx = i;
     }
+
     // Every node of [lo, i) before i: walking down, a node with a successor
     // in (it, i] already is, through that successor.
     auto all_before = [&](uint32_t lo, uint32_t i) {
@@ -745,26 +745,22 @@ void SchedDAG::build_barrier_dependencies() {
             if (!ordered) add_edge(i, k, EdgeKind::Barrier, 1);
         }
     };
-    for (size_t f = 0; f < full.size(); ++f) {
-        const uint32_t i = full[f];
-        const uint32_t lo = f > 0 ? full[f - 1] : 0;
-        const uint32_t hi = f + 1 < full.size() ? full[f + 1] : static_cast<uint32_t>(n - 1);
+
+    // 2. Full barriers (Safepoints, GuardExits, ParallelCopy, invokes, atomics).
+    for (size_t f = 0; f < full_barriers_.size(); ++f) {
+        const uint32_t i = full_barriers_[f];
+        const uint32_t lo = f > 0 ? full_barriers_[f - 1] : 0;
+        const uint32_t hi = f + 1 < full_barriers_.size() ? full_barriers_[f + 1] : static_cast<uint32_t>(n - 1);
         all_before(lo, i);
         all_after(i, hi);
     }
 
     // 3. Call barriers: all memory operations before a call must precede the
-    // call; call must precede all subsequent memory operations. Calls are
-    // chained by rule 1, so a call is joined to those back to the previous
-    // call and on to the next.
-    std::vector<uint32_t> calls;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (nodes_[i].inst->is_call()) calls.push_back(i);
-    }
-    for (size_t c = 0; c < calls.size(); ++c) {
-        const uint32_t i = calls[c];
-        const uint32_t lo = c > 0 ? calls[c - 1] + 1 : 0;
-        const uint32_t hi = c + 1 < calls.size() ? calls[c + 1] : static_cast<uint32_t>(n);
+    // call; call must precede all subsequent memory operations.
+    for (size_t c = 0; c < call_barriers_.size(); ++c) {
+        const uint32_t i = call_barriers_[c];
+        const uint32_t lo = c > 0 ? call_barriers_[c - 1] + 1 : 0;
+        const uint32_t hi = c + 1 < call_barriers_.size() ? call_barriers_[c + 1] : static_cast<uint32_t>(n);
         for (uint32_t k = lo; k < i; ++k) {
             if (nodes_[k].is_load || nodes_[k].is_store) add_edge(k, i, EdgeKind::Barrier, 1);
         }
@@ -773,19 +769,7 @@ void SchedDAG::build_barrier_dependencies() {
         }
     }
 
-    // 4. Control-flow & Terminator barrier:
-    // Once the first terminator (e.g. Jcc, Jmp, Ret) is reached, all subsequent
-    // instructions (including intervening parallel copies, argument setups, and jumps)
-    // must strictly remain after all preceding instructions and preserve their exact order:
-    // everything before the first terminator precedes it, and from it on each
-    // instruction follows the one before.
-    uint32_t first_term_idx = static_cast<uint32_t>(n);
-    for (uint32_t i = 0; i < n; ++i) {
-        if (nodes_[i].inst->is_terminator()) {
-            first_term_idx = i;
-            break;
-        }
-    }
+    // 4. Control-flow & Terminator barrier.
     if (first_term_idx < n) {
         all_before(0, first_term_idx);
         for (uint32_t i = first_term_idx + 1; i < n; ++i) add_edge(i - 1, i, EdgeKind::Barrier, 1);

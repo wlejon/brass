@@ -2,6 +2,7 @@
 
 #include <brass/codegen/lir.hpp>
 #include <brass/target/target.hpp>
+#include <array>
 #include <vector>
 #include <cstdint>
 #include <cstddef>
@@ -70,11 +71,47 @@ public:
 
     void add_edge(uint32_t from, uint32_t to, EdgeKind kind, uint32_t latency);
 
+    struct MemoryRef {
+        bool is_spill_slot = false;
+        int32_t spill_slot_idx = -1;
+        bool is_rbp_spill = false;
+        int32_t rbp_offset = 0;
+        bool is_heap_or_other = false;
+        bool has_base = false;
+        VReg base_vreg;
+        PReg base_preg;
+        int32_t disp = 0;
+        bool has_index = false;
+        uint8_t size = 8;
+    };
+
 private:
+    struct UseLink {
+        uint32_t node;
+        uint32_t next;
+    };
+
     LirBlock* block_;
     Arch arch_;
     bool is_pre_ra_;
     std::vector<SchedNode> nodes_;
+
+    // Reusable per-block scratch state (avoid per-block heap allocations).
+    std::array<uint32_t, 512> last_def_preg_{};
+    std::array<uint32_t, 512> last_use_preg_{};
+    std::array<uint32_t, 512> preg_stamp_{};
+    uint32_t preg_stamp_cur_ = 0;
+    std::vector<UseLink> use_links_;
+    std::vector<uint32_t> uses_vregs_;
+    std::vector<uint32_t> uses_pregs_;
+    std::vector<uint32_t> defs_vregs_;
+    std::vector<uint32_t> defs_pregs_;
+    std::vector<uint32_t> last_flag_uses_;
+    std::vector<uint32_t> mem_nodes_;
+    std::vector<uint32_t> mem_ref_off_;
+    std::vector<MemoryRef> mem_refs_;
+    std::vector<uint32_t> full_barriers_;
+    std::vector<uint32_t> call_barriers_;
 
     void build_nodes();
     void build_register_dependencies();

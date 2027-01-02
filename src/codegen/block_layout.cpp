@@ -1,7 +1,6 @@
 #include <brass/codegen/block_layout.hpp>
 #include <brass/mir/function.hpp>
 #include <brass/mir/branch_probability.hpp>
-#include <unordered_set>
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
@@ -57,9 +56,73 @@ bool is_block_cold(const LirFunction& fn, const LirBlock& block, const BlockLayo
 }
 
 struct BlockBranchTargets {
-    std::vector<uint32_t> targets;
+    uint32_t inline_targets[2] = {0, 0};
+    uint32_t inline_count = 0;
+    std::vector<uint32_t> overflow;
     uint32_t fallthrough_target = UINT32_MAX;
     bool single_unconditional_jump = false;
+
+    size_t size() const noexcept { return inline_count + overflow.size(); }
+    bool empty() const noexcept { return inline_count == 0; }
+    uint32_t operator[](size_t i) const noexcept {
+        return i < inline_count ? inline_targets[i] : overflow[i - inline_count];
+    }
+    void push_unique(uint32_t id) {
+        for (uint32_t i = 0; i < inline_count; ++i) {
+            if (inline_targets[i] == id) return;
+        }
+        for (uint32_t x : overflow) {
+            if (x == id) return;
+        }
+        if (inline_count < 2) {
+            inline_targets[inline_count++] = id;
+        } else {
+            overflow.push_back(id);
+        }
+    }
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        for (uint32_t i = 0; i < inline_count; ++i) fn(inline_targets[i]);
+        for (uint32_t x : overflow) fn(x);
+    }
+};
+
+constexpr uint32_t kInvalidIdx = UINT32_MAX;
+
+struct BlockIdIndex {
+    std::vector<uint32_t> dense;
+    std::unordered_map<uint32_t, uint32_t> sparse;
+    bool use_dense = false;
+
+    void build(const std::vector<std::unique_ptr<LirBlock>>& blocks) {
+        const size_t n = blocks.size();
+        uint32_t max_id = 0;
+        for (const auto& b : blocks) {
+            if (b && b->id > max_id) max_id = b->id;
+        }
+        const size_t limit = std::max<size_t>(n * 4 + 64, 4096);
+        if (max_id <= limit && max_id < (1u << 20)) {
+            use_dense = true;
+            dense.assign(static_cast<size_t>(max_id) + 1, kInvalidIdx);
+            for (size_t i = 0; i < n; ++i) {
+                if (blocks[i]) dense[blocks[i]->id] = static_cast<uint32_t>(i);
+            }
+        } else {
+            use_dense = false;
+            sparse.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                if (blocks[i]) sparse[blocks[i]->id] = static_cast<uint32_t>(i);
+            }
+        }
+    }
+
+    uint32_t find(uint32_t id) const noexcept {
+        if (use_dense) {
+            return id < dense.size() ? dense[id] : kInvalidIdx;
+        }
+        auto it = sparse.find(id);
+        return it == sparse.end() ? kInvalidIdx : it->second;
+    }
 };
 
 BlockBranchTargets get_branch_targets(const LirBlock& block) {
@@ -72,7 +135,7 @@ BlockBranchTargets get_branch_targets(const LirBlock& block) {
         const auto& inst = *block.instructions[i];
         if ((inst.opcode == LirOpcode::Jcc || inst.opcode == LirOpcode::Jmp) &&
             !inst.uses.empty() && inst.uses[0].is_label()) {
-            res.targets.push_back(inst.uses[0].label_id);
+            res.push_unique(inst.uses[0].label_id);
             if (inst.opcode == LirOpcode::Jcc) ++jcc_count;
         }
     }
@@ -84,14 +147,14 @@ BlockBranchTargets get_branch_targets(const LirBlock& block) {
         return res;
     }
 
-    if (!res.targets.empty()) {
+    if (!res.empty()) {
         return res;
     }
 
     // Fallback to CFG successors if present
     for (const LirBlock* succ : block.successors) {
         if (succ) {
-            res.targets.push_back(succ->id);
+            res.push_unique(succ->id);
         }
     }
 
@@ -147,10 +210,22 @@ bool has_call(const LirBlock& block) {
 constexpr size_t kMaxRotatedRun = 64;
 constexpr size_t kMaxLoopBlocks = 512;
 
-void rotate_loop_tests(std::vector<LirBlock*>& layout, const std::unordered_set<uint32_t>& cold_blocks) {
+void rotate_loop_tests(std::vector<LirBlock*>& layout,
+                       const BlockIdIndex& id_index,
+                       const std::vector<uint8_t>& cold,
+                       std::vector<BlockBranchTargets>& targets_of) {
+    std::vector<uint32_t> seen_stamp(cold.size(), 0);
+    std::vector<const LirBlock*> work;
+    uint32_t stamp = 0;
+
+    auto is_cold_id = [&](uint32_t id) -> bool {
+        const uint32_t idx = id_index.find(id);
+        return idx != kInvalidIdx && cold[idx] != 0;
+    };
+
     for (size_t i = 1; i + 2 < layout.size(); ++i) {
         LirBlock* h = layout[i];
-        if (!h || h->loop_depth == 0 || h->rotated_loop_test || cold_blocks.count(h->id) ||
+        if (!h || h->loop_depth == 0 || h->rotated_loop_test || is_cold_id(h->id) ||
             h->instructions.size() < 2) {
             continue;
         }
@@ -177,36 +252,54 @@ void rotate_loop_tests(std::vector<LirBlock*>& layout, const std::unordered_set<
         // reaches the header before a block nothing enters (the entry). Not
         // the loop's preheader, which jumps to the header too and may be
         // placed after the body.
-        auto dominated = [&](const LirBlock* from) {
-            std::unordered_set<const LirBlock*> seen{from};
-            std::vector<const LirBlock*> work{from};
+        auto dominated = [&](const LirBlock* from, uint32_t from_idx) {
+            if (++stamp == 0) {
+                std::fill(seen_stamp.begin(), seen_stamp.end(), 0);
+                stamp = 1;
+            }
+            seen_stamp[from_idx] = stamp;
+            size_t seen_count = 1;
+            work.clear();
+            work.push_back(from);
             while (!work.empty()) {
                 const LirBlock* b = work.back();
                 work.pop_back();
                 if (b->predecessors.empty()) return false;
                 for (const LirBlock* p : b->predecessors) {
-                    if (!p || p == h || !seen.insert(p).second) continue;
-                    if (seen.size() > kMaxLoopBlocks) return false;
+                    if (!p || p == h) continue;
+                    const uint32_t p_idx = id_index.find(p->id);
+                    if (p_idx == kInvalidIdx) return false;
+                    if (seen_stamp[p_idx] == stamp) continue;
+                    seen_stamp[p_idx] = stamp;
+                    if (++seen_count > kMaxLoopBlocks) return false;
                     work.push_back(p);
                 }
             }
             return true;
         };
-        auto is_latch_to_h = [&](const LirBlock& b) {
-            const BlockBranchTargets bt = get_branch_targets(b);
-            if (bt.fallthrough_target != h->id || bt.targets.empty()) return false;
-            if (bt.single_unconditional_jump && bt.targets.size() == 1) return true;
-            for (uint32_t t : bt.targets) {
-                if (t != h->id && !cold_blocks.count(t)) return false;
-            }
-            return true;
+        auto is_latch_to_h = [&](uint32_t b_idx) {
+            const BlockBranchTargets& bt = targets_of[b_idx];
+            if (bt.fallthrough_target != h->id || bt.empty()) return false;
+            if (bt.single_unconditional_jump && bt.size() == 1) return true;
+            bool ok = true;
+            bt.for_each([&](uint32_t t) {
+                if (t != h->id && !is_cold_id(t)) ok = false;
+            });
+            return ok;
         };
+        size_t end = i + 1;
+        while (end < layout.size() && end <= i + kMaxRotatedRun) {
+            LirBlock* b = layout[end];
+            if (!b || is_cold_id(b->id) || b->loop_depth == 0 || b->id == exit) break;
+            ++end;
+        }
         size_t latch = 0;
-        for (size_t j = i + 1; j < layout.size() && j <= i + kMaxRotatedRun; ++j) {
+        for (size_t j = end; j-- > i + 1;) {
             LirBlock* b = layout[j];
-            if (!b || cold_blocks.count(b->id) || b->loop_depth == 0 || b->id == exit) break;
-            if (is_latch_to_h(*b) && dominated(b)) {
+            const uint32_t b_idx = id_index.find(b->id);
+            if (b_idx != kInvalidIdx && is_latch_to_h(b_idx) && dominated(b, b_idx)) {
                 latch = j;
+                break;
             }
         }
         if (latch == 0) continue;
@@ -214,12 +307,15 @@ void rotate_loop_tests(std::vector<LirBlock*>& layout, const std::unordered_set<
             jcc.condition = x64::invert(jcc.condition);
             jcc.uses[0] = LirOperand::label(body);
             jmp.uses[0] = LirOperand::label(exit);
+            const uint32_t h_idx = id_index.find(h->id);
+            if (h_idx != kInvalidIdx) targets_of[h_idx].fallthrough_target = exit;
         }
         layout[i + 1]->rotated_loop_top = true;
         h->rotated_loop_top = false;
         h->rotated_loop_test = true;
-        layout.erase(layout.begin() + static_cast<std::ptrdiff_t>(i));
-        layout.insert(layout.begin() + static_cast<std::ptrdiff_t>(latch), h);
+        std::rotate(layout.begin() + static_cast<std::ptrdiff_t>(i),
+                    layout.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                    layout.begin() + static_cast<std::ptrdiff_t>(latch + 1));
         // Re-inspect the newly shifted layout[i] (the loop body) so nested inner
         // loops inside an outer loop are rotated too; `rotated_loop_test` bounds
         // total rotations to at most layout.size().
@@ -228,16 +324,17 @@ void rotate_loop_tests(std::vector<LirBlock*>& layout, const std::unordered_set<
 }
 
 void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
-    if (fn.blocks.size() <= 1) return;
+    const size_t n = fn.blocks.size();
+    if (n <= 1) return;
 
     // Ensure every block (except return/halt) has an explicit jump if it implicitly fell through
-    for (size_t i = 0; i < fn.blocks.size(); ++i) {
+    for (size_t i = 0; i < n; ++i) {
         auto& b = fn.blocks[i];
         if (!b || b->instructions.empty()) continue;
         const auto& last = *b->instructions.back();
         if (last.opcode != LirOpcode::Jmp && last.opcode != LirOpcode::Ret &&
             last.opcode != LirOpcode::GuardExit && last.opcode != LirOpcode::Trap) {
-            if (i + 1 < fn.blocks.size() && fn.blocks[i + 1]) {
+            if (i + 1 < n && fn.blocks[i + 1]) {
                 auto jmp = std::make_unique<LirInst>(LirOpcode::Jmp);
                 jmp->add_use(LirOperand::label(fn.blocks[i + 1]->id));
                 b->append_inst(std::move(jmp));
@@ -245,28 +342,33 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
         }
     }
 
-    std::unordered_map<uint32_t, LirBlock*> id_to_block;
-    std::unordered_set<uint32_t> cold_blocks;
+    BlockIdIndex id_index;
+    id_index.build(fn.blocks);
 
-    for (const auto& b : fn.blocks) {
+    std::vector<uint8_t> cold(n, 0);
+    std::vector<uint32_t> cold_work;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& b = fn.blocks[i];
         if (!b) continue;
-        id_to_block[b->id] = b.get();
         if (is_block_cold(fn, *b, opts)) {
-            cold_blocks.insert(b->id);
+            cold[i] = 1;
+            cold_work.push_back(static_cast<uint32_t>(i));
         }
     }
-    const uint32_t entry_id = fn.blocks[0]->id;
+    const uint32_t entry_idx = 0;
 
     // Per block, how many blocks branch to it, and where it goes.
-    std::unordered_map<uint32_t, BlockBranchTargets> targets_of;
-    std::unordered_map<uint32_t, uint32_t> entries;
-    for (const auto& b : fn.blocks) {
+    std::vector<BlockBranchTargets> targets_of(n);
+    std::vector<uint32_t> entries(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& b = fn.blocks[i];
         if (!b) continue;
         BlockBranchTargets t = get_branch_targets(*b);
-        std::sort(t.targets.begin(), t.targets.end());
-        t.targets.erase(std::unique(t.targets.begin(), t.targets.end()), t.targets.end());
-        for (uint32_t x : t.targets) ++entries[x];
-        targets_of.emplace(b->id, std::move(t));
+        t.for_each([&](uint32_t x) {
+            const uint32_t x_idx = id_index.find(x);
+            if (x_idx != kInvalidIdx) ++entries[x_idx];
+        });
+        targets_of[i] = std::move(t);
     }
 
     // What only cold blocks branch to is cold too: the code a miss runs
@@ -276,23 +378,30 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
     // only keeps its body where its own back edge leaves it, and every merge
     // with the hot path stays hot.
     {
-        std::unordered_map<uint32_t, uint32_t> warm_entries;  // entries from blocks not cold
-        for (const auto& b : fn.blocks) {
-            if (!b || cold_blocks.count(b->id)) continue;
-            for (uint32_t x : targets_of[b->id].targets) ++warm_entries[x];
+        std::vector<uint32_t> warm_entries(n, 0);  // entries from blocks not cold
+        for (size_t i = 0; i < n; ++i) {
+            if (!fn.blocks[i] || cold[i]) continue;
+            targets_of[i].for_each([&](uint32_t x) {
+                const uint32_t x_idx = id_index.find(x);
+                if (x_idx != kInvalidIdx) ++warm_entries[x_idx];
+            });
         }
-        std::vector<uint32_t> work(cold_blocks.begin(), cold_blocks.end());
+        std::vector<uint32_t> work = cold_work;
         while (!work.empty()) {
             const uint32_t c = work.back();
             work.pop_back();
-            for (uint32_t x : targets_of[c].targets) {
-                if (cold_blocks.count(x) || warm_entries[x] != 0 || x == entry_id) continue;
-                cold_blocks.insert(x);
-                for (uint32_t y : targets_of[x].targets) {
-                    if (warm_entries[y] > 0) --warm_entries[y];
+            targets_of[c].for_each([&](uint32_t x) {
+                const uint32_t x_idx = id_index.find(x);
+                if (x_idx == kInvalidIdx || cold[x_idx] || warm_entries[x_idx] != 0 || x_idx == entry_idx) {
+                    return;
                 }
-                work.push_back(x);
-            }
+                cold[x_idx] = 1;
+                targets_of[x_idx].for_each([&](uint32_t y) {
+                    const uint32_t y_idx = id_index.find(y);
+                    if (y_idx != kInvalidIdx && warm_entries[y_idx] > 0) --warm_entries[y_idx];
+                });
+                work.push_back(x_idx);
+            });
         }
     }
 
@@ -300,44 +409,72 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
     // edge goes to a cold block (e.g. a critical-edge copy block entering a
     // cold handler or IC miss) is cold too.
     {
-        bool changed = true;
-        while (changed) {
-            changed = false;
-            for (const auto& b : fn.blocks) {
-                if (!b || b->id == entry_id || cold_blocks.count(b->id)) continue;
-                const auto& ts = targets_of[b->id].targets;
-                if (ts.empty()) continue;
-                bool all_cold = true;
-                for (uint32_t x : ts) {
-                    if (!cold_blocks.count(x)) {
-                        all_cold = false;
-                        break;
-                    }
+        std::vector<uint32_t> non_cold_succs(n, 0);
+        std::vector<uint32_t> pred_off(n + 1, 0);
+        for (size_t i = 0; i < n; ++i) {
+            if (!fn.blocks[i]) continue;
+            targets_of[i].for_each([&](uint32_t x) {
+                const uint32_t x_idx = id_index.find(x);
+                if (x_idx == kInvalidIdx) {
+                    ++non_cold_succs[i];
+                } else {
+                    if (!cold[x_idx]) ++non_cold_succs[i];
+                    ++pred_off[x_idx + 1];
                 }
-                if (all_cold) {
-                    cold_blocks.insert(b->id);
-                    changed = true;
+            });
+        }
+        for (size_t i = 1; i <= n; ++i) pred_off[i] += pred_off[i - 1];
+        std::vector<uint32_t> preds(pred_off[n], 0);
+        std::vector<uint32_t> cursor = pred_off;
+        for (size_t i = 0; i < n; ++i) {
+            if (!fn.blocks[i]) continue;
+            targets_of[i].for_each([&](uint32_t x) {
+                const uint32_t x_idx = id_index.find(x);
+                if (x_idx != kInvalidIdx) {
+                    preds[cursor[x_idx]++] = static_cast<uint32_t>(i);
+                }
+            });
+        }
+        std::vector<uint32_t> work;
+        for (size_t i = 1; i < n; ++i) {
+            if (fn.blocks[i] && !cold[i] && !targets_of[i].empty() && non_cold_succs[i] == 0) {
+                cold[i] = 1;
+                work.push_back(static_cast<uint32_t>(i));
+            }
+        }
+        while (!work.empty()) {
+            const uint32_t c = work.back();
+            work.pop_back();
+            for (uint32_t k = pred_off[c]; k < pred_off[c + 1]; ++k) {
+                const uint32_t p = preds[k];
+                if (non_cold_succs[p] > 0 && --non_cold_succs[p] == 0 && p != entry_idx && !cold[p]) {
+                    cold[p] = 1;
+                    work.push_back(p);
                 }
             }
         }
     }
 
     // Emission reads the mark: a cold block is not aligned.
-    for (uint32_t id : cold_blocks) id_to_block[id]->cold = true;
+    for (size_t i = 0; i < n; ++i) {
+        if (fn.blocks[i] && cold[i]) fn.blocks[i]->cold = true;
+    }
 
     std::vector<LirBlock*> layout;
-    std::unordered_set<uint32_t> placed;
+    layout.reserve(n);
+    std::vector<uint8_t> placed(n, 0);
 
     // Entry block must remain first (blocks[0])
     LirBlock* entry = fn.blocks[0].get();
     layout.push_back(entry);
-    placed.insert(entry->id);
+    placed[0] = 1;
 
+    uint32_t curr_idx = 0;
     LirBlock* curr = entry;
 
     size_t non_cold_count = 0;
-    for (const auto& b : fn.blocks) {
-        if (b && !cold_blocks.count(b->id)) {
+    for (size_t i = 0; i < n; ++i) {
+        if (fn.blocks[i] && !cold[i]) {
             non_cold_count++;
         }
     }
@@ -348,9 +485,9 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
     // Rescanning every block for the best one at each trace's end was traces
     // x blocks — quadratic in a function of many short if/else traces.
     std::priority_queue<std::pair<int, int64_t>> trace_starts;
-    for (size_t i = 0; i < fn.blocks.size(); ++i) {
+    for (size_t i = 0; i < n; ++i) {
         const auto& b = fn.blocks[i];
-        if (!b || cold_blocks.count(b->id)) continue;
+        if (!b || cold[i]) continue;
         int b_score = static_cast<int>(b->loop_depth) * 10;
         if (opts.block_freq && opts.mir_function) {
             const BasicBlock* mb = opts.mir_function->get_block_by_name(b->name);
@@ -361,6 +498,17 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
         trace_starts.push({b_score, -static_cast<int64_t>(i)});
     }
 
+    std::vector<int8_t> has_call_cache(n, -1);
+    std::vector<int8_t> is_copy_cache(n, -1);
+    auto cached_has_call = [&](uint32_t idx) -> bool {
+        if (has_call_cache[idx] < 0) has_call_cache[idx] = has_call(*fn.blocks[idx]) ? 1 : 0;
+        return has_call_cache[idx] != 0;
+    };
+    auto cached_is_copy = [&](uint32_t idx) -> bool {
+        if (is_copy_cache[idx] < 0) is_copy_cache[idx] = is_copy_block(*fn.blocks[idx]) ? 1 : 0;
+        return is_copy_cache[idx] != 0;
+    };
+
     // Of a two-way branch, the side the MIR branch names first (its true
     // target, or the block that carries that edge's copies): where nothing
     // else tells the sides apart, the front end's order does — the likely
@@ -369,7 +517,7 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
     // turns a branch either way (a side's copies decide which one the `jmp`
     // names), so the jump target says nothing.
     auto true_side = [&](const LirBlock& from, const BlockBranchTargets& bt) -> uint32_t {
-        if (bt.targets.size() != 2 || from.instructions.empty()) return UINT32_MAX;
+        if (bt.size() != 2 || from.instructions.empty()) return UINT32_MAX;
         const LirInst& last = *from.instructions.back();
         if (last.opcode != LirOpcode::Jmp || !last.mir_origin || last.mir_origin->opcode() != Opcode::br_if) {
             return UINT32_MAX;
@@ -377,13 +525,15 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
         const BasicBlock* t = last.mir_origin->true_target().block;
         const BasicBlock* f = last.mir_origin->false_target().block;
         if (!t || !f || t == f) return UINT32_MAX;
-        for (uint32_t x : bt.targets) {
+        for (size_t k = 0; k < 2; ++k) {
+            const uint32_t x = bt[k];
             if (x == t->id()) return x;
-            const BlockBranchTargets& xt = targets_of[x];
-            auto xb = id_to_block.find(x);
-            if (xt.targets.size() == 1 && xt.targets[0] == t->id() && xb != id_to_block.end() &&
-                is_copy_block(*xb->second)) {
-                return x;
+            const uint32_t x_idx = id_index.find(x);
+            if (x_idx != kInvalidIdx) {
+                const BlockBranchTargets& xt = targets_of[x_idx];
+                if (xt.size() == 1 && xt[0] == t->id() && cached_is_copy(x_idx)) {
+                    return x;
+                }
             }
         }
         return UINT32_MAX;
@@ -407,43 +557,44 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
     // side out of line and back: two taken branches a test, 1.9M of
     // three_meshes' 9.3M a frame (docs/aot-specialization.md, "Cycle
     // accounting" in bronze).
-    auto shape_score = [&](const LirBlock& from, const BlockBranchTargets& bt, const LirBlock& s) {
-        if (bt.targets.size() != 2) return 0;
-        const uint32_t other = bt.targets[0] == s.id ? bt.targets[1] : bt.targets[0];
+    auto shape_score = [&](const LirBlock& from, const BlockBranchTargets& bt, uint32_t s_idx, const LirBlock& s) {
+        if (bt.size() != 2) return 0;
+        const uint32_t other = bt[0] == s.id ? bt[1] : bt[0];
         if (other == s.id || other == from.id) return 0;
-        auto ob = id_to_block.find(other);
+        const uint32_t o_idx = id_index.find(other);
         // However many branches enter the calling side: an inline cache's
         // or an element access's one slow call is where every one of its
         // tests fails to.
-        if (ob != id_to_block.end()) {
-            const bool s_call = has_call(s);
-            const bool o_call = has_call(*ob->second);
+        if (o_idx != kInvalidIdx) {
+            const bool s_call = cached_has_call(s_idx);
+            const bool o_call = cached_has_call(o_idx);
             if (s_call != o_call) return s_call ? -120 : 45;
         }
-        if (entries[s.id] != 1) return 0;
-        const BlockBranchTargets& st = targets_of[s.id];
-        if (st.targets.size() == 1 && st.targets[0] == other) return 45;
-        if (ob == id_to_block.end() || entries[other] != 1) return 0;
-        const bool s_copies = is_copy_block(s), o_copies = is_copy_block(*ob->second);
+        if (entries[s_idx] != 1) return 0;
+        const BlockBranchTargets& st = targets_of[s_idx];
+        if (st.size() == 1 && st[0] == other) return 45;
+        if (o_idx == kInvalidIdx || entries[o_idx] != 1) return 0;
+        const bool s_copies = cached_is_copy(s_idx), o_copies = cached_is_copy(o_idx);
         if (s_copies != o_copies) return s_copies ? -45 : 45;
         return 0;
     };
 
     // Trace building loop for hot/regular blocks
     while (layout.size() < non_cold_count) {
-        BlockBranchTargets bt = get_branch_targets(*curr);
+        const BlockBranchTargets& bt = targets_of[curr_idx];
+        const uint32_t preferred = true_side(*curr, bt);
+        const uint32_t pref_target = preferred != UINT32_MAX ? preferred : bt.fallthrough_target;
 
-        LirBlock* best_succ = nullptr;
+        uint32_t best_idx = kInvalidIdx;
         int best_score = -10000;
 
-        for (uint32_t succ_id : bt.targets) {
-            if (placed.count(succ_id)) continue;
-            auto it = id_to_block.find(succ_id);
-            if (it == id_to_block.end()) continue;
-            LirBlock* s = it->second;
+        bt.for_each([&](uint32_t succ_id) {
+            const uint32_t s_idx = id_index.find(succ_id);
+            if (s_idx == kInvalidIdx || placed[s_idx]) return;
+            LirBlock* s = fn.blocks[s_idx].get();
 
             int score = 0;
-            if (cold_blocks.count(s->id)) {
+            if (cold[s_idx]) {
                 score -= 5000;
             } else {
                 if (opts.branch_prob && opts.mir_function) {
@@ -465,12 +616,10 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
                     score -= 100;
                 }
 
-                const uint32_t preferred = true_side(*curr, bt);
-                if (s->id == (preferred != UINT32_MAX ? preferred : bt.fallthrough_target) &&
-                    s->loop_depth >= curr->loop_depth) {
+                if (s->id == pref_target && s->loop_depth >= curr->loop_depth) {
                     score += 40;
                 }
-                if (s->loop_depth == curr->loop_depth) score += shape_score(*curr, bt, *s);
+                if (s->loop_depth == curr->loop_depth) score += shape_score(*curr, bt, s_idx, *s);
                 if (bt.single_unconditional_jump) {
                     score += 60;
                 }
@@ -478,63 +627,60 @@ void optimize_block_layout(LirFunction& fn, const BlockLayoutOptions& opts) {
 
             if (score > best_score) {
                 best_score = score;
-                best_succ = s;
+                best_idx = s_idx;
             }
-        }
+        });
 
-        if (best_succ && !cold_blocks.count(best_succ->id)) {
-            curr = best_succ;
+        if (best_idx != kInvalidIdx && !cold[best_idx]) {
+            curr_idx = best_idx;
+            curr = fn.blocks[curr_idx].get();
             layout.push_back(curr);
-            placed.insert(curr->id);
+            placed[curr_idx] = 1;
         } else {
             // End of current trace: pick best unplaced block to start new trace
             // — the highest start score, the earliest block among equals.
-            LirBlock* next_trace_start = nullptr;
+            uint32_t next_idx = kInvalidIdx;
             while (!trace_starts.empty()) {
-                LirBlock* b = fn.blocks[static_cast<size_t>(-trace_starts.top().second)].get();
-                if (!placed.count(b->id)) {
-                    next_trace_start = b;
+                const uint32_t cand = static_cast<uint32_t>(-trace_starts.top().second);
+                if (!placed[cand]) {
+                    next_idx = cand;
                     break;
                 }
                 trace_starts.pop();
             }
 
-            if (next_trace_start) {
-                curr = next_trace_start;
+            if (next_idx != kInvalidIdx) {
+                curr_idx = next_idx;
+                curr = fn.blocks[curr_idx].get();
                 layout.push_back(curr);
-                placed.insert(curr->id);
+                placed[curr_idx] = 1;
             } else {
                 break;
             }
         }
     }
 
-    rotate_loop_tests(layout, cold_blocks);
+    rotate_loop_tests(layout, id_index, cold, targets_of);
 
     // Place cold blocks (and any other remaining unplaced blocks) at the end
     if (opts.cold_block_at_end) {
-        for (const auto& b : fn.blocks) {
-            if (b && !placed.count(b->id)) {
-                layout.push_back(b.get());
-                placed.insert(b->id);
+        for (size_t i = 0; i < n; ++i) {
+            if (fn.blocks[i] && !placed[i]) {
+                layout.push_back(fn.blocks[i].get());
+                placed[i] = 1;
             }
         }
     }
 
     // Rebuild fn.blocks in the new layout order
-    std::unordered_map<uint32_t, std::unique_ptr<LirBlock>> block_storage;
-    for (auto& b : fn.blocks) {
-        if (b) {
-            uint32_t id = b->id;
-            block_storage[id] = std::move(b);
-        }
-    }
-
+    std::vector<std::unique_ptr<LirBlock>> old_blocks = std::move(fn.blocks);
     fn.blocks.clear();
     fn.blocks.reserve(layout.size());
     for (LirBlock* b : layout) {
-        if (b && block_storage.count(b->id)) {
-            fn.blocks.push_back(std::move(block_storage[b->id]));
+        if (!b) continue;
+        const uint32_t idx = id_index.find(b->id);
+        if (idx != kInvalidIdx && old_blocks[idx]) {
+            fn.blocks.push_back(std::move(old_blocks[idx]));
         }
     }
 
