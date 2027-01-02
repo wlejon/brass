@@ -693,7 +693,7 @@ void RangeAnalysis::run_analysis(Function& fn, const DominatorTree& dom, const L
         DenseIdMap<BasicBlock, uint8_t> seen(fn.current_next_block_id());
         struct Frame {
             const BasicBlock* bb;
-            std::vector<BasicBlock*> succs;
+            SuccessorList succs;
             size_t next;
         };
         std::vector<Frame> stack;

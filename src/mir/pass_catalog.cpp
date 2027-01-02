@@ -138,38 +138,7 @@ bool has_hot_loop(Function& fn, const pgo::ProfileData* profile, uint64_t min_he
     return false;
 }
 
-// Whether a walk from the entry along successor edges meets a block still
-// on its path (a retreating edge): the CFG the entry reaches has a cycle.
-bool reaches_a_cycle(const Function& fn) {
-    const BasicBlock* entry = fn.entry_block();
-    if (!entry) return false;
-    DenseIdMap<BasicBlock, uint8_t> state(fn.current_next_block_id());  // 1 on the path, 2 done
-    struct Frame {
-        const BasicBlock* bb;
-        SuccessorList succs;
-        size_t next;
-    };
-    std::vector<Frame> stack;
-    state.insert(entry, 1);
-    stack.push_back({entry, entry->successors(), 0});
-    while (!stack.empty()) {
-        Frame& f = stack.back();
-        if (f.next == f.succs.size()) {
-            *state.find(f.bb) = 2;
-            stack.pop_back();
-            continue;
-        }
-        const BasicBlock* succ = f.succs[f.next++];
-        if (!succ) continue;
-        if (const uint8_t* st = state.find(succ)) {
-            if (*st == 1) return true;
-            continue;
-        }
-        state.insert(succ, 1);
-        stack.push_back({succ, succ->successors(), 0});
-    }
-    return false;
-}
+// Whether `fn` has a cycle reachable from its entry lives in pass_manager.cpp.
 
 } // namespace
 
@@ -181,8 +150,19 @@ PassStep sroa(std::string name, FunctionFilter filter) {
     return function_step(std::move(name), filter, [](Function& fn) { return sroa_function(fn, SroaOptions{}); });
 }
 
+PassStep with_requires_loops(PassStep step) {
+    step.requires_loops = true;
+    return step;
+}
+
+PassStep with_idempotent_repeat(PassStep step, bool on = true) {
+    step.idempotent_repeat = on;
+    return step;
+}
+
 PassStep gvn(FunctionFilter filter) {
-    return function_step("gvn", filter, [](Function& fn) { return gvn_function(fn, GvnOptions{}); });
+    return with_idempotent_repeat(
+        function_step("gvn", filter, [](Function& fn) { return gvn_function(fn, GvnOptions{}); }));
 }
 
 PassStep gvn_pre(GvnPreStats* stats, FunctionFilter filter) {
@@ -202,19 +182,19 @@ PassStep sccp(bool guard_elim, FunctionFilter filter) {
 }
 
 PassStep gvn_follow_up(bool guard_elim, FunctionFilter filter) {
-    return function_step("gvn 2", filter, [guard_elim](Function& fn) {
+    return with_idempotent_repeat(function_step("gvn 2", filter, [guard_elim](Function& fn) {
         if (!gvn_function(fn, GvnOptions{})) return false;
         SccpOptions o;
         o.enable_guard_elim = guard_elim;
         sccp_function(fn, o);
         cfg_simplify_function(fn, CfgSimplifyOptions{});
         return true;
-    });
+    }));
 }
 
 PassStep cfg_simplify(std::string name, FunctionFilter filter) {
-    return function_step(std::move(name), filter,
-                         [](Function& fn) { return cfg_simplify_function(fn, CfgSimplifyOptions{}); });
+    return with_idempotent_repeat(function_step(std::move(name), filter,
+                         [](Function& fn) { return cfg_simplify_function(fn, CfgSimplifyOptions{}); }));
 }
 
 PassStep loop_unswitch(const LoopOptOptions& options, bool cfg_follow_up, std::string name) {
@@ -222,19 +202,19 @@ PassStep loop_unswitch(const LoopOptOptions& options, bool cfg_follow_up, std::s
     LoopUnswitchStats* stats = options.stats ? &options.stats->unswitch_stats : nullptr;
     const pgo::ProfileData* profile = options.profile_data;
     const uint64_t min_count = options.min_pgo_unswitch_count;
-    return serial_when(stats != nullptr, function_step(std::move(name), FunctionFilter::All, [=](Function& fn) {
+    return with_requires_loops(serial_when(stats != nullptr, function_step(std::move(name), FunctionFilter::All, [=](Function& fn) {
         if (!has_hot_loop(fn, profile, min_count, 0)) return false;
         return unswitch_loops_in_function(fn, uo, stats);
-    }, cfg_cleanup(cfg_follow_up)));
+    }, cfg_cleanup(cfg_follow_up))));
 }
 
 PassStep jump_threading(const LoopOptOptions& options, bool cfg_follow_up, std::string name) {
     const JumpThreadingOptions jo = options.jump_threading_options;
     JumpThreadingStats* stats = options.stats ? &options.stats->jump_threading_stats : nullptr;
-    return serial_when(stats != nullptr,
+    return with_idempotent_repeat(serial_when(stats != nullptr,
                        function_step(std::move(name), FunctionFilter::All,
                                      [=](Function& fn) { return run_jump_threading(fn, jo, stats); },
-                                     cfg_cleanup(cfg_follow_up)));
+                                     cfg_cleanup(cfg_follow_up))));
 }
 
 PassStep bce(std::string name, bool dump_stats, RangeAnalysisStats* stats, bool cleanup_follow_up,
@@ -247,7 +227,7 @@ PassStep bce(std::string name, bool dump_stats, RangeAnalysisStats* stats, bool 
             return c;
         };
     }
-    return serial_when(dump_stats || stats != nullptr, function_step(std::move(name), filter, [=](Function& fn) {
+    return with_idempotent_repeat(serial_when(dump_stats || stats != nullptr, function_step(std::move(name), filter, [=](Function& fn) {
         if (!fn.parent()) return false;
         RangeAnalysisOptions o;
         o.enable_bce = true;
@@ -255,7 +235,7 @@ PassStep bce(std::string name, bool dump_stats, RangeAnalysisStats* stats, bool 
         o.dump_stats = dump_stats;
         o.stats = stats;
         return run_bounds_check_elimination(fn, *fn.parent(), o);
-    }, std::move(follow)));
+    }, std::move(follow))), !dump_stats);
 }
 
 PassStep allocation_sinking(PartialEscapeStats* stats, FunctionFilter filter, bool cfg_follow_up) {
@@ -281,11 +261,13 @@ PassStep split_branch_conditions() {
 }
 
 PassStep carry_stored_elements() {
-    return loop_step("carry_stored_elements", [](Function& fn) { return brass::carry_stored_elements(fn); });
+    return with_requires_loops(
+        loop_step("carry_stored_elements", [](Function& fn) { return brass::carry_stored_elements(fn); }));
 }
 
 PassStep reassociate_loop_minmax() {
-    return loop_step("reassociate_loop_minmax", [](Function& fn) { return brass::reassociate_loop_minmax(fn); });
+    return with_requires_loops(
+        loop_step("reassociate_loop_minmax", [](Function& fn) { return brass::reassociate_loop_minmax(fn); }));
 }
 
 PassStep unbox_double_params() {
@@ -348,10 +330,10 @@ PassStep loop_tile(const LoopOptOptions& options) {
     LoopTileOptions o;
     o.tile_size_i = options.tile_size_i;
     o.tile_size_j = options.tile_size_j;
-    return loop_step("loop_tile", [o](Function& fn) {
+    return with_requires_loops(loop_step("loop_tile", [o](Function& fn) {
         DominatorTree dom(fn);
         return loop_tile_pass(fn, dom, o);
-    }, cleanup(options));
+    }, cleanup(options)));
 }
 
 PassStep loop_distribution(const LoopOptOptions& options) {
@@ -365,7 +347,7 @@ PassStep loop_distribution(const LoopOptOptions& options) {
         std::shared_ptr<const PureLeafFunctions> snapshot;
     };
     auto store = std::make_shared<PureLeafStore>();
-    PassStep s = loop_step("loop_distribution", [o, store](Function& fn) {
+    PassStep s = with_requires_loops(loop_step("loop_distribution", [o, store](Function& fn) {
         std::shared_ptr<const PureLeafFunctions> snap;
         {
             std::lock_guard<std::mutex> lock(store->mu);
@@ -375,7 +357,7 @@ PassStep loop_distribution(const LoopOptOptions& options) {
         with.pure_leaves = snap.get();
         DominatorTree dom(fn);
         return loop_distribution_pass(fn, dom, with);
-    }, dce_only(options));
+    }, dce_only(options)));
     s.prepare = [store](Module& mod) {
         auto next = std::make_shared<PureLeafFunctions>();
         next->record(mod);
@@ -388,20 +370,20 @@ PassStep loop_distribution(const LoopOptOptions& options) {
 PassStep loop_fusion(const LoopOptOptions& options) {
     LoopFusionOptions o;
     if (options.stats) o.stats = &options.stats->fusion_stats;
-    return serial_when(o.stats != nullptr, loop_step("loop_fusion", [o](Function& fn) {
+    return with_requires_loops(serial_when(o.stats != nullptr, loop_step("loop_fusion", [o](Function& fn) {
         DominatorTree dom(fn);
         return loop_fusion_pass(fn, dom, o);
-    }, dce_only(options)));
+    }, dce_only(options))));
 }
 
 PassStep array_contraction(const LoopOptOptions& options) {
     ArrayContractionOptions o;
     o.fuse_loops_first = options.enable_loop_fusion;
     if (options.stats) o.stats = &options.stats->contraction_stats;
-    return serial_when(o.stats != nullptr, loop_step("array_contraction", [o](Function& fn) {
+    return with_requires_loops(serial_when(o.stats != nullptr, loop_step("array_contraction", [o](Function& fn) {
         DominatorTree dom(fn);
         return array_contraction_pass(fn, dom, o);
-    }, dce_only(options)));
+    }, dce_only(options))));
 }
 
 PassStep parallel_loops(const LoopOptOptions& options) {
@@ -436,13 +418,15 @@ PassStep parallel_loops(const LoopOptOptions& options) {
 }
 
 PassStep exact_sum(const LoopOptOptions& options) {
-    return loop_step("exact_sum", [](Function& fn) { return exact_sum_pass(fn); }, cleanup(options));
+    return with_requires_loops(
+        loop_step("exact_sum", [](Function& fn) { return exact_sum_pass(fn); }, cleanup(options)));
 }
 
 PassStep sum_vectorize(const LoopOptOptions& options) {
     SumVectorizeOptions o;
     o.lanes = options.enable_avx2 ? 8 : 4;
-    return loop_step("sum_vectorize", [o](Function& fn) { return sum_vectorize_pass(fn, o); }, cleanup(options));
+    return with_requires_loops(
+        loop_step("sum_vectorize", [o](Function& fn) { return sum_vectorize_pass(fn, o); }, cleanup(options)));
 }
 
 PassStep slp_vectorize(const LoopOptOptions& options) {
@@ -460,12 +444,12 @@ PassStep loop_vectorize(const LoopOptOptions& options) {
     base.enable_f32_through_f64 = options.enable_avx2 || options.enable_neon;
     base.vector_width = options.vector_width;
     const bool forced = options.enable_fp_reassociation;
-    return loop_step("loop_vectorize", [base, forced](Function& fn) {
+    return with_requires_loops(loop_step("loop_vectorize", [base, forced](Function& fn) {
         LoopVectorizeOptions o = base;
         o.allow_fp_reassociation = fp_reassociation_allowed(fn, forced);
         DominatorTree dom(fn);
         return loop_vectorize_pass(fn, dom, o);
-    }, cleanup(options));
+    }, cleanup(options)));
 }
 
 PassStep fma(const LoopOptOptions& options) {
@@ -480,7 +464,7 @@ PassStep loop_unroll(const LoopOptOptions& options) {
     const bool forced = options.enable_fp_reassociation;
     const pgo::ProfileData* profile = options.profile_data;
     const uint64_t min_iters = options.min_pgo_unroll_iterations;
-    return loop_step("loop_unroll", [=](Function& fn) {
+    return with_requires_loops(loop_step("loop_unroll", [=](Function& fn) {
         if (!has_hot_loop(fn, profile, 10, min_iters)) return false;
         LoopUnrollOptions o;
         o.unroll_factor = factor;
@@ -489,7 +473,7 @@ PassStep loop_unroll(const LoopOptOptions& options) {
         o.enable_general_unroll = true;
         DominatorTree dom(fn);
         return loop_unroll_pass(fn, dom, o);
-    }, [](Function& fn) { return scalar_cleanup(fn); });
+    }, [](Function& fn) { return scalar_cleanup(fn); }));
 }
 
 PassStep ivsr(const LoopOptOptions& options, std::string name) {
@@ -505,8 +489,8 @@ PassStep ivsr(const LoopOptOptions& options, std::string name) {
             return brass::loop_cleanup(fn, o);
         };
     }
-    return loop_step(std::move(name), [](Function& fn) { return strength_reduce_induction_variables(fn); },
-                     std::move(follow));
+    return with_requires_loops(loop_step(std::move(name), [](Function& fn) { return strength_reduce_induction_variables(fn); },
+                     std::move(follow)));
 }
 
 PassStep write_barrier_elim(bool dump_stats, std::ostream* report, WbeStats* stats) {
@@ -552,13 +536,14 @@ PassStep mir_superopt(const SuperoptOptions& opts, size_t max_func_insts, Functi
 }
 
 PassStep topology_opt(std::string name, const TopologyOptOptions& opts, FunctionFilter filter) {
-    return serial_when(opts.stats != nullptr,
+    return with_idempotent_repeat(serial_when(opts.stats != nullptr,
                        function_step(std::move(name), filter,
                                      [opts](Function& fn) {
                                          if (!fn.parent()) return false;
                                          return run_topology_opt(fn, *fn.parent(), opts);
                                      },
-                                     [](Function& fn) { return scalar_cleanup(fn); }));
+                                     [](Function& fn) { return scalar_cleanup(fn); })),
+                                  opts.stats == nullptr);
 }
 
 PassStep hotloop_opt(std::string name, const HotloopOptOptions& opts, FunctionFilter filter) {

@@ -10,8 +10,11 @@
 #include "bounds_check_elim_internal.hpp"
 #include "loop_unswitch_internal.hpp"
 #include "range_check_version.hpp"
+#include <brass/mir/dense_id_map.hpp>
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace brass {
 
@@ -112,6 +115,57 @@ Value* narrowed_min(Instruction* trunc, const RangeAnalysis& ra, BasicBlock* bb,
 // ---------------------------------------------------------------------------
 // Comparisons, guards and branches whose outcome value ranges decide.
 
+struct LazyUseIndex {
+    explicit LazyUseIndex(Function& fn) : fn_(fn) {}
+
+    void invalidate() {
+        built_ = false;
+        users_.clear();
+        removed_.clear();
+    }
+
+    void mark_removed(const Instruction* inst) {
+        if (built_ && inst) removed_.insert(inst);
+    }
+
+    void replace_all(const Value* old_val, Value* new_val) {
+        if (!old_val || !new_val || old_val == new_val) return;
+        if (!built_) {
+            built_ = true;
+            users_.clear();
+            users_.reserve(fn_.current_next_value_id());
+            for (BasicBlock* bb : fn_.blocks()) {
+                if (!bb) continue;
+                for (Instruction* inst : *bb) {
+                    if (!inst) continue;
+                    for_each_use(*inst, [&](const Value* v) {
+                        if (!v) return;
+                        auto& list = users_[v];
+                        if (list.empty() || list.back() != inst) list.push_back(inst);
+                    });
+                }
+            }
+        }
+        if (auto* list = users_.find(old_val)) {
+            std::vector<Instruction*> work = std::move(*list);
+            list->clear();
+            for (Instruction* inst : work) {
+                if (inst && removed_.find(inst) == removed_.end()) {
+                    replace_uses_in(*inst, old_val, new_val);
+                    auto& dst = users_[new_val];
+                    if (dst.empty() || dst.back() != inst) dst.push_back(inst);
+                }
+            }
+        }
+    }
+
+private:
+    Function& fn_;
+    bool built_ = false;
+    DenseIdMap<Value, std::vector<Instruction*>> users_;
+    std::unordered_set<const Instruction*> removed_;
+};
+
 bool eliminate_range_decided_checks(
     Function& fn,
     Module& mod,
@@ -121,6 +175,7 @@ bool eliminate_range_decided_checks(
     std::unordered_map<const Value*, GuardElimCert>& pending_certs
 ) {
     bool changed = false;
+    LazyUseIndex use_index(fn);
 
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
@@ -134,8 +189,9 @@ bool eliminate_range_decided_checks(
                 b.set_function(&fn);
                 b.position_before(cur);
                 if (Value* narrow = narrowed_min(cur, ra, bb, b)) {
-                    replace_all_uses(fn, cur->result(), narrow);
+                    use_index.replace_all(cur->result(), narrow);
                     bb->remove_instruction(cur);
+                    use_index.invalidate();
                     changed = true;
                     cur = next;
                     continue;
@@ -161,8 +217,9 @@ bool eliminate_range_decided_checks(
                     b.set_function(&fn);
                     b.position_before(cur);
                     Value* wide = widened(narrow, ra, bb, &b, folds);
-                    replace_all_uses(fn, cur->result(), wide);
+                    use_index.replace_all(cur->result(), wide);
                     bb->remove_instruction(cur);
+                    use_index.invalidate();
                     changed = true;
                     cur = next;
                     continue;
@@ -204,7 +261,7 @@ bool eliminate_range_decided_checks(
                         }
                         pending_certs[folded] = cert;
                     }
-                    replace_all_uses(fn, cur->result(), folded);
+                    use_index.replace_all(cur->result(), folded);
 
                     Instruction* term = bb->terminator();
                     if (term && term->opcode() == Opcode::br_if && term->operand(0) == folded) {
@@ -231,6 +288,7 @@ bool eliminate_range_decided_checks(
                     cert.block_id = bb->id();
                     cert.same_id_guards = count_guards_with_resume_id(*bb, cur->resume_id());
                     fn.add_guard_elim_cert(cert);
+                    use_index.mark_removed(cur);
                     bb->remove_instruction(cur);
                     if (opts.stats) opts.stats->guards_eliminated++;
                     changed = true;
@@ -254,6 +312,7 @@ bool eliminate_range_decided_checks(
 
 bool fold_boolean_and_branches(Function& fn, Module& mod, const RangeAnalysisOptions& opts, bool& branches_folded) {
     bool changed = false;
+    LazyUseIndex use_index(fn);
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
         for (Instruction* cur = bb->head(); cur; cur = cur->next()) {
@@ -289,7 +348,7 @@ bool fold_boolean_and_branches(Function& fn, Module& mod, const RangeAnalysisOpt
                     }
                 }
                 if (rep && rep->type() == cur->type()) {
-                    replace_all_uses(fn, cur->result(), rep);
+                    use_index.replace_all(cur->result(), rep);
                     changed = true;
                 }
             } else if (cur->opcode() == Opcode::br_if) {
@@ -307,22 +366,37 @@ bool fold_boolean_and_branches(Function& fn, Module& mod, const RangeAnalysisOpt
 }
 
 void remove_dead_pure_instructions(Function& fn) {
-    bool progress = true;
-    while (progress) {
-        progress = false;
-        auto uses = compute_use_counts(fn);
-        for (BasicBlock* bb : fn.blocks()) {
-            if (!bb) continue;
-            Instruction* cur = bb->head();
-            while (cur) {
-                Instruction* next = cur->next();
-                if (!cur->has_side_effects() && cur->produces_value() && uses[cur->result()] == 0) {
-                    bb->remove_instruction(cur);
-                    progress = true;
-                }
-                cur = next;
+    auto uses = compute_use_counts(fn);
+    DenseIdMap<Value, uint8_t> queued(fn.current_next_value_id());
+    std::vector<Instruction*> worklist;
+    for (BasicBlock* bb : fn.blocks()) {
+        if (!bb) continue;
+        for (Instruction* inst : *bb) {
+            if (!inst || inst->has_side_effects() || !inst->produces_value()) continue;
+            const Value* res = inst->result();
+            if (uses[res] == 0 && queued.insert(res, 1)) {
+                worklist.push_back(inst);
             }
         }
+    }
+    while (!worklist.empty()) {
+        Instruction* inst = worklist.back();
+        worklist.pop_back();
+        if (!inst || !inst->parent()) continue;
+        for_each_use(*inst, [&](const Value* v) {
+            if (!v) return;
+            uint32_t* cnt = uses.find(v);
+            if (!cnt || *cnt == 0) return;
+            if (--(*cnt) == 0 && v->is_instruction()) {
+                Instruction* def = v->defining_instruction();
+                if (def && def->parent() && !def->has_side_effects() && def->produces_value()) {
+                    if (queued.insert(v, 1)) {
+                        worklist.push_back(def);
+                    }
+                }
+            }
+        });
+        inst->parent()->remove_instruction(inst);
     }
 }
 

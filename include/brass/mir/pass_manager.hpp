@@ -42,6 +42,11 @@ struct PassStep {
     // (PipelineRunOptions::threads); its output must not depend on them.
     std::function<bool(Module&, size_t threads)> run_module;
     std::function<bool(Function&)> run_function;
+    // Optional: runs only when the function's entry-reachable CFG has a cycle.
+    bool requires_loops = false;
+    // Optional: if an earlier step with the same base name (prefix before ' ')
+    // returned false and no step changed the function since, skip this step.
+    bool idempotent_repeat = false;
     // Optional: runs on each function the step changed (a cleanup the step
     // needs, such as DCE after vectorization). Part of the step, reported
     // under its name.
@@ -154,6 +159,10 @@ PipelineResult run_pipeline(Module& mod, const Pipeline& pipeline, const PassPip
 // Runs `pipeline` on one function. Every step must be function-scoped;
 // a module step is a std::logic_error.
 PipelineResult run_pipeline(Function& fn, const Pipeline& pipeline, const PassPipelineHooks& hooks = {});
+
+// Whether a walk from the entry along successor edges meets a block still on
+// its path (a retreating edge): the CFG the entry reaches has a cycle.
+bool reaches_a_cycle(const Function& fn);
 
 // The loop transforms' eligibility rule (FunctionFilter::LoopEligible).
 bool loop_eligible(const Function& fn);

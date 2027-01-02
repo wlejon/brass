@@ -5,7 +5,9 @@
 #include <brass/mir/instruction.hpp>
 #include <brass/mir/dominators.hpp>
 #include <brass/mir/alias_analysis.hpp>
+#include <brass/mir/dense_id_map.hpp>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <vector>
 #include <unordered_map>
@@ -72,8 +74,12 @@ public:
     MemoryAccess* defining_access() const noexcept { return defining_access_; }
     void set_defining_access(MemoryAccess* acc) noexcept { defining_access_ = acc; }
 
+    bool is_optimized() const noexcept { return optimized_; }
+    void set_optimized(bool opt = true) noexcept { optimized_ = opt; }
+
 private:
     MemoryAccess* defining_access_ = nullptr;
+    bool optimized_ = false;
 };
 
 class MemoryDef final : public MemoryAccess {
@@ -125,12 +131,14 @@ public:
     const DominatorTree& dom_tree() const noexcept { return *dom_; }
     const AliasAnalysis& alias_analysis() const noexcept { return *aa_; }
 
+    void optimize_all_uses();
+
     // Use optimization: finds the nearest clobbering MemoryDef or MemoryPhi/LiveOnEntry
     MemoryAccess* find_clobbering_access(const Instruction* load_inst, MemoryAccess* starting_access) const;
 
 private:
     void build();
-    void compute_dominance_frontiers(std::unordered_map<const BasicBlock*, std::vector<BasicBlock*>>& df);
+    void compute_dominance_frontiers(std::vector<std::vector<BasicBlock*>>& df) const;
 
     const Function* fn_ = nullptr;
     const DominatorTree* dom_ = nullptr;
@@ -138,10 +146,18 @@ private:
 
     uint32_t next_access_id_ = 1;
     std::unique_ptr<MemoryLiveOnEntry> live_on_entry_;
-    std::vector<std::unique_ptr<MemoryAccess>> all_accesses_;
+    std::deque<MemoryUse> uses_;
+    std::deque<MemoryDef> defs_;
+    std::deque<MemoryPhi> phis_;
 
-    std::unordered_map<const Instruction*, MemoryAccess*> inst_to_access_;
-    std::unordered_map<const BasicBlock*, MemoryPhi*> block_to_phi_;
+    DenseIdMap<Value, MemoryUse*> use_by_val_;
+    std::unordered_map<const Instruction*, MemoryAccess*> def_to_access_;
+    DenseIdMap<BasicBlock, MemoryPhi*> block_to_phi_;
+    std::vector<MemoryPhi*> phi_list_;
+
+    mutable std::vector<MemoryAccess*> walk_resolved_;
+    mutable std::vector<uint32_t> walk_stamp_;
+    mutable uint32_t walk_epoch_ = 0;
 };
 
 } // namespace brass

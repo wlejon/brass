@@ -120,9 +120,14 @@ bool run_dse_pass(Function& fn, const AliasAnalysis& aa, GvnStats* stats) {
 
         // If this block has a single successor and the successor is a single-predecessor block,
         // inherit the surviving stores from the top of the successor
-        const auto succs = bb->successors();
-        if (succs.size() == 1 && succs[0] && succs[0]->predecessors().size() == 1) {
-            if (auto* found = block_entry_stores.find(succs[0])) {
+        BasicBlock* only_succ = nullptr;
+        size_t succ_count = 0;
+        bb->for_each_successor([&](BasicBlock* s) {
+            only_succ = s;
+            ++succ_count;
+        });
+        if (succ_count == 1 && only_succ && only_succ->predecessors().size() == 1) {
+            if (auto* found = block_entry_stores.find(only_succ)) {
                 pending = *found;
             }
         }
@@ -222,7 +227,9 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
     if (!entry || !dom.is_reachable(entry)) return false;
 
     std::unordered_set<const BasicBlock*> resumed_at;
-    for (const auto& [id, target] : fn.resume_points()) resumed_at.insert(target);
+    if (!fn.resume_points().empty()) {
+        for (const auto& [id, target] : fn.resume_points()) resumed_at.insert(target);
+    }
 
     bool any_changed = false;
 
@@ -268,7 +275,10 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
         std::optional<MemorySSA> mssa_opt;
         if (run_rle || run_dse) {
             aa_opt.emplace(fn);
-            if (run_rle) mssa_opt.emplace(fn, dom, *aa_opt);
+            if (run_rle) {
+                mssa_opt.emplace(fn, dom, *aa_opt);
+                mssa_opt->optimize_all_uses();
+            }
         }
         table.clear();
         to_remove.clear();
@@ -317,7 +327,8 @@ bool gvn_function(Function& fn, const GvnOptions& options) {
             table.enter_scope();
             tagged_scopes.push_back(tagged_reads.size());
             fact_scopes.push_back(fact_undos.size());
-            if (bb->predecessors().size() == 1 && bb->predecessors()[0] && !resumed_at.count(bb)) {
+            if (bb->predecessors().size() == 1 && bb->predecessors()[0] &&
+                (resumed_at.empty() || !resumed_at.count(bb))) {
                 const Instruction* term = bb->predecessors()[0]->terminator();
                 if (term && term->opcode() == Opcode::br_if && term->operand(0) &&
                     term->operand(0)->type().is_i32() && term->operand(0)->is_instruction() &&

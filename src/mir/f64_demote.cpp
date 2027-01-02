@@ -1,4 +1,5 @@
 #include <brass/mir/f64_demote.hpp>
+#include <brass/mir/pass_manager.hpp>
 #include <brass/mir/builder.hpp>
 #include <brass/mir/cfg_simplify.hpp>
 #include <brass/mir/verifier.hpp>
@@ -200,7 +201,7 @@ bool f64_demote_pass(Function& fn, const F64DemoteOptions& options) {
     if (fn.entry_block()->name() == kF64VersionEntryName) return false;
 
     fn.rebuild_cfg_predecessors();
-    version_loops_on_step(fn);
+    if (reaches_a_cycle(fn)) version_loops_on_step(fn);
     auto dom_p = std::make_unique<DominatorTree>(fn);
     auto loops_p = std::make_unique<LoopAnalysis>(fn, *dom_p);
 

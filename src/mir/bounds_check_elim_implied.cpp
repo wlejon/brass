@@ -1,11 +1,13 @@
 #include "bounds_check_elim_internal.hpp"
 #include <brass/mir/builder.hpp>
+#include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/memory_ssa.hpp>
 #include <brass/mir/uses.hpp>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -164,7 +166,7 @@ public:
                 if (!inst) continue;
                 const Opcode op = inst->opcode();
                 if (is_call(op)) {
-                    calls_in_block_[bb].push_back(inst);
+                    has_calls_ = true;
                 } else if (op == Opcode::store || op == Opcode::store_indexed || op == Opcode::vstore ||
                            is_atomic(op) || is_coro_op(op)) {
                     non_call_writers_.push_back(inst);
@@ -237,9 +239,22 @@ private:
     }
 
     const MemorySSA* ensure_mssa() const {
-        if (non_call_writers_.empty() && calls_in_block_.empty()) return nullptr;
+        if (non_call_writers_.empty() && !has_calls_) return nullptr;
         if (!mssa_) mssa_.emplace(fn_, dom_, aa_);
         return &*mssa_;
+    }
+
+    void ensure_calls_in_block() const {
+        if (calls_built_ || !has_calls_) return;
+        calls_built_ = true;
+        for (const BasicBlock* bb : fn_.blocks()) {
+            if (!bb) continue;
+            for (const Instruction* inst : *bb) {
+                if (inst && is_call(inst->opcode())) {
+                    calls_in_block_[bb].push_back(inst);
+                }
+            }
+        }
     }
 
     bool is_load_preserved_uncached(const Instruction* dom_load, const Instruction* cur_load) const {
@@ -249,13 +264,14 @@ private:
         if (const MemorySSA* mssa = ensure_mssa()) {
             if (MemoryUse* du = mssa->get_memory_use(dom_load)) {
                 if (MemoryUse* cu = mssa->get_memory_use(cur_load)) {
-                    MemoryAccess* c1 = mssa->find_clobbering_access(dom_load, du->defining_access());
-                    MemoryAccess* c2 = mssa->find_clobbering_access(cur_load, cu->defining_access());
+                    MemoryAccess* c1 = du->defining_access();
+                    MemoryAccess* c2 = cu->defining_access();
                     if (c1 && c1 == c2) return true;
                 }
             }
         }
         if (non_call_writers_.size() > 1024) return false;
+        ensure_calls_in_block();
 
         // Check precomputed non-call memory writers across the function.
         for (const Instruction* inst : non_call_writers_) {
@@ -722,7 +738,7 @@ private:
                 cert.witness_inst_or_val_id = w ? w->id() : 0;
                 pending_certs_[folded] = cert;
             }
-            replace_all_uses(fn_, cur->result(), folded);
+            replace_uses_fast(cur->result(), folded);
             if (opts_.stats) opts_.stats->checks_implied++;
             changed_ = true;
         }
@@ -765,10 +781,36 @@ private:
             cert.witness_inst_or_val_id = (a_true ? ka : kb)->tested->id();
             pending_certs_[folded] = cert;
         }
-        replace_all_uses(fn_, cur->result(), folded);
+        replace_uses_fast(cur->result(), folded);
         if (opts_.stats) opts_.stats->checks_implied++;
         changed_ = true;
         return true;
+    }
+
+    void replace_uses_fast(const Value* old_val, Value* new_val) {
+        if (!old_val || !new_val || old_val == new_val) return;
+        if (!users_built_) {
+            users_built_ = true;
+            users_.clear();
+            users_.reserve(fn_.current_next_value_id());
+            for (BasicBlock* bb : fn_.blocks()) {
+                if (!bb) continue;
+                for (Instruction* inst : *bb) {
+                    if (!inst) continue;
+                    for_each_use(*inst, [&](const Value* v) {
+                        if (!v) return;
+                        auto& list = users_[v];
+                        if (list.empty() || list.back() != inst) list.push_back(inst);
+                    });
+                }
+            }
+        }
+        if (auto* list = users_.find(old_val)) {
+            for (Instruction* inst : *list) {
+                if (inst) replace_uses_in(*inst, old_val, new_val);
+            }
+            list->clear();
+        }
     }
 
     Function& fn_;
@@ -833,7 +875,6 @@ private:
         while (dom_loads_.size() > n) {
             auto it = load_index_.find(load_key(dom_loads_.back()));
             it->second.pop_back();
-            if (it->second.empty()) load_index_.erase(it);
             dom_loads_.pop_back();
         }
     }
@@ -842,7 +883,6 @@ private:
             const DomExpr& e = dom_exprs_.back();
             auto it = expr_index_.find(ExprKey{e.op, e.type, e.op0});
             it->second.pop_back();
-            if (it->second.empty()) expr_index_.erase(it);
             dom_exprs_.pop_back();
         }
     }
@@ -857,7 +897,11 @@ private:
     std::unordered_map<uint64_t, std::vector<size_t>> load_index_;
     std::unordered_map<ExprKey, std::vector<size_t>, ExprKeyHash> expr_index_;
     std::vector<const Instruction*> non_call_writers_;
-    std::unordered_map<const BasicBlock*, std::vector<const Instruction*>> calls_in_block_;
+    bool has_calls_ = false;
+    mutable bool calls_built_ = false;
+    mutable std::unordered_map<const BasicBlock*, std::vector<const Instruction*>> calls_in_block_;
+    bool users_built_ = false;
+    DenseIdMap<Value, std::vector<Instruction*>> users_;
 
     mutable std::unordered_map<CanonKey, const Value*, CanonKeyHash> canon_memo_;
     mutable std::unordered_map<std::pair<const Instruction*, const Instruction*>, bool, PairHash> preserved_memo_;
