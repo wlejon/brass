@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace brass {
@@ -21,6 +22,28 @@ struct LazyMap {
     mutable std::atomic<FunctionStackMap*> decoded{nullptr};
 };
 
+// A chunk of encoded stack maps (BSMZ v1 header + optionally compressed
+// multi-function BSCM blob), inflated and decoded on first lookup.
+struct LazyChunk {
+    const uint8_t* header = nullptr;
+    uint8_t codec = 0;
+    uint32_t raw_size = 0;
+    uint32_t comp_size = 0;
+    StackMapDecompressor decompress = nullptr;
+    mutable std::atomic<std::vector<FunctionStackMap>*> decoded{nullptr};
+};
+
+// One function's reference into a LazyChunk. Multiple functions (deduped) may
+// share (chunk, fn_index), so each ref materializes its own FunctionStackMap
+// with its own function_address and code_size without mutating the chunk.
+struct ChunkLazyRef {
+    const LazyChunk* chunk = nullptr;
+    uint32_t fn_index = 0;
+    uintptr_t code_start = 0;
+    uint32_t code_size = 0;
+    mutable std::atomic<FunctionStackMap*> materialized{nullptr};
+};
+
 // The maps of one registration. It lives as long as a segment indexes it, so
 // an entry's map stays readable after the code is unregistered; lookups skip
 // the entries of a registration that is no longer alive.
@@ -28,22 +51,86 @@ struct RegistrationData {
     std::vector<FunctionStackMap> maps;
     std::unique_ptr<LazyMap[]> lazy;
     size_t lazy_count = 0;
+    std::unique_ptr<LazyChunk[]> chunks;
+    size_t chunk_count = 0;
+    std::unique_ptr<ChunkLazyRef[]> chunk_refs;
+    size_t chunk_ref_count = 0;
     std::atomic<bool> alive{true};
 
     ~RegistrationData() {
         for (size_t i = 0; i < lazy_count; ++i) delete lazy[i].decoded.load(std::memory_order_acquire);
+        for (size_t i = 0; i < chunk_ref_count; ++i) delete chunk_refs[i].materialized.load(std::memory_order_acquire);
+        for (size_t i = 0; i < chunk_count; ++i) delete chunks[i].decoded.load(std::memory_order_acquire);
     }
     // Every map of a registration has a code range: one entry each.
-    size_t entry_count() const noexcept { return maps.size() + lazy_count; }
+    size_t entry_count() const noexcept { return maps.size() + lazy_count + chunk_ref_count; }
 };
 
 struct Entry {
     uintptr_t begin = 0;
     uintptr_t end = 0; // exclusive
-    const FunctionStackMap* map = nullptr; // null: `lazy` holds it
+    const FunctionStackMap* map = nullptr; // null: `lazy` or `chunk_ref` holds it
     const LazyMap* lazy = nullptr;
+    const ChunkLazyRef* chunk_ref = nullptr;
     const RegistrationData* owner = nullptr;
 };
+
+uint32_t read_u32_le(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+const std::vector<FunctionStackMap>* resolve_chunk(const LazyChunk& c) {
+    if (auto* existing = c.decoded.load(std::memory_order_acquire)) return existing;
+    const uint8_t* payload = c.header + kStackMapChunkHeaderSize;
+    std::span<const uint8_t> raw_bytes;
+    std::vector<uint8_t> inflated;
+    bool ok = true;
+    if (c.codec == 0) {
+        raw_bytes = std::span<const uint8_t>(payload, c.raw_size);
+    } else {
+        ok = c.decompress && c.decompress(c.codec, std::span<const uint8_t>(payload, c.comp_size), c.raw_size, inflated) &&
+             inflated.size() == c.raw_size;
+        raw_bytes = inflated;
+    }
+    auto fresh = std::make_unique<std::vector<FunctionStackMap>>();
+    if (ok) {
+        ModuleStackMap mod;
+        if (decode_stack_maps_into(raw_bytes, mod)) {
+            fresh->reserve(mod.size());
+            for (FunctionStackMap& fn : mod.functions()) {
+                fn.sort_records();
+                fresh->push_back(std::move(fn));
+            }
+        }
+    }
+    std::vector<FunctionStackMap>* expected = nullptr;
+    if (c.decoded.compare_exchange_strong(expected, fresh.get(), std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+        return fresh.release();
+    }
+    return expected;
+}
+
+const FunctionStackMap* resolve_chunk_ref(const ChunkLazyRef& ref) {
+    if (FunctionStackMap* m = ref.materialized.load(std::memory_order_acquire)) return m;
+    const auto* fns = resolve_chunk(*ref.chunk);
+    auto fresh = std::make_unique<FunctionStackMap>();
+    if (fns && ref.fn_index < fns->size()) {
+        *fresh = (*fns)[ref.fn_index];
+    }
+    fresh->function_address = ref.code_start;
+    fresh->code_size = ref.code_size;
+    fresh->sort_records();
+    FunctionStackMap* expected = nullptr;
+    if (ref.materialized.compare_exchange_strong(expected, fresh.get(), std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+        return fresh.release();
+    }
+    return expected;
+}
 
 const FunctionStackMap* resolve(const LazyMap& l) {
     if (FunctionStackMap* m = l.decoded.load(std::memory_order_acquire)) return m;
@@ -63,7 +150,10 @@ const FunctionStackMap* resolve(const LazyMap& l) {
     return expected;
 }
 
-const FunctionStackMap* entry_map(const Entry& e) { return e.map ? e.map : resolve(*e.lazy); }
+const FunctionStackMap* entry_map(const Entry& e) {
+    if (e.map) return e.map;
+    return e.lazy ? resolve(*e.lazy) : resolve_chunk_ref(*e.chunk_ref);
+}
 
 // An immutable run of entries, sorted by begin and disjoint, with the
 // registrations they point into.
@@ -248,6 +338,15 @@ std::shared_ptr<const void> publish(std::shared_ptr<RegistrationData> data) {
         e.owner = data.get();
         seg->entries.push_back(e);
     }
+    for (size_t i = 0; i < data->chunk_ref_count; ++i) {
+        const ChunkLazyRef& ref = data->chunk_refs[i];
+        Entry e;
+        e.begin = ref.code_start;
+        e.end = ref.code_start + ref.code_size;
+        e.chunk_ref = &ref;
+        e.owner = data.get();
+        seg->entries.push_back(e);
+    }
     std::sort(seg->entries.begin(), seg->entries.end(), [](const Entry& a, const Entry& b) { return a.begin < b.begin; });
     for (size_t i = 1; i < seg->entries.size(); ++i) {
         if (seg->entries[i].begin < seg->entries[i - 1].end) {
@@ -350,6 +449,81 @@ std::shared_ptr<const void> register_encoded_code_stack_maps(std::span<const Enc
         }
     }
     if (data->entry_count() == 0) return nullptr;
+    return publish(std::move(data));
+}
+
+std::shared_ptr<const void> register_chunked_code_stack_maps(
+    std::span<const ChunkedCodeStackMap> ranges,
+    StackMapDecompressor decompress) {
+    if (ranges.empty()) return nullptr;
+
+    struct ParsedChunk {
+        const uint8_t* header = nullptr;
+        uint8_t codec = 0;
+        uint32_t raw_size = 0;
+        uint32_t comp_size = 0;
+    };
+    std::unordered_map<const uint8_t*, uint32_t> chunk_ids;
+    std::vector<ParsedChunk> parsed_chunks;
+    struct ValidRef {
+        uint32_t chunk_id;
+        uint32_t fn_index;
+        uintptr_t code_start;
+        uint32_t code_size;
+    };
+    std::vector<ValidRef> valid_refs;
+    valid_refs.reserve(ranges.size());
+
+    for (const auto& r : ranges) {
+        if (!r.chunk || r.code_start == 0 || r.code_size == 0) continue;
+        if (r.code_start > UINTPTR_MAX - static_cast<uintptr_t>(r.code_size)) continue;
+        auto it = chunk_ids.find(r.chunk);
+        uint32_t cid = 0;
+        if (it == chunk_ids.end()) {
+            const uint32_t magic = read_u32_le(r.chunk);
+            const uint32_t version = read_u32_le(r.chunk + 4);
+            const uint8_t codec = r.chunk[8];
+            const uint32_t raw_size = read_u32_le(r.chunk + 12);
+            const uint32_t comp_size = read_u32_le(r.chunk + 16);
+            const bool valid = magic == kStackMapChunkMagic &&
+                               version == kStackMapChunkVersion &&
+                               raw_size > 0 &&
+                               ((codec == 0 && comp_size == raw_size) ||
+                                (codec != 0 && comp_size > 0 && decompress != nullptr));
+            if (!valid) {
+                chunk_ids.emplace(r.chunk, UINT32_MAX);
+                continue;
+            }
+            cid = static_cast<uint32_t>(parsed_chunks.size());
+            parsed_chunks.push_back({r.chunk, codec, raw_size, comp_size});
+            chunk_ids.emplace(r.chunk, cid);
+        } else {
+            cid = it->second;
+            if (cid == UINT32_MAX) continue;
+        }
+        valid_refs.push_back({cid, r.fn_index, r.code_start, r.code_size});
+    }
+    if (valid_refs.empty()) return nullptr;
+
+    auto data = std::make_shared<RegistrationData>();
+    data->chunks = std::make_unique<LazyChunk[]>(parsed_chunks.size());
+    data->chunk_count = parsed_chunks.size();
+    for (size_t i = 0; i < parsed_chunks.size(); ++i) {
+        data->chunks[i].header = parsed_chunks[i].header;
+        data->chunks[i].codec = parsed_chunks[i].codec;
+        data->chunks[i].raw_size = parsed_chunks[i].raw_size;
+        data->chunks[i].comp_size = parsed_chunks[i].comp_size;
+        data->chunks[i].decompress = decompress;
+    }
+    data->chunk_refs = std::make_unique<ChunkLazyRef[]>(valid_refs.size());
+    data->chunk_ref_count = valid_refs.size();
+    for (size_t i = 0; i < valid_refs.size(); ++i) {
+        ChunkLazyRef& ref = data->chunk_refs[i];
+        ref.chunk = &data->chunks[valid_refs[i].chunk_id];
+        ref.fn_index = valid_refs[i].fn_index;
+        ref.code_start = valid_refs[i].code_start;
+        ref.code_size = valid_refs[i].code_size;
+    }
     return publish(std::move(data));
 }
 

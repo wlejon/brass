@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace brass {
 
@@ -38,6 +39,30 @@ struct EncodedCodeStackMap {
     uint32_t map_size = 0;
 };
 [[nodiscard]] std::shared_ptr<const void> register_encoded_code_stack_maps(std::span<const EncodedCodeStackMap> ranges);
+
+// Chunked multi-function stack maps ("BSMZ" v1 header + optionally compressed
+// multi-function BSCM blob), inflated and decoded lazily per chunk on first
+// lookup. Multiple functions (deduped) may share the same (chunk, fn_index);
+// each materializes its own FunctionStackMap with its own code_start/code_size.
+inline constexpr uint32_t kStackMapChunkMagic = 0x5A4D5342u;
+inline constexpr uint32_t kStackMapChunkVersion = 1u;
+inline constexpr uint32_t kStackMapChunkHeaderSize = 20u;
+
+using StackMapDecompressor = bool (*)(uint8_t codec,
+                                      std::span<const uint8_t> compressed,
+                                      uint32_t raw_size,
+                                      std::vector<uint8_t>& out);
+
+struct ChunkedCodeStackMap {
+    uintptr_t code_start = 0;
+    uint32_t code_size = 0;
+    const uint8_t* chunk = nullptr;
+    uint32_t fn_index = 0;
+};
+
+[[nodiscard]] std::shared_ptr<const void> register_chunked_code_stack_maps(
+    std::span<const ChunkedCodeStackMap> ranges,
+    StackMapDecompressor decompress = nullptr);
 
 class CodeStackMapSnapshot;
 

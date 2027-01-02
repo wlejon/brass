@@ -135,3 +135,117 @@ TEST_CASE("Code stack maps - encoded maps are indexed now and decoded on first l
     token.reset();
     for (size_t i = 0; i < n; ++i) CHECK(!code_stack_maps_cover(addr(i)));
 }
+
+TEST_CASE("Code stack maps - chunked maps inflate lazily and isolate deduped entries") {
+    auto write_u32_le = [](std::vector<uint8_t>& dst, uint32_t v) {
+        dst.push_back(static_cast<uint8_t>(v & 0xFFu));
+        dst.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        dst.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        dst.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+    auto make_chunk = [&](const ModuleStackMap& mod, uint8_t codec) {
+        const std::vector<uint8_t> raw = encode_stack_maps(mod);
+        std::vector<uint8_t> out;
+        write_u32_le(out, kStackMapChunkMagic);
+        write_u32_le(out, kStackMapChunkVersion);
+        out.push_back(codec);
+        out.push_back(0); out.push_back(0); out.push_back(0);
+        write_u32_le(out, static_cast<uint32_t>(raw.size()));
+        write_u32_le(out, static_cast<uint32_t>(raw.size()));
+        for (uint8_t b : raw) out.push_back(codec == 0 ? b : static_cast<uint8_t>(b ^ 0x5Au));
+        return out;
+    };
+    static int calls = 0;
+    calls = 0;
+    auto xor_decompress = [](uint8_t codec, std::span<const uint8_t> comp, uint32_t raw_size,
+                             std::vector<uint8_t>& out) -> bool {
+        if (codec != 1 || comp.size() != raw_size) return false;
+        ++calls;
+        out.resize(raw_size);
+        for (size_t i = 0; i < raw_size; ++i) out[i] = static_cast<uint8_t>(comp[i] ^ 0x5Au);
+        return true;
+    };
+
+    ModuleStackMap mod0;
+    mod0.add_function(fake_function(0, 0));
+    mod0.add_function(fake_function(0, 1));
+    const std::vector<uint8_t> chunk_stored = make_chunk(mod0, 0);
+    const std::vector<uint8_t> chunk_comp = make_chunk(mod0, 1);
+
+    std::vector<uint8_t> code(4 * kCodeSize);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(code.data());
+    auto addr = [&](size_t i) { return base + i * kCodeSize; };
+
+    // Functions 0 and 2 share (chunk_stored, fn_index=0); 1 and 3 share (chunk_comp, fn_index=1).
+    const ChunkedCodeStackMap ranges[] = {
+        {addr(0), 12, chunk_stored.data(), 0},
+        {addr(1), 16, chunk_comp.data(), 1},
+        {addr(2), 16, chunk_stored.data(), 0},
+        {addr(3), 10, chunk_comp.data(), 1},
+    };
+    auto token = register_chunked_code_stack_maps(ranges, xor_decompress);
+    REQUIRE(token != nullptr);
+    CHECK_EQ(calls, 0); // lazy: not decompressed at registration time
+
+    auto snap = code_stack_map_snapshot();
+    const FunctionStackMap* m0 = find_code_stack_map(snap.get(), addr(0) + 4);
+    const FunctionStackMap* m2 = find_code_stack_map(snap.get(), addr(2) + 4);
+    REQUIRE(m0 != nullptr && m2 != nullptr);
+    CHECK(m0 != m2);
+    CHECK_EQ(m0->function_address, addr(0));
+    CHECK_EQ(m0->code_size, uint32_t{12});
+    CHECK_EQ(m0->function_name, std::string("csm_fn_0"));
+    REQUIRE(m0->records.size() == size_t{1});
+    CHECK(m0->find_record_by_ip(addr(0) + 4) != nullptr);
+    CHECK_EQ(m2->function_address, addr(2));
+    CHECK_EQ(m2->code_size, uint32_t{16});
+    CHECK_EQ(m2->function_name, std::string("csm_fn_0"));
+    REQUIRE(m2->records.size() == size_t{1});
+    CHECK(m2->find_record_by_ip(addr(2) + 4) != nullptr);
+    CHECK(find_code_stack_map(snap.get(), addr(0) + 5) == m0);
+    CHECK_EQ(calls, 0); // stored chunk didn't invoke decompressor
+
+    const FunctionStackMap* m1 = find_code_stack_map(snap.get(), addr(1) + 4);
+    const FunctionStackMap* m3 = find_code_stack_map(snap.get(), addr(3) + 4);
+    REQUIRE(m1 != nullptr && m3 != nullptr);
+    CHECK(m1 != m3);
+    CHECK_EQ(m1->function_address, addr(1));
+    CHECK_EQ(m1->code_size, uint32_t{16});
+    CHECK_EQ(m1->function_name, std::string("csm_fn_1"));
+    REQUIRE(m1->records.size() == size_t{1});
+    CHECK(m1->find_record_by_ip(addr(1) + 4) != nullptr);
+    CHECK_EQ(m3->function_address, addr(3));
+    CHECK_EQ(m3->code_size, uint32_t{10});
+    CHECK_EQ(m3->function_name, std::string("csm_fn_1"));
+    REQUIRE(m3->records.size() == size_t{1});
+    CHECK(m3->find_record_by_ip(addr(3) + 4) != nullptr);
+    CHECK(find_code_stack_map(snap.get(), addr(1) + 5) == m1);
+    CHECK_EQ(calls, 1); // chunk inflated exactly once across both deduped refs
+
+    snap.reset();
+    token.reset();
+    for (size_t i = 0; i < 4; ++i) CHECK(!code_stack_maps_cover(addr(i)));
+
+    // Error paths: invalid headers, missing decompressor, overflow, and OOB fn_index.
+    std::vector<uint8_t> bad_magic = chunk_stored;
+    bad_magic[0] ^= 0xFFu;
+    std::vector<uint8_t> bad_size = chunk_stored;
+    bad_size[16] ^= 1u; // comp_size != raw_size for codec 0
+    const ChunkedCodeStackMap bad_ranges[] = {
+        {addr(0), 16, bad_magic.data(), 0},
+        {addr(1), 16, bad_size.data(), 0},
+        {addr(2), 16, chunk_comp.data(), 0}, // decompress == nullptr
+        {UINTPTR_MAX - 4, 16, chunk_stored.data(), 0}, // overflow
+    };
+    CHECK(register_chunked_code_stack_maps(bad_ranges, nullptr) == nullptr);
+
+    const ChunkedCodeStackMap oob_ranges[] = {{addr(0), 16, chunk_stored.data(), 99}};
+    auto oob_tok = register_chunked_code_stack_maps(oob_ranges, nullptr);
+    REQUIRE(oob_tok != nullptr);
+    auto oob_snap = code_stack_map_snapshot();
+    const FunctionStackMap* oob_m = find_code_stack_map(oob_snap.get(), addr(0) + 4);
+    REQUIRE(oob_m != nullptr);
+    CHECK(oob_m->records.empty());
+    oob_snap.reset();
+    oob_tok.reset();
+}
