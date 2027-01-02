@@ -25,20 +25,20 @@ LICM, CSE, GVN and PRE never hoist, merge or rematerialize derived references, s
 The interpreters are the exception: their frames keep every value they computed, so an interpreter frame can hold a derived reference across a call it does not outlive. The interpreters report their registers with `Tracer::visit_derived`, which keeps the containing object alive and preserves the offset when it moves.
 
 ### 1.3. Stack Maps
-Stack maps are serialized as read-only `BSCM` metadata, version 3: integers are LEB128 varints (`s` marks a signed one, zigzagged), and a record holds only what differs from the record before it (`encode_stack_maps`, `src/gc/stack_map.cpp`):
+Stack maps are serialized as read-only `BSCM` metadata, version 4: integers are LEB128 varints (`s` marks a signed one, zigzagged), and a record holds only what differs from the record before it (`encode_stack_maps`, `src/gc/stack_map.cpp`):
 
 ```
-Header:   uint32 magic = 0x4D435342 ("BSCM"), uint32 version = 3, function_count
+Header:   uint32 magic = 0x4D435342 ("BSCM"), uint32 version = 4, function_count
 Function: name_length, name bytes, code_offset, code_size, s slot_area_lo, s slot_area_hi, record_count
 Record:   s (instruction_offset - previous record's), uint8 flags,
           frame_size        if flags & 1 (else the previous record's),
-          safepoint_id      if flags & 2 (else the previous record's plus one),
+          safepoint_id      if flags & 2 (else 0 in v4; previous + 1 in v3),
           root_count, roots if flags & 4 (else the previous record's roots)
 Root:     uint8 tag (1 CalleeSaved, 2 Tagged, 4 register follows), [uint8 reg_class, uint8 reg_code],
           s (offset_from_fp - the previous root's)
 ```
 
-The first record's "previous" is offset 0, frame size 0, safepoint id `UINT32_MAX` and no roots. A map is about a sixth of the size of version 2's fixed-width words (16 bytes a record, 8 a root): on a 3D game's module 13.7 MB against 71.3 MB. Versions 1 and 2 still decode. A map registered encoded is decoded on its first lookup (`code_stack_maps.hpp`).
+The first record's "previous" is offset 0, frame size 0, safepoint id 0 (in v3: `UINT32_MAX`, so only sequential ids omitted the field) and no roots. A map is about a sixth of the size of version 2's fixed-width words (16 bytes a record, 8 a root): on a 3D game's module 13.7 MB against 71.3 MB. Versions 1, 2, and 3 still decode. A map registered encoded is decoded on its first lookup (`code_stack_maps.hpp`).
 
 The decoder rejects a tag with other bits, and a truncated map. Records are sorted by instruction offset and looked up by binary search. `[slot_area_lo, slot_area_hi)` is the function's stack slots (its spill slots and its locals, the allocas) as offsets from the frame pointer, which the optimizing emitters (Tier 2, OSR and AOT code, x64 and AArch64) set and the baseline tier leaves empty: every reference live across a GC point that the function keeps in a word there is one of that point's roots (a spill slot, or a word of an `alloca.tagged`; a plain alloca holds no reference across a GC point, 1.1), so the stack scan passes over the area's other words (2.5). A version 1 map (no slot area) still decodes, with the area empty.
 

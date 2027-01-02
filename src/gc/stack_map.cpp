@@ -277,21 +277,21 @@ void ModuleStackMap::register_function_address(std::string_view name, uintptr_t 
     functions_.push_back(std::move(new_fn));
 }
 
-// Version 3, compact: integers are LEB128 varints (signed ones zigzagged),
+// Version 4, compact: integers are LEB128 varints (signed ones zigzagged),
 // and a record says only what differs from the record before it.
 //   header   magic u32, version u32, function count
 //   function name length + bytes, code offset, code size, slot area lo and
 //            hi (signed), record count
 //   record   instruction offset minus the previous record's (signed), a
 //            flags byte, then what the flags name: kRecFrame its frame
-//            size, kRecSafepoint its safepoint id (otherwise the previous
-//            one plus one), kRecRoots its roots (otherwise the previous
-//            record's): their count, and per root a tag byte (kind, value
-//            kind, kRootReg when the register is not PReg()'s default, then
-//            its class and code bytes) and its fp offset minus the previous
-//            root's (signed).
-// The first record's "previous" is offset 0, frame size 0, safepoint id
-// UINT32_MAX (so an id of 0 needs no field) and no roots.
+//            size, kRecSafepoint its safepoint id (otherwise 0 in v4; the
+//            previous one plus one in v3), kRecRoots its roots (otherwise
+//            the previous record's): their count, and per root a tag byte
+//            (kind, value kind, kRootReg when the register is not PReg()'s
+//            default, then its class and code bytes) and its fp offset minus
+//            the previous root's (signed).
+// The first record's "previous" is offset 0, frame size 0, safepoint id 0
+// (in v3: UINT32_MAX, so only sequential ids omitted the field) and no roots.
 namespace {
 constexpr uint8_t kRecFrame = 1;
 constexpr uint8_t kRecSafepoint = 2;
@@ -433,12 +433,12 @@ std::vector<uint8_t> encode_stack_maps(const ModuleStackMap& stack_maps) {
         write_svar(out, fn.slot_area_hi);
         write_var(out, fn.records.size());
         const StackMapRecord* prev = nullptr;
-        uint32_t prev_offset = 0, prev_frame = 0, prev_safepoint = UINT32_MAX;
+        uint32_t prev_offset = 0, prev_frame = 0;
         for (const auto& rec : fn.records) {
             write_svar(out, static_cast<int64_t>(rec.instruction_offset) - static_cast<int64_t>(prev_offset));
             uint8_t flags = 0;
             if (rec.frame_size != prev_frame) flags |= kRecFrame;
-            if (rec.safepoint_id != prev_safepoint + 1) flags |= kRecSafepoint;
+            if (rec.safepoint_id != 0) flags |= kRecSafepoint;
             const bool same_roots = prev ? rec.roots == prev->roots : rec.roots.empty();
             bool use_delta = false;
             if (!same_roots) {
@@ -465,7 +465,6 @@ std::vector<uint8_t> encode_stack_maps(const ModuleStackMap& stack_maps) {
             prev = &rec;
             prev_offset = rec.instruction_offset;
             prev_frame = rec.frame_size;
-            prev_safepoint = rec.safepoint_id;
         }
     }
     return out;
@@ -473,7 +472,7 @@ std::vector<uint8_t> encode_stack_maps(const ModuleStackMap& stack_maps) {
 
 namespace {
 
-bool decode_v3(BinaryReader& reader, ModuleStackMap& out, uintptr_t text_base_address) {
+bool decode_v3_v4(BinaryReader& reader, ModuleStackMap& out, uintptr_t text_base_address, uint32_t version) {
     uint32_t fn_count = 0;
     if (!reader.read_var_as(fn_count) || fn_count > reader.remaining()) return false;
     out.functions().reserve(fn_count);
@@ -506,7 +505,11 @@ bool decode_v3(BinaryReader& reader, ModuleStackMap& out, uintptr_t text_base_ad
             if (offset < 0 || offset > UINT32_MAX) return false;
             rec.instruction_offset = static_cast<uint32_t>(offset);
             if ((flags & kRecFrame) && !reader.read_var_as(frame)) return false;
-            safepoint += 1;
+            if (version >= 4) {
+                safepoint = 0;
+            } else {
+                safepoint += 1;
+            }
             if ((flags & kRecSafepoint) && !reader.read_var_as(safepoint)) return false;
             rec.frame_size = frame;
             rec.safepoint_id = safepoint;
@@ -570,7 +573,7 @@ bool decode_stack_maps_into(std::span<const uint8_t> data, ModuleStackMap& out, 
     if (!reader.read_u32(version) || version < 1 || version > STACK_MAP_VERSION) {
         return false;
     }
-    if (version == 3) return decode_v3(reader, out, text_base_address);
+    if (version >= 3) return decode_v3_v4(reader, out, text_base_address, version);
 
     uint32_t fn_count = 0;
     if (!reader.read_u32(fn_count) || fn_count > reader.remaining()) {
@@ -649,7 +652,7 @@ bool peek_stack_maps(std::span<const uint8_t> data, uint32_t& function_count, ui
     uint32_t magic = 0, version = 0;
     if (!reader.read_u32(magic) || magic != STACK_MAP_MAGIC) return false;
     if (!reader.read_u32(version) || version < 1 || version > STACK_MAP_VERSION) return false;
-    if (version == 3) {
+    if (version >= 3) {
         if (!reader.read_var_as(function_count)) return false;
         if (function_count == 0) return true;
         uint32_t name_len = 0, code_size = 0, code_offset = 0;

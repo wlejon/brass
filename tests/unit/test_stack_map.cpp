@@ -315,3 +315,53 @@ TEST_CASE("GC Stack Map - delta encoding compresses large incremental root sets 
         CHECK_FALSE(decode_stack_maps_into(std::span<const uint8_t>(encoded.data(), n), out));
     }
 }
+
+TEST_CASE("StackMap - v4 omits zero safepoint_id and preserves v3 decode") {
+    ModuleStackMap original;
+    FunctionStackMap fn;
+    fn.function_name = "zero_sp_calls";
+    fn.code_offset = 0;
+    fn.code_size = 256;
+    fn.slot_area_lo = -64;
+    fn.slot_area_hi = 0;
+    const uint32_t ids[] = {0, 0, 0, 7, 0, 0, 12};
+    for (size_t i = 0; i < 7; ++i) {
+        StackMapRecord rec;
+        rec.instruction_offset = static_cast<uint32_t>(16 + i * 24);
+        rec.frame_size = 64;
+        rec.safepoint_id = ids[i];
+        rec.add_root(StackMapRootLocation::frame_slot(-8, StackMapValueKind::Tagged));
+        fn.add_record(std::move(rec));
+    }
+    original.add_function(fn);
+
+    const std::vector<uint8_t> v4 = encode_stack_maps(original);
+    uint32_t fn_count = 0, first_recs = 0;
+    REQUIRE(peek_stack_maps(v4, fn_count, first_recs));
+    CHECK_EQ(fn_count, uint32_t(1));
+    CHECK_EQ(first_recs, uint32_t(7));
+
+    const ModuleStackMap dec4 = decode_stack_maps(v4);
+    REQUIRE_EQ(dec4.size(), size_t(1));
+    REQUIRE_EQ(dec4.functions()[0].records.size(), size_t(7));
+    for (size_t i = 0; i < 7; ++i) CHECK(dec4.functions()[0].records[i] == fn.records[i]);
+
+    // Build a valid v3 blob (all records with safepoint_id = 0, 1, 2) and confirm decode.
+    std::vector<uint8_t> v3 = {
+        'B', 'S', 'C', 'M',
+        3, 0, 0, 0,             // version 3
+        1,                      // fn_count
+        0,                      // name_len = 0
+        0, 0, 0, 0,             // code_offset, code_size, slot_lo, slot_hi
+        3,                      // rec_count = 3
+        32, 0,                  // rec 0: offset +16 (zigzag 32), flags=0 -> sp=0
+        48, 0,                  // rec 1: offset +24 (zigzag 48), flags=0 -> sp=1
+        48, 0,                  // rec 2: offset +24 (zigzag 48), flags=0 -> sp=2
+    };
+    const ModuleStackMap dec3 = decode_stack_maps(v3);
+    REQUIRE_EQ(dec3.size(), size_t(1));
+    REQUIRE_EQ(dec3.functions()[0].records.size(), size_t(3));
+    CHECK_EQ(dec3.functions()[0].records[0].safepoint_id, uint32_t(0));
+    CHECK_EQ(dec3.functions()[0].records[1].safepoint_id, uint32_t(1));
+    CHECK_EQ(dec3.functions()[0].records[2].safepoint_id, uint32_t(2));
+}
