@@ -663,6 +663,7 @@ public:
     // NoCollect, or the write barrier): no collection scans the frame while
     // it runs, so it is not where dead slots are cleared.
     bool no_gc_point = false;
+    bool elidable = false;
     // Diagnostic only (BRASS_BLOCK_MAP): why this instruction moves data
     // rather than computing, a ShuffleCause in the low bits and the moved
     // value's ShuffleClass in the high ones. Nothing reads it to decide.

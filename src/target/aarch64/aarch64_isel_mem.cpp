@@ -33,7 +33,7 @@ bool is_legal_aarch64_reg_scale(Scale scale, uint8_t sz) noexcept {
 // than keeping both addends live to the use as well. AArch64 has no
 // base + index + displacement form, so such a fold was also an add at the use.
 bool AArch64ISel::fold_two_register_sum(const Instruction* sum, const Value* ptr, const BasicBlock* user_bb) const {
-    return !user_bb || sum->parent() == user_bb || address_only_.count(ptr) != 0;
+    return !user_bb || sum->parent() == user_bb || address_only_.contains(ptr);
 }
 
 AArch64ISel::MemFold AArch64ISel::match_address(const Value* ptr, int32_t offset, uint8_t access_size,
@@ -399,22 +399,68 @@ void AArch64ISel::lower_alloca(const Instruction& inst, LirBlock& lir_bb) {
 }
 
 void AArch64ISel::name_tagged_sources(const Function& mir_fn) {
+    if (!has_bitcast_tagged_i64_) return;
+    struct FreshSlot {
+        const Value* owner = nullptr;
+        uint32_t gen = 0;
+    };
+    ScratchVector<FreshSlot> fresh_gen;
+    std::unordered_set<const Value*> fresh_fallback;
+    uint32_t gen = 1;
+    auto clear_fresh = [&]() {
+        if (++gen == 0) {
+            for (FreshSlot& s : fresh_gen) {
+                s.owner = nullptr;
+                s.gen = 0;
+            }
+            gen = 1;
+        }
+        if (!fresh_fallback.empty()) fresh_fallback.clear();
+    };
+    auto mark_fresh = [&](const Value* v) {
+        if (!v) return;
+        const uint32_t id = v->id();
+        if (id < 65536u) {
+            if (id >= fresh_gen.size()) fresh_gen.resize(static_cast<size_t>(id) + 1);
+            FreshSlot& s = fresh_gen[id];
+            if (s.gen != gen || s.owner == v) {
+                s.owner = v;
+                s.gen = gen;
+            } else {
+                fresh_fallback.insert(v);
+            }
+        } else {
+            fresh_fallback.insert(v);
+        }
+    };
+    auto is_fresh = [&](const Value* v) -> bool {
+        if (!v) return false;
+        const uint32_t id = v->id();
+        if (id < 65536u && id < fresh_gen.size() && fresh_gen[id].gen == gen && fresh_gen[id].owner == v) {
+            return true;
+        }
+        return !fresh_fallback.empty() && fresh_fallback.count(v) != 0;
+    };
     for (const auto* bb : mir_fn.blocks()) {
-        std::unordered_set<const Value*> fresh(bb->params().begin(), bb->params().end());
+        clear_fresh();
+        for (const auto* param : bb->params()) mark_fresh(param);
         for (const auto* inst : *bb) {
-            if (may_trigger_gc(*inst)) fresh.clear();
-            if (skipped_insts_.count(inst)) continue;
+            if (may_trigger_gc(*inst)) clear_fresh();
+            if (is_skipped(inst)) continue;
             if (inst->opcode() == Opcode::bitcast_tagged_i64) {
                 const Value* src = inst->operand(0);
-                if (src && src->type() == Type::i64() && fresh.count(src) && !val_to_vreg_.count(src)) {
+                if (src && src->type() == Type::i64() && is_fresh(src) && !val_to_vreg_.contains(src)) {
                     val_to_vreg_[src] = lir_fn_->allocate_vreg(RegClass::GPR, 8, false, true);
                 }
-                if (auto it = val_to_vreg_.find(src); it != val_to_vreg_.end()) {
-                    val_to_vreg_[inst->result()] = it->second;
+                if (src) {
+                    if (const VReg* r = val_to_vreg_.find(src)) {
+                        const VReg copied = *r;
+                        val_to_vreg_[inst->result()] = copied;
+                    }
                 }
                 continue;
             }
-            if (inst->produces_value()) fresh.insert(inst->result());
+            if (inst->produces_value()) mark_fresh(inst->result());
         }
     }
 }

@@ -26,29 +26,29 @@ const Instruction* def_of(const Value* v) {
 
 }  // namespace
 
-void AArch64ISel::find_nan_canon_stores(const Function& mir_fn, std::unordered_map<const Value*, uint32_t>& folded_uses) {
+void AArch64ISel::find_nan_canon_stores(const Function& mir_fn, DenseIdMap<Value, uint32_t>& folded_uses) {
     nan_canon_stores_.clear();
     xmm_constants_.clear();
     for (const auto* bb : mir_fn.blocks()) {
         for (const auto* inst : *bb) {
             const Opcode op = inst->opcode();
-            if ((op != Opcode::store && op != Opcode::store_indexed) || skipped_insts_.count(inst)) continue;
+            if ((op != Opcode::store && op != Opcode::store_indexed) || is_skipped(inst)) continue;
             const Value* src = inst->operand(op == Opcode::store ? 1 : 2);
             const Instruction* wrap = nullptr;
             if (const Instruction* d0 = def_of(src); d0 && d0->parent() == bb &&
                 (d0->opcode() == Opcode::bitcast_i64_tagged || d0->opcode() == Opcode::bitcast_tagged_i64) &&
-                use_count_[src] == 1 && !skipped_insts_.count(d0)) {
+                src && use_count_.value_or(src, 0u) == 1 && !is_skipped(d0)) {
                 wrap = d0;
                 src = d0->operand(0);
             }
             const Instruction* sel = def_of(src);
             if (!sel || sel->opcode() != Opcode::select || sel->parent() != bb ||
-                use_count_[src] != 1 || skipped_insts_.count(sel)) {
+                !src || use_count_.value_or(src, 0u) != 1 || is_skipped(sel)) {
                 continue;
             }
             if (src->type().is_float() || src->type().size_in_bytes() != 8) continue;
             const Instruction* cmp = def_of(sel->operand(0));
-            if (!cmp || cmp->parent() != bb || !is_self_nan_test(*cmp) || !skipped_insts_.count(cmp)) continue;
+            if (!cmp || cmp->parent() != bb || !is_self_nan_test(*cmp) || !is_skipped(cmp)) continue;
             const Value* f = cmp->operand(0);
             if (f->type() != Type::f64()) continue;
             const bool nan_selects_first = cmp->opcode() == Opcode::ne;
@@ -60,10 +60,10 @@ void AArch64ISel::find_nan_canon_stores(const Function& mir_fn, std::unordered_m
             if (!bc || bc->opcode() != Opcode::bitcast_i64_f64 || bc->operand(0) != f) continue;
 
             nan_canon_stores_[inst] = NanCanonStore{f, ki.val};
-            if (wrap) skipped_insts_.insert(wrap);
-            skipped_insts_.insert(sel);
-            folded_uses[bits]++;
-            folded_uses[k]++;
+            if (wrap) mark_skipped(wrap);
+            mark_skipped(sel);
+            if (bits) folded_uses[bits]++;
+            if (k) folded_uses[k]++;
         }
     }
 }

@@ -4,8 +4,10 @@
 #include <brass/target/calling_conv.hpp>
 #include <brass/target/x64/x64_operands.hpp>
 #include <brass/target/aarch64/aarch64_registers.hpp>
+#include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/function.hpp>
 #include <brass/codegen/lir.hpp>
+#include <brass/core/scratch_alloc.hpp>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -43,32 +45,44 @@ private:
 
     codegen::LirFunction* lir_fn_ = nullptr;
     const Function* mir_fn_ = nullptr;
-    std::unordered_map<const Value*, codegen::VReg> val_to_vreg_;
-    std::unordered_map<const Value*, VRegPair> val_to_vreg_pair_;
-    std::unordered_map<const Value*, uint32_t> use_count_;
+    DenseIdMap<Value, codegen::VReg> val_to_vreg_;
+    DenseIdMap<Value, VRegPair> val_to_vreg_pair_;
+    DenseIdMap<Value, uint32_t> use_count_;
     // Values every use of which is the address operand of a load or store.
-    std::unordered_set<const Value*> address_only_;
-    std::unordered_set<const Instruction*> skipped_insts_;
+    DenseIdMap<Value, uint8_t> address_only_;
+    DenseIdMap<Value, uint8_t> skipped_vals_;
     // Comparisons recomputed at each of their users, in whatever block, in
     // place of one materialized 0/1 (aarch64_isel_fused_cmp.cpp,
-    // find_remat_compares). Each is also in skipped_insts_.
-    std::unordered_set<const Instruction*> remat_cmps_;
-    // LIR the selector may delete once selection is done if nothing reads
-    // what it defines (see eliminate_dead_materializations).
-    std::unordered_set<const codegen::LirInst*> elidable_insts_;
+    // find_remat_compares). Each is also in skipped_vals_.
+    DenseIdMap<Value, uint8_t> remat_cmp_vals_;
+    bool has_elidable_insts_ = false;
+    bool has_bitcast_tagged_i64_ = false;
+
+    bool is_skipped(const Instruction* inst) const {
+        return inst && inst->result() && skipped_vals_.contains(inst->result());
+    }
+    void mark_skipped(const Instruction* inst) {
+        if (inst && inst->result()) skipped_vals_.insert(inst->result(), 1);
+    }
+    bool is_remat_cmp(const Instruction* inst) const {
+        return inst && inst->result() && remat_cmp_vals_.contains(inst->result());
+    }
+    void mark_remat_cmp(const Instruction* inst) {
+        if (inst && inst->result()) remat_cmp_vals_.insert(inst->result(), 1);
+    }
 
     struct GuardStateFold {
         const Value* src = nullptr;
         codegen::GuardStateConv conv = codegen::GuardStateConv::None;
         int64_t imm = 0;
     };
-    std::unordered_map<const Value*, GuardStateFold> guard_state_folds_;
+    DenseIdMap<Value, GuardStateFold> guard_state_folds_;
 
     struct NanCanonStore {
         const Value* f = nullptr;
         int64_t canon = 0;
     };
-    std::unordered_map<const Instruction*, NanCanonStore> nan_canon_stores_;
+    ScratchMap<const Instruction*, NanCanonStore> nan_canon_stores_;
 
     struct XmmConstant {
         codegen::LirBlock* block = nullptr;
@@ -142,8 +156,8 @@ private:
     bool is_elidable_materialization(const Instruction& inst) const;
     void eliminate_dead_materializations();
     static bool is_self_nan_test(const Instruction& cmp) noexcept;
-    void find_guard_state_folds(const Function& mir_fn, std::unordered_map<const Value*, uint32_t>& folded_uses);
-    void find_nan_canon_stores(const Function& mir_fn, std::unordered_map<const Value*, uint32_t>& folded_uses);
+    void find_guard_state_folds(const Function& mir_fn, DenseIdMap<Value, uint32_t>& folded_uses);
+    void find_nan_canon_stores(const Function& mir_fn, DenseIdMap<Value, uint32_t>& folded_uses);
     codegen::VReg xmm_constant(codegen::LirBlock& lir_bb, int64_t bits);
     bool lower_nan_canon_store(const Instruction& inst, const codegen::LirOperand& mem_op, codegen::LirBlock& lir_bb);
     void name_tagged_sources(const Function& mir_fn);

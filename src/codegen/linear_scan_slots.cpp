@@ -62,25 +62,29 @@ void LinearScanAllocator::assign_spill_slots() {
     const size_t num_vregs = fn_.vreg_table.size();
     if (num_vregs == 0) return;
 
-    std::vector<uint8_t> needs_slot(num_vregs, 0);
+    ScratchVector<uint8_t> needs_slot(num_vregs, 0);
+    bool any_needs_slot = false;
     for (const AllocPiece& p : pieces_) {
         if (p.spilled && p.vreg().is_valid() && p.vreg().id < num_vregs) {
             needs_slot[p.vreg().id] = 1;
+            any_needs_slot = true;
         }
     }
     for (const LiveInterval& iv : liveness_.intervals()) {
         if (iv.vreg.is_valid() && iv.vreg.id < num_vregs && !vreg_pieces_[iv.vreg.id].empty() &&
             iv.vreg.is_gcref && iv.spans_call) {
             needs_slot[iv.vreg.id] = 1;
+            any_needs_slot = true;
         }
     }
+    if (!any_needs_slot) return;
 
     auto is_shareable = [&](uint32_t id) -> bool {
         if (id >= num_vregs || !needs_slot[id]) return false;
         const VReg v = fn_.vreg_table[id].vreg;
         const LiveInterval* iv = liveness_.get_interval(v);
         const bool ok_size = (v.size <= 8) || ((v.size == 16 || v.size == 32) && !v.is_gcref);
-        return ok_size && iv && !iv->segments.empty() && !constant_vregs_.count(id);
+        return ok_size && iv && !iv->segments.empty() && !(id < is_constant_vreg_.size() && is_constant_vreg_[id]);
     };
 
     // Two-pointer sorted-segment interference check. An isolated touch at an odd
@@ -350,10 +354,11 @@ void LinearScanAllocator::reorder_spill_slots() {
                     }
                 }
             }
-            if (!constant_vregs_.empty() && !inst->uses.empty() && slot_fold_width(inst->opcode) != 0) {
+            if (!constant_vreg_ids_.empty() && !inst->uses.empty() && slot_fold_width(inst->opcode) != 0) {
                 const LirOperand& last = inst->uses.back();
                 if (last.is_vreg() && last.vreg_val.id < constant_refused.size() &&
-                    constant_vregs_.count(last.vreg_val.id) && !poolable_opcode(*inst)) {
+                    last.vreg_val.id < is_constant_vreg_.size() && is_constant_vreg_[last.vreg_val.id] &&
+                    !poolable_opcode(*inst)) {
                     constant_refused[last.vreg_val.id] = 1;
                 }
             }
@@ -388,7 +393,7 @@ void LinearScanAllocator::reorder_spill_slots() {
         score_moves(e.moves, w);
     }
 
-    if (!constant_vregs_.empty()) {
+    if (!constant_vreg_ids_.empty()) {
         std::vector<uint32_t> owners(m, 0);
         for (int32_t s : vreg_slot_) {
             if (s >= 0 && static_cast<size_t>(s) < old_to_group.size()) {
@@ -396,7 +401,7 @@ void LinearScanAllocator::reorder_spill_slots() {
                 if (g >= 0) owners[static_cast<size_t>(g)]++;
             }
         }
-        for (const auto& [id, _] : constant_vregs_) {
+        for (uint32_t id : constant_vreg_ids_) {
             if (id >= vreg_slot_.size() || vreg_slot_[id] < 0 || constant_refused[id]) continue;
             const int32_t s = vreg_slot_[id];
             if (static_cast<size_t>(s) >= old_to_group.size()) continue;

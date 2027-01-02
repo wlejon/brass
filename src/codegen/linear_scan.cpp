@@ -269,7 +269,8 @@ void LinearScanAllocator::build_constraint_index() {
         constraint_or_[c][0].clear();
         constraint_or_[c][1].clear();
     }
-    mem_index_vregs_.clear();
+    const size_t nv = fn_.vreg_table.size();
+    is_mem_index_.assign(nv, 0);
 
     // A call or safepoint takes every caller-saved register of the pools:
     // a value live across one keeps to callee-saved registers there.
@@ -280,10 +281,9 @@ void LinearScanAllocator::build_constraint_index() {
         }
     }
 
-    auto note_mem_index = [this](const LirOperand& op) {
-        if (op.is_mem() && op.mem_val.index_vreg.is_valid() &&
-            std::find(mem_index_vregs_.begin(), mem_index_vregs_.end(), op.mem_val.index_vreg) == mem_index_vregs_.end()) {
-            mem_index_vregs_.push_back(op.mem_val.index_vreg);
+    auto note_mem_index = [this, nv](const LirOperand& op) {
+        if (op.is_mem() && op.mem_val.index_vreg.is_valid() && op.mem_val.index_vreg.id < nv) {
+            is_mem_index_[op.mem_val.index_vreg.id] = 1;
         }
     };
     // A physical-register operand pins that register; otherwise a fixed
@@ -395,22 +395,28 @@ void LinearScanAllocator::build_constraint_index() {
         }
     }
 
+    bool has_cls[2] = {false, false}, need_wide[2] = {false, false};
+    for (const auto& iv : liveness_.intervals()) {
+        if (iv.segments.empty()) continue;
+        const int c = iv.vreg.is_gpr() ? 0 : 1;
+        has_cls[c] = true;
+        if (c == 0 ? iv.vreg.is_gcref : fpr_wider_than_callee_saved(iv.vreg)) need_wide[c] = true;
+    }
     for (int c = 0; c < 2; ++c) {
-        const std::vector<ConstraintWord>& words = constraint_words_[c];
+        const auto& words = constraint_words_[c];
         const size_t n = words.size();
-        if (n == 0) continue;
-        // The second table is for what no register holds across a call: a
-        // vector too wide for the callee-saved ones, a GC reference.
+        if (n == 0 || !has_cls[c]) continue;
         for (int wide = 0; wide < 2; ++wide) {
+            if (wide == 1 && !need_wide[c]) continue;
             auto& table = constraint_or_[c][wide];
-            std::vector<uint32_t> base(n);
+            ScratchVector<uint32_t> base(n);
             for (size_t i = 0; i < n; ++i) {
                 base[i] = words[i].clob | words[i].pin | (wide ? (c == 1 ? words[i].call : words[i].gc) : 0u);
             }
             table.push_back(std::move(base));
             for (size_t span = 2; span <= n; span *= 2) {
-                const std::vector<uint32_t>& prev = table.back();
-                std::vector<uint32_t> level(n - span + 1);
+                const ScratchVector<uint32_t>& prev = table.back();
+                ScratchVector<uint32_t> level(n - span + 1);
                 for (size_t i = 0; i < level.size(); ++i) level[i] = prev[i] | prev[i + span / 2];
                 table.push_back(std::move(level));
             }
@@ -434,28 +440,23 @@ void LinearScanAllocator::build_constraint_index() {
 // instruction, a ParallelCopy.
 void LinearScanAllocator::compute_held_pregs(const LirBlock& block, std::vector<InstConstraints>& out) const {
     const size_t n = block.instructions.size();
-    out.assign(n, InstConstraints{});    // Per register (class, code): index of the instruction whose write opened
-    // the current value (kNone = no value), and the last index already marked.
+    out.assign(n, InstConstraints{});
+    if (n <= 1) return;
     constexpr int kNone = -1;
     int open_def[2][32];
     int marked_to[2][32];
+    uint32_t open_mask[2] = {0, 0};
     for (int c = 0; c < 2; ++c) {
-        for (int r = 0; r < 32; ++r) {
-            open_def[c][r] = kNone;
-            marked_to[c][r] = kNone;
-        }
+        for (int r = 0; r < 32; ++r) open_def[c][r] = marked_to[c][r] = kNone;
     }
     auto cls = [](const PReg& p) { return p.reg_class == RegClass::GPR ? 0 : 1; };
     for (size_t i = 0; i < n; ++i) {
         const LirInst& inst = *block.instructions[i];
-        // xor r, r (zeroing RDX before an unsigned divide) names r as a use
-        // but does not read its value (LirInst::ignores_uses).
         const bool reads_pregs = !inst.ignores_uses();
         for (const auto& u : inst.uses) {
             if (!reads_pregs) break;
             if (!u.is_preg() || !u.preg_val.is_valid() || u.preg_val.code >= 32) continue;
-            const int c = cls(u.preg_val);
-            const int r = u.preg_val.code;
+            const int c = cls(u.preg_val), r = u.preg_val.code;
             if (open_def[c][r] == kNone) continue;
             const int from = std::max(open_def[c][r], marked_to[c][r]) + 1;
             for (int k = from; k < static_cast<int>(i); ++k) {
@@ -465,19 +466,20 @@ void LinearScanAllocator::compute_held_pregs(const LirBlock& block, std::vector<
         }
         for (const auto& d : inst.defs) {
             if (!d.is_preg() || !d.preg_val.is_valid() || d.preg_val.code >= 32) continue;
-            // An 8- or 16-bit write keeps the rest of the register, so the
-            // value it merges into stays open.
-            if (d.size < 4 && open_def[cls(d.preg_val)][d.preg_val.code] != kNone) continue;
-            open_def[cls(d.preg_val)][d.preg_val.code] = static_cast<int>(i);
-            marked_to[cls(d.preg_val)][d.preg_val.code] = static_cast<int>(i);
+            const int c = cls(d.preg_val), r = d.preg_val.code;
+            if (d.size < 4 && open_def[c][r] != kNone) continue;
+            open_def[c][r] = marked_to[c][r] = static_cast<int>(i);
+            open_mask[c] |= (1u << r);
         }
-        // A clobber ends whatever value the register held; nothing written
-        // before it can be read after it.
-        for (int r = 0; r < 32; ++r) {
-            const bool gpr_clob = (inst.clobbered_gprs >> r) & 1u;
-            const bool xmm_clob = (inst.clobbered_xmms >> r) & 1u;
-            if (gpr_clob && open_def[0][r] != static_cast<int>(i)) open_def[0][r] = kNone;
-            if (xmm_clob && open_def[1][r] != static_cast<int>(i)) open_def[1][r] = kNone;
+        for (int c = 0; c < 2; ++c) {
+            const uint32_t clob = (c == 0 ? inst.clobbered_gprs : inst.clobbered_xmms) & open_mask[c];
+            for (uint32_t m = clob; m; m &= m - 1) {
+                const int r = std::countr_zero(m);
+                if (open_def[c][r] != static_cast<int>(i)) {
+                    open_def[c][r] = kNone;
+                    open_mask[c] &= ~(1u << r);
+                }
+            }
         }
     }
 }
@@ -622,10 +624,6 @@ void LinearScanAllocator::allocate() {
     vreg_pieces_.assign(num_vregs, {});
     vreg_slot_.assign(num_vregs, -1);
     unsplittable_.assign(num_vregs, 0);
-    is_mem_index_.assign(num_vregs, 0);
-    for (VReg v : mem_index_vregs_) {
-        if (v.id < num_vregs) is_mem_index_[v.id] = 1;
-    }
     // A GC reference live across a call is in its slot there, where the stack
     // map names it: a call blocks every register for it (reg_limits), the
     // callee-saved ones too, which a collector cannot rewrite. Between calls
@@ -903,13 +901,17 @@ void LinearScanAllocator::mark_callee_saved(PReg reg) {
 }
 
 void LinearScanAllocator::record_live_gcrefs() {
-    // Backward walk over each block from its live-out set using a sparse active set.
     const size_t num_vregs = fn_.vreg_table.size();
+    bool any_gcref = false;
+    for (const auto& info : fn_.vreg_table) {
+        if (info.vreg.is_gcref) { any_gcref = true; break; }
+    }
+    if (!any_gcref) return;
     auto is_gcref = [&](VReg v) {
         return v.is_valid() && v.id < num_vregs && fn_.vreg_table[v.id].vreg.is_gcref;
     };
-    std::vector<uint32_t> pos_in_live(num_vregs, UINT32_MAX);
-    std::vector<uint32_t> active;
+    ScratchVector<uint32_t> pos_in_live(num_vregs, UINT32_MAX);
+    ScratchVector<uint32_t> active;
     auto add_live = [&](VReg v) {
         if (is_gcref(v) && pos_in_live[v.id] == UINT32_MAX) {
             pos_in_live[v.id] = static_cast<uint32_t>(active.size());

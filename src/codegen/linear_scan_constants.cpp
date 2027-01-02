@@ -84,47 +84,64 @@ bool reads_pool_operand_aarch64(const LirInst& in, int32_t slot) {
 } // namespace
 
 void LinearScanAllocator::collect_constant_vregs() {
-    constant_vregs_.clear();
-    if (!cc_.target().is_x64() && !cc_.target().is_aarch64()) return;
-    std::unordered_map<uint32_t, uint32_t> defs;
+    const size_t nv = fn_.vreg_table.size();
+    is_constant_vreg_.assign(nv, 0);
+    constant_vreg_val_.assign(nv, 0);
+    constant_vreg_ids_.clear();
+    if ((!cc_.target().is_x64() && !cc_.target().is_aarch64()) || nv == 0) return;
+    ScratchVector<uint32_t> defs(nv, 0);
+    auto record = [&](uint32_t id, int64_t val) {
+        if (id >= nv) return;
+        if (!is_constant_vreg_[id]) {
+            is_constant_vreg_[id] = 1;
+            constant_vreg_ids_.push_back(id);
+        }
+        constant_vreg_val_[id] = val;
+    };
     for (const auto& block : fn_.blocks) {
         for (const auto& inst : block->instructions) {
             for (const auto& d : inst->defs) {
-                if (d.is_vreg()) defs[d.vreg_val.id]++;
+                if (d.is_vreg() && d.vreg_val.id < nv) defs[d.vreg_val.id]++;
             }
             const LirInst& in = *inst;
             if ((in.opcode == LirOpcode::Movabs || in.opcode == LirOpcode::Mov) && !in.is_patchable &&
                 in.defs.size() == 1 && in.uses.size() == 1 && in.defs[0].is_vreg() && in.defs[0].size == 8 &&
                 in.defs[0].vreg_val.is_gpr() && !in.defs[0].vreg_val.is_gcref && in.uses[0].is_imm_int()) {
-                constant_vregs_[in.defs[0].vreg_val.id] = in.uses[0].imm_int;
+                record(in.defs[0].vreg_val.id, in.uses[0].imm_int);
             }
             if (in.opcode == LirOpcode::Movsd && !in.is_patchable &&
                 in.defs.size() == 1 && in.uses.size() == 1 && in.defs[0].is_vreg() && in.defs[0].size == 8 &&
                 in.defs[0].vreg_val.is_xmm() && in.uses[0].is_imm_float()) {
                 int64_t bits = 0;
                 std::memcpy(&bits, &in.uses[0].imm_float, sizeof(bits));
-                constant_vregs_[in.defs[0].vreg_val.id] = bits;
+                record(in.defs[0].vreg_val.id, bits);
             }
         }
     }
-    for (auto it = constant_vregs_.begin(); it != constant_vregs_.end();) {
-        it = defs[it->first] == 1 ? std::next(it) : constant_vregs_.erase(it);
+    size_t out = 0;
+    for (uint32_t id : constant_vreg_ids_) {
+        if (defs[id] == 1) {
+            constant_vreg_ids_[out++] = id;
+        } else {
+            is_constant_vreg_[id] = 0;
+        }
     }
+    constant_vreg_ids_.resize(out);
 }
 
 void LinearScanAllocator::find_constant_slots() {
     constant_slot_candidates_.clear();
-    if (constant_vregs_.empty()) return;
-    std::unordered_map<int32_t, uint32_t> owners;
+    if (constant_vreg_ids_.empty() || next_spill_slot_ == 0) return;
+    ScratchVector<uint32_t> owners(next_spill_slot_, 0);
     for (int32_t s : vreg_slot_) {
-        if (s >= 0) owners[s]++;
+        if (s >= 0 && static_cast<size_t>(s) < owners.size()) owners[static_cast<size_t>(s)]++;
     }
-    for (const auto& [id, c] : constant_vregs_) {
+    for (uint32_t id : constant_vreg_ids_) {
         if (id >= vreg_slot_.size()) continue;
         const int32_t s = vreg_slot_[id];
-        if (s < 0 || owners[s] != 1) continue;
+        if (s < 0 || static_cast<size_t>(s) >= owners.size() || owners[static_cast<size_t>(s)] != 1) continue;
         if (static_cast<size_t>(s) < fn_.frame.spill_slot_is_gcref.size() && fn_.frame.spill_slot_is_gcref[s]) continue;
-        constant_slot_candidates_.emplace_back(s, c);
+        constant_slot_candidates_.emplace_back(s, constant_vreg_val_[id]);
     }
 }
 

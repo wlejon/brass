@@ -57,10 +57,19 @@ void LinearScanAllocator::build_block_spans() {
     const size_t n = spans_.size();
     if (n == 0) return;
 
+    if (n == 1) {
+        spans_[0].loop_from = spans_[0].start;
+        spans_[0].loop_to = spans_[0].end;
+        ScratchVector<uint32_t> base;
+        base.push_back(0);
+        depth_rmq_.push_back(std::move(base));
+        return;
+    }
+
     // Each block's run at its depth or deeper: bounded by the nearest
     // shallower block on each side (a monotonic stack each way).
     {
-        std::vector<uint32_t> stack;
+        ScratchVector<uint32_t> stack;
         stack.reserve(n);
         for (size_t i = 0; i < n; ++i) {
             while (!stack.empty() && spans_[stack.back()].depth >= spans_[i].depth) stack.pop_back();
@@ -75,7 +84,7 @@ void LinearScanAllocator::build_block_spans() {
         }
     }
 
-    std::vector<uint32_t> base(n);
+    ScratchVector<uint32_t> base(n);
     for (size_t i = 0; i < n; ++i) base[i] = static_cast<uint32_t>(i);
     depth_rmq_.push_back(std::move(base));
     auto better = [this](uint32_t a, uint32_t b) {
@@ -86,8 +95,8 @@ void LinearScanAllocator::build_block_spans() {
         return std::max(a, b);
     };
     for (size_t span = 2; span <= n; span *= 2) {
-        const std::vector<uint32_t>& prev = depth_rmq_.back();
-        std::vector<uint32_t> level(n - span + 1);
+        const ScratchVector<uint32_t>& prev = depth_rmq_.back();
+        ScratchVector<uint32_t> level(n - span + 1);
         for (size_t i = 0; i < level.size(); ++i) level[i] = better(prev[i], prev[i + span / 2]);
         depth_rmq_.push_back(std::move(level));
     }

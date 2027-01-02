@@ -358,44 +358,46 @@ void LinearScanAllocator::rewrite_instructions() {
     // reloads and loaded back after its write-back. Calls never get here:
     // build_constraint_index blocks them via caller_saved (AArch64) or
     // rewrite_scratches (x64) at any call that could need them.
-    std::vector<uint32_t> held_in[2][32];
+    auto scratch_idx = [&](PReg r) -> int {
+        if (r == gpr_scratches[2]) return 0;
+        if (r == gpr_scratches[3]) return 1;
+        if (r == xmm_scratches[2]) return 2;
+        if (r == xmm_scratches[3]) return 3;
+        return -1;
+    };
+    ScratchVector<uint32_t> held_in[4];
     for (uint32_t i = 0; i < pieces_.size(); ++i) {
         const AllocPiece& p = pieces_[i];
         if (p.spilled || !p.reg.is_valid() || p.reg.code >= 32) continue;
-        if (p.reg != gpr_scratches[2] && p.reg != gpr_scratches[3] &&
-            p.reg != xmm_scratches[2] && p.reg != xmm_scratches[3]) {
-            continue;
-        }
-        held_in[p.reg.is_gpr() ? 0 : 1][p.reg.code].push_back(i);
+        const int si = scratch_idx(p.reg);
+        if (si >= 0) held_in[si].push_back(i);
     }
     // The piece holding `r` at `pos`, or none.
     auto holder_of = [&](PReg r, uint32_t pos) -> const AllocPiece* {
-        for (uint32_t i : held_in[r.is_gpr() ? 0 : 1][r.code]) {
+        const int si = scratch_idx(r);
+        if (si < 0) return nullptr;
+        for (uint32_t i : held_in[si]) {
             if (piece_covers(pieces_[i], pos)) return &pieces_[i];
         }
         return nullptr;
     };
-    int32_t save_slots[2][32][3];
-    for (auto& cls : save_slots) {
-        for (auto& reg_row : cls) {
-            for (int32_t& s : reg_row) s = -1;
-        }
+    int32_t save_slots[4][3];
+    for (auto& reg_row : save_slots) {
+        for (int32_t& s : reg_row) s = -1;
     }
     // A save right after the previous instruction's restore of the same
     // register would store what the slot still holds: the restore goes
     // instead (the instruction overwrites the register), and `at_index`, the
     // instruction's start, moves back over it.
     auto save_moves = [&](PReg r, uint32_t pos, std::vector<std::unique_ptr<LirInst>>& out, size_t& at_index) {
-        if (r != gpr_scratches[2] && r != gpr_scratches[3] && r != xmm_scratches[2] &&
-            r != xmm_scratches[3]) {
-            return;
-        }
+        const int si = scratch_idx(r);
+        if (si < 0) return;
         const AllocPiece* h = holder_of(r, pos);
         if (h == nullptr) return;
         const VReg v = h->vreg();
         const uint8_t sz = r.is_gpr() ? uint8_t{8} : static_cast<uint8_t>(std::max<uint8_t>(v.size, 8));
         const size_t sz_idx = sz == 8 ? 0 : (sz == 16 ? 1 : 2);
-        int32_t& slot = save_slots[r.is_gpr() ? 0 : 1][r.code][sz_idx];
+        int32_t& slot = save_slots[si][sz_idx];
         if (slot < 0) slot = allocate_spill_slot(false, sz);
         const LirOpcode op = r.is_gpr() ? LirOpcode::Mov
                              : sz == 32 ? LirOpcode::Vmovups

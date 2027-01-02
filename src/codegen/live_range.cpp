@@ -2,6 +2,7 @@
 #include <sstream>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <unordered_map>
 
 namespace brass::codegen {
@@ -141,8 +142,25 @@ LivenessAnalysis::LivenessAnalysis(LirFunction& fn)
 
 void LivenessAnalysis::run() {
     intervals_.clear();
-    block_liveness_.clear();
+    block_liveness_dense_.clear();
+    block_liveness_owner_.clear();
+    block_liveness_fallback_.clear();
     call_inst_ids_.clear();
+    has_loops_ = false;
+
+    uint32_t max_id = 0;
+    for (const auto& block : fn_.blocks) {
+        if (block->id > max_id) max_id = block->id;
+    }
+    if (!fn_.blocks.empty() && max_id < 65536u) {
+        block_liveness_dense_.resize(static_cast<size_t>(max_id) + 1);
+        block_liveness_owner_.assign(static_cast<size_t>(max_id) + 1, nullptr);
+        for (const auto& block : fn_.blocks) {
+            if (block_liveness_owner_[block->id] == nullptr) {
+                block_liveness_owner_[block->id] = block.get();
+            }
+        }
+    }
 
     // 1. Initialize intervals for all virtual registers
     intervals_.resize(fn_.vreg_table.size());
@@ -173,7 +191,7 @@ void LivenessAnalysis::run() {
 void LivenessAnalysis::assign_instruction_ids() {
     uint32_t current_id = 0;
     for (auto& block : fn_.blocks) {
-        BlockLiveness& bl = block_liveness_[block.get()];
+        BlockLiveness& bl = ensure_block_liveness(block.get());
         bl.start_id = current_id;
         for (auto& inst : block->instructions) {
             inst->id = current_id;
@@ -249,7 +267,7 @@ void LivenessAnalysis::compute_local_liveness() {
     std::vector<uint8_t> use_set(num_vregs, 0);
 
     for (const auto& block : fn_.blocks) {
-        BlockLiveness& bl = block_liveness_[block.get()];
+        BlockLiveness& bl = ensure_block_liveness(block.get());
         bl.defs.clear();
         bl.uses.clear();
 
@@ -315,33 +333,64 @@ void LivenessAnalysis::compute_local_liveness() {
 void LivenessAnalysis::compute_global_liveness() {
     const size_t num_vregs = fn_.vreg_table.size();
     const size_t n = fn_.blocks.size();
-    std::vector<BlockLiveness*> info(n);
+    ScratchVector<BlockLiveness*> info(n);
     for (size_t i = 0; i < n; ++i) {
-        info[i] = &block_liveness_[fn_.blocks[i].get()];
+        info[i] = &ensure_block_liveness(fn_.blocks[i].get());
         info[i]->live_in.clear();
         info[i]->live_out.clear();
     }
     if (num_vregs == 0 || n == 0) return;
 
-    std::unordered_map<const LirBlock*, uint32_t> index;
-    index.reserve(n);
-    for (size_t i = 0; i < n; ++i) index.emplace(fn_.blocks[i].get(), static_cast<uint32_t>(i));
+    ScratchVector<uint32_t> dense_index;
+    ScratchMap<const LirBlock*, uint32_t> fallback_index;
+    if (!block_liveness_owner_.empty()) {
+        dense_index.assign(block_liveness_owner_.size(), UINT32_MAX);
+        for (size_t i = 0; i < n; ++i) {
+            const LirBlock* b = fn_.blocks[i].get();
+            if (b->id < block_liveness_owner_.size() && block_liveness_owner_[b->id] == b) {
+                dense_index[b->id] = static_cast<uint32_t>(i);
+            } else {
+                fallback_index.emplace(b, static_cast<uint32_t>(i));
+            }
+        }
+    } else {
+        fallback_index.reserve(n);
+        for (size_t i = 0; i < n; ++i) fallback_index.emplace(fn_.blocks[i].get(), static_cast<uint32_t>(i));
+    }
+    auto idx_of = [&](const LirBlock* b) -> uint32_t {
+        if (!b) return UINT32_MAX;
+        if (b->id < dense_index.size() && block_liveness_owner_[b->id] == b) return dense_index[b->id];
+        if (!fallback_index.empty()) {
+            if (auto it = fallback_index.find(b); it != fallback_index.end()) return it->second;
+        }
+        return UINT32_MAX;
+    };
 
     // Predecessors come from the successor lists, the edges the equations
-    // read, so the walk cannot miss one.
-    std::vector<std::vector<uint32_t>> preds(n);
+    // read, so the walk cannot miss one (stored flat in CSR).
+    ScratchVector<uint32_t> pred_off(n + 1, 0);
     for (size_t i = 0; i < n; ++i) {
         for (const auto* succ : fn_.blocks[i]->successors) {
-            if (auto it = index.find(succ); it != index.end()) {
-                preds[it->second].push_back(static_cast<uint32_t>(i));
+            const uint32_t si = idx_of(succ);
+            if (si != UINT32_MAX) ++pred_off[si + 1];
+        }
+    }
+    for (size_t i = 0; i < n; ++i) pred_off[i + 1] += pred_off[i];
+    ScratchVector<uint32_t> pred_edges(pred_off[n]);
+    {
+        ScratchVector<uint32_t> fill(pred_off.begin(), pred_off.end() - 1);
+        for (size_t i = 0; i < n; ++i) {
+            for (const auto* succ : fn_.blocks[i]->successors) {
+                const uint32_t si = idx_of(succ);
+                if (si != UINT32_MAX) pred_edges[fill[si]++] = static_cast<uint32_t>(i);
             }
         }
     }
 
     // Per register, the blocks using it upward-exposed and the blocks
     // defining it: flat arrays indexed by per-register offsets.
-    auto bucket = [&](ScratchVector<VReg> BlockLiveness::*member, std::vector<uint32_t>& start,
-                      std::vector<uint32_t>& blocks) {
+    auto bucket = [&](ScratchVector<VReg> BlockLiveness::*member, ScratchVector<uint32_t>& start,
+                      ScratchVector<uint32_t>& blocks) {
         start.assign(num_vregs + 1, 0);
         for (size_t i = 0; i < n; ++i) {
             for (VReg v : info[i]->*member) {
@@ -350,20 +399,20 @@ void LivenessAnalysis::compute_global_liveness() {
         }
         for (size_t v = 0; v < num_vregs; ++v) start[v + 1] += start[v];
         blocks.resize(start[num_vregs]);
-        std::vector<uint32_t> fill(start.begin(), start.end() - 1);
+        ScratchVector<uint32_t> fill(start.begin(), start.end() - 1);
         for (size_t i = 0; i < n; ++i) {
             for (VReg v : info[i]->*member) {
                 if (v.is_valid() && v.id < num_vregs) blocks[fill[v.id]++] = static_cast<uint32_t>(i);
             }
         }
     };
-    std::vector<uint32_t> use_start, use_blocks, def_start, def_blocks;
+    ScratchVector<uint32_t> use_start, use_blocks, def_start, def_blocks;
     bucket(&BlockLiveness::uses, use_start, use_blocks);
     bucket(&BlockLiveness::defs, def_start, def_blocks);
 
     // Stamped with the register's id + 1, so nothing is reset per register.
-    std::vector<uint32_t> def_mark(n, 0), in_mark(n, 0), out_mark(n, 0);
-    std::vector<uint32_t> worklist;
+    ScratchVector<uint32_t> def_mark(n, 0), in_mark(n, 0), out_mark(n, 0);
+    ScratchVector<uint32_t> worklist;
     // Registers in id order, so every block's lists come out sorted by id.
     for (uint32_t v = 0; v < num_vregs; ++v) {
         if (use_start[v] == use_start[v + 1]) continue;
@@ -381,7 +430,8 @@ void LivenessAnalysis::compute_global_liveness() {
         while (!worklist.empty()) {
             const uint32_t b = worklist.back();
             worklist.pop_back();
-            for (uint32_t p : preds[b]) {
+            for (uint32_t k = pred_off[b]; k < pred_off[b + 1]; ++k) {
+                const uint32_t p = pred_edges[k];
                 if (out_mark[p] != stamp) {
                     out_mark[p] = stamp;
                     info[p]->live_out.push_back(reg);
@@ -398,7 +448,7 @@ void LivenessAnalysis::compute_global_liveness() {
 void LivenessAnalysis::build_intervals() {
     for (auto it = fn_.blocks.rbegin(); it != fn_.blocks.rend(); ++it) {
         auto* block = it->get();
-        const BlockLiveness& bl = block_liveness_[block];
+        const BlockLiveness& bl = block_liveness(block);
         // A value live into the block is live before its first instruction:
         // from the position between it and the previous block's last. From
         // the first instruction itself, it could share a register with a
@@ -512,9 +562,19 @@ const LiveInterval* LivenessAnalysis::get_interval(VReg v) const {
     return nullptr;
 }
 
+BlockLiveness& LivenessAnalysis::ensure_block_liveness(const LirBlock* b) {
+    if (b && b->id < block_liveness_owner_.size() && block_liveness_owner_[b->id] == b) {
+        return block_liveness_dense_[b->id];
+    }
+    return block_liveness_fallback_[b];
+}
+
 const BlockLiveness& LivenessAnalysis::block_liveness(const LirBlock* b) const {
-    auto it = block_liveness_.find(b);
-    if (it != block_liveness_.end()) {
+    if (b && b->id < block_liveness_owner_.size() && block_liveness_owner_[b->id] == b) {
+        return block_liveness_dense_[b->id];
+    }
+    auto it = block_liveness_fallback_.find(b);
+    if (it != block_liveness_fallback_.end()) {
         return it->second;
     }
     static const BlockLiveness* const empty = new BlockLiveness();
@@ -534,23 +594,76 @@ uint32_t LivenessAnalysis::get_loop_depth_at_slow(uint32_t inst_id) const {
 void LivenessAnalysis::compute_loop_depths() {
     block_ranges_.clear();
     loop_depth_by_inst_.clear();
+    has_loops_ = false;
     fn_.loop_depths_computed = true;
     size_t n = fn_.blocks.size();
     if (n == 0) return;
 
-    std::unordered_map<const LirBlock*, uint32_t> block_to_idx;
-    block_to_idx.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        block_to_idx[fn_.blocks[i].get()] = static_cast<uint32_t>(i);
-        fn_.blocks[i]->loop_depth = 0;
+    if (n == 1 && fn_.blocks[0]->successors.empty()) {
+        fn_.blocks[0]->loop_depth = 0;
+        BlockLiveness& bl = ensure_block_liveness(fn_.blocks[0].get());
+        bl.loop_depth = 0;
+        if (!fn_.blocks[0]->instructions.empty()) {
+            block_ranges_.push_back(BlockRange{bl.start_id, bl.end_id, 0});
+        }
+        return;
     }
-    std::vector<std::vector<uint32_t>> preds(n), succs(n);
+
+    ScratchVector<uint32_t> dense_idx;
+    ScratchMap<const LirBlock*, uint32_t> fallback_idx;
+    if (!block_liveness_owner_.empty()) {
+        dense_idx.assign(block_liveness_owner_.size(), UINT32_MAX);
+        for (size_t i = 0; i < n; ++i) {
+            const LirBlock* b = fn_.blocks[i].get();
+            if (b->id < block_liveness_owner_.size() && block_liveness_owner_[b->id] == b) {
+                dense_idx[b->id] = static_cast<uint32_t>(i);
+            } else {
+                fallback_idx.emplace(b, static_cast<uint32_t>(i));
+            }
+            fn_.blocks[i]->loop_depth = 0;
+        }
+    } else {
+        fallback_idx.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            fallback_idx.emplace(fn_.blocks[i].get(), static_cast<uint32_t>(i));
+            fn_.blocks[i]->loop_depth = 0;
+        }
+    }
+    auto block_idx_of = [&](const LirBlock* b) -> uint32_t {
+        if (!b) return UINT32_MAX;
+        if (b->id < dense_idx.size() && block_liveness_owner_[b->id] == b) return dense_idx[b->id];
+        if (!fallback_idx.empty()) {
+            if (auto it = fallback_idx.find(b); it != fallback_idx.end()) return it->second;
+        }
+        return UINT32_MAX;
+    };
+
+    ScratchVector<uint32_t> pred_off(n + 1, 0), succ_off(n + 1, 0);
     for (size_t i = 0; i < n; ++i) {
         for (const auto* p : fn_.blocks[i]->predecessors) {
-            if (auto it = block_to_idx.find(p); it != block_to_idx.end()) preds[i].push_back(it->second);
+            if (block_idx_of(p) != UINT32_MAX) ++pred_off[i + 1];
         }
         for (const auto* s : fn_.blocks[i]->successors) {
-            if (auto it = block_to_idx.find(s); it != block_to_idx.end()) succs[i].push_back(it->second);
+            if (block_idx_of(s) != UINT32_MAX) ++succ_off[i + 1];
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        pred_off[i + 1] += pred_off[i];
+        succ_off[i + 1] += succ_off[i];
+    }
+    ScratchVector<uint32_t> pred_edges(pred_off[n]), succ_edges(succ_off[n]);
+    {
+        ScratchVector<uint32_t> pfill(pred_off.begin(), pred_off.end() - 1);
+        ScratchVector<uint32_t> sfill(succ_off.begin(), succ_off.end() - 1);
+        for (size_t i = 0; i < n; ++i) {
+            for (const auto* p : fn_.blocks[i]->predecessors) {
+                const uint32_t pi = block_idx_of(p);
+                if (pi != UINT32_MAX) pred_edges[pfill[i]++] = pi;
+            }
+            for (const auto* s : fn_.blocks[i]->successors) {
+                const uint32_t si = block_idx_of(s);
+                if (si != UINT32_MAX) succ_edges[sfill[i]++] = si;
+            }
         }
     }
 
@@ -565,23 +678,24 @@ void LivenessAnalysis::compute_loop_depths() {
     // block dominates it.
     const uint32_t root = static_cast<uint32_t>(n);
     const uint32_t kNone = UINT32_MAX;
-    std::vector<uint32_t> rpo_num(n + 1, kNone);
-    std::vector<uint32_t> rpo;  // blocks, reverse post-order, root excluded
+    ScratchVector<uint32_t> rpo_num(n + 1, kNone);
+    ScratchVector<uint32_t> rpo;  // blocks, reverse post-order, root excluded
     {
-        std::vector<uint32_t> post;
-        std::vector<uint8_t> seen(n, 0);
-        std::vector<std::pair<uint32_t, uint32_t>> stack;
+        ScratchVector<uint32_t> post;
+        post.reserve(n);
+        ScratchVector<uint8_t> seen(n, 0);
+        ScratchVector<std::pair<uint32_t, uint32_t>> stack;
         auto dfs_from = [&](uint32_t start) {
             if (seen[start]) return;
             seen[start] = 1;
-            stack.push_back({start, 0});
+            stack.push_back({start, succ_off[start]});
             while (!stack.empty()) {
                 auto& [b, k] = stack.back();
-                if (k < succs[b].size()) {
-                    const uint32_t s = succs[b][k++];
+                if (k < succ_off[b + 1]) {
+                    const uint32_t s = succ_edges[k++];
                     if (!seen[s]) {
                         seen[s] = 1;
-                        stack.push_back({s, 0});
+                        stack.push_back({s, succ_off[s]});
                     }
                 } else {
                     post.push_back(b);
@@ -599,7 +713,7 @@ void LivenessAnalysis::compute_loop_depths() {
         for (size_t k = 0; k < rpo.size(); ++k) rpo_num[rpo[k]] = static_cast<uint32_t>(k + 1);
     }
     auto is_root_child = [&](uint32_t b) { return b == 0 || fn_.blocks[b]->predecessors.empty(); };
-    std::vector<uint32_t> idom(n + 1, kNone);
+    ScratchVector<uint32_t> idom(n + 1, kNone);
     idom[root] = root;
     auto intersect = [&](uint32_t a, uint32_t b) {
         while (a != b) {
@@ -613,7 +727,8 @@ void LivenessAnalysis::compute_loop_depths() {
         for (uint32_t b : rpo) {
             uint32_t d = is_root_child(b) ? root : kNone;
             if (b != 0) {
-                for (uint32_t p : preds[b]) {
+                for (uint32_t k = pred_off[b]; k < pred_off[b + 1]; ++k) {
+                    const uint32_t p = pred_edges[k];
                     if (idom[p] == kNone) continue;  // unprocessed or unreachable
                     d = d == kNone ? p : intersect(p, d);
                 }
@@ -624,21 +739,28 @@ void LivenessAnalysis::compute_loop_depths() {
             }
         }
     }
-    std::vector<uint32_t> pre(n + 1, 0), post_end(n + 1, 0);
+    ScratchVector<uint32_t> pre(n + 1, 0), post_end(n + 1, 0);
     {
-        std::vector<std::vector<uint32_t>> children(n + 1);
+        ScratchVector<uint32_t> child_off(n + 2, 0);
         for (uint32_t b : rpo) {
-            if (idom[b] != kNone) children[idom[b]].push_back(b);
+            if (idom[b] != kNone) ++child_off[idom[b] + 1];
+        }
+        for (size_t i = 0; i <= n; ++i) child_off[i + 1] += child_off[i];
+        ScratchVector<uint32_t> child_edges(child_off[n + 1]);
+        ScratchVector<uint32_t> cfill(child_off.begin(), child_off.end() - 1);
+        for (uint32_t b : rpo) {
+            if (idom[b] != kNone) child_edges[cfill[idom[b]]++] = b;
         }
         uint32_t clock = 0;
-        std::vector<std::pair<uint32_t, uint32_t>> stack{{root, 0}};
+        ScratchVector<std::pair<uint32_t, uint32_t>> stack;
+        stack.push_back({root, child_off[root]});
         pre[root] = clock++;
         while (!stack.empty()) {
             auto& [b, k] = stack.back();
-            if (k < children[b].size()) {
-                const uint32_t c = children[b][k++];
+            if (k < child_off[b + 1]) {
+                const uint32_t c = child_edges[k++];
                 pre[c] = clock++;
-                stack.push_back({c, 0});
+                stack.push_back({c, child_off[c]});
             } else {
                 post_end[b] = clock;
                 stack.pop_back();
@@ -655,13 +777,15 @@ void LivenessAnalysis::compute_loop_depths() {
     // Identify backedges and natural loops. A loop's blocks are found by
     // walking predecessors back from the latch to the header, marked with
     // the loop's own stamp so nothing is cleared between loops.
-    std::vector<uint32_t> in_loop(n, 0);
+    ScratchVector<uint32_t> in_loop(n, 0);
     uint32_t loop_stamp = 0;
-    std::vector<uint32_t> worklist;
+    ScratchVector<uint32_t> worklist;
     for (uint32_t i = 0; i < n; ++i) {
-        for (uint32_t s_idx : succs[i]) {
+        for (uint32_t sk = succ_off[i]; sk < succ_off[i + 1]; ++sk) {
+            const uint32_t s_idx = succ_edges[sk];
             if (!dominates(s_idx, i)) continue;
             // Backedge i -> s_idx
+            has_loops_ = true;
             ++loop_stamp;
             in_loop[s_idx] = loop_stamp;
             in_loop[i] = loop_stamp;
@@ -672,7 +796,8 @@ void LivenessAnalysis::compute_loop_depths() {
             while (!worklist.empty()) {
                 const uint32_t curr = worklist.back();
                 worklist.pop_back();
-                for (uint32_t p_idx : preds[curr]) {
+                for (uint32_t pk = pred_off[curr]; pk < pred_off[curr + 1]; ++pk) {
+                    const uint32_t p_idx = pred_edges[pk];
                     if (in_loop[p_idx] == loop_stamp) continue;
                     in_loop[p_idx] = loop_stamp;
                     fn_.blocks[p_idx]->loop_depth++;
@@ -683,7 +808,7 @@ void LivenessAnalysis::compute_loop_depths() {
     }
 
     for (const auto& blk : fn_.blocks) {
-        BlockLiveness& bl = block_liveness_[blk.get()];
+        BlockLiveness& bl = ensure_block_liveness(blk.get());
         bl.loop_depth = blk->loop_depth;
         // Ids are assigned in block order, so this is already sorted by start;
         // an empty block owns no id and is left out.
@@ -691,7 +816,7 @@ void LivenessAnalysis::compute_loop_depths() {
             block_ranges_.push_back(BlockRange{bl.start_id, bl.end_id, bl.loop_depth});
         }
     }
-    if (!block_ranges_.empty() && block_ranges_.back().end_id <= (1u << 22)) {
+    if (has_loops_ && !block_ranges_.empty() && block_ranges_.back().end_id <= (1u << 22)) {
         loop_depth_by_inst_.assign(static_cast<size_t>(block_ranges_.back().end_id) + 1, 0);
         for (const BlockRange& r : block_ranges_) {
             const uint16_t d = static_cast<uint16_t>(std::min<uint32_t>(r.loop_depth, UINT16_MAX));
@@ -703,6 +828,32 @@ void LivenessAnalysis::compute_loop_depths() {
 }
 
 void LivenessAnalysis::compute_spill_weights() {
+    auto pow8f = [](uint32_t depth) -> float {
+        if (depth <= 42u) {
+            const uint32_t bits = (127u + 3u * depth) << 23;
+            float w;
+            std::memcpy(&w, &bits, sizeof(w));
+            return w;
+        }
+        return std::pow(8.0f, static_cast<float>(depth));
+    };
+    if (!has_loops_) {
+        for (auto& interval : intervals_) {
+            if (interval.start_id > interval.end_id) continue;
+            const float len = static_cast<float>(interval.end_id - interval.start_id + 1);
+            const size_t nuses = interval.use_positions.size();
+            float weighted_uses;
+            if (nuses <= (1u << 24)) {
+                weighted_uses = static_cast<float>(nuses);
+            } else {
+                weighted_uses = 0.0f;
+                for (size_t i = 0; i < nuses; ++i) weighted_uses += 1.0f;
+            }
+            interval.max_loop_depth = 0;
+            interval.spill_weight = weighted_uses / len;
+        }
+        return;
+    }
     for (auto& interval : intervals_) {
         if (interval.start_id > interval.end_id) continue;
         float len = static_cast<float>(interval.end_id - interval.start_id + 1);
@@ -712,7 +863,7 @@ void LivenessAnalysis::compute_spill_weights() {
         for (const auto& pos : interval.use_positions) {
             uint32_t depth = get_loop_depth_at(pos.inst_id);
             max_depth = std::max(max_depth, depth);
-            weighted_uses += std::pow(8.0f, static_cast<float>(depth));
+            weighted_uses += pow8f(depth);
         }
 
         interval.max_loop_depth = max_depth;

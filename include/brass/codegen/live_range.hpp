@@ -88,6 +88,7 @@ public:
 
     const BlockLiveness& block_liveness(const LirBlock* b) const;
     uint32_t get_loop_depth_at(uint32_t inst_id) const {
+        if (!has_loops_) return 0;
         if (inst_id < loop_depth_by_inst_.size()) return loop_depth_by_inst_[inst_id];
         return get_loop_depth_at_slow(inst_id);
     }
@@ -104,13 +105,17 @@ private:
 
     LirFunction& fn_;
     std::vector<LiveInterval> intervals_;
-    ScratchMap<const LirBlock*, BlockLiveness> block_liveness_;
-    std::vector<uint32_t> call_inst_ids_;   // in id order
-    std::vector<BlockRange> block_ranges_;  // non-empty blocks, by start id
-    std::vector<uint16_t> loop_depth_by_inst_; // dense O(1) lookup by inst_id
+    ScratchVector<BlockLiveness> block_liveness_dense_;
+    ScratchVector<const LirBlock*> block_liveness_owner_;
+    ScratchMap<const LirBlock*, BlockLiveness> block_liveness_fallback_;
+    ScratchVector<uint32_t> call_inst_ids_;   // in id order
+    ScratchVector<BlockRange> block_ranges_;  // non-empty blocks, by start id
+    ScratchVector<uint16_t> loop_depth_by_inst_; // dense O(1) lookup by inst_id
+    bool has_loops_ = false;
     // Guard exit blocks entered only by a Jcc: block id -> its GuardExit.
     std::unordered_map<uint32_t, const LirInst*> guard_exits_;
 
+    BlockLiveness& ensure_block_liveness(const LirBlock* b);
     uint32_t get_loop_depth_at_slow(uint32_t inst_id) const;
 
     void find_guard_exits();

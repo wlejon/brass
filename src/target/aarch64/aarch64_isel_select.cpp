@@ -225,16 +225,16 @@ void AArch64ISel::lower_select(const Instruction& inst, LirBlock& lir_bb) {
         }
 
         auto is_skipped_val = [&](const Value* u) -> bool {
-            return u && u->is_instruction() && skipped_insts_.count(u->defining_instruction()) != 0;
+            return u && u->is_instruction() && is_skipped(u->defining_instruction());
         };
 
         auto match_cs_op = [&](const Value* v, LirOpcode& out_op, VReg& out_x) -> bool {
             if (!v || !v->is_instruction()) return false;
             const Instruction* d = v->defining_instruction();
-            if (!d || d->parent() != inst.parent() || skipped_insts_.count(d)) return false;
+            if (!d || d->parent() != inst.parent() || is_skipped(d)) return false;
             if (d->result()->type().is_gc_root() || d->result()->type().size_in_bytes() != sz) return false;
-            auto it = use_count_.find(v);
-            if (it == use_count_.end() || it->second != 1) return false;
+            const uint32_t* uc = use_count_.find(v);
+            if (!uc || *uc != 1) return false;
             if (d->opcode() == Opcode::add) {
                 ImmIntInfo i0 = get_imm_int_info(d->operand(0));
                 ImmIntInfo i1 = get_imm_int_info(d->operand(1));

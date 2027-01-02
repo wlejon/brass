@@ -98,16 +98,16 @@ private:
         uint32_t max_copy_level = 0;
         bool is_copy = false;
     };
-    std::vector<std::vector<CoalesceHint>> coalesce_hints_;
+    ScratchVector<ScratchVector<CoalesceHint>> coalesce_hints_;
     // Weak coalesce hints (e.g., LEA index operand) considered after copy/base hints.
-    std::vector<std::vector<VReg>> coalesce_weak_hints_;
+    ScratchVector<ScratchVector<VReg>> coalesce_weak_hints_;
     // Per unordered pair of values, the positions of the copies between them
     // (a Mov or a ParallelCopy entry), which slot_of lets them meet at.
     ScratchMap<uint64_t, std::vector<uint32_t>> copy_positions_;
     static uint64_t copy_key(uint32_t a, uint32_t b) noexcept {
         return a < b ? (uint64_t{a} << 32) | b : (uint64_t{b} << 32) | a;
     }
-    std::vector<std::vector<PReg>> fixed_preg_hints_;
+    ScratchVector<ScratchVector<PReg>> fixed_preg_hints_;
     ScratchVector<std::pair<uint64_t, PReg>> vreg_at_preg_hints_;
     ScratchVector<uint8_t> has_preg_hint_;
 
@@ -130,11 +130,9 @@ private:
         // safepoint): none holds a GC reference across one.
         uint32_t gc = 0;
     };
-    std::vector<uint32_t> constrained_ids_[2];
-    std::vector<ConstraintWord> constraint_words_[2];
-    std::vector<std::vector<uint32_t>> constraint_or_[2][2];
-    // Distinct vregs that appear as the index register of a memory operand.
-    std::vector<VReg> mem_index_vregs_;
+    ScratchVector<uint32_t> constrained_ids_[2];
+    ScratchVector<ConstraintWord> constraint_words_[2];
+    ScratchVector<ScratchVector<uint32_t>> constraint_or_[2][2];
     // Guard exit block id -> the one Jcc position entering it (the place its
     // GuardExit reads its state from).
     ScratchMap<uint32_t, uint32_t> guard_exit_at_;
@@ -142,7 +140,7 @@ private:
     // Pieces, and per vreg id the indices of its pieces in window order.
     ScratchVector<AllocPiece> pieces_;
     ScratchVector<ScratchVector<uint32_t>> vreg_pieces_;
-    std::vector<int32_t> vreg_slot_;
+    ScratchVector<int32_t> vreg_slot_;
     // The values each shareable slot has been given so far (slot_of).
     struct SlotOwners {
         int32_t slot = -1;
@@ -163,18 +161,18 @@ private:
     // entered other than by an ordinary branch (a landing pad, a resume
     // point, an edge no move can be placed on), and values live across two
     // or more calls (settle_call_spanning).
-    std::vector<uint8_t> unsplittable_;
-    std::vector<uint8_t> is_mem_index_;
+    ScratchVector<uint8_t> unsplittable_;
+    ScratchVector<uint8_t> is_mem_index_;
     // Per vreg, its one definition's position (UINT32_MAX: several or none).
-    std::vector<uint32_t> def_pos_;
+    ScratchVector<uint32_t> def_pos_;
     // Per vreg, whether every read of it is a parallel copy's (a block
     // argument) or one that takes no register (a guard exit's state): a
     // value only on its way into a block parameter, which waits in its slot
     // for that copy at no cost to anything that reads it.
-    std::vector<uint8_t> only_copied_;
+    ScratchVector<uint8_t> only_copied_;
     // Per vreg, what keeping it in its slot for its whole life costs: each
     // definition and each read that needs a register, at 8^loop depth.
-    std::vector<double> whole_life_cost_;
+    ScratchVector<double> whole_life_cost_;
     struct PieceTrack {
         uint32_t seg_idx = 0;
         uint32_t use_idx = 0;
@@ -189,10 +187,10 @@ private:
         uint32_t gen = 0;
         bool operator>(const RegEvent& o) const { return pos > o.pos; }
     };
-    std::vector<PieceTrack> piece_track_;
+    ScratchVector<PieceTrack> piece_track_;
     uint32_t covering_reg_[2][32]{};
-    std::vector<uint32_t> inactive_reg_[2][32];
-    std::vector<RegEvent> reg_events_;
+    ScratchVector<uint32_t> inactive_reg_[2][32];
+    ScratchVector<RegEvent> reg_events_;
     uint32_t next_seq_ = 0;
     uint32_t scan_pos_ = 0;
     size_t constrained_cursor_[2] = {0, 0};
@@ -215,9 +213,9 @@ private:
         uint32_t loop_from = 0;
         uint32_t loop_to = 0;
     };
-    std::vector<BlockSpan> spans_;   // non-empty blocks, by start position
-    std::vector<uint32_t> level_by_pos_;
-    std::vector<uint32_t> span_before_pos_;
+    ScratchVector<BlockSpan> spans_;   // non-empty blocks, by start position
+    ScratchVector<uint32_t> level_by_pos_;
+    ScratchVector<uint32_t> span_before_pos_;
     // A cold block runs 8^kHotLevel times less often than a hot one of its
     // loop depth.
     static constexpr uint32_t kHotLevel = 2;
@@ -226,10 +224,12 @@ private:
     uint32_t level_at_slow(uint32_t pos) const;
     uint32_t span_at_or_before_slow(uint32_t pos) const;
     uint32_t level_at(uint32_t pos) const {
+        if (spans_.size() == 1) return spans_[0].level;
         if (pos < level_by_pos_.size()) return level_by_pos_[pos];
         return level_at_slow(pos);
     }
     uint32_t span_at_or_before(uint32_t pos) const {
+        if (spans_.size() == 1) return pos < spans_[0].start ? UINT32_MAX : 0u;
         if (pos < span_before_pos_.size()) return span_before_pos_[pos];
         return span_at_or_before_slow(pos);
     }
@@ -241,7 +241,7 @@ private:
     double weight_at(uint32_t pos) const { return level_weight(level_at(pos)); }
     // Range-minimum over spans_[i].entry_level: level k, index i holds the
     // index in [i, i + 2^k) of the least level, the last one among equals.
-    std::vector<std::vector<uint32_t>> depth_rmq_;
+    ScratchVector<ScratchVector<uint32_t>> depth_rmq_;
 
     void init_register_pools();
     void build_coalesce_hints();
@@ -251,13 +251,13 @@ private:
         uint32_t idx;
         uint32_t again;
     };
-    std::vector<HolderInfo> holders_buf_[32];
+    ScratchVector<HolderInfo> holders_buf_[32];
     struct RankedHint {
         uint32_t tier;
         uint32_t level;
         PReg reg;
     };
-    mutable std::vector<RankedHint> ranked_hints_buf_;
+    mutable ScratchVector<RankedHint> ranked_hints_buf_;
     // A piece's preferred registers, in order of preference, each once. Held
     // inline: one is built for every piece the scan takes.
     struct HintRegs {
@@ -345,9 +345,9 @@ private:
     std::vector<EdgeSplit> edge_splits_;
     // Position ranges [first, last] of blocks that branch to one target from
     // two places: split_position keeps every split out of their insides.
-    std::vector<std::pair<uint32_t, uint32_t>> no_split_windows_;
-    std::vector<uint32_t> landing_pads_;
-    std::vector<uint32_t> resume_targets_;
+    ScratchVector<std::pair<uint32_t, uint32_t>> no_split_windows_;
+    ScratchVector<uint32_t> landing_pads_;
+    ScratchVector<uint32_t> resume_targets_;
     bool emitted_parallel_copy_ = false;
     bool is_guard_exit(const LirBlock* b) const;
     bool is_entered_implicitly(const LirBlock* b) const;
@@ -379,7 +379,9 @@ private:
     void collect_constant_vregs();
     void find_constant_slots();
     void pool_constant_slots();
-    std::unordered_map<uint32_t, int64_t> constant_vregs_;
+    ScratchVector<uint8_t> is_constant_vreg_;
+    ScratchVector<int64_t> constant_vreg_val_;
+    ScratchVector<uint32_t> constant_vreg_ids_;
     std::vector<std::pair<int32_t, int64_t>> constant_slot_candidates_;
     // The rewrite's stores of a spilled definition from its scratch
     // register, which pool_constant_slots drops with the definition when

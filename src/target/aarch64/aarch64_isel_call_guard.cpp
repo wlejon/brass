@@ -219,11 +219,9 @@ void AArch64ISel::lower_safepoint(const Instruction& inst, LirBlock& lir_bb) {
     sp_inst->clobbered_gprs = cc_.aarch64_caller_saved_gpr_mask();
     sp_inst->clobbered_xmms = cc_.aarch64_caller_saved_fpr_mask();
 
-    for (const auto& entry : val_to_vreg_) {
-        if (entry.second.is_gcref) {
-            sp_inst->live_gcrefs.push_back(entry.second);
-        }
-    }
+    val_to_vreg_.for_each([&](const Value*, const codegen::VReg& v) {
+        if (v.is_gcref) sp_inst->live_gcrefs.push_back(v);
+    });
     // By number: the map's order is its keys' addresses, which vary from
     // one compile to the next.
     std::sort(sp_inst->live_gcrefs.begin(), sp_inst->live_gcrefs.end(),
@@ -342,10 +340,12 @@ void AArch64ISel::lower_guard(const Instruction& inst, LirBlock& lir_bb) {
         }
         GuardStateConv conv = GuardStateConv::None;
         int64_t conv_imm = 0;
-        if (const auto fold = guard_state_folds_.find(val); fold != guard_state_folds_.end()) {
-            val = fold->second.src;
-            conv = fold->second.conv;
-            conv_imm = fold->second.imm;
+        if (val) {
+            if (const GuardStateFold* fold = guard_state_folds_.find(val)) {
+                val = fold->src;
+                conv = fold->conv;
+                conv_imm = fold->imm;
+            }
         }
         VReg vr = get_vreg(val);
         exit_inst->add_use(LirOperand::vreg(vr, vr.size));

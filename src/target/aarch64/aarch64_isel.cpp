@@ -31,7 +31,8 @@ std::unique_ptr<LirFunction> AArch64ISel::lower(const Function& mir_fn) {
     mir_fn_ = &mir_fn;
     val_to_vreg_.clear();
     val_to_vreg_pair_.clear();
-    elidable_insts_.clear();
+    has_elidable_insts_ = false;
+    has_bitcast_tagged_i64_ = false;
     guard_state_folds_.clear();
     nan_canon_stores_.clear();
     xmm_constants_.clear();
@@ -73,7 +74,7 @@ std::unique_ptr<LirFunction> AArch64ISel::lower(const Function& mir_fn) {
     for (const auto* bb : mir_fn.blocks()) {
         for (const auto* inst : *bb) {
             if (!inst->produces_value()) continue;
-            if (skipped_insts_.count(inst)) continue;
+            if (is_skipped(inst)) continue;
             if (inst->type().is_v256()) {
                 get_or_alloc_vreg_pair(inst->result());
             } else {
@@ -95,34 +96,67 @@ std::unique_ptr<LirFunction> AArch64ISel::lower(const Function& mir_fn) {
     // target's parameters look live, undefined, on every path into this
     // block, and a gcref parameter would be reported to the GC with whatever
     // its home holds.
-    std::unordered_set<uint32_t> mir_block_ids;
-    for (const auto* bb : mir_fn.blocks()) mir_block_ids.insert(bb->id());
-    for (size_t i = 0; i < mir_fn.blocks().size(); ++i) {
-        const auto* mir_bb = mir_fn.blocks()[i];
-        auto* lir_bb = lir_fn_->blocks[i].get();
-
-        auto jumps_directly_to = [&](uint32_t id) {
-            for (const auto& li : lir_bb->instructions) {
-                if (li->opcode != LirOpcode::Jmp && li->opcode != LirOpcode::Jcc) continue;
-                for (const auto& u : li->uses) {
-                    if (u.is_label() && u.label_id == id) return true;
+    if (lir_fn_->blocks.size() == mir_fn.blocks().size()) {
+        for (size_t i = 0; i < mir_fn.blocks().size(); ++i) {
+            const auto* mir_bb = mir_fn.blocks()[i];
+            auto* lir_bb = lir_fn_->blocks[i].get();
+            for (const auto* succ : mir_bb->successors()) {
+                LirBlock* succ_lir = lir_fn_->get_block_by_id(succ->id());
+                if (succ_lir) link_blocks(*lir_bb, *succ_lir);
+            }
+        }
+    } else {
+        uint32_t max_mir_id = 0;
+        for (const auto* bb : mir_fn.blocks()) {
+            if (bb->id() > max_mir_id) max_mir_id = bb->id();
+        }
+        ScratchVector<uint8_t> mir_block_dense;
+        std::unordered_set<uint32_t> mir_block_ids;
+        const bool use_dense = max_mir_id < 65536u;
+        if (use_dense) {
+            mir_block_dense.assign(static_cast<size_t>(max_mir_id) + 1, 0);
+            for (const auto* bb : mir_fn.blocks()) mir_block_dense[bb->id()] = 1;
+        } else {
+            for (const auto* bb : mir_fn.blocks()) mir_block_ids.insert(bb->id());
+        }
+        auto is_mir_block = [&](uint32_t id) {
+            return use_dense ? (id < mir_block_dense.size() && mir_block_dense[id] != 0)
+                             : (mir_block_ids.count(id) != 0);
+        };
+        for (size_t i = 0; i < mir_fn.blocks().size(); ++i) {
+            const auto* mir_bb = mir_fn.blocks()[i];
+            auto* lir_bb = lir_fn_->blocks[i].get();
+            if (lir_bb->successors.empty()) {
+                for (const auto* succ : mir_bb->successors()) {
+                    LirBlock* succ_lir = lir_fn_->get_block_by_id(succ->id());
+                    if (succ_lir) link_blocks(*lir_bb, *succ_lir);
                 }
+                continue;
             }
-            return false;
-        };
-        auto reached_by_trampoline = [&](const LirBlock* target) {
-            for (const LirBlock* s : lir_bb->successors) {
-                if (mir_block_ids.count(s->id)) continue;
-                if (std::find(s->successors.begin(), s->successors.end(), target) != s->successors.end()) return true;
+            auto jumps_directly_to = [&](uint32_t id) {
+                for (const auto& li : lir_bb->instructions) {
+                    if (li->opcode != LirOpcode::Jmp && li->opcode != LirOpcode::Jcc) continue;
+                    for (const auto& u : li->uses) {
+                        if (u.is_label() && u.label_id == id) return true;
+                    }
+                }
+                return false;
+            };
+            auto reached_by_trampoline = [&](const LirBlock* target) {
+                for (const LirBlock* s : lir_bb->successors) {
+                    if (is_mir_block(s->id)) continue;
+                    if (std::find(s->successors.begin(), s->successors.end(), target) != s->successors.end()) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (const auto* succ : mir_bb->successors()) {
+                LirBlock* succ_lir = lir_fn_->get_block_by_id(succ->id());
+                if (!succ_lir) continue;
+                if (reached_by_trampoline(succ_lir) && !jumps_directly_to(succ_lir->id)) continue;
+                link_blocks(*lir_bb, *succ_lir);
             }
-            return false;
-        };
-
-        for (const auto* succ : mir_bb->successors()) {
-            LirBlock* succ_lir = lir_fn_->get_block_by_id(succ->id());
-            if (!succ_lir) continue;
-            if (reached_by_trampoline(succ_lir) && !jumps_directly_to(succ_lir->id)) continue;
-            link_blocks(*lir_bb, *succ_lir);
         }
     }
 
@@ -146,9 +180,8 @@ std::unique_ptr<LirFunction> AArch64ISel::lower(const Function& mir_fn) {
 
 VReg AArch64ISel::get_or_alloc_vreg(const Value* val) {
     if (!val) return VReg{};
-    auto it = val_to_vreg_.find(val);
-    if (it != val_to_vreg_.end()) {
-        return it->second;
+    if (const VReg* existing = val_to_vreg_.find(val)) {
+        return *existing;
     }
 
     Type t = val->type();
@@ -166,18 +199,16 @@ VReg AArch64ISel::get_or_alloc_vreg(const Value* val) {
 
 VReg AArch64ISel::get_vreg(const Value* val) const {
     if (!val) return VReg{};
-    auto it = val_to_vreg_.find(val);
-    if (it != val_to_vreg_.end()) {
-        return it->second;
+    if (const VReg* existing = val_to_vreg_.find(val)) {
+        return *existing;
     }
     return VReg{};
 }
 
 AArch64ISel::VRegPair AArch64ISel::get_or_alloc_vreg_pair(const Value* val) {
     if (!val) return VRegPair{};
-    auto it = val_to_vreg_pair_.find(val);
-    if (it != val_to_vreg_pair_.end()) {
-        return it->second;
+    if (const VRegPair* existing = val_to_vreg_pair_.find(val)) {
+        return *existing;
     }
 
     VReg lo = lir_fn_->allocate_vreg(RegClass::XMM, 16, false);
@@ -190,9 +221,8 @@ AArch64ISel::VRegPair AArch64ISel::get_or_alloc_vreg_pair(const Value* val) {
 
 AArch64ISel::VRegPair AArch64ISel::get_vreg_pair(const Value* val) const {
     if (!val) return VRegPair{};
-    auto it = val_to_vreg_pair_.find(val);
-    if (it != val_to_vreg_pair_.end()) {
-        return it->second;
+    if (const VRegPair* existing = val_to_vreg_pair_.find(val)) {
+        return *existing;
     }
     return VRegPair{};
 }
@@ -297,7 +327,7 @@ void AArch64ISel::lower_block(const BasicBlock& bb) {
     clear_ea_caches();
 
     for (const auto* inst : bb) {
-        if (!skipped_insts_.count(inst)) {
+        if (!is_skipped(inst)) {
             size_t before_count = lir_bb->instructions.size();
             if (!lower_narrow_width_op(*inst, *lir_bb)) {
                 const auto widened = widen_narrow_operands(*inst, *lir_bb);
@@ -307,7 +337,10 @@ void AArch64ISel::lower_block(const BasicBlock& bb) {
             const bool elidable = is_elidable_materialization(*inst);
             for (size_t i = before_count; i < lir_bb->instructions.size(); ++i) {
                 if (lir_bb->instructions[i]) {
-                    if (elidable) elidable_insts_.insert(lir_bb->instructions[i].get());
+                    if (elidable) {
+                        lir_bb->instructions[i]->elidable = true;
+                        has_elidable_insts_ = true;
+                    }
                     if (!lir_bb->instructions[i]->loc.is_valid() && inst->loc().is_valid()) {
                         lir_bb->instructions[i]->loc = inst->loc();
                     }
@@ -324,7 +357,7 @@ void AArch64ISel::lower_block(const BasicBlock& bb) {
 }
 
 void AArch64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
-    if (skipped_insts_.count(&inst)) {
+    if (is_skipped(&inst)) {
         return;
     }
 
@@ -495,7 +528,7 @@ void AArch64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
             const uint8_t sz = (src_ty == Type::i8()) ? 1 : (src_ty == Type::i16() ? 2 : 4);
 
             LirOperand src_op;
-            if (ld && skipped_insts_.count(ld) &&
+            if (ld && is_skipped(ld) &&
                 (ld->opcode() == Opcode::load || ld->opcode() == Opcode::load_indexed)) {
                 MemFold mf = (ld->opcode() == Opcode::load)
                                  ? match_address(ld->operand(0), ld->offset(), sz, ld->parent())

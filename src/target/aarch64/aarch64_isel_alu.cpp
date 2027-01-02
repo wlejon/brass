@@ -50,19 +50,19 @@ void AArch64ISel::lower_binary_alu(
     };
 
     auto is_skipped_val = [&](const Value* v) -> bool {
-        return v && v->is_instruction() && skipped_insts_.count(v->defining_instruction()) != 0;
+        return v && v->is_instruction() && is_skipped(v->defining_instruction());
     };
 
     auto match_madd_mul = [&](const Value* v) -> const Instruction* {
         if (sz != 4 && sz != 8) return nullptr;
         if (!v || !v->is_instruction()) return nullptr;
         const Instruction* d = v->defining_instruction();
-        if (!d || d->parent() != inst.parent() || skipped_insts_.count(d)) return nullptr;
+        if (!d || d->parent() != inst.parent() || is_skipped(d)) return nullptr;
         if (d->opcode() != Opcode::mul || d->result()->type().is_gc_root()) return nullptr;
         if (d->result()->type().size_in_bytes() != sz) return nullptr;
         if (is_skipped_val(d->operand(0)) || is_skipped_val(d->operand(1))) return nullptr;
-        auto it = use_count_.find(v);
-        if (it == use_count_.end() || it->second != 1) return nullptr;
+        const uint32_t* uc = use_count_.find(v);
+        if (!uc || *uc != 1) return nullptr;
         ImmIntInfo m0 = get_imm_int_info(d->operand(0));
         ImmIntInfo m1 = get_imm_int_info(d->operand(1));
         auto is_cheap_const = [](const ImmIntInfo& ii) {
@@ -87,10 +87,10 @@ void AArch64ISel::lower_binary_alu(
         if (sz != 4 && sz != 8) return false;
         if (!v || !v->is_instruction()) return false;
         const Instruction* d = v->defining_instruction();
-        if (!d || d->parent() != inst.parent() || skipped_insts_.count(d)) return false;
+        if (!d || d->parent() != inst.parent() || is_skipped(d)) return false;
         if (d->result()->type().is_gc_root() || d->result()->type().size_in_bytes() != sz) return false;
-        auto it = use_count_.find(v);
-        if (it == use_count_.end() || it->second != 1) return false;
+        const uint32_t* uc = use_count_.find(v);
+        if (!uc || *uc != 1) return false;
         const unsigned max_bits = (sz == 4) ? 32u : 64u;
         if (d->opcode() == Opcode::shl || d->opcode() == Opcode::lshr || d->opcode() == Opcode::ashr) {
             if (is_skipped_val(d->operand(0))) return false;

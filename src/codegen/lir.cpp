@@ -925,14 +925,14 @@ void LirFunction::sort_blocks_rpo() {
     }
 
     std::fill(state.begin(), state.end(), uint8_t{0});
-    auto dfs = [&](uint32_t root, std::vector<LirBlock*>& po) {
+    auto dfs = [&](uint32_t root, std::vector<uint32_t>& po) {
         if (state[root]) return;
         state[root] = 1;
         stack.push_back({root, 0});
         while (!stack.empty()) {
             auto& [b, next] = stack.back();
             if (next == succs[b].size()) {
-                po.push_back(blocks[b].get());
+                po.push_back(b);
                 stack.pop_back();
                 continue;
             }
@@ -944,16 +944,16 @@ void LirFunction::sort_blocks_rpo() {
         }
     };
 
-    std::vector<LirBlock*> entry_po;
+    std::vector<uint32_t> entry_po;
     entry_po.reserve(n);
     dfs(roots[0], entry_po);
     std::reverse(entry_po.begin(), entry_po.end());
 
-    std::vector<LirBlock*> other_po;
+    std::vector<uint32_t> other_po;
     for (size_t r = 1; r < roots.size(); ++r) dfs(roots[r], other_po);
     std::reverse(other_po.begin(), other_po.end());
 
-    std::vector<LirBlock*> full_order = std::move(entry_po);
+    std::vector<uint32_t> full_order = std::move(entry_po);
     full_order.insert(full_order.end(), other_po.begin(), other_po.end());
     // Cold blocks last, as the emitted layout has them (block_layout.cpp).
     // The scan walks positions in this order, and a value a cold block's call
@@ -963,20 +963,15 @@ void LirFunction::sort_blocks_rpo() {
     // kept every value the loop carried on the stack for the rest of the
     // loop, stored and reloaded on the hot path every iteration. Behind the
     // hot blocks, only the edges into and out of the cold block move them.
-    std::stable_partition(full_order.begin(), full_order.end(),
-                          [&](const LirBlock* b) { return b == entry || !b->cold; });
+    std::stable_partition(full_order.begin(), full_order.end(), [&](uint32_t idx) {
+        const LirBlock* b = blocks[idx].get();
+        return b == entry || !b->cold;
+    });
 
     std::vector<std::unique_ptr<LirBlock>> new_blocks;
-    new_blocks.reserve(blocks.size());
-    std::unordered_map<LirBlock*, std::unique_ptr<LirBlock>> map;
-    for (auto& b : blocks) {
-        map[b.get()] = std::move(b);
-    }
-    for (LirBlock* ptr : full_order) {
-        auto it = map.find(ptr);
-        if (it != map.end() && it->second) {
-            new_blocks.push_back(std::move(it->second));
-        }
+    new_blocks.reserve(full_order.size());
+    for (uint32_t idx : full_order) {
+        if (blocks[idx]) new_blocks.push_back(std::move(blocks[idx]));
     }
     blocks = std::move(new_blocks);
     block_index_.clear();

@@ -204,6 +204,14 @@ void LinearScanAllocator::mark_unsplittable_live_ins() {
 }
 
 void LinearScanAllocator::collect_resolution_moves() {
+    bool any_split = false;
+    for (const auto& list : vreg_pieces_) {
+        if (list.size() > 1) {
+            any_split = true;
+            break;
+        }
+    }
+    if (!any_split) return;
     auto piece_location = [this](const AllocPiece& p, uint8_t size) {
         return p.spilled ? LirOperand::slot(vreg_slot_[p.vreg().id], size) : LirOperand::preg(p.reg, size);
     };

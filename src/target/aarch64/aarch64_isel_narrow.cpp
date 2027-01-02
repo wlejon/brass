@@ -82,8 +82,8 @@ std::vector<std::pair<const Value*, VReg>> AArch64ISel::widen_narrow_operands(co
         bool already = false;
         for (const auto& s : saved) already = already || s.first == v;
         if (already) continue;
-        auto it = val_to_vreg_.find(v);
-        if (it == val_to_vreg_.end()) {
+        VReg* reg_ptr = val_to_vreg_.find(v);
+        if (!reg_ptr) {
             throw std::logic_error("aarch64 isel: narrow operand of " + std::string(opcode_name(inst.opcode())) +
                                    " has no register");
         }
@@ -94,10 +94,10 @@ std::vector<std::pair<const Value*, VReg>> AArch64ISel::widen_narrow_operands(co
         auto x = std::make_unique<LirInst>(op);
         // movsx is emitted 64-bit; movzx 32-bit, which clears the upper half in AArch64.
         x->add_def(LirOperand::vreg(wide, ext == Ext::Sign ? 8 : 4));
-        x->add_use(LirOperand::vreg(it->second, w));
+        x->add_use(LirOperand::vreg(*reg_ptr, w));
         lir_bb.append_inst(std::move(x));
-        saved.emplace_back(v, it->second);
-        it->second = wide;
+        saved.emplace_back(v, *reg_ptr);
+        *reg_ptr = wide;
     }
     return saved;
 }

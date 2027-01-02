@@ -40,8 +40,9 @@ AArch64ISel::ImmIntInfo AArch64ISel::get_imm_int_info(const Value* val) const {
 // ended up with no register.
 void AArch64ISel::analyze_function(const Function& mir_fn) {
     use_count_.clear();
-    skipped_insts_.clear();
-    remat_cmps_.clear();
+    skipped_vals_.clear();
+    remat_cmp_vals_.clear();
+    has_bitcast_tagged_i64_ = false;
 
     auto note_non_op_use = [&](const Value* v) {
         if (!v) return;
@@ -50,6 +51,7 @@ void AArch64ISel::analyze_function(const Function& mir_fn) {
 
     for (const auto* bb : mir_fn.blocks()) {
         for (const auto* inst : *bb) {
+            if (inst->opcode() == Opcode::bitcast_tagged_i64) has_bitcast_tagged_i64_ = true;
             for (const auto* op : inst->operands()) {
                 if (!op) continue;
                 use_count_[op]++;
@@ -68,7 +70,7 @@ void AArch64ISel::analyze_function(const Function& mir_fn) {
     // a load or store, as on x64.
     address_only_.clear();
     {
-        std::unordered_map<const Value*, uint32_t> address_uses;
+        DenseIdMap<Value, uint32_t> address_uses;
         for (const auto* bb : mir_fn.blocks()) {
             for (const auto* inst : *bb) {
                 if ((inst->opcode() == Opcode::load || inst->opcode() == Opcode::store) && inst->operand(0)) {
@@ -76,10 +78,10 @@ void AArch64ISel::analyze_function(const Function& mir_fn) {
                 }
             }
         }
-        for (const auto& [v, n] : address_uses) {
-            auto it = use_count_.find(v);
-            if (it != use_count_.end() && it->second == n) address_only_.insert(v);
-        }
+        address_uses.for_each([&](const Value* v, uint32_t n) {
+            const uint32_t* uc = use_count_.find(v);
+            if (uc && *uc == n) address_only_.insert(v, 1);
+        });
     }
 
     for (const auto* bb : mir_fn.blocks()) {
@@ -89,16 +91,16 @@ void AArch64ISel::analyze_function(const Function& mir_fn) {
                 if (cond && cond->is_instruction()) {
                     const Instruction* def_inst = cond->defining_instruction();
                     if (def_inst && def_inst->parent() == bb && is_comparison(def_inst->opcode()) && !narrow_compare(*def_inst)) {
-                        if (use_count_[cond] == 1) {
-                            skipped_insts_.insert(def_inst);
+                        if (use_count_.value_or(cond, 0u) == 1) {
+                            mark_skipped(def_inst);
                             if (def_inst->opcode() == Opcode::eq || def_inst->opcode() == Opcode::ne) {
                                 ImmIntInfo c0 = get_imm_int_info(def_inst->operand(0));
                                 ImmIntInfo c1 = get_imm_int_info(def_inst->operand(1));
                                 const Value* and_val = (c1.is_imm && c1.val == 0) ? def_inst->operand(0) : ((c0.is_imm && c0.val == 0) ? def_inst->operand(1) : nullptr);
                                 if (and_val && and_val->is_instruction()) {
                                     const Instruction* and_inst = and_val->defining_instruction();
-                                    if (and_inst && and_inst->parent() == bb && and_inst->opcode() == Opcode::and_ && use_count_[and_val] == 1) {
-                                        skipped_insts_.insert(and_inst);
+                                    if (and_inst && and_inst->parent() == bb && and_inst->opcode() == Opcode::and_ && use_count_.value_or(and_val, 0u) == 1) {
+                                        mark_skipped(and_inst);
                                     }
                                 }
                             }
@@ -117,7 +119,7 @@ void AArch64ISel::analyze_function(const Function& mir_fn) {
     // operation through the folded operand only. Only the memory operation's
     // own operands count: an instruction folded one level further down is
     // still read by the (lowered or not) instruction between them.
-    std::unordered_map<const Value*, uint32_t> folded_uses;
+    DenseIdMap<Value, uint32_t> folded_uses;
     find_nan_canon_stores(mir_fn, folded_uses);
     find_guard_state_folds(mir_fn, folded_uses);
     auto count_direct = [&](const MemFold& mf, std::initializer_list<const Value*> operands) {
@@ -141,7 +143,7 @@ void AArch64ISel::analyze_function(const Function& mir_fn) {
 
     for (const auto* bb : mir_fn.blocks()) {
         for (const auto* inst : *bb) {
-            if (skipped_insts_.count(inst)) continue;
+            if (is_skipped(inst)) continue;
             switch (inst->opcode()) {
                 case Opcode::load:
                     count_direct(match_address(inst->operand(0), inst->offset(), access_size(inst->result()), bb),
@@ -176,25 +178,25 @@ void AArch64ISel::analyze_function(const Function& mir_fn) {
         }
     }
 
-    for (const auto& [val, fold_count] : folded_uses) {
-        auto it = use_count_.find(val);
-        if (it != use_count_.end() && it->second == fold_count && val->is_instruction()) {
-            skipped_insts_.insert(val->defining_instruction());
+    folded_uses.for_each([&](const Value* val, uint32_t fold_count) {
+        const uint32_t* uc = use_count_.find(val);
+        if (uc && *uc == fold_count && val->is_instruction()) {
+            mark_skipped(val->defining_instruction());
         }
-    }
+    });
 
     auto can_fuse_ext_load = [&](const Instruction& ext) -> const Instruction* {
         if (ext.opcode() != Opcode::sext_i64 && ext.opcode() != Opcode::zext_i64) return nullptr;
         const Value* src_val = ext.operand(0);
         if (!src_val || !src_val->is_instruction()) return nullptr;
-        auto uc_it = use_count_.find(src_val);
-        if (uc_it == use_count_.end() || uc_it->second != 1) return nullptr;
+        const uint32_t* uc = use_count_.find(src_val);
+        if (!uc || *uc != 1) return nullptr;
         const Instruction* ld = src_val->defining_instruction();
         if (!ld || ld->parent() != ext.parent()) return nullptr;
         if (ld->opcode() != Opcode::load && ld->opcode() != Opcode::load_indexed) return nullptr;
         const Type src_ty = src_val->type();
         if (src_ty != Type::i8() && src_ty != Type::i16() && src_ty != Type::i32()) return nullptr;
-        if (skipped_insts_.count(ld)) return nullptr;
+        if (is_skipped(ld)) return nullptr;
 
         const Instruction* cur = ld->next();
         for (; cur && cur != &ext; cur = cur->next()) {
@@ -212,7 +214,7 @@ void AArch64ISel::analyze_function(const Function& mir_fn) {
     for (const auto* bb : mir_fn.blocks()) {
         for (const auto* inst : *bb) {
             if (const Instruction* ld = can_fuse_ext_load(*inst)) {
-                skipped_insts_.insert(ld);
+                mark_skipped(ld);
             }
         }
     }
@@ -240,71 +242,155 @@ bool AArch64ISel::is_elidable_materialization(const Instruction& inst) const {
     }
 }
 
-namespace {
-
-void note_vreg_use(std::unordered_map<uint32_t, uint32_t>& uses, const VReg& v) {
-    if (v.is_valid()) uses[v.id]++;
-}
-
-void note_operand_uses(std::unordered_map<uint32_t, uint32_t>& uses, const LirOperand& op) {
-    if (op.is_vreg()) note_vreg_use(uses, op.vreg_val);
-    if (op.is_mem()) {
-        note_vreg_use(uses, op.mem_val.base_vreg);
-        note_vreg_use(uses, op.mem_val.index_vreg);
-    }
-}
-
-} // namespace
-
 void AArch64ISel::eliminate_dead_materializations() {
-    if (elidable_insts_.empty()) return;
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        std::unordered_map<uint32_t, uint32_t> uses;
-        for (const auto& bb : lir_fn_->blocks) {
-            for (const auto& li : bb->instructions) {
-                if (!li) continue;
-                for (const auto& u : li->uses) note_operand_uses(uses, u);
-                // A memory destination reads its address registers.
-                for (const auto& d : li->defs) {
-                    if (d.is_mem()) note_operand_uses(uses, d);
-                }
-                for (const VReg& g : li->live_gcrefs) note_vreg_use(uses, g);
-            }
-        }
+    if (!has_elidable_insts_) return;
+    const size_t nv = lir_fn_->vreg_table.size();
+    const size_t nb = lir_fn_->blocks.size();
+    ScratchVector<uint32_t> uses(nv, 0);
+    struct ElidableRef {
+        uint32_t bb_idx = 0;
+        uint32_t inst_idx = 0;
+        uint8_t dead = 0;
+        uint8_t queued = 0;
+    };
+    ScratchVector<ElidableRef> elidables;
+    ScratchVector<uint32_t> first_def(nv, UINT32_MAX);
+    struct DefNode {
+        uint32_t elidable_idx = 0;
+        uint32_t next = UINT32_MAX;
+    };
+    ScratchVector<DefNode> def_nodes;
 
-        for (auto& bb : lir_fn_->blocks) {
-            auto& insts = bb->instructions;
-            for (auto& li : insts) {
-                if (!li || !elidable_insts_.count(li.get())) continue;
-                bool dead = !li->defs.empty();
+    auto add_vreg_use = [&](const VReg& v) {
+        if (v.is_valid() && v.id < nv) uses[v.id]++;
+    };
+    auto add_op_uses = [&](const LirOperand& op) {
+        if (op.is_vreg()) {
+            add_vreg_use(op.vreg_val);
+        } else if (op.is_mem()) {
+            add_vreg_use(op.mem_val.base_vreg);
+            add_vreg_use(op.mem_val.index_vreg);
+        }
+    };
+
+    for (size_t b = 0; b < nb; ++b) {
+        const auto& insts = lir_fn_->blocks[b]->instructions;
+        for (size_t i = 0; i < insts.size(); ++i) {
+            const LirInst* li = insts[i].get();
+            if (!li) continue;
+            for (const auto& u : li->uses) add_op_uses(u);
+            for (const auto& d : li->defs) {
+                if (d.is_mem()) add_op_uses(d);
+            }
+            for (const VReg& g : li->live_gcrefs) add_vreg_use(g);
+            if (li->elidable) {
+                const uint32_t eidx = static_cast<uint32_t>(elidables.size());
+                elidables.push_back(ElidableRef{static_cast<uint32_t>(b), static_cast<uint32_t>(i), 0, 0});
                 for (const auto& d : li->defs) {
-                    if (!d.is_vreg()) {
-                        dead = false;
-                        break;
-                    }
-                    // Its own operands do not keep it alive (`eor v, v, v`).
-                    uint32_t own = 0;
-                    for (const auto& u : li->uses) {
-                        if (u.is_vreg() && u.vreg_val.id == d.vreg_val.id) own++;
-                    }
-                    auto it = uses.find(d.vreg_val.id);
-                    if (it != uses.end() && it->second > own) {
-                        dead = false;
-                        break;
-                    }
-                }
-                if (dead) {
-                    elidable_insts_.erase(li.get());
-                    li.reset();
-                    changed = true;
+                    if (!d.is_vreg() || !d.vreg_val.is_valid() || d.vreg_val.id >= nv) continue;
+                    const uint32_t vid = d.vreg_val.id;
+                    const uint32_t node = static_cast<uint32_t>(def_nodes.size());
+                    def_nodes.push_back(DefNode{eidx, first_def[vid]});
+                    first_def[vid] = node;
                 }
             }
-            insts.erase(std::remove(insts.begin(), insts.end(), nullptr), insts.end());
         }
     }
-    elidable_insts_.clear();
+
+    auto is_dead = [&](const LirInst& li) -> bool {
+        if (li.defs.empty()) return false;
+        for (const auto& d : li.defs) {
+            if (!d.is_vreg() || !d.vreg_val.is_valid() || d.vreg_val.id >= nv) return false;
+            const uint32_t vid = d.vreg_val.id;
+            uint32_t own = 0;
+            for (const auto& u : li.uses) {
+                if (u.is_vreg() && u.vreg_val.id == vid) own++;
+            }
+            if (uses[vid] > own) return false;
+        }
+        return true;
+    };
+
+    ScratchVector<uint32_t> worklist;
+    for (uint32_t e = 0; e < elidables.size(); ++e) {
+        const auto& ref = elidables[e];
+        const LirInst* li = lir_fn_->blocks[ref.bb_idx]->instructions[ref.inst_idx].get();
+        if (li && is_dead(*li)) {
+            elidables[e].queued = 1;
+            worklist.push_back(e);
+        }
+    }
+
+    ScratchVector<uint8_t> bb_dirty(nb, 0);
+
+    while (!worklist.empty()) {
+        const uint32_t e = worklist.back();
+        worklist.pop_back();
+        ElidableRef& ref = elidables[e];
+        if (ref.dead) continue;
+        auto& slot = lir_fn_->blocks[ref.bb_idx]->instructions[ref.inst_idx];
+        if (!slot) continue;
+        ref.dead = 1;
+        bb_dirty[ref.bb_idx] = 1;
+        // Decrement counts first, then check chained defs for newly dead instructions.
+        for (const auto& u : slot->uses) {
+            if (u.is_vreg() && u.vreg_val.is_valid() && u.vreg_val.id < nv && uses[u.vreg_val.id] > 0) {
+                uses[u.vreg_val.id]--;
+            } else if (u.is_mem()) {
+                if (u.mem_val.base_vreg.is_valid() && u.mem_val.base_vreg.id < nv && uses[u.mem_val.base_vreg.id] > 0) {
+                    uses[u.mem_val.base_vreg.id]--;
+                }
+                if (u.mem_val.index_vreg.is_valid() && u.mem_val.index_vreg.id < nv && uses[u.mem_val.index_vreg.id] > 0) {
+                    uses[u.mem_val.index_vreg.id]--;
+                }
+            }
+        }
+        for (const auto& d : slot->defs) {
+            if (!d.is_mem()) continue;
+            if (d.mem_val.base_vreg.is_valid() && d.mem_val.base_vreg.id < nv && uses[d.mem_val.base_vreg.id] > 0) {
+                uses[d.mem_val.base_vreg.id]--;
+            }
+            if (d.mem_val.index_vreg.is_valid() && d.mem_val.index_vreg.id < nv && uses[d.mem_val.index_vreg.id] > 0) {
+                uses[d.mem_val.index_vreg.id]--;
+            }
+        }
+        for (const VReg& g : slot->live_gcrefs) {
+            if (g.is_valid() && g.id < nv && uses[g.id] > 0) uses[g.id]--;
+        }
+        auto notify_vreg = [&](const VReg& v) {
+            if (!v.is_valid() || v.id >= nv) return;
+            for (uint32_t node = first_def[v.id]; node != UINT32_MAX; node = def_nodes[node].next) {
+                const uint32_t e2 = def_nodes[node].elidable_idx;
+                if (elidables[e2].dead || elidables[e2].queued) continue;
+                const auto& r2 = elidables[e2];
+                const LirInst* li2 = lir_fn_->blocks[r2.bb_idx]->instructions[r2.inst_idx].get();
+                if (li2 && is_dead(*li2)) {
+                    elidables[e2].queued = 1;
+                    worklist.push_back(e2);
+                }
+            }
+        };
+        auto notify_op = [&](const LirOperand& op) {
+            if (op.is_vreg()) notify_vreg(op.vreg_val);
+            else if (op.is_mem()) {
+                notify_vreg(op.mem_val.base_vreg);
+                notify_vreg(op.mem_val.index_vreg);
+            }
+        };
+        for (const auto& u : slot->uses) notify_op(u);
+        for (const auto& d : slot->defs) {
+            if (d.is_mem()) notify_op(d);
+        }
+        for (const VReg& g : slot->live_gcrefs) notify_vreg(g);
+        slot.reset();
+    }
+
+    for (size_t b = 0; b < nb; ++b) {
+        if (!bb_dirty[b]) continue;
+        auto& insts = lir_fn_->blocks[b]->instructions;
+        insts.erase(std::remove(insts.begin(), insts.end(), nullptr), insts.end());
+    }
+    has_elidable_insts_ = false;
 }
 
 } // namespace brass::aarch64

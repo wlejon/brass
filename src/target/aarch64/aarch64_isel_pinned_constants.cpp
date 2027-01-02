@@ -1,9 +1,9 @@
 #include <brass/codegen/lir.hpp>
+#include <brass/core/scratch_alloc.hpp>
 #include <brass/target/aarch64/aarch64_isel.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <unordered_map>
 
 namespace brass::aarch64 {
 
@@ -30,6 +30,9 @@ void fold_pinned_constants(LirFunction& fn) {
         return std::nullopt;
     };
 
+    const size_t nv = fn.vreg_table.size();
+    if (nv == 0) return;
+
     struct Constant {
         int32_t offset = 0;
         LirBlock* block = nullptr;
@@ -37,14 +40,16 @@ void fold_pinned_constants(LirFunction& fn) {
         bool kept = false;
     };
 
-    std::unordered_map<uint32_t, Constant> constants;
-    std::unordered_map<uint32_t, uint32_t> def_count;
+    ScratchVector<uint32_t> def_count(nv, 0);
+    ScratchVector<uint8_t> has_const(nv, 0);
+    ScratchVector<Constant> constants(nv);
+    ScratchVector<uint32_t> const_ids;
 
     for (const auto& block : fn.blocks) {
         for (size_t i = 0; i < block->instructions.size(); ++i) {
             const LirInst& in = *block->instructions[i];
             for (const auto& d : in.defs) {
-                if (d.is_vreg()) def_count[d.vreg_val.id]++;
+                if (d.is_vreg() && d.vreg_val.id < nv) def_count[d.vreg_val.id]++;
                 if (d.is_preg() && d.preg_val.is_gpr() && d.preg_val.as_aarch64_gpr() == kPinnedTlsGpr) {
                     return;
                 }
@@ -54,25 +59,37 @@ void fold_pinned_constants(LirFunction& fn) {
                 continue;
             }
             const LirOperand& d = in.defs[0];
-            if (!d.is_vreg() || d.size != 8 || !d.vreg_val.is_gpr() || d.vreg_val.is_gcref) continue;
+            if (!d.is_vreg() || d.size != 8 || !d.vreg_val.is_gpr() || d.vreg_val.is_gcref || d.vreg_val.id >= nv) {
+                continue;
+            }
             if (const std::optional<int32_t> off = offset_of(in.uses[0].imm_int)) {
-                constants[d.vreg_val.id] = Constant{*off, block.get(), i, false};
+                const uint32_t id = d.vreg_val.id;
+                if (!has_const[id]) {
+                    has_const[id] = 1;
+                    const_ids.push_back(id);
+                }
+                constants[id] = Constant{*off, block.get(), i, false};
             }
         }
     }
 
-    for (auto it = constants.begin(); it != constants.end();) {
-        it = (def_count[it->first] == 1) ? std::next(it) : constants.erase(it);
+    size_t keep_n = 0;
+    for (uint32_t id : const_ids) {
+        if (def_count[id] == 1) {
+            const_ids[keep_n++] = id;
+        } else {
+            has_const[id] = 0;
+        }
     }
-    if (constants.empty()) return;
+    const_ids.resize(keep_n);
+    if (const_ids.empty()) return;
 
     for (const auto& block : fn.blocks) {
         for (const auto& inst_ptr : block->instructions) {
             LirInst& in = *inst_ptr;
             auto keep = [&](VReg v) {
-                if (!v.is_valid()) return;
-                auto it = constants.find(v.id);
-                if (it != constants.end()) it->second.kept = true;
+                if (!v.is_valid() || v.id >= nv || !has_const[v.id]) return;
+                constants[v.id].kept = true;
             };
             for (const LirOperand& d : in.defs) {
                 if (!d.is_mem()) continue;
@@ -86,27 +103,32 @@ void fold_pinned_constants(LirFunction& fn) {
                     keep(u.mem_val.index_vreg);
                     continue;
                 }
-                if (!u.is_vreg()) continue;
-                auto it = constants.find(u.vreg_val.id);
-                if (it == constants.end()) continue;
+                if (!u.is_vreg() || u.vreg_val.id >= nv || !has_const[u.vreg_val.id]) continue;
+                Constant& c = constants[u.vreg_val.id];
 
                 const bool fold_movq_xg =
                     (in.opcode == LirOpcode::Movq_xg && k == 0 && in.uses.size() == 1 &&
                      in.defs.size() == 1 && in.defs[0].is_vreg() && u.size == 8);
                 if (!fold_movq_xg) {
-                    it->second.kept = true;
+                    c.kept = true;
                     continue;
                 }
                 in.opcode = LirOpcode::Movsd;
-                u = LirOperand::mem(PReg::aarch64_gpr(kPinnedTlsGpr), it->second.offset, 8);
+                u = LirOperand::mem(PReg::aarch64_gpr(kPinnedTlsGpr), c.offset, 8);
                 if (k < in.use_constraints.size()) in.use_constraints[k] = FixedConstraint::none();
             }
         }
     }
 
-    for (const auto& [id, c] : constants) {
-        if (!c.kept) c.block->instructions[c.pos].reset();
+    bool any_erased = false;
+    for (uint32_t id : const_ids) {
+        const Constant& c = constants[id];
+        if (!c.kept) {
+            c.block->instructions[c.pos].reset();
+            any_erased = true;
+        }
     }
+    if (!any_erased) return;
     for (const auto& block : fn.blocks) {
         auto& ins = block->instructions;
         ins.erase(std::remove(ins.begin(), ins.end(), nullptr), ins.end());
@@ -114,6 +136,9 @@ void fold_pinned_constants(LirFunction& fn) {
 }
 
 void fold_reserved_register_copies(LirFunction& fn, uint32_t pinned_mask) {
+    const size_t nv = fn.vreg_table.size();
+    if (nv == 0) return;
+
     struct Copy {
         PReg reg;
         const LirBlock* block = nullptr;
@@ -121,8 +146,10 @@ void fold_reserved_register_copies(LirFunction& fn, uint32_t pinned_mask) {
         uint32_t defs = 0;
         bool kept = false;
     };
-    std::unordered_map<uint32_t, Copy> copies;
-    std::unordered_map<uint32_t, uint32_t> def_count;
+    ScratchVector<uint32_t> def_count(nv, 0);
+    ScratchVector<uint8_t> has_copy(nv, 0);
+    ScratchVector<Copy> copies(nv);
+    ScratchVector<uint32_t> copy_ids;
 
     // A pinned register written by the function (e.g. coroutine / runtime entry)
     // cannot be folded across reads.
@@ -141,25 +168,33 @@ void fold_reserved_register_copies(LirFunction& fn, uint32_t pinned_mask) {
         for (size_t i = 0; i < block->instructions.size(); ++i) {
             const LirInst& in = *block->instructions[i];
             for (const auto& d : in.defs) {
-                if (d.is_vreg()) def_count[d.vreg_val.id]++;
+                if (d.is_vreg() && d.vreg_val.id < nv) def_count[d.vreg_val.id]++;
             }
             if (in.opcode != LirOpcode::Mov || in.defs.size() != 1 || in.uses.size() != 1) continue;
             const LirOperand& d = in.defs[0];
             const LirOperand& u = in.uses[0];
-            if (!d.is_vreg() || d.size != 8 || !u.is_preg() || !u.preg_val.is_gpr() || u.size != 8) continue;
+            if (!d.is_vreg() || d.size != 8 || !u.is_preg() || !u.preg_val.is_gpr() || u.size != 8 ||
+                d.vreg_val.id >= nv) {
+                continue;
+            }
             const GPR g = u.preg_val.as_aarch64_gpr();
             const bool pinned = (reg_mask(g) & pinned_mask) != 0;
             if (!pinned && g != GPR::SP) continue;
-            copies[d.vreg_val.id] = Copy{u.preg_val, block.get(), i, 0, false};
+            const uint32_t id = d.vreg_val.id;
+            if (!has_copy[id]) {
+                has_copy[id] = 1;
+                copy_ids.push_back(id);
+            }
+            copies[id] = Copy{u.preg_val, block.get(), i, 0, false};
         }
     }
-    if (copies.empty()) return;
-    for (auto& [id, c] : copies) c.defs = def_count[id];
+    if (copy_ids.empty()) return;
+    for (uint32_t id : copy_ids) copies[id].defs = def_count[id];
 
     auto copy_of = [&](VReg v) -> Copy* {
-        if (!v.is_valid()) return nullptr;
-        auto it = copies.find(v.id);
-        return (it == copies.end() || it->second.defs != 1) ? nullptr : &it->second;
+        if (!v.is_valid() || v.id >= nv || !has_copy[v.id]) return nullptr;
+        Copy& c = copies[v.id];
+        return c.defs != 1 ? nullptr : &c;
     };
 
     auto sp_unmoved = [](const Copy& c, const LirBlock* block, size_t pos) {
@@ -228,10 +263,14 @@ void fold_reserved_register_copies(LirFunction& fn, uint32_t pinned_mask) {
         }
     }
 
-    for (const auto& [id, c] : copies) {
+    bool any_erased = false;
+    for (uint32_t id : copy_ids) {
+        const Copy& c = copies[id];
         if (c.defs != 1 || c.kept) continue;
         const_cast<LirBlock*>(c.block)->instructions[c.pos].reset();
+        any_erased = true;
     }
+    if (!any_erased) return;
     for (const auto& block : fn.blocks) {
         auto& ins = block->instructions;
         ins.erase(std::remove(ins.begin(), ins.end(), nullptr), ins.end());

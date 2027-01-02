@@ -30,9 +30,9 @@ bool is_tagged_bitcast(Opcode op) {
 
 }  // namespace
 
-void AArch64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_map<const Value*, uint32_t>& folded_uses) {
+void AArch64ISel::find_guard_state_folds(const Function& mir_fn, DenseIdMap<Value, uint32_t>& folded_uses) {
     guard_state_folds_.clear();
-    std::unordered_map<const Value*, uint32_t> state_uses;
+    DenseIdMap<Value, uint32_t> state_uses;
     for (const auto* bb : mir_fn.blocks()) {
         for (const auto* inst : *bb) {
             if (inst->opcode() != Opcode::guard) continue;
@@ -42,22 +42,21 @@ void AArch64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_
         }
     }
     auto uses = [&](const Value* v) {
-        const auto it = use_count_.find(v);
-        return it == use_count_.end() ? 0u : it->second;
+        return v ? use_count_.value_or(v, 0u) : 0u;
     };
     auto rem_uses = [&](const Value* val) -> uint32_t {
+        if (!val) return 0u;
         const uint32_t total = uses(val);
-        const auto fi = folded_uses.find(val);
-        const uint32_t folded = fi == folded_uses.end() ? 0u : fi->second;
+        const uint32_t folded = folded_uses.value_or(val, 0u);
         return total > folded ? total - folded : 0u;
     };
-    for (const auto& [top, n] : state_uses) {
-        if (rem_uses(top) != n) continue;
+    state_uses.for_each([&](const Value* top, uint32_t n) {
+        if (rem_uses(top) != n) return;
         std::vector<const Instruction*> chain;
         const Value* v = top;
         const Instruction* d = def_of(v);
         bool shared = false;
-        while (d && is_tagged_bitcast(d->opcode()) && !skipped_insts_.count(d)) {
+        while (d && is_tagged_bitcast(d->opcode()) && !is_skipped(d)) {
             chain.push_back(d);
             v = d->operand(0);
             d = def_of(v);
@@ -69,7 +68,7 @@ void AArch64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_
         std::vector<const Instruction*> conv_chain;
         GuardStateFold fold;
         auto conversion = [&]() -> bool {
-            if (shared || !d || skipped_insts_.count(d)) return false;
+            if (shared || !d || is_skipped(d)) return false;
             if (d->opcode() == Opcode::select && v->type().size_in_bytes() == 8 && !v->type().is_float()) {
                 const Instruction* cmp = def_of(d->operand(0));
                 if (!cmp || !is_self_nan_test(*cmp) || cmp->operand(0)->type() != Type::f64()) return false;
@@ -87,15 +86,14 @@ void AArch64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_
                 if (!bits_of_f && !f_of_bits) return false;
                 fold = GuardStateFold{f, GuardStateConv::CanonF64Bits, ki.val};
                 conv_chain = {d, cmp};
-                if (bits_of_f) folded_uses[bits]++;
-                folded_uses[k]++;
+                if (bits_of_f && bits) folded_uses[bits]++;
+                if (k) folded_uses[k]++;
                 return true;
             }
             if (d->opcode() == Opcode::bitcast_i64_f64) {
                 const Value* conv = d->operand(0);
                 const Instruction* cv = def_of(conv);
-                const auto fi = folded_uses.find(v);
-                const bool d_has_folded_uses = fi != folded_uses.end() && fi->second != 0;
+                const bool d_has_folded_uses = v && folded_uses.value_or(v, 0u) != 0;
                 if (!d_has_folded_uses && cv && cv->opcode() == Opcode::sitofp_f64_i32 && rem_uses(conv) == 1) {
                     fold = GuardStateFold{cv->operand(0), GuardStateConv::I32ToF64Bits, 0};
                     conv_chain = {d, cv};
@@ -124,12 +122,12 @@ void AArch64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_
                         get_imm_int_info(bd->operand(1)).val == 1) {
                         src = bd->operand(0);
                         conv_chain.push_back(bd);
-                        folded_uses[bd->operand(1)]++;
+                        if (bd->operand(1)) folded_uses[bd->operand(1)]++;
                     } else if (!is_comparison(bd->opcode())) {
                         continue;
                     }
                     fold = GuardStateFold{src, GuardStateConv::BoolTag, ki.val};
-                    folded_uses[d->operand(1 - side)]++;
+                    if (d->operand(1 - side)) folded_uses[d->operand(1 - side)]++;
                     return true;
                 }
             }
@@ -149,12 +147,12 @@ void AArch64ISel::find_guard_state_folds(const Function& mir_fn, std::unordered_
                 read = chain.size();
             }
             chain.resize(read);
-            if (chain.empty()) continue;
+            if (chain.empty()) return;
             fold = GuardStateFold{at, GuardStateConv::None, 0};
         }
-        for (const Instruction* c : chain) skipped_insts_.insert(c);
+        for (const Instruction* c : chain) mark_skipped(c);
         guard_state_folds_[top] = fold;
-    }
+    });
 }
 
 } // namespace brass::aarch64
