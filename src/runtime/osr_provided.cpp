@@ -268,20 +268,23 @@ bool OsrCoordinator::compile_provided(const Function& fn, const BasicBlock& head
     if (!entry) return false;
     pipeline.add_stack_maps(jit->stack_maps());
     const Module& mod = *made.built.module;
+    const Function* body_fn = mod.get_function(body_name);
+    const bool has_body = body_fn && body_fn->block_count() > 0;
     for (const auto& lf : jit->loaded_functions()) {
         const Function* f = mod.get_function(lf.name);
         if (!f || f->block_count() == 0) continue;
-        // The entry is no call of the program's: only its body is the function
-        // to a stack or a profile.
-        if (lf.name == name) continue;
-        const bool own = lf.name == body_name;
+        // The entry is no call of the program's when its body survives: only
+        // the body is the function to a stack or a profile. If the body was
+        // inlined into the entry and dropped, the entry stands for `fn`.
+        if (lf.name == name && has_body) continue;
+        const bool own = lf.name == body_name || (lf.name == name && !has_body);
         pipeline.notify_code_installed({own ? fn.name() : std::string_view(lf.name), TierLevel::Tier2_Optimized, lf.code,
                                         lf.size, &lf.lines, &mod.debug_context()});
     }
     for (const Function* f : mod.functions()) {
         if (!f || f->block_count() == 0) continue;
-        if (f->name() == name) continue;
-        const bool own = f->name() == body_name;
+        if (f->name() == name && has_body) continue;
+        const bool own = f->name() == body_name || (f->name() == name && !has_body);
         if (void* addr = jit->get_symbol_address(f->name())) {
             table.register_code_address(addr, own ? fn.name() : f->name());
         }
