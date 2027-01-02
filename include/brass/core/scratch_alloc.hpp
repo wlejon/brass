@@ -196,18 +196,20 @@ public:
     }
 
     void resize(size_t n, const T& fill = T{}) {
+        const T copy = fill;
         if (n > cap_) grow(std::max(n, cap_ ? static_cast<size_t>(cap_) * 2 : size_t{4}));
         if (n > size_) {
             T* p = data();
-            for (size_t i = size_; i < n; ++i) p[i] = fill;
+            for (size_t i = size_; i < n; ++i) p[i] = copy;
         }
         size_ = static_cast<uint32_t>(n);
     }
 
     void assign(size_t n, const T& val) {
+        const T copy = val;
         if (n > cap_) grow(n);
         T* p = data();
-        for (size_t i = 0; i < n; ++i) p[i] = val;
+        for (size_t i = 0; i < n; ++i) p[i] = copy;
         size_ = static_cast<uint32_t>(n);
     }
 
@@ -345,16 +347,18 @@ public:
     }
 
     void resize(size_t n, const T& fill = T{}) {
+        const T copy = fill;
         if (n > cap_) grow(std::max(n, cap_ ? static_cast<size_t>(cap_) * 2 : size_t{4}));
         if (n > size_) {
-            for (size_t i = size_; i < n; ++i) heap_[i] = fill;
+            for (size_t i = size_; i < n; ++i) heap_[i] = copy;
         }
         size_ = static_cast<uint32_t>(n);
     }
 
     void assign(size_t n, const T& val) {
+        const T copy = val;
         if (n > cap_) grow(n);
-        for (size_t i = 0; i < n; ++i) heap_[i] = val;
+        for (size_t i = 0; i < n; ++i) heap_[i] = copy;
         size_ = static_cast<uint32_t>(n);
     }
 

@@ -7,6 +7,7 @@
 #include <brass/object/macho_writer.hpp>
 #include <brass/target/macho_dylib_writer.hpp>
 #include <brass/target/aot_linker.hpp>
+#include "../../src/target/macho_dyld_info.hpp"
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -821,4 +822,50 @@ bad:
     }
     CHECK(saw_const);
     CHECK(saw_bss);
+}
+
+TEST_CASE("Mach-O Dyld Info - build_rebase_opcodes coalesces runs and encodes deltas") {
+    using macho_dyld::RebaseEntry;
+    using macho_dyld::build_rebase_opcodes;
+
+    // Empty input produces empty opcode stream.
+    CHECK(build_rebase_opcodes({}).empty());
+
+    // Unsorted + duplicate + singleton + short run (<=15) + long run (>15) +
+    // scaled gap (8..120) + large ULEB gap + segment transition.
+    std::vector<RebaseEntry> entries;
+    // Segment 1: singleton at 0x10 (1)
+    entries.push_back({1, 0x10});
+    entries.push_back({1, 0x10});  // duplicate
+    // Scaled gap: cur_off = 0x18 -> 0x30 (delta = 0x18 = 3 * 8), run of 3 (0x30, 0x38, 0x40)
+    entries.push_back({1, 0x40});
+    entries.push_back({1, 0x30});
+    entries.push_back({1, 0x38});
+    // Large gap: cur_off = 0x48 -> 0x148 (delta = 0x100 = 256), run of 20 (ULEB times)
+    for (uint64_t i = 0; i < 20; ++i) {
+        entries.push_back({1, 0x148 + i * 8});
+    }
+    // Segment 2: run of 15 (IMM times max)
+    for (uint64_t i = 0; i < 15; ++i) {
+        entries.push_back({2, 0x08 + i * 8});
+    }
+
+    const std::vector<uint8_t> ops = build_rebase_opcodes(entries);
+    REQUIRE(!ops.empty());
+    CHECK_EQ(ops.size() % 8, size_t{0});
+
+    const std::vector<uint8_t> expected_prefix = {
+        0x11,              // SET_TYPE_IMM | POINTER
+        0x21, 0x10,        // SET_SEGMENT_AND_OFFSET_ULEB seg=1, off=0x10
+        0x51,              // DO_REBASE_IMM_TIMES | 1
+        0x43,              // ADD_ADDR_IMM_SCALED | 3 (delta 0x18)
+        0x53,              // DO_REBASE_IMM_TIMES | 3
+        0x30, 0x80, 0x02,  // ADD_ADDR_ULEB 0x100
+        0x60, 0x14,        // DO_REBASE_ULEB_TIMES 20
+        0x22, 0x08,        // SET_SEGMENT_AND_OFFSET_ULEB seg=2, off=0x08
+        0x5F,              // DO_REBASE_IMM_TIMES | 15
+        0x00,              // DONE
+    };
+    REQUIRE(ops.size() >= expected_prefix.size());
+    CHECK(std::equal(expected_prefix.begin(), expected_prefix.end(), ops.begin()));
 }

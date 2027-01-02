@@ -258,6 +258,7 @@ struct LirOperand {
         return rip_mem(sym ? std::string_view(sym) : std::string_view{}, disp, sz);
     }
     static LirOperand rip_mem(std::string&&, int32_t = 0, uint8_t = 8) = delete;
+    static LirOperand rip_mem(const std::string&, int32_t = 0, uint8_t = 8) = delete;
     static inline LirOperand slot(int32_t slot_idx, uint8_t sz = 8) noexcept {
         LirOperand op;
         op.kind = LirOperandKind::SpillSlot;
@@ -290,6 +291,7 @@ struct LirOperand {
         return symbol(name ? std::string_view(name) : std::string_view{});
     }
     static LirOperand symbol(std::string&&) = delete;
+    static LirOperand symbol(const std::string&) = delete;
     static inline LirOperand condition(x64::Condition c) noexcept {
         LirOperand op;
         op.kind = LirOperandKind::Condition;

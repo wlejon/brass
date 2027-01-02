@@ -287,6 +287,7 @@ TEST_CASE("AArch64 ISEL - Function Calls with AAPCS64 Registers and Clobber Mask
 
         // Return register X0
         CHECK_EQ(call_inst->defs.size(), size_t(1));
+        REQUIRE(!call_inst->def_constraints.empty());
         CHECK(call_inst->def_constraints[0].has_fixed_preg);
         CHECK_EQ(call_inst->def_constraints[0].fixed_preg.as_aarch64_gpr(), GPR::X0);
 

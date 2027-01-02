@@ -15,7 +15,10 @@ constexpr uint8_t REBASE_TYPE_POINTER = 1;
 constexpr uint8_t REBASE_OPCODE_DONE = 0x00;
 constexpr uint8_t REBASE_OPCODE_SET_TYPE_IMM = 0x10;
 constexpr uint8_t REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB = 0x20;
+constexpr uint8_t REBASE_OPCODE_ADD_ADDR_ULEB = 0x30;
+constexpr uint8_t REBASE_OPCODE_ADD_ADDR_IMM_SCALED = 0x40;
 constexpr uint8_t REBASE_OPCODE_DO_REBASE_IMM_TIMES = 0x50;
+constexpr uint8_t REBASE_OPCODE_DO_REBASE_ULEB_TIMES = 0x60;
 
 constexpr uint8_t BIND_TYPE_POINTER = 1;
 constexpr uint8_t BIND_OPCODE_DONE = 0x00;
@@ -152,12 +155,50 @@ std::vector<uint8_t> build_rebase_opcodes(std::vector<RebaseEntry> entries) {
     std::sort(entries.begin(), entries.end(), [](const RebaseEntry& a, const RebaseEntry& b) {
         return a.segment != b.segment ? a.segment < b.segment : a.offset < b.offset;
     });
+    entries.erase(std::unique(entries.begin(), entries.end(), [](const RebaseEntry& a, const RebaseEntry& b) {
+        return a.segment == b.segment && a.offset == b.offset;
+    }), entries.end());
+
     std::vector<uint8_t> out;
     write_u8(out, REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER);
-    for (const auto& e : entries) {
-        write_u8(out, static_cast<uint8_t>(REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | (e.segment & 0xF)));
-        encode_uleb128(out, e.offset);
-        write_u8(out, REBASE_OPCODE_DO_REBASE_IMM_TIMES | 1);
+    bool have_cur = false;
+    uint8_t cur_seg = 0;
+    uint64_t cur_off = 0;
+    for (size_t i = 0; i < entries.size(); ) {
+        const uint8_t seg = entries[i].segment;
+        const uint64_t run_start = entries[i].offset;
+        size_t j = i + 1;
+        while (j < entries.size() && entries[j].segment == seg &&
+               entries[j].offset == entries[j - 1].offset + 8) {
+            ++j;
+        }
+        const uint64_t run_len = static_cast<uint64_t>(j - i);
+
+        if (!have_cur || seg != cur_seg || run_start < cur_off) {
+            write_u8(out, static_cast<uint8_t>(REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | (seg & 0xF)));
+            encode_uleb128(out, run_start);
+            have_cur = true;
+            cur_seg = seg;
+        } else {
+            const uint64_t delta = run_start - cur_off;
+            if (delta > 0) {
+                if ((delta & 7u) == 0 && (delta >> 3) >= 1 && (delta >> 3) <= 15) {
+                    write_u8(out, static_cast<uint8_t>(REBASE_OPCODE_ADD_ADDR_IMM_SCALED | (delta >> 3)));
+                } else {
+                    write_u8(out, REBASE_OPCODE_ADD_ADDR_ULEB);
+                    encode_uleb128(out, delta);
+                }
+            }
+        }
+
+        if (run_len <= 15) {
+            write_u8(out, static_cast<uint8_t>(REBASE_OPCODE_DO_REBASE_IMM_TIMES | run_len));
+        } else {
+            write_u8(out, REBASE_OPCODE_DO_REBASE_ULEB_TIMES);
+            encode_uleb128(out, run_len);
+        }
+        cur_off = run_start + run_len * 8;
+        i = j;
     }
     write_u8(out, REBASE_OPCODE_DONE);
     pad_to(out, 8);
