@@ -5,6 +5,7 @@
 #include <brass/mir/inst_opt_model.hpp>
 #include "../verify/bv_solver.hpp"
 #include <brass/mir/builder.hpp>
+#include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/dominators.hpp>
 #include <brass/mir/loop_analysis.hpp>
 #include <brass/mir/range_analysis.hpp>
@@ -334,48 +335,86 @@ bool run_mir_superopt(
     double ms_egraph = 0.0, ms_blocks = 0.0;
     g_budget = {};
 
+    fn.rebuild_cfg_predecessors();
+    DominatorTree dom(fn);
+    LoopAnalysis loops(fn, dom);
+    std::optional<RangeAnalysis> ra;
+    ra.emplace(fn, dom, loops);
+
     bool changed = false;
+    bool egraph_changed = false;
     if (opts.enable_egraph) {
         EGraphLimits eg_limits;
         eg_limits.max_enodes = opts.egraph_max_enodes;
         eg_limits.max_iters = opts.egraph_max_iters;
         eg_limits.max_sat_conflicts = opts.max_sat_conflicts;
-        changed |= run_mir_egraph_superopt(fn, mod, opts, eg_limits);
+        egraph_changed = run_mir_egraph_superopt(fn, mod, opts, eg_limits, dom, *ra);
+        changed |= egraph_changed;
     }
     ms_egraph = ms_since(t_phase);
     t_phase = clock::now();
 
-    fn.rebuild_cfg_predecessors();
-    DominatorTree dom(fn);
-    LoopAnalysis loops(fn, dom);
-    RangeAnalysis ra(fn, dom, loops);
+    if (egraph_changed) {
+        ra.emplace(fn, dom, loops);
+    }
+
+    DenseIdMap<BasicBlock, size_t> block_index(fn.current_next_block_id());
+    std::vector<std::vector<const Instruction*>> block_guards(fn.blocks().size());
+    for (size_t i = 0; i < fn.blocks().size(); ++i) {
+        const BasicBlock* b = fn.blocks()[i];
+        if (!b) continue;
+        block_index.insert(b, i);
+        for (const Instruction* inst : *b) {
+            if (inst && inst->opcode() == Opcode::guard && inst->operand(0)) {
+                block_guards[i].push_back(inst);
+            }
+        }
+    }
+
+    std::vector<const BasicBlock*> dom_chain;
+    std::vector<BVNodeId> f_nodes;
+    std::vector<uint32_t> f_vars_tmp;
+    std::vector<uint32_t> a_fact_vars, a_fact_off;
+    std::vector<uint32_t> r_fact_vars, r_fact_off;
+    std::vector<Value*> window_vals;
 
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
-
-        std::vector<const BasicBlock*> dom_chain;
-        for (const BasicBlock* d : fn.blocks()) {
-            if (d && d != bb && dom.dominates(d, bb)) {
-                dom_chain.push_back(d);
+        bool has_candidate = false;
+        for (const Instruction* inst : *bb) {
+            if (!inst || inst->has_side_effects() || !inst->produces_value()) continue;
+            const Opcode oc = inst->opcode();
+            if (oc == Opcode::iconst_i32 || oc == Opcode::iconst_i64) continue;
+            if (inst->type() == Type::i32() || inst->type() == Type::i64()) {
+                has_candidate = true;
+                break;
             }
         }
+        if (!has_candidate) continue;
+
+        dom_chain.clear();
+        for (const BasicBlock* d = dom.immediate_dominator(bb); d && d != bb; d = dom.immediate_dominator(d)) {
+            dom_chain.push_back(d);
+            if (dom_chain.size() > fn.blocks().size()) break;
+        }
+        std::sort(dom_chain.begin(), dom_chain.end(), [&](const BasicBlock* a, const BasicBlock* b) {
+            return block_index.value_or(a, 0) < block_index.value_or(b, 0);
+        });
 
         BVContext ctx;
-        SuperoptEncoder enc{ctx, ra, bb, opts.max_window_depth, {}, {}};
+        SuperoptEncoder enc{ctx, *ra, bb, opts.max_window_depth, {}, {}};
         std::vector<BVNodeId> assumptions;
+        a_fact_vars.clear(); a_fact_off.assign(1, 0);
+        r_fact_vars.clear(); r_fact_off.assign(1, 0);
 
         // Dominating guards & branch edge conditions
         for (const BasicBlock* dbb : dom_chain) {
-            for (const Instruction* inst : *dbb) {
-                if (inst && inst->opcode() == Opcode::guard && inst->operand(0)) {
-                    BVNodeId g = enc.encode_bool(inst->operand(0));
-                    if (g != kInvalidBV) assumptions.push_back(g);
-                }
+            for (const Instruction* inst : block_guards[block_index.value_or(dbb, 0)]) {
+                BVNodeId g = enc.encode_bool(inst->operand(0));
+                if (g != kInvalidBV) assumptions.push_back(g);
             }
         }
-        std::vector<const BasicBlock*> all_doms = dom_chain;
-        all_doms.push_back(bb);
-        for (const BasicBlock* anc : all_doms) {
+        auto add_edge_cond = [&](const BasicBlock* anc) {
             if (anc->predecessors().size() == 1) {
                 const BasicBlock* pred = anc->predecessors()[0];
                 const Instruction* term = pred ? pred->terminator() : nullptr;
@@ -392,9 +431,21 @@ bool run_mir_superopt(
                     }
                 }
             }
-        }
+        };
+        for (const BasicBlock* anc : dom_chain) add_edge_cond(anc);
+        add_edge_cond(bb);
+
+        auto sync_fact_cache = [&](const std::vector<BVNodeId>& facts, std::vector<uint32_t>& vars, std::vector<uint32_t>& off) {
+            while (off.size() - 1 < facts.size()) {
+                const BVNodeId fact = facts[off.size() - 1];
+                ctx.compute_cone(fact, f_nodes, f_vars_tmp);
+                vars.insert(vars.end(), f_vars_tmp.begin(), f_vars_tmp.end());
+                off.push_back(static_cast<uint32_t>(vars.size()));
+            }
+        };
 
         auto filter_path_cond = [&](BVNodeId target_bv) -> BVNodeId {
+            if (assumptions.empty() && enc.range_assumptions.empty()) return ctx.make_const(1, 1);
             verify::BVCone& sc = ctx.scratch_cone();
             ctx.compute_cone(target_bv, sc.nodes, sc.vars);
             if (sc.vars.empty()) return ctx.make_const(1, 1);
@@ -403,20 +454,22 @@ bool run_mir_superopt(
             for (uint32_t vi : sc.vars) {
                 if (vi < vseen.size()) vseen[vi] = 1;
             }
+            sync_fact_cache(assumptions, a_fact_vars, a_fact_off);
+            sync_fact_cache(enc.range_assumptions, r_fact_vars, r_fact_off);
             BVNodeId pc = ctx.make_const(1, 1);
-            auto try_add_fact = [&](BVNodeId fact) {
-                std::vector<BVNodeId> f_nodes;
-                std::vector<uint32_t> f_vars;
-                ctx.compute_cone(fact, f_nodes, f_vars);
-                for (uint32_t fvi : f_vars) {
-                    if (fvi < vseen.size() && vseen[fvi]) {
-                        pc = ctx.make_binary(BVOp::And, pc, fact, 1);
-                        return;
+            auto try_list = [&](const std::vector<BVNodeId>& facts, const std::vector<uint32_t>& vars, const std::vector<uint32_t>& off) {
+                for (size_t fi = 0; fi < facts.size(); ++fi) {
+                    for (uint32_t vi = off[fi]; vi < off[fi + 1]; ++vi) {
+                        const uint32_t fvi = vars[vi];
+                        if (fvi < vseen.size() && vseen[fvi]) {
+                            pc = ctx.make_binary(BVOp::And, pc, facts[fi], 1);
+                            break;
+                        }
                     }
                 }
             };
-            for (BVNodeId a : assumptions) try_add_fact(a);
-            for (BVNodeId r : enc.range_assumptions) try_add_fact(r);
+            try_list(assumptions, a_fact_vars, a_fact_off);
+            try_list(enc.range_assumptions, r_fact_vars, r_fact_off);
             return pc;
         };
 
@@ -426,16 +479,7 @@ bool run_mir_superopt(
         while (cur && block_queries < kMaxBlockQueries) {
             Instruction* next = cur->next();
 
-            auto build_path_cond = [&](BVNodeId target_bv) -> BVNodeId {
-                return filter_path_cond(target_bv);
-            };
-
-            auto check_equal = [&](BVNodeId path_cond, BVNodeId a, BVNodeId b) -> bool {
-                if (block_queries >= kMaxBlockQueries) return false;
-                if (a != b) ++block_queries;
-                return is_proven_equal(ctx, path_cond, a, b, opts.max_sat_conflicts, opts.stats);
-            };
-
+            std::optional<BVNodeId> path_cond_opt;
             if (cur->opcode() == Opcode::guard && cur->operand(0)) {
                 BVNodeId g = enc.encode_bool(cur->operand(0));
                 if (g != kInvalidBV) assumptions.push_back(g);
@@ -466,7 +510,15 @@ bool run_mir_superopt(
                 cur = next;
                 continue;
             }
-            BVNodeId path_cond = build_path_cond(orig_bv);
+            auto get_path_cond = [&]() -> BVNodeId {
+                if (!path_cond_opt) path_cond_opt = filter_path_cond(orig_bv);
+                return *path_cond_opt;
+            };
+            auto check_equal = [&](BVNodeId a, BVNodeId b) -> bool {
+                if (block_queries >= kMaxBlockQueries) return false;
+                if (a != b) ++block_queries;
+                return is_proven_equal(ctx, get_path_cond(), a, b, opts.max_sat_conflicts, opts.stats);
+            };
 
             std::optional<InstOptPrediction> cur_pred;
             if (opts.use_inst_opt_model) {
@@ -497,7 +549,7 @@ bool run_mir_superopt(
                 bool is_c0 = get_const_imm(op0, c0);
                 bool is_c1 = get_const_imm(op1, c1);
                 if (!is_c0 && (orig_bv == b0 || (op1 && (op1->is_instruction() || !assumptions.empty())))) {
-                    if (check_equal(path_cond, orig_bv, b0)) {
+                    if (check_equal(orig_bv, b0)) {
                         fn.retarget_guard_elim_witness(cur->result(), op0);
                         replace_all_uses(fn, cur->result(), op0);
                         if (opts.stats) opts.stats->masks_elided++;
@@ -507,7 +559,7 @@ bool run_mir_superopt(
                     }
                 }
                 if (!is_c1 && (orig_bv == b1 || (op0 && (op0->is_instruction() || !assumptions.empty())))) {
-                    if (check_equal(path_cond, orig_bv, b1)) {
+                    if (check_equal(orig_bv, b1)) {
                         fn.retarget_guard_elim_witness(cur->result(), op1);
                         replace_all_uses(fn, cur->result(), op1);
                         if (opts.stats) opts.stats->masks_elided++;
@@ -530,7 +582,7 @@ bool run_mir_superopt(
                         Value* src = inner_inst->operand(0);
                         if (src && src->type() == res_t) {
                             BVNodeId src_bv = enc.encode(src);
-                            if (check_equal(path_cond, orig_bv, src_bv)) {
+                            if (check_equal(orig_bv, src_bv)) {
                                 fn.retarget_guard_elim_witness(cur->result(), src);
                                 replace_all_uses(fn, cur->result(), src);
                                 if (opts.stats) opts.stats->extensions_elided++;
@@ -555,7 +607,7 @@ bool run_mir_superopt(
             }
             const bool is_div_mod = (op == Opcode::sdiv || op == Opcode::udiv ||
                                      op == Opcode::smod || op == Opcode::umod);
-            auto div_trap_safe = [&](BVNodeId cond) -> bool {
+            auto div_trap_safe = [&]() -> bool {
                 if (!is_div_mod || cur->operand_count() < 2) return true;
                 BVNodeId a_bv = enc.encode(cur->operand(0));
                 BVNodeId b_bv = enc.encode(cur->operand(1));
@@ -570,14 +622,14 @@ bool run_mir_superopt(
                         ctx.make_binary(BVOp::Eq, b_bv, ctx.make_const(neg1, w), 1), 1);
                     trap_cond = ctx.make_binary(BVOp::Or, trap_cond, ovf, 1);
                 }
-                BVNodeId violated = ctx.make_binary(BVOp::And, cond, trap_cond, 1);
+                BVNodeId violated = ctx.make_binary(BVOp::And, get_path_cond(), trap_cond, 1);
                 if (block_queries >= kMaxBlockQueries) return false;
                 ++block_queries;
                 if (opts.stats) opts.stats->solver_queries++;
                 return budgeted_solve(ctx, violated, opts.max_sat_conflicts).status == SolveOutcome::Unsat;
             };
             if (has_inst_op) {
-                std::vector<Value*> window_vals;
+                window_vals.clear();
                 collect_window_values(cur->result(), 0, std::min<uint32_t>(opts.max_window_depth, 3u), window_vals);
                 bool collapsed = false;
                 for (Value* cand_v : window_vals) {
@@ -589,7 +641,7 @@ bool run_mir_superopt(
                     if (is_direct_op && orig_bv != cand_bv && assumptions.empty()) {
                         continue;
                     }
-                    if (check_equal(path_cond, orig_bv, cand_bv) && div_trap_safe(path_cond)) {
+                    if (check_equal(orig_bv, cand_bv) && div_trap_safe()) {
                         fn.retarget_guard_elim_witness(cur->result(), cand_v);
                         replace_all_uses(fn, cur->result(), cand_v);
                         if (opts.stats) opts.stats->dags_synthesized++;
@@ -618,7 +670,7 @@ bool run_mir_superopt(
                         BVNodeId lhs_bv = enc.encode(lhs);
                         if (op == Opcode::sdiv || op == Opcode::udiv) {
                             BVNodeId cand_bv = ctx.make_binary(BVOp::LShr, lhs_bv, ctx.make_const(sh, w), w);
-                            if (check_equal(path_cond, orig_bv, cand_bv)) {
+                            if (check_equal(orig_bv, cand_bv)) {
                                 Builder b(mod);
                                 b.set_function(&fn);
                                 b.position_before(cur);
@@ -635,7 +687,7 @@ bool run_mir_superopt(
                         } else {
                             uint64_t mask_bits = udiv_imm - 1;
                             BVNodeId cand_bv = ctx.make_binary(BVOp::And, lhs_bv, ctx.make_const(mask_bits, w), w);
-                            if (check_equal(path_cond, orig_bv, cand_bv)) {
+                            if (check_equal(orig_bv, cand_bv)) {
                                 Builder b(mod);
                                 b.set_function(&fn);
                                 b.position_before(cur);
@@ -658,7 +710,7 @@ bool run_mir_superopt(
                             ++block_queries;
                             if (opts.stats) opts.stats->solver_queries++;
                             BVNodeId neg = ctx.make_binary(BVOp::Slt, lhs_bv, ctx.make_const(0, 32), 1);
-                            BVNodeId bad = ctx.make_binary(BVOp::And, path_cond, neg, 1);
+                            BVNodeId bad = ctx.make_binary(BVOp::And, get_path_cond(), neg, 1);
                             return budgeted_solve(ctx, bad, opts.max_sat_conflicts).status == SolveOutcome::Unsat;
                         };
                         if (Value* repl = detail::try_lower_const_div_i32_mir(
@@ -701,7 +753,7 @@ bool run_mir_superopt(
                     BVOp bop = (op == Opcode::and_) ? BVOp::And : (op == Opcode::or_) ? BVOp::Or
                              : (op == Opcode::xor_) ? BVOp::Xor : BVOp::Add;
                     BVNodeId cand_bv = ctx.make_binary(bop, x_bv, ctx.make_const(comb, w), w);
-                    if (check_equal(path_cond, orig_bv, cand_bv)) {
+                    if (check_equal(orig_bv, cand_bv)) {
                         Builder b(mod);
                         b.set_function(&fn);
                         b.position_before(cur);
@@ -751,7 +803,7 @@ bool run_mir_superopt(
                             BVNodeId r1_bv = enc.encode(rem1);
                             BVNodeId comb_bv = ctx.make_binary(outer_bop, r0_bv, r1_bv, w);
                             BVNodeId cand_bv = ctx.make_binary(inner_bop, sh_bv, comb_bv, w);
-                            if (check_equal(path_cond, orig_bv, cand_bv)) {
+                            if (check_equal(orig_bv, cand_bv)) {
                                 Builder b(mod);
                                 b.set_function(&fn);
                                 b.position_before(cur);
@@ -785,7 +837,7 @@ bool run_mir_superopt(
                     BVOp inner_bop = (op == Opcode::and_) ? BVOp::Or : BVOp::And;
                     BVNodeId inner_bv = ctx.make_binary(inner_bop, enc.encode(x), enc.encode(y), w);
                     BVNodeId cand_bv = ctx.make_unary(BVOp::Not, inner_bv, w);
-                    if (check_equal(path_cond, orig_bv, cand_bv)) {
+                    if (check_equal(orig_bv, cand_bv)) {
                         Builder b(mod);
                         b.set_function(&fn);
                         b.position_before(cur);

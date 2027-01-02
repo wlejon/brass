@@ -486,6 +486,17 @@ bool extract_min_cost_learned(
     const OnlineCostCalibrator* cal = nullptr,
     float* out_predicted_cost = nullptr);
 
+class DominatorTree;
+class RangeAnalysis;
+
+bool run_mir_egraph_superopt(
+    Function& fn,
+    Module& mod,
+    const SuperoptOptions& opts,
+    const EGraphLimits& limits,
+    const DominatorTree& dom,
+    const RangeAnalysis& ra);
+
 bool run_mir_egraph_superopt(
     Function& fn,
     Module& mod,

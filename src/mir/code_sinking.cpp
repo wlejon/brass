@@ -1,6 +1,7 @@
 #include <brass/mir/code_sinking.hpp>
 
 #include <brass/mir/critical_edge.hpp>
+#include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/dominators.hpp>
 #include <brass/mir/gc_refs.hpp>
 #include <brass/mir/loop_analysis.hpp>
@@ -59,12 +60,18 @@ bool sinkable(const Instruction& inst, bool gc_after) {
 // More exits than this reading one value and it stays where it is.
 constexpr size_t kMaxCopies = 4;
 
+using ResumedSet = DenseIdMap<BasicBlock, uint8_t>;
+
+bool is_resumed(const ResumedSet& resumed, const BasicBlock* bb) noexcept {
+    return !resumed.empty() && resumed.contains(bb);
+}
+
 // The one successor of `bb` an instruction of it may sink into when every
 // use lies there: a block entered only from `bb`, by one edge that carries no
 // arguments. A deoptimization's resume target (`resumed`) is entered from
 // outside the graph as well.
-bool edge_takes(const BasicBlock* bb, const BasicBlock* succ, const std::unordered_set<const BasicBlock*>& resumed) {
-    if (succ == bb || succ->param_count() != 0 || resumed.count(succ) != 0) return false;
+bool edge_takes(const BasicBlock* bb, const BasicBlock* succ, const ResumedSet& resumed) {
+    if (succ == bb || succ->param_count() != 0 || is_resumed(resumed, succ)) return false;
     if (succ->head() && succ->head()->opcode() == Opcode::landing_pad) return false;
     const auto& preds = succ->predecessors();
     if (preds.size() != 1 || preds[0] != bb) return false;
@@ -76,11 +83,11 @@ bool edge_takes(const BasicBlock* bb, const BasicBlock* succ, const std::unorder
 // A block entered by one edge needs no parameters: each is the argument the
 // edge passes. A split edge's block is left with them (critical_edge.hpp),
 // and with them it is a block nothing can be moved into ahead of its branch.
-void forward_single_edge_params(Function& fn, const std::unordered_set<const BasicBlock*>& resumed) {
-    std::unordered_map<const Value*, Value*> is;
+void forward_single_edge_params(Function& fn, const ResumedSet& resumed) {
+    DenseIdMap<Value, Value*> is;
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb || bb == fn.entry_block() || bb->param_count() == 0 || bb->predecessors().size() != 1) continue;
-        if (resumed.count(bb) != 0) continue;
+        if (is_resumed(resumed, bb)) continue;
         Instruction* term = bb->predecessors()[0]->terminator();
         if (!term || term->opcode() == Opcode::invoke) continue;
         BranchTarget* edge = nullptr;
@@ -101,12 +108,37 @@ void forward_single_edge_params(Function& fn, const std::unordered_set<const Bas
         if (!bb) continue;
         for (Instruction* inst : *bb) {
             for_each_use_slot(*inst, [&](Value*& v) {
-                // An argument may itself be a forwarded parameter.
-                for (auto it = is.find(v); it != is.end(); it = is.find(v)) v = it->second;
+                // An argument may itself be a forwarded parameter; for_each_use_slot visits null slots.
+                for (Value** found = v ? is.find(v) : nullptr; found != nullptr; found = v ? is.find(v) : nullptr) {
+                    v = *found;
+                }
             });
         }
     }
 }
+
+// Reusable stamp table keyed by BasicBlock pointer via DenseIdMap.
+struct BlockStamps {
+    DenseIdMap<BasicBlock, uint32_t> stamps;
+    uint32_t cur = 0;
+    explicit BlockStamps(size_t ids = 0) : stamps(ids) {}
+    void next_gen() {
+        if (++cur == 0) {
+            stamps.clear();
+            cur = 1;
+        }
+    }
+    bool mark(const BasicBlock* bb) {
+        uint32_t& s = stamps[bb];
+        if (s == cur) return false;
+        s = cur;
+        return true;
+    }
+    bool has(const BasicBlock* bb) const {
+        const uint32_t* s = stamps.find(bb);
+        return s != nullptr && *s == cur;
+    }
+};
 
 // More blocks than this between a value and the join that reads it and it
 // stays where it is.
@@ -118,22 +150,26 @@ constexpr size_t kMaxJoinRegion = 16;
 // it); an edge out of them or out of `bb` to anywhere else is a path that
 // goes without the value.
 BasicBlock* join_that_takes(const BasicBlock* bb, const std::vector<Instruction*>& users,
-                            const std::unordered_set<const BasicBlock*>& resumed) {
+                            const ResumedSet& resumed,
+                            BlockStamps& between_stamps,
+                            std::vector<const BasicBlock*>& between,
+                            std::vector<const BasicBlock*>& work) {
     BasicBlock* join = users.front()->parent();
     for (const Instruction* u : users) {
         if (u->parent() != join) return nullptr;
     }
-    if (join == bb || resumed.count(join) != 0) return nullptr;
+    if (join == bb || is_resumed(resumed, join)) return nullptr;
     if (join->head() && join->head()->opcode() == Opcode::landing_pad) return nullptr;
-    std::vector<const BasicBlock*> between;
-    std::vector<const BasicBlock*> work{join};
+    between_stamps.next_gen();
+    between.clear();
+    work.assign(1, join);
     while (!work.empty()) {
         const BasicBlock* at = work.back();
         work.pop_back();
         for (const BasicBlock* p : at->predecessors()) {
             if (p == join) return nullptr;
-            if (p == bb || std::find(between.begin(), between.end(), p) != between.end()) continue;
-            if (between.size() == kMaxJoinRegion || resumed.count(p) != 0) return nullptr;
+            if (p == bb || !between_stamps.mark(p)) continue;
+            if (between.size() == kMaxJoinRegion || is_resumed(resumed, p)) return nullptr;
             for (const Instruction* inst : *p) {
                 if (may_trigger_gc(*inst)) return nullptr;
             }
@@ -143,7 +179,7 @@ BasicBlock* join_that_takes(const BasicBlock* bb, const std::vector<Instruction*
     }
     auto leaves = [&](const BasicBlock* from) {
         for (const BasicBlock* s : from->successors()) {
-            if (s != join && std::find(between.begin(), between.end(), s) == between.end()) return true;
+            if (s != join && !between_stamps.has(s)) return true;
         }
         return false;
     };
@@ -211,7 +247,7 @@ bool matches_overflow_sum(const Instruction& check, const Instruction& cand) {
     return cand.opcode() != Opcode::sub && same_val_or_i32_imm(x, b) && same_val_or_i32_imm(y, a);
 }
 
-using UserMap = std::unordered_map<const Value*, std::vector<Instruction*>>;
+using UserMap = DenseIdMap<Value, std::vector<Instruction*>>;
 
 bool is_cmp_or_overflow_val(const Value* v) {
     const Instruction* def = v && v->is_instruction() ? v->defining_instruction() : nullptr;
@@ -227,8 +263,8 @@ bool find_overflow_branch(const Instruction& term, const UserMap& users, const I
     for (int depth = 0; depth < 6 && cond; ++depth) {
         const Instruction* def = cond->is_instruction() ? cond->defining_instruction() : nullptr;
         if (!def || def->parent() != bb || def->operand_count() != 2) return false;
-        const auto u = users.find(cond);
-        if (u == users.end() || u->second.size() != 1) return false;
+        const std::vector<Instruction*>* u = users.find(cond);
+        if (!u || u->size() != 1) return false;
         const Value* a = def->operand(0);
         const Value* b = def->operand(1);
         int64_t ia = 0, ib = 0;
@@ -315,9 +351,9 @@ bool inputs_within(const Instruction& inst, const UserMap& users, size_t limit, 
                     def->opcode() == Opcode::fconst_f64)) {
             continue;
         }
-        const auto u = users.find(v);
-        if (def && depth < 4 && def->parent() == inst.parent() && sinkable(*def, false) && u != users.end() &&
-            std::all_of(u->second.begin(), u->second.end(), [&](const Instruction* r) { return r == &inst; })) {
+        const std::vector<Instruction*>* u = users.find(v);
+        if (def && depth < 4 && def->parent() == inst.parent() && sinkable(*def, false) && u != nullptr &&
+            std::all_of(u->begin(), u->end(), [&](const Instruction* r) { return r == &inst; })) {
             if (!inputs_within(*def, users, limit, inputs, depth + 1)) return false;
             continue;
         }
@@ -332,49 +368,51 @@ bool inputs_within(const Instruction& inst, const UserMap& users, size_t limit, 
 constexpr size_t kMaxReadRegion = 256;
 
 // Each block's innermost loop.
-using LoopOf = std::unordered_map<const BasicBlock*, const LoopInfo*>;
+using LoopOf = DenseIdMap<BasicBlock, const LoopInfo*>;
 
-// The blocks holding `users`, when a copy at the head of each can stand for
-// the value: `bb` dominates every one, none is in a loop `bb` is outside of
-// (it would run there once a turn), and some path out of `bb` returns to it
-// or leaves the function passing none of them, which is the path that stops
-// paying. Else empty.
-std::vector<BasicBlock*> blocks_that_read(const BasicBlock* bb, const std::vector<Instruction*>& users,
-                                          const DominatorTree& dom, const LoopOf& loop_of,
-                                          const std::unordered_set<const BasicBlock*>& resumed) {
-    std::vector<BasicBlock*> readers;
-    // A copy in a cold block is code size off the path that runs, so only
-    // the hot readers count against kMaxCopies (an index boxed for five
-    // slow-path calls goes to all five).
+// Collect the blocks holding `users` if a copy at the head of each can stand
+// for the value (without yet running the reachability BFS).
+bool collect_readers(const BasicBlock* bb, const std::vector<Instruction*>& users,
+                     const DominatorTree& dom, const LoopOf& loop_of,
+                     const ResumedSet& resumed,
+                     BlockStamps& reader_stamps,
+                     std::vector<BasicBlock*>& readers) {
+    reader_stamps.next_gen();
+    readers.clear();
     size_t hot_readers = 0;
     for (Instruction* u : users) {
         BasicBlock* at = u->parent();
-        if (std::find(readers.begin(), readers.end(), at) != readers.end()) continue;
-        if (at == bb || resumed.count(at) != 0 || !dom.dominates(bb, at)) return {};
-        if (!at->is_cold() && hot_readers++ == kMaxCopies) return {};
-        if (at->head() && at->head()->opcode() == Opcode::landing_pad) return {};
-        const auto loop = loop_of.find(at);
-        if (loop != loop_of.end() && !loop->second->contains(bb)) return {};
+        if (!reader_stamps.mark(at)) continue;
+        if (at == bb || is_resumed(resumed, at) || !dom.dominates(bb, at)) return false;
+        if (!at->is_cold() && hot_readers++ == kMaxCopies) return false;
+        if (at->head() && at->head()->opcode() == Opcode::landing_pad) return false;
+        if (const LoopInfo* const* loop = loop_of.find(at)) {
+            if (!(*loop)->contains(bb)) return false;
+        }
         readers.push_back(at);
     }
-    std::unordered_set<const BasicBlock*> seen;
-    std::vector<const BasicBlock*> work{bb};
+    return !readers.empty();
+}
+
+// True if some path out of `bb` returns to `bb` or leaves the function
+// passing none of the blocks marked in `reader_stamps`.
+bool has_bypass_path(const BasicBlock* bb, const BlockStamps& reader_stamps,
+                     BlockStamps& seen_stamps, std::vector<const BasicBlock*>& work) {
+    seen_stamps.next_gen();
+    work.assign(1, bb);
     for (size_t next = 0; next < work.size(); ++next) {
         const auto succs = work[next]->successors();
-        if (succs.empty()) return readers;
+        if (succs.empty()) return true;
         for (const BasicBlock* s : succs) {
             if (!s) continue;
-            if (s == bb) return readers;
-            // From a hot block the path that stops paying is looked for among
-            // hot blocks: a path found there is one, and a large function's
-            // cold slow paths would use up the region before the loop closes.
+            if (s == bb) return true;
             if (s->is_cold() && !bb->is_cold()) continue;
-            if (std::find(readers.begin(), readers.end(), s) != readers.end() || !seen.insert(s).second) continue;
-            if (work.size() == kMaxReadRegion) return {};
+            if (reader_stamps.has(s) || !seen_stamps.mark(s)) continue;
+            if (work.size() == kMaxReadRegion) return false;
             work.push_back(s);
         }
     }
-    return {};
+    return false;
 }
 
 } // namespace
@@ -383,19 +421,32 @@ size_t sink_code(Function& fn) {
     if (fn.blocks().empty() || !fn.entry_block()) return 0;
     split_critical_edges(fn);
     fn.rebuild_cfg_predecessors();
-    std::unordered_set<const BasicBlock*> resumed;
-    for (const auto& rp : fn.resume_points()) {
-        if (rp.second) resumed.insert(rp.second);
+    ResumedSet resumed;
+    if (!fn.resume_points().empty()) {
+        resumed.reserve(fn.current_next_block_id());
+        for (const auto& rp : fn.resume_points()) {
+            if (rp.second) resumed[rp.second] = 1;
+        }
     }
     forward_single_edge_params(fn, resumed);
+
+    bool any_multi_succ = false;
+    for (const BasicBlock* b : fn.blocks()) {
+        if (b && b->successors().size() >= 2) {
+            any_multi_succ = true;
+            break;
+        }
+    }
+    if (!any_multi_succ) return 0;
+
     const DominatorTree dom(fn);
     const LoopAnalysis loops(fn, dom);
-    LoopOf loop_of;
+    LoopOf loop_of(fn.current_next_block_id());
     for (const LoopInfo* loop : loops.post_order_loops()) {
-        for (const BasicBlock* b : loop->blocks()) loop_of.emplace(b, loop);
+        for (const BasicBlock* b : loop->blocks()) loop_of.insert(b, loop);
     }
 
-    UserMap users;
+    UserMap users(fn.current_next_value_id());
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
         for (Instruction* inst : *bb) {
@@ -405,6 +456,16 @@ size_t sink_code(Function& fn) {
     std::unordered_set<const Instruction*> pinned;
     std::unordered_map<const Instruction*, const BasicBlock*> pin_in_pass;
     collect_overflow_pairs(fn, users, pinned, pin_in_pass);
+
+    std::vector<BasicBlock*> targets;
+    std::vector<std::pair<BasicBlock*, std::vector<Instruction*>>> groups;
+    std::vector<BasicBlock*> readers;
+    std::vector<const BasicBlock*> work;
+    std::vector<const BasicBlock*> between;
+    std::vector<const Value*> inputs;
+    BlockStamps reader_stamps(fn.current_next_block_id());
+    BlockStamps seen_stamps(fn.current_next_block_id());
+    BlockStamps between_stamps(fn.current_next_block_id());
 
     size_t moved = 0;
     // Dominator preorder: what a block receives is weighed again against its
@@ -418,143 +479,147 @@ size_t sink_code(Function& fn) {
         BasicBlock* bb = const_cast<BasicBlock*>(cbb);
         Instruction* term = bb->terminator();
         if (!term) continue;
-        std::vector<BasicBlock*> targets;
-        for_each_edge(*term, [&](const BranchTarget& t) {
-            if (edge_takes(bb, t.block, resumed)) targets.push_back(t.block);
-        });
-        if (bb->successors().size() < 2) continue;
+        const size_t num_succs = bb->successors().size();
+        if (num_succs < 2) continue;
+        if (!to_readers) {
+            targets.clear();
+            for_each_edge(*term, [&](const BranchTarget& t) {
+                if (edge_takes(bb, t.block, resumed)) targets.push_back(t.block);
+            });
+        }
 
         bool gc_after = may_trigger_gc(*term);
         for (Instruction* inst = term->prev(); inst;) {
             Instruction* prev = inst->prev();
-            const auto it = users.find(inst->result());
-            if (pinned.count(inst) != 0) {
-                // Keep overflow-matched arithmetic beside its check for X64ISel::matching_sum.
-            } else if (!to_readers && sinkable(*inst, gc_after) && it != users.end() && !it->second.empty()) {
-                // Each use's edge: the target that dominates it.
-                std::vector<std::pair<BasicBlock*, std::vector<Instruction*>>> groups;
-                bool all = true;
-                for (Instruction* u : it->second) {
-                    BasicBlock* at = nullptr;
-                    if (u->parent() != bb) {
-                        for (BasicBlock* t : targets) {
-                            if (dom.dominates(t, u->parent())) {
-                                at = t;
-                                break;
+            Value* res = inst->result();
+            if (res && (pinned.empty() || pinned.count(inst) == 0) &&
+                (!to_readers || inst->opcode() != Opcode::bitcast_tagged_i64) &&
+                sinkable(*inst, gc_after)) {
+                std::vector<Instruction*>* use_list = users.find(res);
+                if (use_list && !use_list->empty() && !to_readers) {
+                    // Each use's edge: the target that dominates it.
+                    groups.clear();
+                    bool all = true;
+                    for (Instruction* u : *use_list) {
+                        BasicBlock* at = nullptr;
+                        if (u->parent() != bb) {
+                            for (BasicBlock* t : targets) {
+                                if (dom.dominates(t, u->parent())) {
+                                    at = t;
+                                    break;
+                                }
                             }
                         }
+                        if (!at) {
+                            all = false;
+                            break;
+                        }
+                        auto g = std::find_if(groups.begin(), groups.end(), [&](const auto& e) { return e.first == at; });
+                        if (g == groups.end()) g = groups.insert(groups.end(), {at, {}});
+                        g->second.push_back(u);
                     }
-                    if (!at) {
-                        all = false;
-                        break;
+                    // Copies pay when an edge goes without one, or when one lands
+                    // in a block that only passes it on, to be weighed again
+                    // there; a copy for every edge, each read at once, is the
+                    // same work in more code.
+                    bool pays = all && groups.size() <= kMaxCopies;
+                    if (pays && groups.size() > 1 && groups.size() == num_succs) {
+                        pays = false;
+                        for (const auto& [at, us] : groups) {
+                            const BasicBlock* t = at;
+                            pays = pays || std::none_of(us.begin(), us.end(),
+                                                        [&](const Instruction* u) { return u->parent() == t; });
+                        }
+                        // A comparison read only as selects' conditions goes with
+                        // them: beside its select it is the select's flags, a
+                        // block above it is a byte made there and tested here.
+                        pays = pays || (is_comparison(inst->opcode()) &&
+                                        std::all_of(use_list->begin(), use_list->end(), [&](const Instruction* u) {
+                                            return is_select(u->opcode()) && u->operand(0) == res &&
+                                                   u->operand(1) != res && u->operand(2) != res;
+                                        }));
                     }
-                    auto g = std::find_if(groups.begin(), groups.end(), [&](const auto& e) { return e.first == at; });
-                    if (g == groups.end()) g = groups.insert(groups.end(), {at, {}});
-                    g->second.push_back(u);
-                }
-                // Copies pay when an edge goes without one, or when one lands
-                // in a block that only passes it on, to be weighed again
-                // there; a copy for every edge, each read at once, is the
-                // same work in more code.
-                bool pays = all && groups.size() <= kMaxCopies;
-                if (pays && groups.size() > 1 && groups.size() == bb->successors().size()) {
-                    pays = false;
-                    for (const auto& [at, us] : groups) {
-                        const BasicBlock* t = at;
-                        pays = pays || std::none_of(us.begin(), us.end(),
-                                                    [&](const Instruction* u) { return u->parent() == t; });
-                    }
-                    // A comparison read only as selects' conditions goes with
-                    // them: beside its select it is the select's flags, a
-                    // block above it is a byte made there and tested here.
-                    pays = pays || (is_comparison(inst->opcode()) &&
-                                    std::all_of(it->second.begin(), it->second.end(), [&](const Instruction* u) {
-                                        return is_select(u->opcode()) && u->operand(0) == inst->result() &&
-                                               u->operand(1) != inst->result() && u->operand(2) != inst->result();
-                                    }));
-                }
-                // A bitcast_tagged_i64 of a value made in this block shares one
-                // vreg with its source (X64ISel::name_tagged_sources); cloning
-                // it onto multiple edges breaks that coalescing and forces copies.
-                const bool tied_box = inst->opcode() == Opcode::bitcast_tagged_i64 && inst->operand_count() == 1 &&
-                                      defined_in_block(inst->operand(0), bb);
-                if (tied_box && groups.size() > 1) pays = false;
-                if (pays) {
-                    // One edge is taken, so one copy runs where one ran.
-                    for (size_t i = 1; i < groups.size(); ++i) {
-                        ir::ValueMap values;
-                        Instruction* copy = ir::clone_instruction(fn, *inst, values, {});
-                        groups[i].first->prepend_instruction(copy);
-                        for (Instruction* u : groups[i].second) replace_uses_in(*u, inst->result(), copy->result());
-                        users[copy->result()] = std::move(groups[i].second);
-                        for (Value* v : inst->operands()) users[v].push_back(copy);
-                    }
-                    bb->remove_instruction(inst);
-                    groups[0].first->prepend_instruction(inst);
-                    users[inst->result()] = std::move(groups[0].second);
-                    if (groups.size() == 1) {
-                        if (auto pit = pin_in_pass.find(inst); pit != pin_in_pass.end() && pit->second == groups[0].first) {
-                            pinned.insert(inst);
+                    // A bitcast_tagged_i64 of a value made in this block shares one
+                    // vreg with its source (X64ISel::name_tagged_sources); cloning
+                    // it onto multiple edges breaks that coalescing and forces copies.
+                    const bool tied_box = inst->opcode() == Opcode::bitcast_tagged_i64 && inst->operand_count() == 1 &&
+                                          defined_in_block(inst->operand(0), bb);
+                    if (tied_box && groups.size() > 1) pays = false;
+                    if (pays) {
+                        // One edge is taken, so one copy runs where one ran.
+                        for (size_t i = 1; i < groups.size(); ++i) {
+                            ir::ValueMap values;
+                            Instruction* copy = ir::clone_instruction(fn, *inst, values, {});
+                            groups[i].first->prepend_instruction(copy);
+                            for (Instruction* u : groups[i].second) replace_uses_in(*u, res, copy->result());
+                            users[copy->result()] = std::move(groups[i].second);
+                            for (Value* v : inst->operands()) users[v].push_back(copy);
+                        }
+                        bb->remove_instruction(inst);
+                        groups[0].first->prepend_instruction(inst);
+                        users[res] = std::move(groups[0].second);
+                        if (groups.size() == 1) {
+                            if (auto pit = pin_in_pass.find(inst); pit != pin_in_pass.end() && pit->second == groups[0].first) {
+                                pinned.insert(inst);
+                            }
+                        }
+                        moved += groups.size();
+                    } else if (!tied_box) {
+                        if (BasicBlock* join = gc_after ? nullptr : join_that_takes(bb, *use_list, resumed, between_stamps, between, work)) {
+                            bb->remove_instruction(inst);
+                            join->prepend_instruction(inst);
+                            ++moved;
                         }
                     }
-                    moved += groups.size();
-                } else if (!tied_box) {
-                    if (BasicBlock* join = gc_after ? nullptr : join_that_takes(bb, it->second, resumed)) {
-                        bb->remove_instruction(inst);
-                        join->prepend_instruction(inst);
-                        ++moved;
-                    }
-                }
-            } else if (to_readers && sinkable(*inst, gc_after) && it != users.end() && !it->second.empty() &&
-                       inst->opcode() != Opcode::bitcast_tagged_i64) {
-                const std::vector<BasicBlock*> readers = blocks_that_read(bb, it->second, dom, loop_of, resumed);
-                if (!readers.empty()) {
-                    const bool all_cold = !bb->is_cold() &&
-                                          std::all_of(readers.begin(), readers.end(),
-                                                      [](const BasicBlock* r) { return r->is_cold(); });
-                    std::vector<const Value*> inputs;
-                    bool ok = inputs_within(*inst, users, 1, inputs);
-                    if (!ok && all_cold && readers.size() <= 8) {
+                } else if (use_list && !use_list->empty() && to_readers) {
+                    if (collect_readers(bb, *use_list, dom, loop_of, resumed, reader_stamps, readers)) {
+                        const bool all_cold = !bb->is_cold() &&
+                                              std::all_of(readers.begin(), readers.end(),
+                                                          [](const BasicBlock* r) { return r->is_cold(); });
                         inputs.clear();
-                        if (inputs_within(*inst, users, 4, inputs)) {
-                            size_t cold_only_inputs = 0;
-                            for (const Value* v : inputs) {
-                                const auto uit = users.find(v);
-                                bool other_hot = false;
-                                if (uit != users.end()) {
-                                    for (const Instruction* u : uit->second) {
-                                        if (u != inst && u->parent() && !u->parent()->is_cold()) {
-                                            other_hot = true;
-                                            break;
+                        bool ok = inputs_within(*inst, users, 1, inputs);
+                        if (!ok && all_cold && readers.size() <= 8) {
+                            inputs.clear();
+                            if (inputs_within(*inst, users, 4, inputs)) {
+                                size_t cold_only_inputs = 0;
+                                for (const Value* v : inputs) {
+                                    const std::vector<Instruction*>* uit = users.find(v);
+                                    bool other_hot = false;
+                                    if (uit) {
+                                        for (const Instruction* u : *uit) {
+                                            if (u != inst && u->parent() && !u->parent()->is_cold()) {
+                                                other_hot = true;
+                                                break;
+                                            }
                                         }
                                     }
+                                    if (!other_hot) ++cold_only_inputs;
                                 }
-                                if (!other_hot) ++cold_only_inputs;
+                                ok = cold_only_inputs <= 2;
                             }
-                            ok = cold_only_inputs <= 2;
                         }
-                    }
-                    if (ok) {
-                        std::vector<Instruction*> all_users = std::move(it->second);
-                        for (size_t i = 0; i < readers.size(); ++i) {
-                            Instruction* at = inst;
-                            if (i != 0) {
-                                ir::ValueMap values;
-                                at = ir::clone_instruction(fn, *inst, values, {});
-                                for (Value* v : inst->operands()) users[v].push_back(at);
-                            } else {
-                                bb->remove_instruction(inst);
+                        if (ok && has_bypass_path(bb, reader_stamps, seen_stamps, work)) {
+                            std::vector<Instruction*> all_users = std::move(*use_list);
+                            for (size_t i = 0; i < readers.size(); ++i) {
+                                Instruction* at = inst;
+                                if (i != 0) {
+                                    ir::ValueMap values;
+                                    at = ir::clone_instruction(fn, *inst, values, {});
+                                    for (Value* v : inst->operands()) users[v].push_back(at);
+                                } else {
+                                    bb->remove_instruction(inst);
+                                }
+                                readers[i]->prepend_instruction(at);
+                                std::vector<Instruction*> mine;
+                                for (Instruction* u : all_users) {
+                                    if (u->parent() != readers[i]) continue;
+                                    if (i != 0) replace_uses_in(*u, res, at->result());
+                                    mine.push_back(u);
+                                }
+                                users[at->result()] = std::move(mine);
                             }
-                            readers[i]->prepend_instruction(at);
-                            std::vector<Instruction*> mine;
-                            for (Instruction* u : all_users) {
-                                if (u->parent() != readers[i]) continue;
-                                if (i != 0) replace_uses_in(*u, inst->result(), at->result());
-                                mine.push_back(u);
-                            }
-                            users[at->result()] = std::move(mine);
+                            moved += readers.size();
                         }
-                        moved += readers.size();
                     }
                 }
             }

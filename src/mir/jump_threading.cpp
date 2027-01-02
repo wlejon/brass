@@ -1,4 +1,5 @@
 #include <brass/mir/jump_threading.hpp>
+#include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/dominators.hpp>
 #include <brass/mir/builder.hpp>
 #include <brass/mir/cfg_simplify.hpp>
@@ -136,6 +137,7 @@ struct ThreadingState {
         if (!dom_) dom_ = std::make_unique<DominatorTree>(fn);
         return *dom_;
     }
+    bool has_dom() const noexcept { return dom_ != nullptr; }
     void dom_changed() {
         dom_.reset();
     }
@@ -146,8 +148,9 @@ struct ThreadingState {
 
     Function& fn;
     IdMarks<Value> values;
+    IdMarks<Value> seen_escaping;
     IdMarks<BasicBlock> blocks;
-    std::vector<const BasicBlock*> work;
+    std::vector<BasicBlock*> work;
     // The values read in a block other than their home block (a block
     // parameter's block, an instruction's parent), when outside_built.
     IdMarks<Value> outside;
@@ -167,7 +170,7 @@ bool values_used_outside(ThreadingState& st, const BasicBlock* B);
 //
 // The walk of the region reachable from `dest` and the scan of its blocks
 // mark blocks and values by id rather than in hash sets.
-bool collect_escaping_defs(ThreadingState& st, const BasicBlock* B, const BasicBlock* dest,
+bool collect_escaping_defs(ThreadingState& st, const BasicBlock* B, BasicBlock* dest,
                            std::vector<Value*>& escaping) {
     if (!values_used_outside(st, B)) return true;
     st.values.clear();
@@ -179,15 +182,15 @@ bool collect_escaping_defs(ThreadingState& st, const BasicBlock* B, const BasicB
     st.blocks.mark(dest);
     st.work.assign(1, dest);
     for (size_t wi = 0; wi < st.work.size(); ++wi) {
-        const BasicBlock* bb = st.work[wi];
-        for (const BasicBlock* s : bb->successors()) {
+        BasicBlock* bb = st.work[wi];
+        for (BasicBlock* s : bb->successors()) {
             if (s && !st.blocks.has(s)) {
                 st.blocks.mark(s);
                 st.work.push_back(s);
             }
         }
     }
-    std::vector<const Value*> seen;
+    st.seen_escaping.clear();
     bool ok = true;
     for (const BasicBlock* Z : st.work) {
         if (!Z || Z == B) continue;
@@ -198,8 +201,8 @@ bool collect_escaping_defs(ThreadingState& st, const BasicBlock* B, const BasicB
                 if (!st.values.has(v)) return;
                 if (in_region < 0) in_region = Z == dest || st.dom().dominates(dest, Z) ? 1 : 0;
                 if (!in_region) ok = false;
-                else if (std::find(seen.begin(), seen.end(), v) == seen.end()) {
-                    seen.push_back(v);
+                else if (!st.seen_escaping.has(v)) {
+                    st.seen_escaping.mark(v);
                     escaping.push_back(v);
                 }
             });
@@ -246,73 +249,98 @@ void retarget_edge(Instruction* p_term, bool is_true_edge, bool is_false_edge, B
     }
 }
 
-bool try_thread_edge(ThreadingState& st, BasicBlock* B, BasicBlock* P) {
+enum class EdgeOutcome { Changed, LocalReject, CfgReject };
+
+void remove_pred(BasicBlock* dst, const BasicBlock* pred) {
+    auto& preds = dst->predecessors();
+    for (size_t i = 0; i < preds.size(); ++i) {
+        if (preds[i] == pred) {
+            preds.erase(preds.begin() + static_cast<std::ptrdiff_t>(i));
+            return;
+        }
+    }
+}
+
+void insert_pred_ordered(BasicBlock* dst, BasicBlock* pred, const DenseIdMap<BasicBlock, size_t>& order) {
+    auto& preds = dst->predecessors();
+    const size_t po = order.value_or(pred, SIZE_MAX);
+    auto it = preds.begin();
+    for (; it != preds.end(); ++it) {
+        if (*it == pred) return;
+        if (order.value_or(*it, SIZE_MAX) > po) break;
+    }
+    preds.insert(it, pred);
+}
+
+EdgeOutcome try_thread_edge(ThreadingState& st, BasicBlock* B, BasicBlock* P,
+                            DenseIdMap<BasicBlock, size_t>& block_order, size_t& next_order) {
     Function& fn = st.fn;
-    if (!B || !P || B == P) return false;
+    if (!B || !P || B == P) return EdgeOutcome::LocalReject;
 
     Instruction* b_term = B->terminator();
-    if (!b_term || b_term->opcode() != Opcode::br_if) return false;
+    if (!b_term || b_term->opcode() != Opcode::br_if) return EdgeOutcome::LocalReject;
 
     Value* cond = b_term->operand(0);
     const BranchTarget& tgt_true = b_term->true_target();
     const BranchTarget& tgt_false = b_term->false_target();
-    if (!tgt_true.block || !tgt_false.block) return false;
+    if (!tgt_true.block || !tgt_false.block) return EdgeOutcome::LocalReject;
 
     Instruction* p_term = P->terminator();
-    if (!p_term) return false;
+    if (!p_term) return EdgeOutcome::LocalReject;
 
-    std::vector<Value*> incoming_args;
+    const std::vector<Value*>* incoming_args_ptr = nullptr;
     bool is_true_edge = false;
     bool is_false_edge = false;
 
     if (p_term->opcode() == Opcode::br && p_term->branch_target().block == B) {
-        incoming_args = p_term->branch_target().args;
+        incoming_args_ptr = &p_term->branch_target().args;
     } else if (p_term->opcode() == Opcode::br_if) {
         const bool m_true = (p_term->true_target().block == B);
         const bool m_false = (p_term->false_target().block == B);
         if (m_true && !m_false) {
-            incoming_args = p_term->true_target().args;
+            incoming_args_ptr = &p_term->true_target().args;
             is_true_edge = true;
         } else if (m_false && !m_true) {
-            incoming_args = p_term->false_target().args;
+            incoming_args_ptr = &p_term->false_target().args;
             is_false_edge = true;
         } else {
-            return false;
+            return EdgeOutcome::LocalReject;
         }
     } else {
-        return false;
+        return EdgeOutcome::LocalReject;
     }
+    const std::vector<Value*>& incoming_args = *incoming_args_ptr;
 
-    if (incoming_args.size() != B->param_count()) return false;
+    if (incoming_args.size() != B->param_count()) return EdgeOutcome::LocalReject;
 
     const int known_val = evaluate_condition_along_edge(B, cond, incoming_args, P, is_true_edge, is_false_edge);
-    if (known_val != 0 && known_val != 1) return false;
+    if (known_val != 0 && known_val != 1) return EdgeOutcome::LocalReject;
 
     const BranchTarget& chosen_tgt = (known_val == 1) ? tgt_true : tgt_false;
     BasicBlock* dest = chosen_tgt.block;
-    if (!dest || dest == B) return false;
+    if (!dest || dest == B) return EdgeOutcome::LocalReject;
 
     // B's body is re-executed (or skipped) on the threaded path, so it must
     // be free of effects that observe or change the world.
     for (Instruction* inst : *B) {
         if (!inst || inst->is_terminator()) break;
-        if (inst->has_side_effects() || inst->is_call()) return false;
+        if (inst->has_side_effects() || inst->is_call()) return EdgeOutcome::LocalReject;
     }
 
     // Skipping a loop header from outside the loop would make the loop
     // irreducible; from inside it is a back edge. Neither is threaded. (Asked
     // after the checks above, which need no dominator tree.)
-    if (st.dom().dominates(B, P) || is_loop_header(B, st.dom())) return false;
+    if (st.dom().dominates(B, P) || is_loop_header(B, st.dom())) return EdgeOutcome::CfgReject;
 
     std::vector<Value*> escaping;
-    if (!collect_escaping_defs(st, B, dest, escaping)) return false;
+    if (!collect_escaping_defs(st, B, dest, escaping)) return EdgeOutcome::CfgReject;
     if (!escaping.empty()) {
         // The repair gives dest one parameter per escaping value, fed by
         // each incoming edge; that needs B to be dest's only way in so far.
         const BranchTarget& other_tgt = (known_val == 1) ? tgt_false : tgt_true;
-        if (other_tgt.block == dest) return false;
+        if (other_tgt.block == dest) return EdgeOutcome::CfgReject;
         for (const BasicBlock* pred : dest->predecessors()) {
-            if (pred != B) return false;
+            if (pred != B) return EdgeOutcome::CfgReject;
         }
     }
 
@@ -337,15 +365,17 @@ bool try_thread_edge(ThreadingState& st, BasicBlock* B, BasicBlock* P) {
             }
         }
         retarget_edge(p_term, is_true_edge, is_false_edge, BranchTarget(dest, std::move(redirected_args)));
-        return true;
+        remove_pred(B, P);
+        insert_pred_ordered(dest, P, block_order);
+        return EdgeOutcome::Changed;
     }
 
     // The arguments are computed in B, or B's values live on past dest:
     // duplicate B's body into a block that serves only the edge from P and
     // jumps to the known successor.
-    const std::vector<BasicBlock*> blocks_before = fn.blocks();
     BasicBlock* thread_bb = ir::new_block(fn, std::string(B->name()) + "_thread_" + std::string(P->name()));
     thread_bb->set_cold(B->is_cold());
+    block_order.insert(thread_bb, next_order++);
 
     ir::ValueMap thread_val_map;
     for (size_t p_i = 0; p_i < B->param_count(); ++p_i) {
@@ -382,7 +412,7 @@ bool try_thread_edge(ThreadingState& st, BasicBlock* B, BasicBlock* P) {
             auto it = thread_val_map.find(v);
             thread_dest_args.push_back(it != thread_val_map.end() ? it->second : v);
         }
-        replace_in_region(blocks_before, dest, st.dom(), repl);
+        replace_in_region(st.work, dest, st.dom(), repl);
     }
 
     Instruction* br_dest = fn.parent()
@@ -392,7 +422,10 @@ bool try_thread_edge(ThreadingState& st, BasicBlock* B, BasicBlock* P) {
     thread_bb->append_instruction(br_dest);
 
     retarget_edge(p_term, is_true_edge, is_false_edge, BranchTarget(thread_bb, {}));
-    return true;
+    remove_pred(B, P);
+    thread_bb->predecessors().push_back(P);
+    dest->predecessors().push_back(thread_bb);
+    return EdgeOutcome::Changed;
 }
 
 // BRANCH TAIL DUPLICATION. A join whose only work is a test of what came in
@@ -471,29 +504,33 @@ bool values_used_outside(ThreadingState& st, const BasicBlock* B) {
     return false;
 }
 
-bool try_duplicate_branch_block(ThreadingState& st, BasicBlock* B, BasicBlock* P) {
+EdgeOutcome try_duplicate_branch_block(ThreadingState& st, BasicBlock* B, BasicBlock* P,
+                                       const DenseIdMap<BasicBlock, size_t>& block_order) {
     Function& fn = st.fn;
-    if (!B || !P || B == P || B == fn.entry_block()) return false;
+    if (!B || !P || B == P || B == fn.entry_block()) return EdgeOutcome::LocalReject;
     Instruction* p_term = P->terminator();
-    if (!p_term || p_term->opcode() != Opcode::br || p_term->branch_target().block != B) return false;
+    if (!p_term || p_term->opcode() != Opcode::br || p_term->branch_target().block != B) return EdgeOutcome::LocalReject;
     Instruction* b_term = B->terminator();
-    if (!b_term || b_term->opcode() != Opcode::br_if) return false;
+    if (!b_term || b_term->opcode() != Opcode::br_if) return EdgeOutcome::LocalReject;
     BasicBlock* T = b_term->true_target().block;
     BasicBlock* F = b_term->false_target().block;
-    if (!T || !F || T == B || F == B || T == F) return false;
+    if (!T || !F || T == B || F == B || T == F) return EdgeOutcome::LocalReject;
     const std::vector<Value*>& incoming = p_term->branch_target().args;
-    if (incoming.size() != B->param_count()) return false;
-    if (!condition_is_incoming_compare(B, b_term->operand(0), incoming)) return false;
+    if (incoming.size() != B->param_count()) return EdgeOutcome::LocalReject;
+    if (!condition_is_incoming_compare(B, b_term->operand(0), incoming)) return EdgeOutcome::LocalReject;
 
     size_t n = 0;
     for (Instruction* inst : *B) {
         if (!inst || inst->is_terminator()) break;
-        if (inst->has_side_effects() || inst->is_call() || ++n > kMaxDuplicated) return false;
+        if (inst->has_side_effects() || inst->is_call() || ++n > kMaxDuplicated) return EdgeOutcome::LocalReject;
     }
+    if (st.outside_built && !st.has_dom() && values_used_outside(st, B)) return EdgeOutcome::CfgReject;
     // After the checks above, which need no dominator tree.
     const DominatorTree& dom = st.dom();
-    if (dom.dominates(B, P) || is_loop_header(B, dom) || dom.dominates(T, P) || dom.dominates(F, P)) return false;
-    if (values_used_outside(st, B)) return false;
+    if (dom.dominates(B, P) || is_loop_header(B, dom) || dom.dominates(T, P) || dom.dominates(F, P)) {
+        return EdgeOutcome::CfgReject;
+    }
+    if (values_used_outside(st, B)) return EdgeOutcome::CfgReject;
 
     ir::ValueMap vals;
     for (size_t i = 0; i < B->param_count(); ++i) vals[B->param(i)] = incoming[i];
@@ -504,7 +541,10 @@ bool try_duplicate_branch_block(ThreadingState& st, BasicBlock* B, BasicBlock* P
     }
     P->insert_before(ir::clone_instruction(fn, *b_term, vals, no_blocks), p_term);
     P->remove_instruction(p_term);
-    return true;
+    remove_pred(B, P);
+    insert_pred_ordered(T, P, block_order);
+    insert_pred_ordered(F, P, block_order);
+    return EdgeOutcome::Changed;
 }
 
 } // namespace
@@ -513,14 +553,23 @@ bool run_jump_threading(Function& fn, const JumpThreadingOptions& opts, JumpThre
     if (fn.name().starts_with("__wrapper_")) return false;
     bool changed = false;
     // Each sweep visits every block once and takes every edge it can; a
-    // change recomputes the predecessors and dominators the next decision
-    // reads, so a function with many joins is not limited to a few edges.
+    // change recomputes the dominators while maintaining predecessors
+    // incrementally in fn.blocks() order.
     ThreadingState st(fn);
     constexpr size_t kHugeFnBlocks = 1500;
     constexpr size_t kMaxHugeFnRebuilds = 64;
     size_t huge_rebuilds = 0;
+    DenseIdMap<BasicBlock, size_t> block_order(fn.current_next_block_id());
+    for (size_t i = 0; i < fn.blocks().size(); ++i) {
+        if (fn.blocks()[i]) block_order.insert(fn.blocks()[i], i);
+    }
+    size_t next_order = fn.blocks().size();
+    std::vector<BasicBlock*> preds;
+    IdMarks<BasicBlock> local_rejected_thread;
+    IdMarks<BasicBlock> local_rejected_dup;
+
     for (size_t iter = 0; iter < opts.max_iterations; ++iter) {
-        fn.rebuild_cfg_predecessors();
+        if (iter == 0) fn.rebuild_cfg_predecessors();
         st.dom_changed();
         st.reset_outside();
 
@@ -528,6 +577,8 @@ bool run_jump_threading(Function& fn, const JumpThreadingOptions& opts, JumpThre
         std::vector<BasicBlock*> blocks = fn.blocks();
 
         for (BasicBlock* B : blocks) {
+            local_rejected_thread.clear();
+            local_rejected_dup.clear();
             bool progress = true;
             while (progress) {
                 progress = false;
@@ -536,14 +587,22 @@ bool run_jump_threading(Function& fn, const JumpThreadingOptions& opts, JumpThre
                 Instruction* term = B->terminator();
                 if (!term || term->opcode() != Opcode::br_if) break;
 
-                std::vector<BasicBlock*> preds = B->predecessors();
+                preds.assign(B->predecessors().begin(), B->predecessors().end());
                 for (BasicBlock* P : preds) {
-                    const bool threaded = try_thread_edge(st, B, P);
-                    if (!threaded && !try_duplicate_branch_block(st, B, P)) continue;
+                    EdgeOutcome thr = EdgeOutcome::LocalReject;
+                    if (!local_rejected_thread.has(P)) {
+                        thr = try_thread_edge(st, B, P, block_order, next_order);
+                        if (thr == EdgeOutcome::LocalReject) local_rejected_thread.mark(P);
+                    }
+                    if (thr != EdgeOutcome::Changed) {
+                        if (local_rejected_dup.has(P)) continue;
+                        const EdgeOutcome dup = try_duplicate_branch_block(st, B, P, block_order);
+                        if (dup == EdgeOutcome::LocalReject) local_rejected_dup.mark(P);
+                        if (dup != EdgeOutcome::Changed) continue;
+                    }
                     iter_changed = changed = progress = true;
-                    if (stats && threaded) stats->edges_threaded++;
-                    // The CFG changed: dominators and predecessors are recomputed.
-                    fn.rebuild_cfg_predecessors();
+                    if (stats && thr == EdgeOutcome::Changed) stats->edges_threaded++;
+                    // Predecessors were updated incrementally; rebuild dominators lazily.
                     st.dom_changed();
                     if (fn.block_count() > kHugeFnBlocks && ++huge_rebuilds >= kMaxHugeFnRebuilds) {
                         return changed;

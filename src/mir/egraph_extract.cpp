@@ -2,11 +2,13 @@
 #include <brass/mir/inst_opt_model.hpp>
 #include "../verify/bv_solver.hpp"
 #include <brass/mir/builder.hpp>
+#include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/dominators.hpp>
 #include <brass/mir/loop_analysis.hpp>
 #include <brass/mir/range_analysis.hpp>
 #include <brass/mir/uses.hpp>
 #include <algorithm>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -606,13 +608,35 @@ void remove_dead_pure_insts(Function& fn) {
 
 } // namespace
 
-bool run_mir_egraph_superopt(Function& fn, Module& mod, const SuperoptOptions& opts, const EGraphLimits& limits) {
+bool run_mir_egraph_superopt(
+    Function& fn,
+    Module& mod,
+    const SuperoptOptions& opts,
+    const EGraphLimits& limits,
+    const DominatorTree& dom,
+    const RangeAnalysis& ra) {
     if (fn.blocks().empty() || !fn.entry_block()) return false;
-    fn.rebuild_cfg_predecessors();
-    DominatorTree dom(fn);
-    LoopAnalysis loops(fn, dom);
-    RangeAnalysis ra(fn, dom, loops);
     bool changed = false;
+
+    DenseIdMap<BasicBlock, size_t> block_index(fn.current_next_block_id());
+    std::vector<std::vector<const Instruction*>> block_guards(fn.blocks().size());
+    for (size_t i = 0; i < fn.blocks().size(); ++i) {
+        const BasicBlock* b = fn.blocks()[i];
+        if (!b) continue;
+        block_index.insert(b, i);
+        for (const Instruction* inst : *b) {
+            if (inst && inst->opcode() == Opcode::guard && inst->operand(0)) {
+                block_guards[i].push_back(inst);
+            }
+        }
+    }
+
+    std::vector<BVNodeId> f_nodes;
+    std::vector<uint32_t> f_vars_tmp;
+    std::vector<uint32_t> a_fact_vars, a_fact_off;
+    std::vector<uint32_t> r_fact_vars, r_fact_off;
+    std::vector<const BasicBlock*> dom_chain;
+    std::vector<const Value*> local_guards;
 
     for (BasicBlock* bb : fn.blocks()) {
         if (!bb) continue;
@@ -662,49 +686,83 @@ bool run_mir_egraph_superopt(Function& fn, Module& mod, const SuperoptOptions& o
         EGraphStats eg_stats;
         eg.saturate(limits, &eg_stats);
 
-        std::vector<const BasicBlock*> dom_chain;
-        for (const BasicBlock* d : fn.blocks()) { if (d && d != bb && dom.dominates(d, bb)) dom_chain.push_back(d); }
-
-        BVContext ctx;
-        EGraphBVEncoder enc{ctx, ra, bb, std::max<uint32_t>(opts.max_window_depth, 8u), {}, {}};
+        local_guards.clear();
+        std::optional<BVContext> ctx_opt;
+        std::optional<EGraphBVEncoder> enc_opt;
         std::vector<BVNodeId> assumptions;
-        for (const BasicBlock* dbb : dom_chain) {
-            for (const Instruction* inst : *dbb) {
-                if (inst && inst->opcode() == Opcode::guard && inst->operand(0)) {
-                    if (const BVNodeId g = enc.encode_bool(inst->operand(0)); g != kInvalidBV) assumptions.push_back(g);
+        bool bv_ready = false;
+
+        auto ensure_bv = [&]() {
+            if (bv_ready) return;
+            bv_ready = true;
+            dom_chain.clear();
+            for (const BasicBlock* d = dom.immediate_dominator(bb); d && d != bb; d = dom.immediate_dominator(d)) {
+                dom_chain.push_back(d);
+                if (dom_chain.size() > fn.blocks().size()) break;
+            }
+            std::sort(dom_chain.begin(), dom_chain.end(), [&](const BasicBlock* a, const BasicBlock* b) {
+                return block_index.value_or(a, 0) < block_index.value_or(b, 0);
+            });
+            ctx_opt.emplace();
+            enc_opt.emplace(EGraphBVEncoder{*ctx_opt, ra, bb, std::max<uint32_t>(opts.max_window_depth, 8u), {}, {}});
+            a_fact_vars.clear(); a_fact_off.assign(1, 0);
+            r_fact_vars.clear(); r_fact_off.assign(1, 0);
+            for (const BasicBlock* dbb : dom_chain) {
+                for (const Instruction* inst : block_guards[block_index.value_or(dbb, 0)]) {
+                    if (const BVNodeId g = enc_opt->encode_bool(inst->operand(0)); g != kInvalidBV) assumptions.push_back(g);
                 }
             }
-        }
-        std::vector<const BasicBlock*> all_doms = dom_chain;
-        all_doms.push_back(bb);
-        for (const BasicBlock* anc : all_doms) {
-            if (anc->predecessors().size() != 1) continue;
-            const BasicBlock* pred = anc->predecessors()[0];
-            const Instruction* term = pred ? pred->terminator() : nullptr;
-            if (term && term->opcode() == Opcode::br_if && term->true_target().block != term->false_target().block && term->operand(0)) {
-                if (const BVNodeId c_bit = enc.encode_bool(term->operand(0)); c_bit != kInvalidBV) {
-                    if (term->true_target().block == anc) assumptions.push_back(c_bit);
-                    else if (term->false_target().block == anc) assumptions.push_back(ctx.make_unary(BVOp::Not, c_bit, 1));
+            auto add_edge_cond = [&](const BasicBlock* anc) {
+                if (anc->predecessors().size() != 1) return;
+                const BasicBlock* pred = anc->predecessors()[0];
+                const Instruction* term = pred ? pred->terminator() : nullptr;
+                if (term && term->opcode() == Opcode::br_if && term->true_target().block != term->false_target().block && term->operand(0)) {
+                    if (const BVNodeId c_bit = enc_opt->encode_bool(term->operand(0)); c_bit != kInvalidBV) {
+                        if (term->true_target().block == anc) assumptions.push_back(c_bit);
+                        else if (term->false_target().block == anc) assumptions.push_back(ctx_opt->make_unary(BVOp::Not, c_bit, 1));
+                    }
                 }
+            };
+            for (const BasicBlock* anc : dom_chain) add_edge_cond(anc);
+            add_edge_cond(bb);
+            for (const Value* gv : local_guards) {
+                if (const BVNodeId g = enc_opt->encode_bool(gv); g != kInvalidBV) assumptions.push_back(g);
             }
-        }
+        };
+
+        auto sync_fact_cache = [&](const std::vector<BVNodeId>& facts, std::vector<uint32_t>& vars, std::vector<uint32_t>& off) {
+            while (off.size() - 1 < facts.size()) {
+                const BVNodeId fact = facts[off.size() - 1];
+                ctx_opt->compute_cone(fact, f_nodes, f_vars_tmp);
+                vars.insert(vars.end(), f_vars_tmp.begin(), f_vars_tmp.end());
+                off.push_back(static_cast<uint32_t>(vars.size()));
+            }
+        };
 
         auto build_path_cond = [&](BVNodeId orig_bv, BVNodeId cand_bv) -> BVNodeId {
+            BVContext& ctx = *ctx_opt;
+            if (assumptions.empty() && enc_opt->range_assumptions.empty()) return ctx.make_const(1, 1);
             verify::BVCone& sc = ctx.scratch_cone();
             ctx.compute_cone(ctx.make_binary(BVOp::Xor, orig_bv, cand_bv, ctx.width(orig_bv)), sc.nodes, sc.vars);
             if (sc.vars.empty()) return ctx.make_const(1, 1);
             sc.var_seen.assign(ctx.vars().size(), 0);
             for (uint32_t vi : sc.vars) { if (vi < sc.var_seen.size()) sc.var_seen[vi] = 1; }
+            sync_fact_cache(assumptions, a_fact_vars, a_fact_off);
+            sync_fact_cache(enc_opt->range_assumptions, r_fact_vars, r_fact_off);
             BVNodeId pc = ctx.make_const(1, 1);
-            auto try_add_fact = [&](BVNodeId fact) {
-                std::vector<BVNodeId> fnodes; std::vector<uint32_t> fvars;
-                ctx.compute_cone(fact, fnodes, fvars);
-                for (uint32_t fvi : fvars) {
-                    if (fvi < sc.var_seen.size() && sc.var_seen[fvi]) { pc = ctx.make_binary(BVOp::And, pc, fact, 1); return; }
+            auto try_list = [&](const std::vector<BVNodeId>& facts, const std::vector<uint32_t>& vars, const std::vector<uint32_t>& off) {
+                for (size_t fi = 0; fi < facts.size(); ++fi) {
+                    for (uint32_t vi = off[fi]; vi < off[fi + 1]; ++vi) {
+                        const uint32_t fvi = vars[vi];
+                        if (fvi < sc.var_seen.size() && sc.var_seen[fvi]) {
+                            pc = ctx.make_binary(BVOp::And, pc, facts[fi], 1);
+                            break;
+                        }
+                    }
                 }
             };
-            for (BVNodeId a : assumptions) try_add_fact(a);
-            for (BVNodeId r : enc.range_assumptions) try_add_fact(r);
+            try_list(assumptions, a_fact_vars, a_fact_off);
+            try_list(enc_opt->range_assumptions, r_fact_vars, r_fact_off);
             return pc;
         };
 
@@ -715,7 +773,11 @@ bool run_mir_egraph_superopt(Function& fn, Module& mod, const SuperoptOptions& o
         for (Instruction* cur = bb->head(); cur;) {
             Instruction* next = cur->next();
             if (cur->opcode() == Opcode::guard && cur->operand(0)) {
-                if (const BVNodeId g = enc.encode_bool(cur->operand(0)); g != kInvalidBV) assumptions.push_back(g);
+                if (bv_ready) {
+                    if (const BVNodeId g = enc_opt->encode_bool(cur->operand(0)); g != kInvalidBV) assumptions.push_back(g);
+                } else {
+                    local_guards.push_back(cur->operand(0));
+                }
                 cur = next; continue;
             }
             if (cur->has_side_effects() || !cur->produces_value()) {
@@ -736,6 +798,7 @@ bool run_mir_egraph_superopt(Function& fn, Module& mod, const SuperoptOptions& o
             bool accept_candidate = false;
             bool used_learned_model = false;
             if (opts.use_inst_opt_model && orig_cost > 0) {
+                ensure_bv();
                 const InstOptModel& mdl = opts.inst_opt_model ? *opts.inst_opt_model : InstOptModel::builtin();
                 const InstOptTarget tgt = opts.enable_gpu_superopt ? InstOptTarget::GPU_PTX : InstOptTarget::X64;
                 const bool has_guards = !assumptions.empty();
@@ -753,6 +816,9 @@ bool run_mir_egraph_superopt(Function& fn, Module& mod, const SuperoptOptions& o
             }
             if (accept_candidate &&
                 expr_leaves_dominate(best_expr, var_map, dominating_vals)) {
+                ensure_bv();
+                BVContext& ctx = *ctx_opt;
+                EGraphBVEncoder& enc = *enc_opt;
                 const BVNodeId orig_bv = enc.encode(res_v, 0);
                 const BVNodeId cand_bv = encode_extracted_bv(ctx, enc, best_expr, var_map);
                 if (orig_bv != kInvalidBV && cand_bv != kInvalidBV && ctx.width(orig_bv) == ctx.width(cand_bv)) {
@@ -816,6 +882,15 @@ bool run_mir_egraph_superopt(Function& fn, Module& mod, const SuperoptOptions& o
         fn.reconcile_guard_elim_certs();
     }
     return changed;
+}
+
+bool run_mir_egraph_superopt(Function& fn, Module& mod, const SuperoptOptions& opts, const EGraphLimits& limits) {
+    if (fn.blocks().empty() || !fn.entry_block()) return false;
+    fn.rebuild_cfg_predecessors();
+    DominatorTree dom(fn);
+    LoopAnalysis loops(fn, dom);
+    RangeAnalysis ra(fn, dom, loops);
+    return run_mir_egraph_superopt(fn, mod, opts, limits, dom, ra);
 }
 
 } // namespace brass
