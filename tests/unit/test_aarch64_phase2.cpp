@@ -478,6 +478,7 @@ entry:
 TEST_CASE("AArch64 Phase 2 - bitcast_through_slots peephole folds GPR spill round-trips") {
     LirFunction fn;
     fn.calling_conv = CallingConvention::apple_aapcs64();
+    fn.frame.num_spill_slots = 2;
     LirBlock* bb = fn.create_block("entry");
 
     auto load = std::make_unique<LirInst>(LirOpcode::Mov);

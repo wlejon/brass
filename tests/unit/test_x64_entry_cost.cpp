@@ -82,12 +82,14 @@ bool names(const LirFunction& fn, x64::GPR g) {
     const PReg r = PReg::gpr(g);
     for (const auto& b : fn.blocks) {
         for (const auto& inst : b->instructions) {
-            for (const auto* ops : {&inst->defs, &inst->uses}) {
-                for (const auto& op : *ops) {
+            auto has_reg = [&](const auto& ops) {
+                for (const auto& op : ops) {
                     if (op.is_preg() && op.preg_val == r) return true;
                     if (op.is_mem() && (op.mem_val.base_preg == r || op.mem_val.index_preg == r)) return true;
                 }
-            }
+                return false;
+            };
+            if (has_reg(inst->defs) || has_reg(inst->uses)) return true;
         }
     }
     return false;

@@ -11,8 +11,10 @@
 #include <brass/mir/instruction.hpp>
 #include <cstdint>
 #include <cstddef>
+#include <deque>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 #include <memory>
 #include <unordered_map>
@@ -124,12 +126,12 @@ std::string_view to_string(LirOperandKind kind) noexcept;
 
 struct LirMem {
     VReg base_vreg;
-    PReg base_preg;
     VReg index_vreg;
+    int32_t disp = 0;
+    PReg base_preg;
     PReg index_preg;
     x64::Scale scale = x64::Scale::One;
-    int32_t disp = 0;
-    std::string rip_symbol;
+    std::string_view rip_symbol;
 
     bool has_base() const noexcept { return base_vreg.is_valid() || base_preg.is_valid(); }
     bool has_index() const noexcept { return index_vreg.is_valid() || index_preg.is_valid(); }
@@ -138,38 +140,163 @@ struct LirMem {
 
 struct LirOperand {
     LirOperandKind kind = LirOperandKind::None;
-    VReg vreg_val;
-    PReg preg_val;
-    int64_t imm_int = 0;
-    double imm_float = 0.0;
-    LirMem mem_val;
-    int32_t spill_slot = -1;
-    int32_t local_offset = 0;
-    uint32_t label_id = 0;
-    std::string symbol_name;
-    x64::Condition cond = x64::Condition::None;
     uint8_t size = 8; // operand size in bytes
+    union {
+        uint64_t raw_zero_ = 0;
+        VReg vreg_val;
+        PReg preg_val;
+        int64_t imm_int;
+        double imm_float;
+        LirMem mem_val;
+        int32_t spill_slot;
+        int32_t local_offset;
+        uint32_t label_id;
+        std::string_view symbol_name;
+        x64::Condition cond;
+    };
 
-    static LirOperand vreg(VReg v, uint8_t sz = 8);
-    static LirOperand preg(PReg p, uint8_t sz = 8);
-    static LirOperand preg_gpr(x64::GPR g, uint8_t sz = 8);
-    static LirOperand preg_xmm(x64::XMM x, uint8_t sz = 8);
-    static LirOperand preg_aarch64_gpr(aarch64::GPR g, uint8_t sz = 8);
-    static LirOperand preg_aarch64_fpr(aarch64::FPR f, uint8_t sz = 8);
-    static LirOperand imm(int64_t v, uint8_t sz = 8);
-    static LirOperand imm32(int32_t v) { return imm(v, 4); }
-    static LirOperand imm_f64(double v);
-    static LirOperand mem(VReg base, int32_t disp = 0, uint8_t sz = 8);
-    static LirOperand mem(PReg base, int32_t disp = 0, uint8_t sz = 8);
-    static LirOperand mem(VReg base, VReg index, x64::Scale scale = x64::Scale::One, int32_t disp = 0, uint8_t sz = 8);
-    static LirOperand mem(PReg base, PReg index, x64::Scale scale = x64::Scale::One, int32_t disp = 0, uint8_t sz = 8);
-    static LirOperand mem_custom(const LirMem& m, uint8_t sz = 8);
-    static LirOperand rip_mem(std::string sym, int32_t disp = 0, uint8_t sz = 8);
-    static LirOperand slot(int32_t slot_idx, uint8_t sz = 8);
-    static LirOperand local_slot(int32_t offset, uint8_t sz = 8);
-    static LirOperand label(uint32_t id);
-    static LirOperand symbol(std::string name);
-    static LirOperand condition(x64::Condition c);
+    constexpr LirOperand() noexcept = default;
+
+    static inline LirOperand vreg(VReg v, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::VReg;
+        op.size = sz;
+        op.vreg_val = v;
+        return op;
+    }
+    static inline LirOperand preg(PReg p, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::PReg;
+        op.size = sz;
+        op.preg_val = p;
+        return op;
+    }
+    static inline LirOperand preg_gpr(x64::GPR g, uint8_t sz = 8) noexcept {
+        return preg(PReg::gpr(g), sz);
+    }
+    static inline LirOperand preg_xmm(x64::XMM x, uint8_t sz = 8) noexcept {
+        return preg(PReg::xmm(x), sz);
+    }
+    static inline LirOperand preg_aarch64_gpr(aarch64::GPR g, uint8_t sz = 8) noexcept {
+        return preg(PReg::aarch64_gpr(g), sz);
+    }
+    static inline LirOperand preg_aarch64_fpr(aarch64::FPR f, uint8_t sz = 8) noexcept {
+        return preg(PReg::aarch64_fpr(f), sz);
+    }
+    static inline LirOperand imm(int64_t v, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::ImmInt;
+        op.size = sz;
+        op.imm_int = v;
+        return op;
+    }
+    static inline LirOperand imm32(int32_t v) noexcept { return imm(v, 4); }
+    static inline LirOperand imm_f64(double v) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::ImmFloat;
+        op.size = 8;
+        op.imm_float = v;
+        return op;
+    }
+    static inline LirOperand mem(VReg base, int32_t disp = 0, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::Mem;
+        op.size = sz;
+        op.mem_val = LirMem{};
+        op.mem_val.base_vreg = base;
+        op.mem_val.disp = disp;
+        return op;
+    }
+    static inline LirOperand mem(PReg base, int32_t disp = 0, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::Mem;
+        op.size = sz;
+        op.mem_val = LirMem{};
+        op.mem_val.base_preg = base;
+        op.mem_val.disp = disp;
+        return op;
+    }
+    static inline LirOperand mem(VReg base, VReg index, x64::Scale scale = x64::Scale::One, int32_t disp = 0, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::Mem;
+        op.size = sz;
+        op.mem_val = LirMem{};
+        op.mem_val.base_vreg = base;
+        op.mem_val.index_vreg = index;
+        op.mem_val.scale = scale;
+        op.mem_val.disp = disp;
+        return op;
+    }
+    static inline LirOperand mem(PReg base, PReg index, x64::Scale scale = x64::Scale::One, int32_t disp = 0, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::Mem;
+        op.size = sz;
+        op.mem_val = LirMem{};
+        op.mem_val.base_preg = base;
+        op.mem_val.index_preg = index;
+        op.mem_val.scale = scale;
+        op.mem_val.disp = disp;
+        return op;
+    }
+    static inline LirOperand mem_custom(const LirMem& m, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::Mem;
+        op.size = sz;
+        op.mem_val = m;
+        return op;
+    }
+    static inline LirOperand rip_mem(std::string_view sym, int32_t disp = 0, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::Mem;
+        op.size = sz;
+        op.mem_val = LirMem{};
+        op.mem_val.disp = disp;
+        op.mem_val.rip_symbol = sym;
+        return op;
+    }
+    static inline LirOperand rip_mem(const char* sym, int32_t disp = 0, uint8_t sz = 8) noexcept {
+        return rip_mem(sym ? std::string_view(sym) : std::string_view{}, disp, sz);
+    }
+    static LirOperand rip_mem(std::string&&, int32_t = 0, uint8_t = 8) = delete;
+    static inline LirOperand slot(int32_t slot_idx, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::SpillSlot;
+        op.size = sz;
+        op.spill_slot = slot_idx;
+        return op;
+    }
+    static inline LirOperand local_slot(int32_t offset, uint8_t sz = 8) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::LocalSlot;
+        op.size = sz;
+        op.local_offset = offset;
+        return op;
+    }
+    static inline LirOperand label(uint32_t id) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::Label;
+        op.size = 8;
+        op.label_id = id;
+        return op;
+    }
+    static inline LirOperand symbol(std::string_view name) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::Symbol;
+        op.size = 8;
+        op.symbol_name = name;
+        return op;
+    }
+    static inline LirOperand symbol(const char* name) noexcept {
+        return symbol(name ? std::string_view(name) : std::string_view{});
+    }
+    static LirOperand symbol(std::string&&) = delete;
+    static inline LirOperand condition(x64::Condition c) noexcept {
+        LirOperand op;
+        op.kind = LirOperandKind::Condition;
+        op.size = 8;
+        op.cond = c;
+        return op;
+    }
 
     bool is_none() const noexcept { return kind == LirOperandKind::None; }
     bool is_vreg() const noexcept { return kind == LirOperandKind::VReg; }
@@ -185,6 +312,8 @@ struct LirOperand {
 
     bool is_reg() const noexcept { return is_vreg() || is_preg(); }
 };
+static_assert(std::is_trivially_copyable_v<LirOperand>);
+static_assert(sizeof(LirOperand) <= 56);
 
 std::string to_string(const LirOperand& op);
 
@@ -622,42 +751,18 @@ public:
     static void operator delete(void* p, size_t bytes) noexcept { ScratchPool::deallocate_owned(p, bytes); }
 
     uint32_t id = 0;
-    LirOpcode opcode = LirOpcode::Nop;
-    ScratchVector<LirOperand> defs;
-    ScratchVector<LirOperand> uses;
-    ScratchVector<FixedConstraint> def_constraints;
-    ScratchVector<FixedConstraint> use_constraints;
     uint32_t clobbered_gprs = 0;
     uint32_t clobbered_xmms = 0;
-    x64::Condition condition = x64::Condition::None;
-    const Instruction* mir_origin = nullptr;
-    DebugLoc loc;
     uint32_t safepoint_id = 0;
     uint32_t resume_id = 0;
     uint32_t deopt_reason = 0;
-    std::string exit_symbol;
+    uint32_t unwind_block_id = UINT32_MAX;
+    LirOpcode opcode = LirOpcode::Nop;
+    x64::Condition condition = x64::Condition::None;
     // GuardExit: exit_symbol is a resume twin, called as
     // twin(resume_id, &state) with no runtime in between.
     bool twin_exit = false;
-    // GuardExit: one runtime::DeoptValueKind per use, in use order.
-    std::vector<uint8_t> deopt_kinds;
-    // GuardExit: per use (empty when none has one), work the exit does to a
-    // state value after reading it, which isel took out of the guarded code
-    // because only exits read its result (GuardStateConv).
-    std::vector<uint8_t> state_convs;
-    // GuardExit: per use when state_convs is not empty, the conversion's
-    // constant (CanonF64Bits: the bits a NaN is written as; BoolTag: the tag
-    // bits).
-    std::vector<int64_t> state_conv_imms;
     bool is_patchable = false;
-    std::string patch_symbol;
-    std::string callee_symbol;
-    // Call: local/same-image word the call goes through (`call [rip + entry_cell]`
-    // on x64, `adrp+ldr` Page21+LdSt64Lo12 on AArch64), from the MIR call's
-    // entry cell; must stay within ±4 GB of the code section. `callee_symbol`
-    // still names what is called for everything that asks about the callee.
-    std::string entry_cell;
-    std::vector<VReg> live_gcrefs;
     bool is_invoke = false;
     // A call whose callee never reaches a GC point (SymbolRole::Pure or
     // NoCollect, or the write barrier): no collection scans the frame while
@@ -668,7 +773,31 @@ public:
     // rather than computing, a ShuffleCause in the low bits and the moved
     // value's ShuffleClass in the high ones. Nothing reads it to decide.
     uint8_t shuffle = 0;
-    uint32_t unwind_block_id = UINT32_MAX;
+    SmallScratchVector<LirOperand, 1> defs;
+    SmallScratchVector<LirOperand, 2> uses;
+    SmallScratchVector<FixedConstraint, 0> def_constraints;
+    SmallScratchVector<FixedConstraint, 0> use_constraints;
+    const Instruction* mir_origin = nullptr;
+    DebugLoc loc;
+    std::string exit_symbol;
+    // GuardExit: one runtime::DeoptValueKind per use, in use order.
+    std::vector<uint8_t> deopt_kinds;
+    // GuardExit: per use (empty when none has one), work the exit does to a
+    // state value after reading it, which isel took out of the guarded code
+    // because only exits read its result (GuardStateConv).
+    std::vector<uint8_t> state_convs;
+    // GuardExit: per use when state_convs is not empty, the conversion's
+    // constant (CanonF64Bits: the bits a NaN is written as; BoolTag: the tag
+    // bits).
+    std::vector<int64_t> state_conv_imms;
+    std::string patch_symbol;
+    std::string callee_symbol;
+    // Call: local/same-image word the call goes through (`call [rip + entry_cell]`
+    // on x64, `adrp+ldr` Page21+LdSt64Lo12 on AArch64), from the MIR call's
+    // entry cell; must stay within ±4 GB of the code section. `callee_symbol`
+    // still names what is called for everything that asks about the callee.
+    std::string entry_cell;
+    std::vector<VReg> live_gcrefs;
 
     LirInst() = default;
     explicit LirInst(LirOpcode op) : opcode(op) {}
@@ -682,15 +811,28 @@ public:
     bool ignores_uses() const noexcept;
 
     void add_def(LirOperand op, FixedConstraint constraint = FixedConstraint::none()) {
-        defs.push_back(std::move(op));
-        def_constraints.push_back(constraint);
+        defs.push_back(op);
+        if (constraint.has_fixed_preg || !def_constraints.empty()) {
+            if (def_constraints.size() + 1 < defs.size()) {
+                def_constraints.resize(defs.size() - 1, FixedConstraint::none());
+            }
+            def_constraints.push_back(constraint);
+        }
     }
 
     void add_use(LirOperand op, FixedConstraint constraint = FixedConstraint::none()) {
-        uses.push_back(std::move(op));
-        use_constraints.push_back(constraint);
+        uses.push_back(op);
+        if (constraint.has_fixed_preg || !use_constraints.empty()) {
+            if (use_constraints.size() + 1 < uses.size()) {
+                use_constraints.resize(uses.size() - 1, FixedConstraint::none());
+            }
+            use_constraints.push_back(constraint);
+        }
     }
 };
+#if defined(_LIBCPP_VERSION)
+static_assert(sizeof(LirInst) <= 496);
+#endif
 
 std::string to_string(const LirInst& inst);
 
@@ -801,6 +943,14 @@ public:
 
     LirFunction() = default;
 
+    // Interns a symbol name so LirOperand::symbol / LirOperand::rip_mem hold a
+    // non-owning std::string_view valid for the lifetime of this LirFunction.
+    std::string_view intern_symbol(std::string_view s) {
+        if (s.empty()) return {};
+        interned_symbols_.emplace_back(s);
+        return interned_symbols_.back();
+    }
+
     VReg allocate_vreg(RegClass rc, uint8_t size, bool is_gcref = false, bool is_tagged = false);
     LirBlock* create_block(std::string name = "");
     LirBlock* create_block_with_id(uint32_t id, std::string name = "");
@@ -821,6 +971,7 @@ private:
     mutable std::unordered_map<uint32_t, size_t> block_index_;
     mutable size_t block_index_size_ = 0;
     mutable bool block_index_valid_ = false;
+    std::deque<std::string> interned_symbols_;
 };
 
 std::string to_string(const LirFunction& fn);

@@ -22,7 +22,7 @@ bool X64ISel::is_local_data_addr(const Value* v) const {
 
 LirOperand X64ISel::mem_operand(const MemFold& mf, uint8_t size) const {
     if (!mf.rip_symbol.empty()) {
-        return LirOperand::rip_mem(std::string(mf.rip_symbol), mf.disp, size);
+        return LirOperand::rip_mem(lir_fn_->intern_symbol(mf.rip_symbol), mf.disp, size);
     }
     auto reg = [&](const Value* v, const char* role) {
         VReg r = get_vreg(v);
@@ -343,7 +343,7 @@ bool X64ISel::lower_local_addr_add(const Instruction& inst, VReg dst, const Valu
     }
     auto lea_inst = std::make_unique<LirInst>(LirOpcode::Lea);
     lea_inst->add_def(LirOperand::vreg(dst, 8));
-    lea_inst->add_use(LirOperand::rip_mem(std::string(addr->defining_instruction()->symbol()), disp, 8));
+    lea_inst->add_use(LirOperand::rip_mem(lir_fn_->intern_symbol(addr->defining_instruction()->symbol()), disp, 8));
     lea_inst->mir_origin = &inst;
     lir_bb.append_inst(std::move(lea_inst));
     return true;

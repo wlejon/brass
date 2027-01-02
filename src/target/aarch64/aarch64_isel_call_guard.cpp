@@ -148,11 +148,11 @@ void AArch64ISel::lower_call(const Instruction& inst, LirBlock& lir_bb) {
         call_lir->patch_symbol = std::string(inst.symbol());
         std::string callee_name = inst.extra_symbol().empty() ? std::string(inst.symbol()) : std::string(inst.extra_symbol());
         call_lir->callee_symbol = callee_name;
-        call_lir->add_use(LirOperand::symbol(callee_name));
+        call_lir->add_use(LirOperand::symbol(lir_fn_->intern_symbol(callee_name)));
     } else {
         call_lir->callee_symbol = std::string(inst.symbol());
         call_lir->entry_cell = std::string(inst.extra_symbol());
-        call_lir->add_use(LirOperand::symbol(std::string(inst.symbol())));
+        call_lir->add_use(LirOperand::symbol(lir_fn_->intern_symbol(inst.symbol())));
     }
 
     call_lir->clobbered_gprs = cc_.aarch64_caller_saved_gpr_mask();

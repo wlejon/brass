@@ -200,7 +200,7 @@ void X64ISel::lower_invoke(const Instruction& inst, LirBlock& lir_bb) {
         }
     }
 
-    call_lir->add_use(LirOperand::symbol(std::string(inst.symbol())));
+    call_lir->add_use(LirOperand::symbol(lir_fn_->intern_symbol(inst.symbol())));
     finish_call(*call_lir, inst.type());
     call_lir->mir_origin = &inst;
     lir_bb.append_inst(std::move(call_lir));

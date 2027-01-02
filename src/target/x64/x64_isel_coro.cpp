@@ -34,7 +34,7 @@ void X64ISel::lower_coro(const Instruction& inst, LirBlock& lir_bb) {
             if (!inst.extra_symbol().empty()) {
                 auto mov_body = std::make_unique<LirInst>(LirOpcode::Movabs);
                 mov_body->add_def(LirOperand::preg_gpr(arg0, 8), FixedConstraint::gpr(arg0));
-                mov_body->add_use(LirOperand::symbol(std::string(inst.extra_symbol())));
+                mov_body->add_use(LirOperand::symbol(lir_fn_->intern_symbol(inst.extra_symbol())));
                 lir_bb.append_inst(std::move(mov_body));
                 call_lir->callee_symbol = "brass_coro_create_body";
                 call_lir->add_use(LirOperand::preg_gpr(arg0, 8), FixedConstraint::gpr(arg0));
@@ -59,7 +59,7 @@ void X64ISel::lower_coro(const Instruction& inst, LirBlock& lir_bb) {
 
                 auto mov_fn = std::make_unique<LirInst>(LirOpcode::Movabs);
                 mov_fn->add_def(LirOperand::preg_gpr(arg0, 8), FixedConstraint::gpr(arg0));
-                mov_fn->add_use(LirOperand::symbol(std::string(inst.symbol())));
+                mov_fn->add_use(LirOperand::symbol(lir_fn_->intern_symbol(inst.symbol())));
                 lir_bb.append_inst(std::move(mov_fn));
 
                 auto mov_slots = std::make_unique<LirInst>(LirOpcode::Mov32);

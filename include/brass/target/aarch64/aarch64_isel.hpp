@@ -188,7 +188,7 @@ private:
     void find_remat_compares(const Function& mir_fn);
     // Whether `cmp` is fused into the br_if, select or guard `user` lowers: a
     // single-use comparison of the user's block, or a rematerialized one
-    // (remat_cmps_), from any block.
+    // (remat_cmp_vals_), from any block.
     bool fused_into(const Instruction* cmp, const Instruction& user) const;
     void lower_pinned_tls_read(const Instruction& inst, codegen::LirBlock& lir_bb);
     void lower_pinned_tls_write(const Instruction& inst, codegen::LirBlock& lir_bb);

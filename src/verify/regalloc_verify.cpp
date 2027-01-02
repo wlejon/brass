@@ -60,7 +60,8 @@ bool valid_preg(PReg p, bool is_aarch64) noexcept {
 
 // Mirrors EmitContext::analyze_tail_calls() so verify_emitted_stack_map knows
 // the exact set of x64 tail calls that emit JMP instead of CALL + StackMapRecord.
-bool has_256_operand(const ScratchVector<LirOperand>& ops) noexcept {
+template <typename Ops>
+bool has_256_operand(const Ops& ops) noexcept {
     for (const LirOperand& op : ops) {
         if (op.size == 32) return true;
     }

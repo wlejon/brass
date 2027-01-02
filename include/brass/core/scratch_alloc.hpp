@@ -19,15 +19,19 @@
 // to zero the pool resets, keeping kRetainedBytes of chunks for the next
 // compile and returning the rest.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <new>
 #include <set>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace brass {
@@ -112,5 +116,273 @@ template <typename K, typename V, typename C = std::less<K>>
 using ScratchOrderedMap = std::map<K, V, C, ScratchAllocator<std::pair<const K, V>>>;
 template <typename K, typename C = std::less<K>>
 using ScratchOrderedSet = std::set<K, C, ScratchAllocator<K>>;
+
+template <typename T, size_t InlineN>
+class SmallScratchVector {
+    static_assert(std::is_trivially_copyable_v<T>);
+public:
+    using value_type = T;
+    using iterator = T*;
+    using const_iterator = const T*;
+
+    SmallScratchVector() noexcept = default;
+    ~SmallScratchVector() noexcept { release_heap(); }
+
+    SmallScratchVector(const SmallScratchVector& o) { copy_from(o); }
+    SmallScratchVector& operator=(const SmallScratchVector& o) {
+        if (this != &o) {
+            clear();
+            copy_from(o);
+        }
+        return *this;
+    }
+
+    SmallScratchVector(SmallScratchVector&& o) noexcept { move_from(std::move(o)); }
+    SmallScratchVector& operator=(SmallScratchVector&& o) noexcept {
+        if (this != &o) {
+            release_heap();
+            move_from(std::move(o));
+        }
+        return *this;
+    }
+
+    SmallScratchVector& operator=(std::initializer_list<T> list) {
+        if (list.size() > cap_) grow(list.size());
+        size_ = 0;
+        for (const T& v : list) data()[size_++] = v;
+        return *this;
+    }
+
+    T* data() noexcept { return heap_ ? heap_ : inline_; }
+    const T* data() const noexcept { return heap_ ? heap_ : inline_; }
+    size_t size() const noexcept { return size_; }
+    size_t capacity() const noexcept { return cap_; }
+    bool empty() const noexcept { return size_ == 0; }
+
+    T& operator[](size_t i) noexcept { return data()[i]; }
+    const T& operator[](size_t i) const noexcept { return data()[i]; }
+    T& front() noexcept { return data()[0]; }
+    const T& front() const noexcept { return data()[0]; }
+    T& back() noexcept { return data()[size_ - 1]; }
+    const T& back() const noexcept { return data()[size_ - 1]; }
+
+    T* begin() noexcept { return data(); }
+    T* end() noexcept { return data() + size_; }
+    const T* begin() const noexcept { return data(); }
+    const T* end() const noexcept { return data() + size_; }
+    const T* cbegin() const noexcept { return data(); }
+    const T* cend() const noexcept { return data() + size_; }
+
+    void clear() noexcept { size_ = 0; }
+    void pop_back() noexcept { --size_; }
+
+    void reserve(size_t n) {
+        if (n > cap_) grow(n);
+    }
+
+    void push_back(const T& v) {
+        const T copy = v;
+        if (size_ == cap_) grow(std::max<size_t>(cap_ ? static_cast<size_t>(cap_) * 2 : 4, InlineN));
+        data()[size_++] = copy;
+    }
+
+    template <typename... Args>
+    T& emplace_back(Args&&... args) {
+        T val(std::forward<Args>(args)...);
+        if (size_ == cap_) grow(std::max<size_t>(cap_ ? static_cast<size_t>(cap_) * 2 : 4, InlineN));
+        T& slot = data()[size_++];
+        slot = val;
+        return slot;
+    }
+
+    void resize(size_t n, const T& fill = T{}) {
+        if (n > cap_) grow(std::max(n, cap_ ? static_cast<size_t>(cap_) * 2 : size_t{4}));
+        if (n > size_) {
+            T* p = data();
+            for (size_t i = size_; i < n; ++i) p[i] = fill;
+        }
+        size_ = static_cast<uint32_t>(n);
+    }
+
+    void assign(size_t n, const T& val) {
+        if (n > cap_) grow(n);
+        T* p = data();
+        for (size_t i = 0; i < n; ++i) p[i] = val;
+        size_ = static_cast<uint32_t>(n);
+    }
+
+private:
+    void release_heap() noexcept {
+        if (heap_) {
+            ScratchPool::local().deallocate(heap_, static_cast<size_t>(cap_) * sizeof(T), alignof(T));
+            heap_ = nullptr;
+        }
+    }
+
+    void grow(size_t new_cap) {
+        T* next = static_cast<T*>(ScratchPool::local().allocate(new_cap * sizeof(T), alignof(T)));
+        if (size_ > 0) std::memcpy(next, data(), static_cast<size_t>(size_) * sizeof(T));
+        release_heap();
+        heap_ = next;
+        cap_ = static_cast<uint32_t>(new_cap);
+    }
+
+    void copy_from(const SmallScratchVector& o) {
+        if (o.size_ > cap_) grow(o.size_);
+        if (o.size_ > 0) std::memcpy(data(), o.data(), static_cast<size_t>(o.size_) * sizeof(T));
+        size_ = o.size_;
+    }
+
+    void move_from(SmallScratchVector&& o) noexcept {
+        if (o.heap_) {
+            heap_ = o.heap_;
+            size_ = o.size_;
+            cap_ = o.cap_;
+            o.heap_ = nullptr;
+            o.size_ = 0;
+            o.cap_ = static_cast<uint32_t>(InlineN);
+        } else {
+            heap_ = nullptr;
+            cap_ = static_cast<uint32_t>(InlineN);
+            size_ = o.size_;
+            if (size_ > 0) std::memcpy(inline_, o.inline_, static_cast<size_t>(size_) * sizeof(T));
+            o.size_ = 0;
+        }
+    }
+
+    T* heap_ = nullptr;
+    uint32_t size_ = 0;
+    uint32_t cap_ = static_cast<uint32_t>(InlineN);
+    T inline_[InlineN]{};
+};
+
+template <typename T>
+class SmallScratchVector<T, 0> {
+    static_assert(std::is_trivially_copyable_v<T>);
+public:
+    using value_type = T;
+    using iterator = T*;
+    using const_iterator = const T*;
+
+    SmallScratchVector() noexcept = default;
+    ~SmallScratchVector() noexcept { release_heap(); }
+
+    SmallScratchVector(const SmallScratchVector& o) { copy_from(o); }
+    SmallScratchVector& operator=(const SmallScratchVector& o) {
+        if (this != &o) {
+            clear();
+            copy_from(o);
+        }
+        return *this;
+    }
+
+    SmallScratchVector(SmallScratchVector&& o) noexcept
+        : heap_(o.heap_), size_(o.size_), cap_(o.cap_) {
+        o.heap_ = nullptr;
+        o.size_ = 0;
+        o.cap_ = 0;
+    }
+    SmallScratchVector& operator=(SmallScratchVector&& o) noexcept {
+        if (this != &o) {
+            release_heap();
+            heap_ = o.heap_;
+            size_ = o.size_;
+            cap_ = o.cap_;
+            o.heap_ = nullptr;
+            o.size_ = 0;
+            o.cap_ = 0;
+        }
+        return *this;
+    }
+
+    SmallScratchVector& operator=(std::initializer_list<T> list) {
+        if (list.size() > cap_) grow(list.size());
+        size_ = 0;
+        for (const T& v : list) heap_[size_++] = v;
+        return *this;
+    }
+
+    T* data() noexcept { return heap_; }
+    const T* data() const noexcept { return heap_; }
+    size_t size() const noexcept { return size_; }
+    size_t capacity() const noexcept { return cap_; }
+    bool empty() const noexcept { return size_ == 0; }
+
+    T& operator[](size_t i) noexcept { return heap_[i]; }
+    const T& operator[](size_t i) const noexcept { return heap_[i]; }
+    T& front() noexcept { return heap_[0]; }
+    const T& front() const noexcept { return heap_[0]; }
+    T& back() noexcept { return heap_[size_ - 1]; }
+    const T& back() const noexcept { return heap_[size_ - 1]; }
+
+    T* begin() noexcept { return heap_; }
+    T* end() noexcept { return heap_ + size_; }
+    const T* begin() const noexcept { return heap_; }
+    const T* end() const noexcept { return heap_ + size_; }
+    const T* cbegin() const noexcept { return heap_; }
+    const T* cend() const noexcept { return heap_ + size_; }
+
+    void clear() noexcept { size_ = 0; }
+    void pop_back() noexcept { --size_; }
+
+    void reserve(size_t n) {
+        if (n > cap_) grow(n);
+    }
+
+    void push_back(const T& v) {
+        const T copy = v;
+        if (size_ == cap_) grow(cap_ ? static_cast<size_t>(cap_) * 2 : size_t{4});
+        heap_[size_++] = copy;
+    }
+
+    template <typename... Args>
+    T& emplace_back(Args&&... args) {
+        T val(std::forward<Args>(args)...);
+        if (size_ == cap_) grow(cap_ ? static_cast<size_t>(cap_) * 2 : size_t{4});
+        T& slot = heap_[size_++];
+        slot = val;
+        return slot;
+    }
+
+    void resize(size_t n, const T& fill = T{}) {
+        if (n > cap_) grow(std::max(n, cap_ ? static_cast<size_t>(cap_) * 2 : size_t{4}));
+        if (n > size_) {
+            for (size_t i = size_; i < n; ++i) heap_[i] = fill;
+        }
+        size_ = static_cast<uint32_t>(n);
+    }
+
+    void assign(size_t n, const T& val) {
+        if (n > cap_) grow(n);
+        for (size_t i = 0; i < n; ++i) heap_[i] = val;
+        size_ = static_cast<uint32_t>(n);
+    }
+
+private:
+    void release_heap() noexcept {
+        if (heap_) {
+            ScratchPool::local().deallocate(heap_, static_cast<size_t>(cap_) * sizeof(T), alignof(T));
+            heap_ = nullptr;
+        }
+    }
+
+    void grow(size_t new_cap) {
+        T* next = static_cast<T*>(ScratchPool::local().allocate(new_cap * sizeof(T), alignof(T)));
+        if (size_ > 0) std::memcpy(next, heap_, static_cast<size_t>(size_) * sizeof(T));
+        release_heap();
+        heap_ = next;
+        cap_ = static_cast<uint32_t>(new_cap);
+    }
+
+    void copy_from(const SmallScratchVector& o) {
+        if (o.size_ > cap_) grow(o.size_);
+        if (o.size_ > 0) std::memcpy(heap_, o.heap_, static_cast<size_t>(o.size_) * sizeof(T));
+        size_ = o.size_;
+    }
+
+    T* heap_ = nullptr;
+    uint32_t size_ = 0;
+    uint32_t cap_ = 0;
+};
 
 } // namespace brass

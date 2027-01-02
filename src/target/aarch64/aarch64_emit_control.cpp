@@ -418,7 +418,9 @@ void AArch64EmitContext::emit_control_instruction(const LirInst& inst) {
             size_t call_start = buffer_.size();
             std::string callee = !inst.callee_symbol.empty()
                                      ? inst.callee_symbol
-                                     : (!inst.uses.empty() ? inst.uses.back().symbol_name : std::string{});
+                                     : (!inst.uses.empty() && inst.uses.back().is_symbol()
+                                            ? std::string(inst.uses.back().symbol_name)
+                                            : std::string{});
             if (inst.is_patchable) {
                 size_t site_start = buffer_.size();
                 enc_.bl(callee);

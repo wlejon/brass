@@ -123,7 +123,7 @@ void EmitContext::emit_mov_instruction(const LirInst& inst) {
                 // embedder may define its data symbols after brass has
                 // emitted the code that names them) is settled where the object is
                 // placed, which relaxes the defined ones to a `lea`.
-                enc_.mov_got(dst_gpr, inst.uses[0].symbol_name);
+                enc_.mov_got(dst_gpr, std::string(inst.uses[0].symbol_name));
             } else if (inst.is_patchable) {
                 size_t imm_off = 2;
                 size_t pad = runtime::compute_cache_line_padding(buffer_.size(), imm_off, 8);

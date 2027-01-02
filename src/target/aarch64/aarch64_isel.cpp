@@ -492,7 +492,7 @@ void AArch64ISel::lower_instruction(const Instruction& inst, LirBlock& lir_bb) {
             VReg dst = get_vreg(inst.result());
             auto lir_inst = std::make_unique<LirInst>(LirOpcode::Movabs);
             lir_inst->add_def(LirOperand::vreg(dst, 8));
-            lir_inst->add_use(LirOperand::symbol(std::string(inst.symbol())));
+            lir_inst->add_use(LirOperand::symbol(lir_fn_->intern_symbol(inst.symbol())));
             lir_inst->mir_origin = &inst;
             lir_bb.append_inst(std::move(lir_inst));
             break;

@@ -172,7 +172,7 @@ void AArch64ISel::lower_invoke(const Instruction& inst, LirBlock& lir_bb) {
             call_lir->add_def(LirOperand::preg_aarch64_gpr(GPR::X0, ret_sz), FixedConstraint::aarch64_gpr(GPR::X0));
         }
     }
-    call_lir->add_use(LirOperand::symbol(std::string(inst.symbol())));
+    call_lir->add_use(LirOperand::symbol(lir_fn_->intern_symbol(inst.symbol())));
     call_lir->mir_origin = &inst;
     lir_bb.append_inst(std::move(call_lir));
 

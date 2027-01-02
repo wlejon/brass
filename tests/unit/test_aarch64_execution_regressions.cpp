@@ -443,14 +443,16 @@ TEST_CASE("AArch64 regalloc - a vector live across a call is not kept in v8-v15"
     size_t vector_spill_stores = 0;
     for (const auto& block : lir->blocks) {
         for (const auto& inst : block->instructions) {
-            for (const auto* ops : {&inst->defs, &inst->uses}) {
-                for (const auto& op : *ops) {
+            auto check_ops = [](const auto& ops) {
+                for (const auto& op : ops) {
                     if (op.is_preg() && op.preg_val.is_xmm() && op.size == 16) {
                         const auto code = static_cast<int>(op.preg_val.as_aarch64_fpr());
                         CHECK(code < 8 || code > 15);
                     }
                 }
-            }
+            };
+            check_ops(inst->defs);
+            check_ops(inst->uses);
             if (!inst->defs.empty() && inst->defs[0].is_spill_slot() && inst->defs[0].size == 16) {
                 ++vector_spill_stores;
             }

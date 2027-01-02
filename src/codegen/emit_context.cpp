@@ -59,7 +59,8 @@ bool is_vex256_opcode(LirOpcode op) {
 
 // A 32-byte operand is a YMM register or a 256-bit memory access; there is
 // no 32-byte GPR value.
-bool has_256_operand(const ScratchVector<LirOperand>& ops) {
+template <typename Ops>
+bool has_256_operand(const Ops& ops) {
     for (const auto& op : ops) {
         if (op.size == 32) return true;
     }
@@ -82,15 +83,10 @@ std::string resolve_call_symbol(const LirInst& inst) {
     std::string callee = inst.callee_symbol;
     if (callee.empty()) {
         for (const auto& u : inst.uses) {
-            if (u.is_symbol()) {
-                callee = u.symbol_name;
-                break;
-            }
+            if (u.is_symbol()) { callee = std::string(u.symbol_name); break; }
         }
     }
-    if (callee.empty() && !inst.uses.empty()) {
-        callee = inst.uses.back().symbol_name;
-    }
+    if (callee.empty() && !inst.uses.empty() && inst.uses.back().is_symbol()) callee = std::string(inst.uses.back().symbol_name);
     return callee;
 }
 

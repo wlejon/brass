@@ -489,6 +489,7 @@ TEST_CASE("Peephole - Mov32 Self-Move Elimination and 64-bit Reader Preservation
 // nothing reads r afterwards; when something does, both moves stay.
 TEST_CASE("Peephole - Bitcast Through a Spill Slot Is One SSE Move") {
     LirFunction fn;
+    fn.frame.num_spill_slots = 2;
     LirBlock* bb = fn.create_block("entry");
 
     auto load = std::make_unique<LirInst>(LirOpcode::Mov);

@@ -187,7 +187,7 @@ void AArch64EmitContext::emit_mov_instruction(const LirInst& inst) {
         case LirOpcode::Movabs: {
             GPR dst_gpr = inst.defs[0].preg_val.as_aarch64_gpr();
             if (inst.uses[0].is_symbol()) {
-                enc_.load_symbol_address(dst_gpr, inst.uses[0].symbol_name);
+                enc_.load_symbol_address(dst_gpr, std::string(inst.uses[0].symbol_name));
             } else if (inst.is_patchable) {
                 // Ensure 8-byte natural alignment for the 64-bit literal at site_start + 8
                 if (((buffer_.size() + 8) % 8) != 0) {

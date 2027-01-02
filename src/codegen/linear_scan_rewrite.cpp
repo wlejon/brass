@@ -305,7 +305,7 @@ void LinearScanAllocator::rewrite_instructions() {
     // The location of a value at the instruction being rewritten: the piece
     // covering its position (a guard exit's, the Jcc entering it).
     uint32_t at = 0;
-    auto resolve_operand = [this, &at](const LirOperand& op) -> LirOperand {
+    auto resolve_operand = [this, &at](LirOperand& op) {
         if (op.is_vreg()) {
             // A register operand the allocator gave no home would be
             // emitted as an arbitrary frame address; that is a bug in the
@@ -315,11 +315,14 @@ void LinearScanAllocator::rewrite_instructions() {
                                        std::string(fn_.name));
             }
             LirOperand loc = location_at(op.vreg_val, at, op.size);
-            if (!loc.is_none()) return loc;
+            if (!loc.is_none()) {
+                op = loc;
+                return;
+            }
             throw std::logic_error("register allocation: v" + std::to_string(op.vreg_val.id) +
                                    " was given neither a register nor a spill slot in " + std::string(fn_.name));
         } else if (op.is_mem()) {
-            LirMem mem = op.mem_val;
+            LirMem& mem = op.mem_val;
             if (mem.base_vreg.is_valid() && mem.base_vreg.id < fn_.vreg_table.size()) {
                 LirOperand loc = location_at(mem.base_vreg, at, 8);
                 if (loc.is_preg()) {
@@ -340,9 +343,7 @@ void LinearScanAllocator::rewrite_instructions() {
                     std::swap(mem.base_preg, mem.index_preg);
                 }
             }
-            return LirOperand::mem_custom(mem, op.size);
         }
-        return op;
     };
 
     bool is_aarch64 = cc_.target().is_aarch64();
@@ -464,8 +465,8 @@ void LinearScanAllocator::rewrite_instructions() {
             bool idx_reloaded = false;
 
             // First, check if any memory operands have spilled base or index registers
-            for (auto* op_list : {&inst->defs, &inst->uses}) {
-                for (auto& op : *op_list) {
+            auto reload_mem_regs = [&](auto& op_list) {
+                for (auto& op : op_list) {
                     if (op.is_mem()) {
                         if (op.mem_val.base_vreg.is_valid() && op.mem_val.base_vreg.id < fn_.vreg_table.size()) {
                             LirOperand loc = location_at(op.mem_val.base_vreg, at, 8);
@@ -497,7 +498,9 @@ void LinearScanAllocator::rewrite_instructions() {
                         }
                     }
                 }
-            }
+            };
+            reload_mem_regs(inst->defs);
+            reload_mem_regs(inst->uses);
 
             // Track whether defs and uses were originally XMM operands
             bool orig_def_is_xmm = false;
@@ -528,10 +531,10 @@ void LinearScanAllocator::rewrite_instructions() {
             // Rewrite defs and uses
             try {
                 for (size_t i = 0; i < inst->defs.size(); ++i) {
-                    inst->defs[i] = resolve_operand(inst->defs[i]);
+                    resolve_operand(inst->defs[i]);
                 }
                 for (size_t i = 0; i < inst->uses.size(); ++i) {
-                    inst->uses[i] = resolve_operand(inst->uses[i]);
+                    resolve_operand(inst->uses[i]);
                 }
             } catch (const std::logic_error& e) {
                 throw std::logic_error(std::string(e.what()) + " (instruction `" + to_string(*inst) +
@@ -544,15 +547,17 @@ void LinearScanAllocator::rewrite_instructions() {
             auto name = [&](const PReg& r) {
                 if (r.is_valid() && r.code < 32) named[r.is_gpr() ? 0 : 1] |= 1u << r.code;
             };
-            for (const auto* list : {&inst->defs, &inst->uses}) {
-                for (const auto& op : *list) {
+            auto collect_named = [&](const auto& list) {
+                for (const auto& op : list) {
                     if (op.is_preg()) name(op.preg_val);
                     else if (op.is_mem()) {
                         name(op.mem_val.base_preg);
                         name(op.mem_val.index_preg);
                     }
                 }
-            }
+            };
+            collect_named(inst->defs);
+            collect_named(inst->uses);
             auto is_named = [&](const PReg& r) {
                 return r.is_valid() && r.code < 32 && ((named[r.is_gpr() ? 0 : 1] >> r.code) & 1u);
             };
