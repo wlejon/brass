@@ -475,7 +475,8 @@ namespace {
 
 bool decode_v3(BinaryReader& reader, ModuleStackMap& out, uintptr_t text_base_address) {
     uint32_t fn_count = 0;
-    if (!reader.read_var_as(fn_count)) return false;
+    if (!reader.read_var_as(fn_count) || fn_count > reader.remaining()) return false;
+    out.functions().reserve(fn_count);
     for (uint32_t f = 0; f < fn_count; ++f) {
         FunctionStackMap fn_map;
         uint32_t name_len = 0;
@@ -549,7 +550,7 @@ bool decode_v3(BinaryReader& reader, ModuleStackMap& out, uintptr_t text_base_ad
             }
             fn_map.records.push_back(std::move(rec));
         }
-        out.add_function(std::move(fn_map));
+        out.functions().push_back(std::move(fn_map));
     }
     return true;
 }
@@ -572,9 +573,10 @@ bool decode_stack_maps_into(std::span<const uint8_t> data, ModuleStackMap& out, 
     if (version == 3) return decode_v3(reader, out, text_base_address);
 
     uint32_t fn_count = 0;
-    if (!reader.read_u32(fn_count)) {
+    if (!reader.read_u32(fn_count) || fn_count > reader.remaining()) {
         return false;
     }
+    out.functions().reserve(fn_count);
 
     for (uint32_t f = 0; f < fn_count; ++f) {
         FunctionStackMap fn_map;
@@ -628,7 +630,7 @@ bool decode_stack_maps_into(std::span<const uint8_t> data, ModuleStackMap& out, 
             fn_map.records.push_back(std::move(rec));
         }
 
-        out.add_function(std::move(fn_map));
+        out.functions().push_back(std::move(fn_map));
     }
 
     return true;

@@ -248,4 +248,39 @@ TEST_CASE("Code stack maps - chunked maps inflate lazily and isolate deduped ent
     CHECK(oob_m->records.empty());
     oob_snap.reset();
     oob_tok.reset();
+
+    // Empty function names must NOT collapse inside a multi-function BSMZ chunk.
+    ModuleStackMap mod_empty;
+    FunctionStackMap ef0 = fake_function(0, 0);
+    ef0.function_name.clear();
+    ef0.records[0].instruction_offset = 3;
+    ef0.records[0].frame_size = 32;
+    FunctionStackMap ef1 = fake_function(0, 1);
+    ef1.function_name.clear();
+    ef1.records[0].instruction_offset = 7;
+    ef1.records[0].frame_size = 64;
+    mod_empty.functions().push_back(std::move(ef0));
+    mod_empty.functions().push_back(std::move(ef1));
+    const std::vector<uint8_t> chunk_empty = make_chunk(mod_empty, 0);
+    const ChunkedCodeStackMap empty_ranges[] = {
+        {addr(0), 16, chunk_empty.data(), 0},
+        {addr(1), 16, chunk_empty.data(), 1},
+    };
+    auto empty_tok = register_chunked_code_stack_maps(empty_ranges, nullptr);
+    REQUIRE(empty_tok != nullptr);
+    auto empty_snap = code_stack_map_snapshot();
+    const FunctionStackMap* em0 = find_code_stack_map(empty_snap.get(), addr(0) + 3);
+    const FunctionStackMap* em1 = find_code_stack_map(empty_snap.get(), addr(1) + 7);
+    REQUIRE(em0 != nullptr && em1 != nullptr);
+    CHECK(em0->function_name.empty());
+    CHECK(em1->function_name.empty());
+    REQUIRE(em0->records.size() == size_t{1});
+    REQUIRE(em1->records.size() == size_t{1});
+    const StackMapRecord* er0 = em0->find_record_by_ip(addr(0) + 3);
+    const StackMapRecord* er1 = em1->find_record_by_ip(addr(1) + 7);
+    REQUIRE(er0 != nullptr && er1 != nullptr);
+    CHECK_EQ(er0->frame_size, uint32_t{32});
+    CHECK_EQ(er1->frame_size, uint32_t{64});
+    empty_snap.reset();
+    empty_tok.reset();
 }
