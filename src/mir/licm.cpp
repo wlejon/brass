@@ -646,12 +646,22 @@ bool licm_loop(Function& fn, LoopInfo& loop, const DominatorTree& dom, GcSensiti
 
 bool hoist_loop_invariants(Function& fn) {
     if (!fn.entry_block()) return false;
+    if (fn.blocks().size() == 1 && fn.blocks()[0] == fn.entry_block()) {
+        BasicBlock* entry = fn.entry_block();
+        bool self_loop = false;
+        entry->for_each_successor([&](BasicBlock* s) {
+            if (s == entry) self_loop = true;
+        });
+        if (!self_loop) return false;
+    }
     fn.rebuild_cfg_predecessors();
     DominatorTree dom(fn);
     LoopAnalysis loops(fn, dom);
+    const auto& post_order = loops.post_order_loops();
+    if (post_order.empty()) return false;
     GcSensitive sensitive(fn);
     bool changed = false;
-    for (LoopInfo* loop : loops.post_order_loops()) {
+    for (LoopInfo* loop : post_order) {
         if (loop) changed |= licm_loop(fn, *loop, dom, sensitive);
     }
     if (changed) fn.rebuild_cfg_predecessors();

@@ -285,8 +285,9 @@ bool loop_cleanup(Function& fn, const LoopCleanupOptions& options) {
         bool c = fold_constants(fn);
         c |= dominator_cse(fn);
         c |= eliminate_dead_code(fn);
-        c |= eliminate_dead_induction_cycles(fn);
-        c |= eliminate_dead_code(fn);
+        const bool cycles_removed = eliminate_dead_induction_cycles(fn);
+        c |= cycles_removed;
+        if (cycles_removed) c |= eliminate_dead_code(fn);
         return c;
     };
     for (size_t iter = 0; iter < options.max_iterations; ++iter) {

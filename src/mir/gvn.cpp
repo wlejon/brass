@@ -157,49 +157,55 @@ bool run_dse_pass(Function& fn, const AliasAnalysis& aa, GvnStats* stats) {
                     changed = true;
                 } else {
                     // Remove any pending store that could be clobbered / partially overwritten
-                    for (auto it = pending.begin(); it != pending.end(); ) {
-                        if (aa.alias(base, off, mtype, it->base, it->offset, it->memory_type) != AliasResult::NoAlias) {
-                            it = pending.erase(it);
+                    for (size_t i = 0; i < pending.size(); ) {
+                        if (aa.alias(base, off, mtype, pending[i].base, pending[i].offset, pending[i].memory_type) != AliasResult::NoAlias) {
+                            pending[i] = pending.back();
+                            pending.pop_back();
                         } else {
-                            ++it;
+                            ++i;
                         }
                     }
                     pending.push_back({cur, base, off, mtype});
                 }
             } else if (op == Opcode::store_indexed) {
-                for (auto it = pending.begin(); it != pending.end(); ) {
-                    if (aa.can_clobber(cur, it->inst)) {
-                        it = pending.erase(it);
+                for (size_t i = 0; i < pending.size(); ) {
+                    if (aa.can_clobber(cur, pending[i].inst)) {
+                        pending[i] = pending.back();
+                        pending.pop_back();
                     } else {
-                        ++it;
+                        ++i;
                     }
                 }
             } else if (op == Opcode::load || op == Opcode::load_indexed || op == Opcode::vload || is_call(op)) {
-                for (auto it = pending.begin(); it != pending.end(); ) {
-                    if (aa.can_clobber(it->inst, cur)) {
-                        it = pending.erase(it);
+                for (size_t i = 0; i < pending.size(); ) {
+                    if (aa.can_clobber(pending[i].inst, cur)) {
+                        pending[i] = pending.back();
+                        pending.pop_back();
                     } else {
-                        ++it;
+                        ++i;
                     }
                 }
             } else if (op == Opcode::guard || op == Opcode::throw_ ||
                        op == Opcode::resume_point || is_coro_op(op) || is_atomic(op) || op == Opcode::resume) {
                 pending.clear();
             } else if (op == Opcode::ret || op == Opcode::safepoint) {
-                for (auto it = pending.begin(); it != pending.end(); ) {
+                for (size_t i = 0; i < pending.size(); ) {
                     int64_t dummy = 0;
-                    const Value* b = aa.get_underlying_base(it->base, dummy);
+                    const Value* b = aa.get_underlying_base(pending[i].base, dummy);
                     if (!aa.is_non_escaping(b)) {
-                        it = pending.erase(it);
+                        pending[i] = pending.back();
+                        pending.pop_back();
                     } else {
-                        ++it;
+                        ++i;
                     }
                 }
             }
             cur = prev;
         }
 
-        block_entry_stores[bb] = std::move(pending);
+        if (!pending.empty() && bb->predecessors().size() == 1) {
+            block_entry_stores[bb] = std::move(pending);
+        }
     }
 
     // Remove dead store instructions

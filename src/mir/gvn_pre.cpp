@@ -179,9 +179,158 @@ bool gvn_pre_function(Function& fn, const GvnPreOptions& options) {
     // previous iteration made.
     fn.rebuild_cfg_predecessors();
     const DominatorTree dom(fn);
+
+    // Block list, ordinals, natural loops, and CFG cycles stay unchanged
+    // across iterations because an iteration only inserts/removes
+    // non-terminator instructions, adds block parameters, and appends branch
+    // arguments. Build them once before the loop.
+    std::vector<BasicBlock*> cfg_blocks;
+    DenseIdMap<BasicBlock, uint32_t> cfg_ord(fn.current_next_block_id());
+    cfg_blocks.reserve(fn.blocks().size());
+    for (BasicBlock* b : fn.blocks()) {
+        if (!b) continue;
+        const uint32_t ord = static_cast<uint32_t>(cfg_blocks.size());
+        cfg_blocks.push_back(b);
+        cfg_ord.insert(b, ord);
+    }
+    const size_t n_blocks = cfg_blocks.size();
+
+    // The natural loops — a backedge latch -> header with a preheader, and
+    // the blocks that reach the latch without passing the header — in the
+    // (latch, header) order the LICM step visits them.
+    struct NaturalLoop {
+        BasicBlock* header;
+        BasicBlock* latch;
+        BasicBlock* preheader;
+        std::vector<uint8_t> has_block;
+        std::vector<BasicBlock*> blocks;
+    };
+    std::vector<NaturalLoop> loops;
+    for (BasicBlock* latch : cfg_blocks) {
+        if (!dom.is_reachable(latch)) continue;
+        for (BasicBlock* header : latch->successors()) {
+            if (!header || !dom.is_reachable(header)) continue;
+            if (!dom.dominates(header, latch)) continue; // Not a backedge
+
+            // Find loop preheader: a predecessor of `header` that dominates `header` and is not dominated by header
+            BasicBlock* preheader = nullptr;
+            for (BasicBlock* pred : header->predecessors()) {
+                if (pred && pred != latch && !dom.dominates(header, pred) && dom.dominates(pred, header)) {
+                    preheader = pred;
+                    break;
+                }
+            }
+            if (!preheader) continue;
+
+            NaturalLoop loop{header, latch, preheader, std::vector<uint8_t>(n_blocks, 0), {}};
+            auto add_loop_block = [&](BasicBlock* blk) -> bool {
+                const uint32_t* o = cfg_ord.find(blk);
+                if (!o || loop.has_block[*o]) return false;
+                loop.has_block[*o] = 1;
+                loop.blocks.push_back(blk);
+                return true;
+            };
+            add_loop_block(header);
+            if (latch != header) {
+                add_loop_block(latch);
+                std::vector<BasicBlock*> worklist;
+                worklist.push_back(latch);
+                while (!worklist.empty()) {
+                    BasicBlock* cur = worklist.back();
+                    worklist.pop_back();
+                    for (BasicBlock* pred : cur->predecessors()) {
+                        if (pred && add_loop_block(pred)) {
+                            worklist.push_back(pred);
+                        }
+                    }
+                }
+            }
+            loops.push_back(std::move(loop));
+        }
+    }
+
+    // Blocks on some CFG cycle (a non-trivial strongly connected
+    // component, so irreducible cycles count too). An expression with a
+    // single evaluation outside every cycle has nothing this pass can do
+    // for it: hoisting out of a loop needs an evaluation in one, and a
+    // join is only partially redundant when the expression is both
+    // anticipated below it and available above it — one evaluation is
+    // both only from inside a cycle. A load is the exception, since a
+    // must-alias store can make it available; that is filtered on the
+    // store types the index recorded.
+    std::vector<uint8_t> is_cyclic(n_blocks, 0);
+    {
+        constexpr uint32_t kUnvisited = ~uint32_t{0};
+        std::vector<uint32_t> dfs_index(n_blocks, kUnvisited);
+        std::vector<uint32_t> low_link(n_blocks, 0);
+        std::vector<uint8_t> on_stack(n_blocks, 0);
+        std::vector<uint32_t> scc_stack;
+        scc_stack.reserve(n_blocks);
+        struct Frame {
+            uint32_t ord;
+            SuccessorList succs;
+            size_t next_succ;
+        };
+        uint32_t next_index = 0;
+        std::vector<Frame> frames;
+        for (uint32_t root = 0; root < n_blocks; ++root) {
+            if (dfs_index[root] != kUnvisited) continue;
+            frames.clear();
+            frames.push_back(Frame{root, cfg_blocks[root]->successors(), 0});
+            dfs_index[root] = low_link[root] = next_index++;
+            scc_stack.push_back(root);
+            on_stack[root] = 1;
+            while (!frames.empty()) {
+                Frame& frame = frames.back();
+                const uint32_t u = frame.ord;
+                if (frame.next_succ < frame.succs.size()) {
+                    const BasicBlock* succ = frame.succs[frame.next_succ++];
+                    if (!succ) continue;
+                    const uint32_t v = cfg_ord.value_or(succ, kUnvisited);
+                    if (v == kUnvisited) continue;
+                    if (dfs_index[v] == kUnvisited) {
+                        dfs_index[v] = low_link[v] = next_index++;
+                        scc_stack.push_back(v);
+                        on_stack[v] = 1;
+                        frames.push_back(Frame{v, succ->successors(), 0});
+                    } else if (on_stack[v]) {
+                        low_link[u] = std::min(low_link[u], dfs_index[v]);
+                    }
+                    continue;
+                }
+                if (low_link[u] == dfs_index[u]) {
+                    size_t comp_begin = scc_stack.size();
+                    while (comp_begin > 0) {
+                        --comp_begin;
+                        const uint32_t member = scc_stack[comp_begin];
+                        on_stack[member] = 0;
+                        if (member == u) break;
+                    }
+                    const size_t count = scc_stack.size() - comp_begin;
+                    bool cyclic = count > 1;
+                    if (!cyclic) {
+                        for (const BasicBlock* succ : frame.succs) {
+                            if (succ == cfg_blocks[u]) { cyclic = true; break; }
+                        }
+                    }
+                    if (cyclic) {
+                        for (size_t k = comp_begin; k < scc_stack.size(); ++k) {
+                            is_cyclic[scc_stack[k]] = 1;
+                        }
+                    }
+                    scc_stack.resize(comp_begin);
+                }
+                frames.pop_back();
+                if (!frames.empty()) {
+                    const uint32_t parent = frames.back().ord;
+                    low_link[parent] = std::min(low_link[parent], low_link[u]);
+                }
+            }
+        }
+    }
+
     for (size_t iter = 0; iter < options.max_iterations; ++iter) {
         bool iter_changed = false;
-        fn.rebuild_cfg_predecessors();
 
         AliasAnalysis aa(fn);
 
@@ -235,134 +384,6 @@ bool gvn_pre_function(Function& fn, const GvnPreOptions& options) {
         PreFunctionIndex index;
         index.build(fn, value_leaders, options.enable_load_pre);
 
-        // The natural loops — a backedge latch -> header with a preheader, and
-        // the blocks that reach the latch without passing the header — in the
-        // (latch, header) order the LICM step visits them. They do not depend
-        // on the expression, so they are built once per iteration.
-        struct NaturalLoop {
-            BasicBlock* header;
-            BasicBlock* latch;
-            BasicBlock* preheader;
-            std::unordered_set<BasicBlock*> blocks;
-        };
-        std::vector<NaturalLoop> loops;
-        for (BasicBlock* latch : fn.blocks()) {
-            if (!latch || !dom.is_reachable(latch)) continue;
-            for (BasicBlock* header : latch->successors()) {
-                if (!header || !dom.is_reachable(header)) continue;
-                if (!dom.dominates(header, latch)) continue; // Not a backedge
-
-                // Find loop preheader: a predecessor of `header` that dominates `header` and is not dominated by header
-                BasicBlock* preheader = nullptr;
-                for (BasicBlock* pred : header->predecessors()) {
-                    if (pred && pred != latch && !dom.dominates(header, pred) && dom.dominates(pred, header)) {
-                        preheader = pred;
-                        break;
-                    }
-                }
-                if (!preheader) continue;
-
-                NaturalLoop loop{header, latch, preheader, {}};
-                loop.blocks.insert(header);
-                if (latch != header) {
-                    loop.blocks.insert(latch);
-                    std::vector<BasicBlock*> worklist;
-                    worklist.push_back(latch);
-                    while (!worklist.empty()) {
-                        BasicBlock* cur = worklist.back();
-                        worklist.pop_back();
-                        for (BasicBlock* pred : cur->predecessors()) {
-                            if (pred && loop.blocks.insert(pred).second) {
-                                worklist.push_back(pred);
-                            }
-                        }
-                    }
-                }
-                loops.push_back(std::move(loop));
-            }
-        }
-
-        // Blocks on some CFG cycle (a non-trivial strongly connected
-        // component, so irreducible cycles count too). An expression with a
-        // single evaluation outside every cycle has nothing this pass can do
-        // for it: hoisting out of a loop needs an evaluation in one, and a
-        // join is only partially redundant when the expression is both
-        // anticipated below it and available above it — one evaluation is
-        // both only from inside a cycle. A load is the exception, since a
-        // must-alias store can make it available; that is filtered on the
-        // store types the index recorded.
-        const size_t n_blocks = index.blocks.size();
-        std::vector<uint8_t> is_cyclic(n_blocks, 0);
-        {
-            constexpr uint32_t kUnvisited = ~uint32_t{0};
-            std::vector<uint32_t> dfs_index(n_blocks, kUnvisited);
-            std::vector<uint32_t> low_link(n_blocks, 0);
-            std::vector<uint8_t> on_stack(n_blocks, 0);
-            std::vector<uint32_t> scc_stack;
-            scc_stack.reserve(n_blocks);
-            struct Frame {
-                uint32_t ord;
-                SuccessorList succs;
-                size_t next_succ;
-            };
-            uint32_t next_index = 0;
-            std::vector<Frame> frames;
-            for (uint32_t root = 0; root < n_blocks; ++root) {
-                if (dfs_index[root] != kUnvisited) continue;
-                frames.clear();
-                frames.push_back(Frame{root, index.blocks[root]->successors(), 0});
-                dfs_index[root] = low_link[root] = next_index++;
-                scc_stack.push_back(root);
-                on_stack[root] = 1;
-                while (!frames.empty()) {
-                    Frame& frame = frames.back();
-                    const uint32_t u = frame.ord;
-                    if (frame.next_succ < frame.succs.size()) {
-                        const BasicBlock* succ = frame.succs[frame.next_succ++];
-                        if (!succ) continue;
-                        const uint32_t v = index.block_ordinal.value_or(succ, kUnvisited);
-                        if (v == kUnvisited) continue;
-                        if (dfs_index[v] == kUnvisited) {
-                            dfs_index[v] = low_link[v] = next_index++;
-                            scc_stack.push_back(v);
-                            on_stack[v] = 1;
-                            frames.push_back(Frame{v, succ->successors(), 0});
-                        } else if (on_stack[v]) {
-                            low_link[u] = std::min(low_link[u], dfs_index[v]);
-                        }
-                        continue;
-                    }
-                    if (low_link[u] == dfs_index[u]) {
-                        size_t comp_begin = scc_stack.size();
-                        while (comp_begin > 0) {
-                            --comp_begin;
-                            const uint32_t member = scc_stack[comp_begin];
-                            on_stack[member] = 0;
-                            if (member == u) break;
-                        }
-                        const size_t count = scc_stack.size() - comp_begin;
-                        bool cyclic = count > 1;
-                        if (!cyclic) {
-                            for (const BasicBlock* succ : frame.succs) {
-                                if (succ == index.blocks[u]) { cyclic = true; break; }
-                            }
-                        }
-                        if (cyclic) {
-                            for (size_t k = comp_begin; k < scc_stack.size(); ++k) {
-                                is_cyclic[scc_stack[k]] = 1;
-                            }
-                        }
-                        scc_stack.resize(comp_begin);
-                    }
-                    frames.pop_back();
-                    if (!frames.empty()) {
-                        const uint32_t parent = frames.back().ord;
-                        low_link[parent] = std::min(low_link[parent], low_link[u]);
-                    }
-                }
-            }
-        }
-
         PreDataflow dataflow(fn, dom, aa, index);
 
         for (const PreExpression& expr : index.candidates) {
@@ -388,12 +409,12 @@ bool gvn_pre_function(Function& fn, const GvnPreOptions& options) {
             // walk over every loop's blocks for every expression.
             const std::vector<BasicBlock*> eval_blocks = dataflow.evaluation_blocks();
             for (const NaturalLoop& loop : loops) {
-                const std::unordered_set<BasicBlock*>& loop_set = loop.blocks;
                 BasicBlock* preheader = loop.preheader;
 
                 bool has_loop_eval = false;
                 for (BasicBlock* b_block : eval_blocks) {
-                    if (loop_set.count(b_block) != 0) {
+                    const uint32_t* o = cfg_ord.find(b_block);
+                    if (o && loop.has_block[*o]) {
                         has_loop_eval = true;
                         break;
                     }
@@ -406,7 +427,7 @@ bool gvn_pre_function(Function& fn, const GvnPreOptions& options) {
                 // If expression is memory load, the entire loop must be transparent
                 if (expr.is_load()) {
                     bool loop_transparent = true;
-                    for (BasicBlock* b_block : loop_set) {
+                    for (BasicBlock* b_block : loop.blocks) {
                         if (!dataflow.is_transparent(b_block)) {
                             loop_transparent = false;
                             break;
@@ -424,7 +445,7 @@ bool gvn_pre_function(Function& fn, const GvnPreOptions& options) {
                 }
 
                 // Eliminate all evaluations in the loop
-                for (BasicBlock* b_block : loop_set) {
+                for (BasicBlock* b_block : loop.blocks) {
                     const auto& b_info = dataflow.get_local_info(b_block);
                     std::vector<Instruction*> to_remove(b_info.evaluations.begin(), b_info.evaluations.end());
                     for (Instruction* inst : to_remove) {

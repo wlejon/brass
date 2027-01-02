@@ -12,6 +12,7 @@
 #include "range_check_version.hpp"
 #include <brass/mir/dense_id_map.hpp>
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -437,12 +438,13 @@ bool run_bounds_check_elimination(Function& fn, Module& mod, const RangeAnalysis
         LoopAnalysis loops(fn, dom);
         has_loops = !loops.top_level_loops().empty();
         RangeAnalysis ra(fn, dom, loops);
-        AliasAnalysis aa(fn);
+        std::optional<AliasAnalysis> aa;
+        if (opts.enable_implied_checks) aa.emplace(fn);
 
         bool round_changed = false;
         bool branches_folded = false;
         if (opts.enable_implied_checks) {
-            round_changed |= run_implied_check_folder(fn, mod, dom, loops, ra, aa, opts, pending_certs);
+            round_changed |= run_implied_check_folder(fn, mod, dom, loops, ra, *aa, opts, pending_certs);
         }
         if (opts.enable_bce) {
             round_changed |= eliminate_range_decided_checks(fn, mod, ra, opts, branches_folded, pending_certs);

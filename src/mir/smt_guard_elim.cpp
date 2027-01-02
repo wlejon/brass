@@ -2,6 +2,7 @@
 #include "../verify/bv_solver.hpp"
 #include <brass/mir/builder.hpp>
 #include <brass/mir/cfg_simplify.hpp>
+#include <brass/mir/dense_id_map.hpp>
 #include <brass/mir/dominators.hpp>
 #include <brass/mir/loop_analysis.hpp>
 #include <brass/mir/proof_cert.hpp>
@@ -538,13 +539,38 @@ bool run_smt_guard_elimination(
     };
 
     if (fn.blocks().empty() || !fn.entry_block() || out_of_budget()) return false;
-    if (opts.max_function_insts > 0) {
-        size_t total_insts = 0;
-        for (const BasicBlock* b : fn.blocks()) {
-            if (b) total_insts += b->instruction_count();
+
+    // Whether the walk below would look at an instruction (the same tests it makes).
+    auto examined = [&](const Instruction* cur, const Instruction* next) {
+        if (cur->opcode() == Opcode::guard && cur->operand(0)) return true;
+        if (opts.fold_implied_comparisons && cur->produces_value() &&
+            is_comparison(cur->opcode()) && cur->operand_count() == 2 &&
+            cur->operand(0) && !cur->operand(0)->type().is_float() &&
+            !(next && (next->opcode() == Opcode::guard || next->opcode() == Opcode::br_if) &&
+              next->operand_count() > 0 && next->operand(0) == cur->result())) {
+            return true;
         }
-        if (total_insts > opts.max_function_insts) return false;
+        return opts.fold_branches && cur->opcode() == Opcode::br_if && cur->operand(0);
+    };
+
+    size_t total_insts = 0;
+    bool any_candidate = false;
+    for (const BasicBlock* b : fn.blocks()) {
+        if (!b) continue;
+        if (opts.max_function_insts > 0) {
+            total_insts += b->instruction_count();
+            if (total_insts > opts.max_function_insts) return false;
+        }
+        if (!any_candidate) {
+            for (const Instruction* cur = b->head(); cur; cur = cur->next()) {
+                if (examined(cur, cur->next())) {
+                    any_candidate = true;
+                    break;
+                }
+            }
+        }
     }
+    if (!any_candidate) return false;
 
     fn.rebuild_cfg_predecessors();
     DominatorTree dom(fn);
@@ -561,48 +587,37 @@ bool run_smt_guard_elimination(
     // function, and every instruction of each dominator, for every block.
     // Long straight-line kernels (a knob gradient of a generator: one JVP per
     // knob) made that quadratic: minutes in this pass alone.
-    std::unordered_map<const BasicBlock*, size_t> block_index;
+    DenseIdMap<BasicBlock, size_t> block_index(fn.current_next_block_id());
     std::vector<std::vector<const Instruction*>> block_guards(fn.blocks().size());
     for (size_t i = 0; i < fn.blocks().size(); ++i) {
         const BasicBlock* b = fn.blocks()[i];
         if (!b) continue;
-        block_index.emplace(b, i);
+        block_index.insert(b, i);
         for (const Instruction* inst : *b) {
             if (inst && inst->opcode() == Opcode::guard && inst->operand(0)) block_guards[i].push_back(inst);
         }
     }
     std::unordered_set<const Instruction*> removed_guards;
 
-    // Each value's users, found once, so a comparison folded to a constant
-    // rewrites its own users rather than every instruction of the function
-    // (the same rewrite: the only instructions this pass makes are constants,
-    // which read nothing).
+    // Each value's users, built lazily on the first comparison fold so
+    // functions that only check guards/branches never pay the full scan.
     std::unordered_map<const Value*, std::vector<Instruction*>> users;
-    for (BasicBlock* b : fn.blocks()) {
-        if (!b) continue;
-        for (Instruction* inst : *b) {
-            if (inst) for_each_use(*inst, [&](const Value* v) { users[v].push_back(inst); });
-        }
-    }
+    bool users_built = false;
     auto replace_uses = [&](const Value* old_val, Value* new_val) {
+        if (!users_built) {
+            for (BasicBlock* b : fn.blocks()) {
+                if (!b) continue;
+                for (Instruction* inst : *b) {
+                    if (inst) for_each_use(*inst, [&](const Value* v) { users[v].push_back(inst); });
+                }
+            }
+            users_built = true;
+        }
         auto it = users.find(old_val);
         if (it == users.end()) return;
         for (Instruction* inst : it->second) {
             if (!removed_guards.count(inst)) replace_uses_in(*inst, old_val, new_val);
         }
-    };
-
-    // Whether the walk below would look at an instruction (the same tests it makes).
-    auto examined = [&](const Instruction* cur, const Instruction* next) {
-        if (cur->opcode() == Opcode::guard && cur->operand(0)) return true;
-        if (opts.fold_implied_comparisons && cur->produces_value() &&
-            is_comparison(cur->opcode()) && cur->operand_count() == 2 &&
-            cur->operand(0) && !cur->operand(0)->type().is_float() &&
-            !(next && (next->opcode() == Opcode::guard || next->opcode() == Opcode::br_if) &&
-              next->operand_count() > 0 && next->operand(0) == cur->result())) {
-            return true;
-        }
-        return opts.fold_branches && cur->opcode() == Opcode::br_if && cur->operand(0);
     };
 
     uint32_t total_queries = 0;
@@ -625,7 +640,7 @@ bool run_smt_guard_elimination(
             if (dom_chain.size() > fn.blocks().size()) break;
         }
         std::sort(dom_chain.begin(), dom_chain.end(), [&](const BasicBlock* a, const BasicBlock* b) {
-            return block_index[a] < block_index[b];
+            return block_index.value_or(a, 0) < block_index.value_or(b, 0);
         });
 
         BVContext ctx;
