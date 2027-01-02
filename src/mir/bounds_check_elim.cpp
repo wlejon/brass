@@ -326,19 +326,42 @@ void remove_dead_pure_instructions(Function& fn) {
     }
 }
 
+bool function_has_bce_candidates(const Function& fn) noexcept {
+    for (const BasicBlock* bb : fn.blocks()) {
+        if (!bb) continue;
+        for (const Instruction* inst : *bb) {
+            if (!inst) continue;
+            const Opcode op = inst->opcode();
+            if (op == Opcode::br_if || op == Opcode::guard || op == Opcode::trunc_i32 ||
+                op == Opcode::sext_i64 || op == Opcode::zext_i64 || op == Opcode::and_ ||
+                op == Opcode::or_ || is_comparison(op)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool run_bounds_check_elimination(Function& fn, Module& mod, const RangeAnalysisOptions& opts) {
     if (fn.blocks().empty() || !fn.entry_block()) return false;
     if (!opts.enable_bce && !opts.enable_implied_checks) return false;
+    if (!function_has_bce_candidates(fn)) {
+        if (!fn.guard_elim_certs().empty()) fn.reconcile_guard_elim_certs();
+        return false;
+    }
 
     bool any_changed = false;
+    bool has_loops = true;
+    bool last_branches_folded = false;
     std::unordered_map<const Value*, GuardElimCert> pending_certs;
     constexpr size_t kMaxRounds = 4;
     for (size_t round = 0; round < kMaxRounds; ++round) {
         fn.rebuild_cfg_predecessors();
         DominatorTree dom(fn);
         LoopAnalysis loops(fn, dom);
+        has_loops = !loops.top_level_loops().empty();
         RangeAnalysis ra(fn, dom, loops);
         AliasAnalysis aa(fn);
 
@@ -361,10 +384,13 @@ bool run_bounds_check_elimination(Function& fn, Module& mod, const RangeAnalysis
             remove_dead_pure_instructions(fn);
             fn.rebuild_cfg_predecessors();
         }
+        last_branches_folded = branches_folded;
         if (!branches_folded) break;
     }
+    if (last_branches_folded) has_loops = true;
 
-    if (opts.enable_bce) {
+    if (opts.enable_bce && has_loops) {
+        bool loop_changed = false;
         LoopUnswitchOptions uo;
         for (size_t round = 0; round < kMaxRounds; ++round) {
             fn.rebuild_cfg_predecessors();
@@ -377,11 +403,13 @@ bool run_bounds_check_elimination(Function& fn, Module& mod, const RangeAnalysis
                 const size_t blocks_before = fn.blocks().size();
                 if (unswitch_fast_slow_loop(fn, *loop, dom, uo)) {
                     unswitched = true;
+                    loop_changed = true;
                     any_changed = true;
                     break;
                 }
                 if (fn.blocks().size() != blocks_before) {
                     cfg_changed = true;
+                    loop_changed = true;
                     any_changed = true;
                     break;
                 }
@@ -390,12 +418,13 @@ bool run_bounds_check_elimination(Function& fn, Module& mod, const RangeAnalysis
         }
         for (int rcv_round = 0; rcv_round < 2; ++rcv_round) {
             if (!version_loops_on_range_checks(fn)) break;
+            loop_changed = true;
             any_changed = true;
             fn.rebuild_cfg_predecessors();
             cfg_simplify_function(fn);
             hoist_loop_invariants(fn);
         }
-        if (any_changed) {
+        if (loop_changed) {
             fn.rebuild_cfg_predecessors();
             remove_dead_pure_instructions(fn);
             fn.rebuild_cfg_predecessors();

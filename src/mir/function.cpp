@@ -201,6 +201,28 @@ size_t Function::release_body() {
     return bytes;
 }
 
+size_t Function::discard_body_and_work() {
+    if (body_pinned() || !has_body()) return 0;
+    body_state_.store(kBodyLazy, std::memory_order_release);
+    std::vector<BasicBlock*>().swap(blocks_);
+    std::vector<std::pair<uint32_t, BasicBlock*>>().swap(resume_points_);
+    std::unordered_map<uint32_t, uint32_t>().swap(resume_index_);
+    std::vector<std::pair<uint32_t, uint32_t>>().swap(source_values_);
+    std::vector<GuardElimCert>().swap(guard_elim_certs_);
+    next_guard_id_ = 0;
+    guard_id_known_ = false;
+    size_t bytes = 0;
+    if (body_arena_) {
+        bytes += body_arena_->bytes_capacity();
+        body_arena_.reset();
+    }
+    if (work_arena_) {
+        bytes += work_arena_->bytes_capacity();
+        work_arena_.reset();
+    }
+    return bytes;
+}
+
 BasicBlock* Function::get_block_by_name(std::string_view name) const noexcept {
     for (BasicBlock* bb : blocks_) {
         if (bb && bb->name() == name) {

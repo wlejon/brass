@@ -321,8 +321,13 @@ public:
     bool was_cancelled() const noexcept { return cancelled_; }
 
     ObjectFile compile(const Module& mod);
+    // Compiles `mod` and releases each non-pinned function's body/work arenas
+    // immediately after its machine code is emitted. Intended for callers that
+    // destroy `mod` right after compilation (e.g. AOT builds).
+    ObjectFile compile_consuming(Module& mod);
 
 private:
+    ObjectFile compile_impl(const Module& mod, bool consume);
     Target target_;
     CallingConvention cc_;
     codegen::SchedOptions sched_opts_;

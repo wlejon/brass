@@ -120,6 +120,14 @@ ModuleCompiler::ModuleCompiler(const Target& target, const CallingConvention& cc
     : target_(target), cc_(cc) {}
 
 ObjectFile ModuleCompiler::compile(const Module& mod) {
+    return compile_impl(mod, false);
+}
+
+ObjectFile ModuleCompiler::compile_consuming(Module& mod) {
+    return compile_impl(mod, true);
+}
+
+ObjectFile ModuleCompiler::compile_impl(const Module& mod, bool consume) {
     cancelled_ = false;
     ObjectFile obj;
     obj.target = target_;
@@ -180,6 +188,14 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     size_t total_weight = 0;
     for (const Function* fn : mod.functions()) {
         if (!fn) continue;
+        if (consume) {
+            if (fn->is_resume_twin() ||
+                (fn->param_count() == 1 && fn->param_type(0).is_pointer_or_gcref())) {
+                fn->pin_body();
+            } else if (fn->has_body()) {
+                const_cast<Function*>(fn)->mark_body_provided();
+            }
+        }
         fns.push_back(fn);
         all_fn_names.insert(fn->name());
         weights.push_back(fn->block_count() + 1);
@@ -189,6 +205,18 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
     cfg.cancel = cancel_flag_;
     std::vector<detail::EmittedFunction> emitted(fns.size());
     const size_t threads = threads_for_work(threads_, fns.size(), total_weight, min_blocks_per_thread_);
+    auto maybe_release = [&](const Function& fn) {
+        if (!consume || fn.body_pinned()) return;
+        if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) return;
+        const size_t freed = const_cast<Function&>(fn).discard_body_and_work();
+        if (freed > 0 && fns.size() > 256) {
+            thread_local size_t released_since_trim = 0;
+            if (++released_since_trim >= 32) {
+                released_since_trim = 0;
+                give_back_freed_memory();
+            }
+        }
+    };
     parallel_for_each(heaviest_first(weights), threads, [&](size_t i) {
         if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) return;
         // A large build nobody waits for keeps no more of the heap than it uses.
@@ -203,6 +231,7 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
                     if (auto decoded = cache::decode_emitted_function(
                             art->bytes("fn"), cfg.cc, fn.name(), wrap_callee)) {
                         emitted[i] = std::move(*decoded);
+                        maybe_release(fn);
                         return;
                     }
                 }
@@ -212,10 +241,12 @@ ObjectFile ModuleCompiler::compile(const Module& mod) {
                         cache::encode_emitted_function(emitted[i], mod.debug_context(), fn.name(), wrap_callee);
                     function_cache_->put(key, {cache::BlobRef("fn", blob)});
                 }
+                maybe_release(fn);
                 return;
             }
         }
         emitted[i] = detail::compile_function(mod, fn, cfg);
+        maybe_release(fn);
     });
     if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) {
         cancelled_ = true;

@@ -86,6 +86,10 @@ public:
     }
     // Called by Module::materialize once the body is built: publishes it.
     void mark_body_ready() noexcept { body_state_.store(kBodyReady, std::memory_order_release); }
+    // Marks a definition as having a body independently of blocks_.empty(),
+    // so concurrent readers of has_body() never touch blocks_ while a
+    // consuming compile drops them.
+    void mark_body_provided() noexcept { provided_body_.store(true, std::memory_order_release); }
 
     // A body the module's provider builds can be built again: Module::
     // materialize gives each one its own arena (body_arena, which a Builder
@@ -113,6 +117,11 @@ public:
     // function lazy again, with the ids it was first built from. Returns the
     // arena's bytes. Module::release_bodies' part, under its body lock.
     size_t release_body();
+    // Permanently drops the function's body and per-function work_arena_ (for
+    // ModuleCompiler::compile_consuming). Keeps work_strings_ intact because
+    // module-wide tables (external_symbols_, symbol_roles_) may intern into it
+    // during FunctionWorkScope. Returns arena bytes released (0 if pinned).
+    size_t discard_body_and_work();
 
     // Set once a handle is bound to this function (the only Functions code
     // is compiled from, so also every deopt target): runtime::forget_module
