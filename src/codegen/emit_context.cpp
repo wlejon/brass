@@ -224,10 +224,10 @@ CompilationResult EmitContext::compile_once() {
     CompilationResult result;
     enc_.set_vex(fn_.x64_avx || dirties_upper_);
     stats_ = CodegenStats{};
-    safepoints_.clear();
-    stack_map_records_.clear();
-    block_labels_.clear();
-    callee_gpr_to_slot_.clear();
+    safepoints_.clear(); stack_map_records_.clear();
+    block_labels_.clear(); callee_gpr_to_slot_.clear();
+    pending_exception_scopes_.clear();
+    can_coalesce_last_invoke_ = false;
     frame_ = fn_.frame;
     begin_constant_pool();
     analyze_tail_calls();
@@ -314,6 +314,7 @@ CompilationResult EmitContext::compile_once() {
     const bool record_offsets = shuffle_marks_wanted();
     for (size_t b_idx = 0; b_idx < fn_.blocks.size(); ++b_idx) {
         if (b_idx == split_b_idx_) {
+            can_coalesce_last_invoke_ = false;
             if (prev_falls_through) {
                 emit_jump(Condition::None, threading.target(fn_.blocks[b_idx]->id));
                 prev_falls_through = false;
@@ -377,6 +378,7 @@ CompilationResult EmitContext::compile_once() {
             }
             return false;
         };
+        current_block_is_cold_ = block->cold;
         size_t n_insts = block->instructions.size();
         const ClosingBranches closing = closing_branches(fn_, b_idx);
         const size_t limit = n_insts - closing.count;
@@ -639,9 +641,9 @@ void EmitContext::emit_control_instruction(const LirInst& inst) {
             reload_callee_saved_roots(inst);
 
             if (inst.is_invoke && inst.unwind_block_id != UINT32_MAX) {
-                pending_exception_scopes_.push_back({call_start, return_offset, inst.unwind_block_id});
+                record_invoke_scope(call_start, return_offset, inst.unwind_block_id);
                 pad_invoke_return();
-            }
+            } else can_coalesce_last_invoke_ = false;
             record_gc_point(inst, return_offset, nullptr);
             break;
         }
@@ -654,9 +656,9 @@ void EmitContext::emit_control_instruction(const LirInst& inst) {
             reload_callee_saved_roots(inst);
 
             if (inst.is_invoke && inst.unwind_block_id != UINT32_MAX) {
-                pending_exception_scopes_.push_back({call_start, return_offset, inst.unwind_block_id});
+                record_invoke_scope(call_start, return_offset, inst.unwind_block_id);
                 pad_invoke_return();
-            }
+            } else can_coalesce_last_invoke_ = false;
             record_gc_point(inst, return_offset, nullptr);
             break;
         }
@@ -673,6 +675,7 @@ void EmitContext::emit_control_instruction(const LirInst& inst) {
             else enc_.lea(to_gpr(inst.defs[0]), to_mem_address(inst.uses[0]));
             break;
         case LirOpcode::Safepoint: {
+            can_coalesce_last_invoke_ = false;
             clear_upper_state();
             spill_callee_saved_roots(inst);
             enc_.call("brass_gc_safepoint");

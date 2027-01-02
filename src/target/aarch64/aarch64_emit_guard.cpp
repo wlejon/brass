@@ -233,6 +233,7 @@ void AArch64EmitContext::emit_twin_guard_exit(const LirInst& inst) {
     store_guard_state(inst, 0);
     enc_.mov(GPR::X0, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(inst.resume_id))));
     enc_.mov(GPR::X1, GPR::SP);
+    can_coalesce_last_invoke_ = false;
     enc_.bl(inst.exit_symbol);
     record_gc_point(inst, buffer_.size(), nullptr);
     if (total_alloc != 0) move_sp_for_guard_exit(false, total_alloc);
@@ -305,6 +306,7 @@ void AArch64EmitContext::emit_guard_exit(const LirInst& inst) {
 
     if (rec_off == 0) enc_.mov(GPR::X0, GPR::SP);
     else enc_.add(GPR::X0, GPR::SP, static_cast<uint32_t>(rec_off));
+    can_coalesce_last_invoke_ = false;
     enc_.bl("brass_deopt_exit_record");
 
     // Handled: X0 points at the lower tier's result bits for this frame.
@@ -348,6 +350,7 @@ void AArch64EmitContext::emit_guard_exit(const LirInst& inst) {
                 enc_.ldr(static_cast<GPR>(loc.reg), src);
             }
         }
+        can_coalesce_last_invoke_ = false;
         enc_.bl(inst.exit_symbol);
         move_sp_for_guard_exit(false, total_alloc);
         AArch64FrameLayout::emit_epilogue(enc_, frame_, fn_.calling_conv);

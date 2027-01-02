@@ -266,7 +266,7 @@ extern "C" int brass_default_seh_personality(
 
 // 8. SysV DWARF LSDA emitter and personality routine
 //
-// The LSDA is gcc's layout: no LPStart or type table, a udata4 call-site
+// The LSDA is gcc's layout: no LPStart or type table, a uleb128 call-site
 // table of (begin, length, pad) function offsets, one catch-all action.
 void emit_sysv_lsda(object::Section& lsda_sec, const FunctionExceptionTable& table);
 

@@ -443,7 +443,9 @@ void AArch64EmitContext::emit_control_instruction(const LirInst& inst) {
             size_t return_offset = buffer_.size();
 
             if (inst.is_invoke && inst.unwind_block_id != UINT32_MAX) {
-                pending_exception_scopes_.push_back({call_start, return_offset, inst.unwind_block_id});
+                record_invoke_scope(call_start, return_offset, inst.unwind_block_id);
+            } else {
+                can_coalesce_last_invoke_ = false;
             }
             record_gc_point(inst, return_offset, nullptr);
             break;
@@ -455,7 +457,9 @@ void AArch64EmitContext::emit_control_instruction(const LirInst& inst) {
             size_t return_offset = buffer_.size();
 
             if (inst.is_invoke && inst.unwind_block_id != UINT32_MAX) {
-                pending_exception_scopes_.push_back({call_start, return_offset, inst.unwind_block_id});
+                record_invoke_scope(call_start, return_offset, inst.unwind_block_id);
+            } else {
+                can_coalesce_last_invoke_ = false;
             }
             record_gc_point(inst, return_offset, nullptr);
             break;
@@ -530,6 +534,7 @@ void AArch64EmitContext::emit_control_instruction(const LirInst& inst) {
         }
 
         case LirOpcode::Safepoint: {
+            can_coalesce_last_invoke_ = false;
             enc_.bl("brass_gc_safepoint");
             size_t return_offset = buffer_.size();
 

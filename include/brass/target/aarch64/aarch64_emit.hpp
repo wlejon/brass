@@ -94,6 +94,23 @@ private:
         uint32_t unwind_block_id = UINT32_MAX;
     };
     std::vector<PendingExceptionScope> pending_exception_scopes_;
+    bool can_coalesce_last_invoke_ = false;
+    bool last_invoke_is_cold_ = false;
+    bool current_block_is_cold_ = false;
+
+    void record_invoke_scope(size_t call_start, size_t return_offset, uint32_t unwind_block_id) {
+        if (can_coalesce_last_invoke_ &&
+            last_invoke_is_cold_ == current_block_is_cold_ &&
+            !pending_exception_scopes_.empty() &&
+            pending_exception_scopes_.back().unwind_block_id == unwind_block_id &&
+            pending_exception_scopes_.back().call_end <= call_start) {
+            pending_exception_scopes_.back().call_end = return_offset;
+        } else {
+            pending_exception_scopes_.push_back({call_start, return_offset, unwind_block_id});
+        }
+        can_coalesce_last_invoke_ = true;
+        last_invoke_is_cold_ = current_block_is_cold_;
+    }
 
     AArch64CompilationResult compile_pass(const std::vector<uint32_t>& long_branch_sites);
     MemAddress to_mem_address(const codegen::LirOperand& op, GPR addr_scratch = GPR::X16);

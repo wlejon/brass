@@ -278,7 +278,7 @@ TEST_CASE("ELF64 Writer - a function with landing pads names the personality and
         const Section* lsda = obj.get_section(".gcc_except_table");
         REQUIRE(lsda != nullptr);
         CHECK_EQ(lsda->data[0], uint8_t(0xFF));  // LPStart omitted
-        CHECK_EQ(lsda->data[2], uint8_t(0x03));  // udata4 call sites
+        CHECK_EQ(lsda->data[2], uint8_t(0x01));  // uleb128 call sites
 
         const Section* word = obj.get_section(".data.rel.ro.brass_personality");
         REQUIRE(word != nullptr);

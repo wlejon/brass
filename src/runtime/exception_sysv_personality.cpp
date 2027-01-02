@@ -7,8 +7,8 @@
 // throwing a C++ `BrassException(v)`; the Itanium unwinder carries it up
 // through the C++ frames in between (running their destructors) and asks
 // this routine at each generated frame whether the call site has a pad. The
-// pad comes from the frame's LSDA (emit_sysv_lsda: gcc's layout with a udata4
-// call-site table and no type table) when the FDE names one, and otherwise
+// pad comes from the frame's LSDA (emit_sysv_lsda: gcc's layout with a uleb128
+// call-site table, with udata4 accepted for compatibility, and no type table) when the FDE names one, and otherwise
 // from the JIT registry, which holds every in-process function's table. The
 // frame is entered at the pad with the value in the return register (RAX /
 // X0) and its callee-saved registers restored by the unwinder, exactly as
@@ -86,41 +86,55 @@ bool cxx_brass_exception_bits(uint64_t cls, const _Unwind_Exception* ue, uint64_
     return true;
 }
 
-uint32_t read_u32(const uint8_t*& p) {
-    uint32_t v = 0;
-    std::memcpy(&v, p, 4);
+bool read_u32(const uint8_t*& p, const uint8_t* end, uint32_t& out) {
+    if (static_cast<size_t>(end - p) < 4) return false;
+    std::memcpy(&out, p, 4);
     p += 4;
-    return v;
+    return true;
 }
 
-uint64_t read_uleb(const uint8_t*& p) {
+bool read_uleb(const uint8_t*& p, const uint8_t* end, uint64_t& out) {
     uint64_t v = 0;
     unsigned shift = 0;
     uint8_t b = 0;
     do {
+        if (end != nullptr && p >= end) return false;
+        if (shift >= 64) return false;
         b = *p++;
-        v |= static_cast<uint64_t>(b & 0x7F) << shift;
+        const uint64_t payload = static_cast<uint64_t>(b & 0x7F);
+        if (shift == 63 && payload > 1) return false;
+        v |= payload << shift;
         shift += 7;
     } while (b & 0x80);
-    return v;
+    out = v;
+    return true;
 }
 
 // The pad for the call at function offset `call_off`, from a brass LSDA;
 // 0 when the call lies in no scope.
 uintptr_t pad_from_lsda(const uint8_t* lsda, uintptr_t fn_start, uintptr_t call_off) {
-    constexpr uint8_t kOmit = 0xFF, kUdata4 = 0x03;
+    constexpr uint8_t kOmit = 0xFF, kUleb128 = 0x01, kUdata4 = 0x03;
     const uint8_t* p = lsda;
     if (*p++ != kOmit) return 0;        // LPStart: always the function start
-    if (*p++ != kOmit) read_uleb(p);    // TType: unused by brass pads
-    if (*p++ != kUdata4) return 0;
-    const uint64_t table_len = read_uleb(p);
+    uint64_t ttype_off = 0;
+    if (*p++ != kOmit && !read_uleb(p, nullptr, ttype_off)) return 0;  // TType: unused by brass pads
+    const uint8_t cs_enc = *p++;
+    if (cs_enc != kUleb128 && cs_enc != kUdata4) return 0;
+    uint64_t table_len = 0;
+    if (!read_uleb(p, nullptr, table_len)) return 0;
+    if (table_len > UINTPTR_MAX - reinterpret_cast<uintptr_t>(p)) return 0;
     const uint8_t* end = p + table_len;
     while (p < end) {
-        const uint32_t start = read_u32(p);
-        const uint32_t len = read_u32(p);
-        const uint32_t lp = read_u32(p);
-        read_uleb(p);                   // action
-        if (call_off >= start && call_off < uintptr_t{start} + len) {
+        uint64_t start = 0, len = 0, lp = 0, action = 0;
+        if (cs_enc == kUleb128) {
+            if (!read_uleb(p, end, start) || !read_uleb(p, end, len) || !read_uleb(p, end, lp)) return 0;
+        } else {
+            uint32_t s32 = 0, l32 = 0, lp32 = 0;
+            if (!read_u32(p, end, s32) || !read_u32(p, end, l32) || !read_u32(p, end, lp32)) return 0;
+            start = s32; len = l32; lp = lp32;
+        }
+        if (!read_uleb(p, end, action)) return 0;  // action
+        if (call_off >= start && (call_off - start) < len) {
             return lp ? fn_start + lp : 0;
         }
     }

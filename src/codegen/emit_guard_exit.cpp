@@ -100,6 +100,7 @@ void EmitContext::emit_exit_stub_call(const LirInst& inst, int32_t slots_disp) {
             enc_.mov(win64 ? kWinGpr[loc.reg] : kSysvGpr[loc.reg], slot(i));
         }
     }
+    can_coalesce_last_invoke_ = false;
     enc_.call(inst.exit_symbol);
 }
 
@@ -224,6 +225,7 @@ void EmitContext::emit_twin_guard_exit(const LirInst& inst) {
     enc_.mov(win64 ? GPR::RCX : GPR::RDI, static_cast<int32_t>(inst.resume_id));
     enc_.lea(win64 ? GPR::RDX : GPR::RSI, ptr(GPR::RSP, static_cast<int32_t>(shadow)));
     clear_upper_state();
+    can_coalesce_last_invoke_ = false;
     enc_.call(inst.exit_symbol);
     record_gc_point(inst, buffer_.size(), nullptr);
     if (total_alloc != 0) {
@@ -301,6 +303,7 @@ void EmitContext::emit_guard_exit(const LirInst& inst) {
     // The state values are in the record now; nothing after this point reads
     // a YMM register.
     clear_upper_state();
+    can_coalesce_last_invoke_ = false;
     enc_.call("brass_deopt_exit_record");
 
     // RAX points at the lower tier's result bits for this frame.

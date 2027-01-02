@@ -6,7 +6,7 @@ namespace brass::runtime {
 namespace {
 
 constexpr uint8_t DW_EH_PE_omit = 0xFF;
-constexpr uint8_t DW_EH_PE_udata4 = 0x03;
+constexpr uint8_t DW_EH_PE_uleb128 = 0x01;
 
 void emit_uleb128(std::vector<uint8_t>& buf, uint64_t val) {
     do {
@@ -44,33 +44,17 @@ void emit_sysv_lsda(object::Section& lsda_sec, const FunctionExceptionTable& tab
     const auto& scopes = table.scopes();
 
     for (const auto& s : scopes) {
-        // cs_start (4 bytes)
-        uint32_t start = s.begin_offset;
-        cs_table.push_back(static_cast<uint8_t>(start & 0xFF));
-        cs_table.push_back(static_cast<uint8_t>((start >> 8) & 0xFF));
-        cs_table.push_back(static_cast<uint8_t>((start >> 16) & 0xFF));
-        cs_table.push_back(static_cast<uint8_t>((start >> 24) & 0xFF));
-
-        // cs_len (4 bytes)
-        uint32_t len = (s.end_offset >= s.begin_offset) ? (s.end_offset - s.begin_offset) : 0;
-        cs_table.push_back(static_cast<uint8_t>(len & 0xFF));
-        cs_table.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
-        cs_table.push_back(static_cast<uint8_t>((len >> 16) & 0xFF));
-        cs_table.push_back(static_cast<uint8_t>((len >> 24) & 0xFF));
-
-        // cs_lp (4 bytes)
-        uint32_t lp = s.landing_pad_offset;
-        cs_table.push_back(static_cast<uint8_t>(lp & 0xFF));
-        cs_table.push_back(static_cast<uint8_t>((lp >> 8) & 0xFF));
-        cs_table.push_back(static_cast<uint8_t>((lp >> 16) & 0xFF));
-        cs_table.push_back(static_cast<uint8_t>((lp >> 24) & 0xFF));
-
-        // cs_action (ULEB128: 1 = action record 1)
-        emit_uleb128(cs_table, 1);
+        const uint32_t start = s.begin_offset;
+        const uint32_t len = (s.end_offset >= s.begin_offset) ? (s.end_offset - s.begin_offset) : 0;
+        const uint32_t lp = s.landing_pad_offset;
+        emit_uleb128(cs_table, start);
+        emit_uleb128(cs_table, len);
+        emit_uleb128(cs_table, lp);
+        emit_uleb128(cs_table, 1); // cs_action: 1 = action record 1
     }
 
     // Call site encoding
-    lsda_sec.emit8(DW_EH_PE_udata4);
+    lsda_sec.emit8(DW_EH_PE_uleb128);
 
     // Call site table length
     std::vector<uint8_t> len_bytes;

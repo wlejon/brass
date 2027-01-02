@@ -347,6 +347,7 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
     stack_map_records_.clear();
     block_labels_.clear();
     pending_exception_scopes_.clear();
+    can_coalesce_last_invoke_ = false;
     patch_sites_.clear();
     if (clobber_verify_) *clobber_verify_ = {};
 
@@ -432,6 +433,7 @@ AArch64CompilationResult AArch64EmitContext::compile_pass(const std::vector<uint
             }
         };
 
+        current_block_is_cold_ = block->cold;
         const size_t n_insts = block->instructions.size();
         const ClosingBranches closing = closing_branches(fn_, b_idx);
         const size_t limit = n_insts - closing.count;

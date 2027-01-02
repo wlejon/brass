@@ -183,30 +183,91 @@ TEST_CASE("Unwind Tables - COFF ARM64 Packed Unwind & .xdata EHANDLER") {
 }
 
 TEST_CASE("Unwind Tables - SysV DWARF LSDA Emitter") {
-    FunctionExceptionTable table("sysv_fn", 0, 150);
+    FunctionExceptionTable table("sysv_fn", 0, 200);
     table.add_scope(0x10, 0x20, 0x70);
+    table.add_scope(0x200, 0x208, 0x300);  // exercises multi-byte ULEB128 fields
 
     Section lsda_sec;
     emit_sysv_lsda(lsda_sec, table);
 
-    REQUIRE(lsda_sec.data.size() >= 10u);
+    REQUIRE(lsda_sec.data.size() >= 8u);
+    CHECK_EQ(lsda_sec.data[0], 0xFF);  // LPStart: DW_EH_PE_omit
+    CHECK_EQ(lsda_sec.data[1], 0xFF);  // TType: DW_EH_PE_omit
+    CHECK_EQ(lsda_sec.data[2], 0x01);  // Call-site encoding: DW_EH_PE_uleb128
 
-    // Byte 0: DW_EH_PE_omit (0xFF)
-    CHECK_EQ(lsda_sec.data[0], 0xFF);
-    // Byte 1: DW_EH_PE_omit (0xFF)
-    CHECK_EQ(lsda_sec.data[1], 0xFF);
+    auto read_uleb = [](const uint8_t*& p) -> uint64_t {
+        uint64_t v = 0;
+        unsigned shift = 0;
+        uint8_t b = 0;
+        do {
+            b = *p++;
+            v |= static_cast<uint64_t>(b & 0x7F) << shift;
+            shift += 7;
+        } while (b & 0x80);
+        return v;
+    };
+    const uint8_t* p = lsda_sec.data.data() + 3;
+    const uint64_t cs_len = read_uleb(p);
+    const uint8_t* end = p + cs_len;
+    REQUIRE(end <= lsda_sec.data.data() + lsda_sec.data.size());
 
-    // Search for cs_lp = 0x70 in call site records
-    bool found_lp = false;
-    for (size_t i = 0; i + 4 <= lsda_sec.data.size(); ++i) {
-        uint32_t val = static_cast<uint32_t>(lsda_sec.data[i]) |
-                       (static_cast<uint32_t>(lsda_sec.data[i + 1]) << 8) |
-                       (static_cast<uint32_t>(lsda_sec.data[i + 2]) << 16) |
-                       (static_cast<uint32_t>(lsda_sec.data[i + 3]) << 24);
-        if (val == 0x70u) {
-            found_lp = true;
-            break;
+    CHECK_EQ(read_uleb(p), 0x10u);
+    CHECK_EQ(read_uleb(p), 0x10u);
+    CHECK_EQ(read_uleb(p), 0x70u);
+    CHECK_EQ(read_uleb(p), 1u);
+
+    CHECK_EQ(read_uleb(p), 0x200u);
+    CHECK_EQ(read_uleb(p), 0x08u);
+    CHECK_EQ(read_uleb(p), 0x300u);
+    CHECK_EQ(read_uleb(p), 1u);
+    CHECK_EQ(p, end);
+}
+
+TEST_CASE("Unwind Tables - Coalescing same-LP invokes respects non-throwing call and LP barriers") {
+    const char* src = R"(module @lsda_coalesce
+func @callee(%x: i64) -> i64 {
+b0:
+  ret %x
+}
+func @host_coalesce(%x: i64) -> i64 {
+b0:
+  %a = invoke.i64 @callee(%x), b1, lp1
+b1:
+  %b = invoke.i64 @callee(%a), b2, lp1
+b2:
+  %c = call.i64 @callee(%b)
+  %d = invoke.i64 @callee(%c), b3, lp1
+b3:
+  %e = invoke.i64 @callee(%d), b4, lp2
+b4:
+  ret %e
+lp1:
+  %e1 = landing_pad.i64
+  ret %e1
+lp2:
+  %e2 = landing_pad.i64
+  ret %e2
+}
+)";
+    DiagnosticReporter diag;
+    auto mod = parse_module(src, &diag);
+    REQUIRE(mod != nullptr);
+    REQUIRE(verify_module(*mod, &diag));
+    for (const Target target : {Target::aarch64_macos(), Target::x64_linux()}) {
+        ObjectFile obj = compile_module_to_object(*mod, target);
+        bool found = false;
+        for (const auto& fn : obj.functions) {
+            if (fn.name == "host_coalesce") {
+                found = true;
+                // 4 invokes: first two share lp1 and coalesce into 1;
+                // non-throwing call splits the third (lp1); fourth targets lp2.
+                CHECK_EQ(fn.exception_table.scopes().size(), size_t{3});
+                CHECK_EQ(fn.exception_table.scopes()[0].landing_pad_offset,
+                         fn.exception_table.scopes()[1].landing_pad_offset);
+                CHECK(fn.exception_table.scopes()[1].landing_pad_offset !=
+                      fn.exception_table.scopes()[2].landing_pad_offset);
+            }
         }
+        CHECK(found);
     }
-    CHECK(found_lp);
 }
