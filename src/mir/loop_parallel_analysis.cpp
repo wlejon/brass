@@ -390,6 +390,7 @@ bool analyze_parallel_loop(
     BasicBlock* header = loop.header();
     if (!header || loop.latches().size() != 1) return reject("loop without single header/latch");
     if (fn.name().find("_par_k_") != std::string_view::npos ||
+        fn.name().starts_with("__bronze_shared_") ||
         header->name().find("_par_seq") != std::string_view::npos) {
         return reject("already parallelized");
     }
