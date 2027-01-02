@@ -13,6 +13,7 @@ struct MachODylibOptions {
     uint64_t image_base = 0x0ULL;
     std::string install_name = "brass_module.dylib";
     bool export_all_functions = true;
+    bool strip_local_symbols = false;
     std::vector<std::string> explicit_exports;
     // Where every undefined symbol a relocation names comes from: one
     // LC_LOAD_DYLIB per library used (its install name), and an error for a

@@ -490,7 +490,7 @@ std::vector<uint8_t> MachODylibWriter::write() {
             nl.n_strx = add_str(underscored);
             nl.n_type = macho::N_SECT | macho::N_EXT;
             extdefs.push_back(nl);
-        } else if (sym.type == SymbolType::Function) {
+        } else if (!options_.strip_local_symbols && sym.type == SymbolType::Function) {
             nl.n_strx = add_str(macho_name(sym.name));
             nl.n_type = macho::N_SECT;
             locals.push_back(nl);

@@ -24,6 +24,7 @@ struct LinkerOptions {
     std::string soname;
     uint64_t image_base = 0x180000000ULL;
     bool export_all_functions = true;
+    bool strip_local_symbols = false;
     std::vector<std::string> explicit_exports;
     // Where undefined symbols come from. Every undefined symbol a relocation
     // names must be listed under one of these libraries (a DLL name, an ELF

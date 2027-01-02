@@ -44,6 +44,7 @@ std::vector<uint8_t> AotLinker::link(const object::ObjectFile& obj, const Linker
         macho_opts.image_base = 0;
         macho_opts.install_name = !options.soname.empty() ? options.soname : (!options.module_name.empty() ? options.module_name : "brass_module.dylib");
         macho_opts.export_all_functions = options.export_all_functions;
+        macho_opts.strip_local_symbols = options.strip_local_symbols;
         macho_opts.explicit_exports = options.explicit_exports;
         macho_opts.imports = options.imports;
         macho_opts.rpaths = options.rpaths;

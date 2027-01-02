@@ -869,3 +869,94 @@ TEST_CASE("Mach-O Dyld Info - build_rebase_opcodes coalesces runs and encodes de
     REQUIRE(ops.size() >= expected_prefix.size());
     CHECK(std::equal(expected_prefix.begin(), expected_prefix.end(), ops.begin()));
 }
+
+TEST_CASE("Mach-O Dylib Writer - strip_local_symbols drops local functions and keeps exports/imports") {
+    const char* src = R"(module @strip_locals
+extern @ext_noop() -> i64
+func @local_helper(%x: i64) -> i64 { b0: %k = iconst.i64 7  %y = add.i64 %x, %k  ret %y }
+func @exported_entry(%x: i64) -> i64 { b0: %a = call.i64 @local_helper(%x)  %b = call.i64 @ext_noop()  %c = add.i64 %a, %b  ret %c })";
+    DiagnosticReporter diag;
+    auto mod = parse_module(src, &diag);
+    REQUIRE(mod != nullptr && verify_module(*mod, &diag));
+    ObjectFile obj = compile_module_to_object(*mod, Target::aarch64_macos());
+    for (auto& sym : obj.symbols) {
+        if (sym.name == "local_helper") sym.binding = SymbolBinding::Local;
+    }
+    MachODylibOptions opts;
+    opts.export_all_functions = false;
+    opts.explicit_exports = {"exported_entry"};
+    opts.strip_local_symbols = true;
+    opts.imports.push_back({"@rpath/libext.dylib", {"ext_noop"}});
+    std::string err;
+    std::vector<uint8_t> dylib = MachODylibWriter::emit(obj, opts, &err);
+    CHECK_EQ(err, std::string());
+    REQUIRE(!dylib.empty());
+    MachODylibOptions keep_opts = opts;
+    keep_opts.strip_local_symbols = false;
+    std::vector<uint8_t> kept = MachODylibWriter::emit(obj, keep_opts, &err);
+    CHECK_EQ(err, std::string());
+    REQUIRE(!kept.empty());
+
+    auto read_sym_counts = [](const std::vector<uint8_t>& img, uint32_t& nsyms, uint32_t& nlocal,
+                              uint32_t& iextdef, uint32_t& nextdef, uint32_t& iundef, uint32_t& nundef) {
+        const uint32_t ncmds = read_u32(img.data() + 16);
+        const uint8_t* cmd = img.data() + 32;
+        for (uint32_t i = 0; i < ncmds; ++i, cmd += read_u32(cmd + 4)) {
+            const uint32_t c = read_u32(cmd);
+            if (c == macho::LC_SYMTAB) nsyms = read_u32(cmd + 12);
+            if (c == macho::LC_DYSYMTAB) {
+                nlocal = read_u32(cmd + 12); iextdef = read_u32(cmd + 16); nextdef = read_u32(cmd + 20);
+                iundef = read_u32(cmd + 24); nundef = read_u32(cmd + 28);
+            }
+        }
+    };
+    uint32_t s_ns = 0, s_nl = 0, s_ie = 0, s_ne = 0, s_iu = 0, s_nu = 0;
+    uint32_t k_ns = 0, k_nl = 0, k_ie = 0, k_ne = 0, k_iu = 0, k_nu = 0;
+    read_sym_counts(dylib, s_ns, s_nl, s_ie, s_ne, s_iu, s_nu);
+    read_sym_counts(kept, k_ns, k_nl, k_ie, k_ne, k_iu, k_nu);
+    CHECK(k_nl >= 1);
+    CHECK_EQ(s_nl, uint32_t(0));
+    CHECK_EQ(s_ie, uint32_t(0));
+    CHECK_EQ(s_ne, k_ne);
+    CHECK_EQ(s_iu, s_ne);
+    CHECK_EQ(s_nu, k_nu);
+    CHECK_EQ(s_ns, s_ne + s_nu);
+    CHECK(dylib.size() < kept.size());
+
+    const uint32_t ncmds = read_u32(dylib.data() + 16);
+    const uint8_t* cmd = dylib.data() + 32;
+    for (uint32_t i = 0; i < ncmds; ++i, cmd += read_u32(cmd + 4)) {
+        if (read_u32(cmd) == macho::LC_DYSYMTAB) {
+            const uint32_t ind_off = read_u32(cmd + 56), n_ind = read_u32(cmd + 60);
+            CHECK(n_ind > 0);
+            for (uint32_t j = 0; j < n_ind; ++j) {
+                const uint32_t sym_idx = read_u32(dylib.data() + ind_off + j * 4);
+                CHECK(sym_idx >= s_iu && sym_idx < s_ns);
+            }
+        }
+    }
+#if defined(__APPLE__)
+    const char* host_src = R"(module @strip_locals_host
+func @local_add(%x: i64) -> i64 { b0: %k = iconst.i64 9  %y = add.i64 %x, %k  ret %y }
+func @host_entry(%x: i64) -> i64 { b0: %a = call.i64 @local_add(%x)  ret %a })";
+    auto hmod = parse_module(host_src, &diag);
+    REQUIRE(hmod != nullptr && verify_module(*hmod, &diag));
+    ObjectFile hobj = compile_module_to_object(*hmod, Target::host());
+    for (auto& sym : hobj.symbols) { if (sym.name == "local_add") sym.binding = SymbolBinding::Local; }
+    LinkerOptions lopts;
+    lopts.format = OutputFormat::MacOSMachODylib;
+    lopts.export_all_functions = false;
+    lopts.explicit_exports = {"host_entry"};
+    lopts.strip_local_symbols = true;
+    const auto tmp = std::filesystem::temp_directory_path() / ("brass_strip_locals_" + std::to_string(getpid()) + ".dylib");
+    struct ScopedRm { std::filesystem::path p; ~ScopedRm() { std::filesystem::remove(p); } } rm{tmp};
+    std::filesystem::remove(tmp);
+    REQUIRE(AotLinker::link_to_file(hobj, tmp.string(), lopts, &err));
+    void* handle = dlopen(tmp.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != nullptr);
+    auto* entry = reinterpret_cast<int64_t (*)(int64_t)>(dlsym(handle, "host_entry"));
+    REQUIRE(entry != nullptr);
+    CHECK_EQ(entry(33), int64_t(42));
+    dlclose(handle);
+#endif
+}
